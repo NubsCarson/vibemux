@@ -1,13 +1,27 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Alert, Button, Card, CardFooter, CardTitle, Checkbox, EmptyState, Input, Label, Progress, cn } from "@repo/ui";
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+  EmptyState,
+  Input,
+  Label,
+  Progress,
+  cn,
+} from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
   type AccountRecord,
+  formatCompactPath,
   formatShortTime,
   normalizeProvider,
 } from "../types.ts";
-import { MetricTile, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
+import { OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
 
 export interface PanelQuotasProps {
   readonly state: ControlPlaneState;
@@ -24,13 +38,14 @@ const PROVIDERS: readonly {
   { id: "agy", title: "Antigravity (agy)", envVar: "AGY_ACCOUNT" },
 ];
 
-interface AddAccountFormProps {
+interface AddAccountDialogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
   readonly busy: boolean;
   readonly onSubmit: (payload: Record<string, unknown>) => Promise<boolean>;
-  readonly onCancel: () => void;
 }
 
-function AddAccountForm({ busy, onSubmit, onCancel }: AddAccountFormProps) {
+function AddAccountDialog({ open, onOpenChange, busy, onSubmit }: AddAccountDialogProps) {
   const [id, setId] = useState("");
   const [provider, setProvider] = useState<"claude" | "codex" | "agy">("claude");
   const [label, setLabel] = useState("");
@@ -55,90 +70,106 @@ function AddAccountForm({ busy, onSubmit, onCancel }: AddAccountFormProps) {
       setId("");
       setLabel("");
       setProfileDir("");
+      onOpenChange(false);
     }
   }
 
   return (
-    <form
-      onSubmit={(event) => {
-        void handleSubmit(event);
-      }}
-      className="grid gap-3 rounded-md bg-muted/40 p-4 sm:grid-cols-2 lg:grid-cols-3"
-    >
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-id">Account ID</Label>
-        <Input
-          id="acct-id"
-          value={id}
-          onChange={(event) => setId(event.target.value)}
-          placeholder="claude-max-b"
-          required
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-provider">Official Harness</Label>
-        <Select
-          id="acct-provider"
-          value={provider}
-          onChange={(event) => setProvider(normalizeProvider(event.target.value))}
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogTitle>Add Account Profile</DialogTitle>
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="flex flex-col gap-3.5"
         >
-          <option value="claude">claude (CLAUDE_CONFIG_DIR)</option>
-          <option value="codex">codex (CODEX_HOME)</option>
-          <option value="agy">agy (AGY_ACCOUNT)</option>
-        </Select>
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-label">Label</Label>
-        <Input
-          id="acct-label"
-          value={label}
-          onChange={(event) => setLabel(event.target.value)}
-          placeholder="Work Max Subscription"
-          required
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-profile">{envHint}</Label>
-        <Input
-          id="acct-profile"
-          value={profileDir}
-          onChange={(event) => setProfileDir(event.target.value)}
-          placeholder={`~/.vibemux/profiles/${provider}-b`}
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-cap-5h">5-hour cap</Label>
-        <Input
-          id="acct-cap-5h"
-          type="number"
-          min={1}
-          value={cap5h}
-          onChange={(event) => setCap5h(event.target.value)}
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="acct-cap-weekly">Weekly cap</Label>
-        <Input
-          id="acct-cap-weekly"
-          type="number"
-          min={1}
-          value={capWeekly}
-          onChange={(event) => setCapWeekly(event.target.value)}
-        />
-      </div>
-      <div className="flex items-center justify-end gap-2 sm:col-span-2 lg:col-span-3">
-        <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
-          Save Account Profile
-        </Button>
-      </div>
-    </form>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="acct-id">Account ID</Label>
+              <Input
+                id="acct-id"
+                value={id}
+                onChange={(event) => setId(event.target.value)}
+                placeholder="claude-max-b"
+                required
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="acct-provider">Official Harness</Label>
+              <Select
+                id="acct-provider"
+                value={provider}
+                onChange={(event) => setProvider(normalizeProvider(event.target.value))}
+              >
+                <option value="claude">claude (CLAUDE_CONFIG_DIR)</option>
+                <option value="codex">codex (CODEX_HOME)</option>
+                <option value="agy">agy (AGY_ACCOUNT)</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="acct-label">Label</Label>
+            <Input
+              id="acct-label"
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Work Max Subscription"
+              required
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="acct-profile">{envHint}</Label>
+            <Input
+              id="acct-profile"
+              value={profileDir}
+              onChange={(event) => setProfileDir(event.target.value)}
+              placeholder={`~/.vibemux/profiles/${provider}-b`}
+            />
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="acct-cap-5h">5-hour cap</Label>
+              <Input
+                id="acct-cap-5h"
+                type="number"
+                min={1}
+                value={cap5h}
+                onChange={(event) => setCap5h(event.target.value)}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="acct-cap-weekly">Weekly cap</Label>
+              <Input
+                id="acct-cap-weekly"
+                type="number"
+                min={1}
+                value={capWeekly}
+                onChange={(event) => setCapWeekly(event.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <DialogClose asChild>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                Cancel
+              </Button>
+            </DialogClose>
+            <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
+              Save Profile
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
-interface AccountCardProps {
+interface AccountRowProps {
   readonly account: AccountRecord;
   readonly nowMs: number;
   readonly isActive: boolean;
@@ -146,7 +177,7 @@ interface AccountCardProps {
   readonly onSimulateRateLimit: (window: "5h" | "weekly") => void;
 }
 
-function AccountCard({ account, nowMs, isActive, busy, onSimulateRateLimit }: AccountCardProps) {
+function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: AccountRowProps) {
   const inCooldown = account.cooldownUntil > nowMs;
   const pct5h = Math.min(100, Math.round((account.used5h / Math.max(1, account.cap5h)) * 100));
   const pctWeekly = Math.min(100, Math.round((account.usedWeekly / Math.max(1, account.capWeekly)) * 100));
@@ -155,25 +186,54 @@ function AccountCard({ account, nowMs, isActive, busy, onSimulateRateLimit }: Ac
   const statusLabel = account.disabled ? "Disabled" : inCooldown ? "Cooldown" : isActive ? "Active" : "Ready";
 
   return (
-    <Card className={cn("gap-3 p-4", isActive && "border-primary")}>
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <CardTitle className="truncate">{account.label}</CardTitle>
-          <span className="truncate font-mono text-xs text-muted-foreground">{account.id}</span>
-        </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium">
+    <li className={cn("flex flex-col gap-2.5 px-4 py-3.5", isActive && "bg-accent/25")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <StatusDot tone={statusTone} label={`Account ${account.label} ${statusLabel}`} />
-          <span>{statusLabel}</span>
-        </span>
+          <span className="truncate text-sm font-medium text-foreground">{account.label}</span>
+          <span className="font-mono text-xs text-muted-foreground">{account.id}</span>
+          <span
+            className={cn(
+              "rounded-sm px-1.5 py-0.5 font-mono text-xs",
+              isActive
+                ? "bg-primary/15 text-primary"
+                : inCooldown
+                  ? "bg-warn/15 text-warn"
+                  : "bg-secondary text-muted-foreground",
+            )}
+          >
+            {statusLabel}
+          </span>
+          {inCooldown ? (
+            <span className="font-mono text-xs text-warn">
+              until {formatShortTime(account.cooldownUntil)}
+            </span>
+          ) : null}
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="min-h-11 sm:h-7 sm:min-h-0"
+          disabled={account.disabled || inCooldown}
+          loading={busy}
+          onClick={() => onSimulateRateLimit("5h")}
+        >
+          Simulate 429
+        </Button>
       </div>
 
       {account.profileDir ? (
-        <p className="truncate rounded-sm bg-muted px-2 py-1 font-mono text-xs text-muted-foreground">
-          {account.profileDir}
-        </p>
+        <span
+          title={account.profileDir}
+          className="truncate font-mono text-xs text-muted-foreground"
+        >
+          {formatCompactPath(account.profileDir, 3)}
+        </span>
       ) : null}
 
-      <div className="flex flex-col gap-2">
+      <div className="grid gap-3 sm:grid-cols-2">
         <div className="flex flex-col gap-1">
           <div className="flex items-center justify-between text-xs">
             <span className="text-muted-foreground">5-hour window</span>
@@ -185,6 +245,7 @@ function AccountCard({ account, nowMs, isActive, busy, onSimulateRateLimit }: Ac
             aria-label={`${account.label} 5-hour quota usage`}
             value={account.used5h}
             max={account.cap5h}
+            className="h-1.5"
           />
         </div>
 
@@ -199,35 +260,16 @@ function AccountCard({ account, nowMs, isActive, busy, onSimulateRateLimit }: Ac
             aria-label={`${account.label} weekly quota usage`}
             value={account.usedWeekly}
             max={account.capWeekly}
+            className="h-1.5"
           />
         </div>
       </div>
-
-      {inCooldown ? (
-        <p className="font-mono text-xs text-warn">
-          Cooldown until {formatShortTime(account.cooldownUntil)}
-        </p>
-      ) : null}
-
-      <CardFooter className="pt-1">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11 sm:min-h-8"
-          disabled={account.disabled || inCooldown}
-          loading={busy}
-          onClick={() => onSimulateRateLimit("5h")}
-        >
-          Simulate Rate Limit
-        </Button>
-      </CardFooter>
-    </Card>
+    </li>
   );
 }
 
 export function PanelQuotas({ state, store }: PanelQuotasProps) {
-  const [showAdd, setShowAdd] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   if (!state.snapshot.connected) {
     return (
@@ -246,27 +288,39 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
   const nowMs = state.snapshotReceivedAt;
   const readyCount = snapshot.accounts.filter((a) => !a.disabled && a.cooldownUntil <= nowMs).length;
   const cooldownCount = snapshot.accounts.filter((a) => a.cooldownUntil > nowMs).length;
+  const availableClis = snapshot.daemon.harnesses
+    .filter((h) => h.available)
+    .map((h) => h.id)
+    .join(", ");
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <MetricTile label="Active Account" value={snapshot.quotaPolicy.activeAccountId || "none"} />
-        <MetricTile label="Ready Profiles" value={String(readyCount)} detail={`${snapshot.accounts.length} total`} />
-        <MetricTile label="In Cooldown" value={String(cooldownCount)} />
-        <MetricTile
-          label="Detected CLIs"
-          value={String(snapshot.daemon.harnesses.filter((h) => h.available).length)}
-          detail={snapshot.daemon.harnesses.filter((h) => h.available).map((h) => h.id).join(", ") || "none"}
-        />
-      </div>
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <h1 className="text-base font-semibold tracking-tight text-foreground">Quotas</h1>
+            <p className="font-mono text-xs text-muted-foreground">
+              active:{snapshot.quotaPolicy.activeAccountId || "none"} · {readyCount}/{snapshot.accounts.length} ready · {cooldownCount} cooldown
+              {availableClis ? ` · CLIs: ${availableClis}` : ""}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="min-h-11 sm:min-h-8"
+            onClick={() => setAddOpen(true)}
+          >
+            + Add Profile
+          </Button>
+        </div>
 
-      {snapshot.quotaPolicy.blockedReason ? (
-        <Alert variant="destructive">Quota router blocked: {snapshot.quotaPolicy.blockedReason}</Alert>
-      ) : null}
+        {snapshot.quotaPolicy.blockedReason ? (
+          <Alert variant="destructive">Quota router blocked: {snapshot.quotaPolicy.blockedReason}</Alert>
+        ) : null}
 
-      <Card className="gap-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card/40 px-4 py-2.5">
+          <div className="flex items-center gap-2.5">
             <Checkbox
               id="cross-provider-failover"
               checked={snapshot.quotaPolicy.allowCrossProviderFailover}
@@ -276,80 +330,86 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
                   "quota-policy",
                   "/api/accounts/policy",
                   { allowCrossProviderFailover: checked === true },
-                  checked === true ? "Enabled cross-provider failover" : "Disabled cross-provider failover",
+                  checked === true
+                    ? "Enabled cross-provider failover"
+                    : "Disabled cross-provider failover",
                 );
               }}
             />
-            <Label htmlFor="cross-provider-failover">Allow cross-provider failover</Label>
+            <Label htmlFor="cross-provider-failover" className="text-sm font-normal">
+              Allow cross-provider failover
+            </Label>
           </div>
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            className="min-h-11 sm:min-h-8"
-            onClick={() => setShowAdd((prev) => !prev)}
-          >
-            {showAdd ? "Close Form" : "Add Account Profile"}
-          </Button>
+          <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
+            Auto-rotates on 429
+          </span>
         </div>
 
-        {showAdd ? (
-          <AddAccountForm
-            busy={state.busyAction === "add-account"}
-            onCancel={() => setShowAdd(false)}
-            onSubmit={async (payload) => {
-              const res = await store.runAction(
-                "add-account",
-                "/api/accounts",
-                payload,
-                `Registered account ${String(payload.id)}`,
+        {snapshot.accounts.length === 0 ? (
+          <div className="rounded-lg border border-border bg-card/40 p-6">
+            <EmptyState title="No subscription accounts registered yet">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 sm:min-h-8"
+                onClick={() => setAddOpen(true)}
+              >
+                + Add Profile
+              </Button>
+            </EmptyState>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-5">
+            {PROVIDERS.map((group) => {
+              const members = snapshot.accounts.filter((a) => normalizeProvider(a.provider) === group.id);
+              if (members.length === 0) return null;
+              return (
+                <section key={group.id} className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <h2 className="text-xs font-medium text-muted-foreground">{group.title}</h2>
+                    <span className="font-mono text-xs text-muted-foreground">{group.envVar}</span>
+                  </div>
+                  <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+                    {members.map((account) => (
+                      <AccountRow
+                        key={account.id}
+                        account={account}
+                        nowMs={nowMs}
+                        isActive={account.active || snapshot.quotaPolicy.activeAccountId === account.id}
+                        busy={state.busyAction === `ratelimit:${account.id}`}
+                        onSimulateRateLimit={(window) => {
+                          void store.runAction(
+                            `ratelimit:${account.id}`,
+                            `/api/accounts/${encodeURIComponent(account.id)}/rate-limit`,
+                            { cooldownSeconds: 300, window },
+                            `Marked ${account.label} rate-limited (${window})`,
+                          );
+                        }}
+                      />
+                    ))}
+                  </ul>
+                </section>
               );
-              if (res.ok) setShowAdd(false);
-              return res.ok;
-            }}
-          />
-        ) : null}
-      </Card>
+            })}
+          </div>
+        )}
+      </div>
 
-      {snapshot.accounts.length === 0 ? (
-        <Card className="p-6">
-          <EmptyState title="No subscription accounts registered yet" />
-        </Card>
-      ) : (
-        <div className="flex flex-col gap-6">
-          {PROVIDERS.map((group) => {
-            const members = snapshot.accounts.filter((a) => normalizeProvider(a.provider) === group.id);
-            if (members.length === 0) return null;
-            return (
-              <section key={group.id} className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-foreground">{group.title}</h2>
-                  <span className="font-mono text-xs text-muted-foreground">{group.envVar}</span>
-                </div>
-                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                  {members.map((account) => (
-                    <AccountCard
-                      key={account.id}
-                      account={account}
-                      nowMs={nowMs}
-                      isActive={account.active || snapshot.quotaPolicy.activeAccountId === account.id}
-                      busy={state.busyAction === `ratelimit:${account.id}`}
-                      onSimulateRateLimit={(window) => {
-                        void store.runAction(
-                          `ratelimit:${account.id}`,
-                          `/api/accounts/${encodeURIComponent(account.id)}/rate-limit`,
-                          { cooldownSeconds: 300, window },
-                          `Marked ${account.label} rate-limited (${window})`,
-                        );
-                      }}
-                    />
-                  ))}
-                </div>
-              </section>
-            );
-          })}
-        </div>
-      )}
+      <AddAccountDialog
+        open={addOpen}
+        onOpenChange={setAddOpen}
+        busy={state.busyAction === "add-account"}
+        onSubmit={async (payload) => {
+          const res = await store.runAction(
+            "add-account",
+            "/api/accounts",
+            payload,
+            `Registered account ${String(payload.id)}`,
+          );
+          return res.ok;
+        }}
+      />
     </div>
   );
 }

@@ -1,0 +1,905 @@
+import Foundation
+import Security
+
+// MARK: - Connection Configuration & Persistence
+
+public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
+    public var baseURL: String
+    public var bearerToken: String
+
+    public static let defaultLoopbackURL = "http://127.0.0.1:4290"
+
+    public init(baseURL: String = DaemonConnectionConfig.defaultLoopbackURL, bearerToken: String = "") {
+        self.baseURL = Self.normalizeBaseURL(baseURL)
+        self.bearerToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func normalizeBaseURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed.isEmpty ? defaultLoopbackURL : trimmed
+    }
+
+    public static func loadDefault(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> DaemonConnectionConfig {
+        let envURL = environment["VIBEMUX_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envPort = environment["VIBEMUX_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envToken = environment["VIBEMUX_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedURL: String
+        if let envURL, !envURL.isEmpty {
+            resolvedURL = envURL
+        } else if let envPort, !envPort.isEmpty {
+            resolvedURL = "http://127.0.0.1:\(envPort)"
+        } else if let saved = defaults.string(forKey: Self.urlDefaultsKey), !saved.isEmpty {
+            resolvedURL = saved
+        } else {
+            resolvedURL = defaultLoopbackURL
+        }
+
+        let resolvedToken: String
+        if let envToken, !envToken.isEmpty {
+            resolvedToken = envToken
+        } else {
+            resolvedToken = KeychainTokenStore.readToken() ?? ""
+        }
+
+        return DaemonConnectionConfig(baseURL: resolvedURL, bearerToken: resolvedToken)
+    }
+
+    public func persist(defaults: UserDefaults = .standard) {
+        defaults.set(Self.normalizeBaseURL(baseURL), forKey: Self.urlDefaultsKey)
+        if bearerToken.isEmpty {
+            KeychainTokenStore.deleteToken()
+        } else {
+            KeychainTokenStore.saveToken(bearerToken)
+        }
+    }
+
+    private static let urlDefaultsKey = "dev.vibemux.apple.daemonBaseURL"
+}
+
+enum KeychainTokenStore {
+    private static let service = "dev.vibemux.apple"
+    private static let account = "daemon-bearer-token"
+
+    static func readToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func saveToken(_ token: String) {
+        guard let data = token.data(using: .utf8) else { return }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        _ = SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    static func deleteToken() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// MARK: - Daemon Errors & SSE Event Envelope
+
+public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
+    case invalidURL(String)
+    case unauthorized(String)
+    case httpError(status: Int, code: String?, message: String)
+    case decodingError(String)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw):
+            "Invalid daemon URL: \(raw)"
+        case .unauthorized(let message):
+            message.isEmpty ? "Authentication required (Bearer token)." : message
+        case .httpError(_, let code, let message):
+            if let code, !code.isEmpty {
+                "[\(code)] \(message)"
+            } else {
+                message
+            }
+        case .decodingError(let detail):
+            "Failed to decode daemon response: \(detail)"
+        case .networkError(let detail):
+            detail
+        }
+    }
+
+    public var errorCode: String? {
+        if case .httpError(_, let code, _) = self { return code }
+        return nil
+    }
+
+    public var httpStatus: Int? {
+        switch self {
+        case .unauthorized: 401
+        case .httpError(let status, _, _): status
+        default: nil
+        }
+    }
+}
+
+public enum DaemonSSEEvent: Sendable, Equatable {
+    case ready(ts: Double)
+    case change(DaemonChangeEvent)
+}
+
+// MARK: - SSE Parser
+
+public struct SSEFrame: Sendable, Equatable {
+    public let event: String
+    public let data: String
+
+    public init(event: String, data: String) {
+        self.event = event
+        self.data = data
+    }
+}
+
+public struct SSEParser: Sendable {
+    private var currentEvent: String = "message"
+    private var dataLines: [String] = []
+
+    public init() {}
+
+    public mutating func feedLine(_ rawLine: String) -> SSEFrame? {
+        let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+        if line.isEmpty {
+            guard !dataLines.isEmpty else {
+                currentEvent = "message"
+                return nil
+            }
+            let frame = SSEFrame(event: currentEvent, data: dataLines.joined(separator: "\n"))
+            currentEvent = "message"
+            dataLines.removeAll(keepingCapacity: true)
+            return frame
+        }
+        if line.hasPrefix(":") {
+            // Comment / heartbeat (: ping)
+            return nil
+        }
+        if line.hasPrefix("event:") {
+            currentEvent = line.dropFirst("event:".count).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("data:") {
+            let value = line.dropFirst("data:".count)
+            if value.hasPrefix(" ") {
+                dataLines.append(String(value.dropFirst()))
+            } else {
+                dataLines.append(String(value))
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Live Daemon HTTP + SSE Client
+
+public actor DaemonClient {
+    private var config: DaemonConnectionConfig
+    private let session: URLSession
+    private let sseSession: URLSession
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    public init(
+        config: DaemonConnectionConfig = .loadDefault(),
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
+        self.config = config
+
+        let httpConfig: URLSessionConfiguration
+        if let custom = sessionConfiguration {
+            httpConfig = custom
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 60
+            cfg.waitsForConnectivity = false
+            httpConfig = cfg
+        }
+        self.session = URLSession(configuration: httpConfig)
+
+        let streamConfig: URLSessionConfiguration
+        if let custom = sessionConfiguration {
+            streamConfig = custom
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = TimeInterval.greatestFiniteMagnitude
+            cfg.timeoutIntervalForResource = TimeInterval.greatestFiniteMagnitude
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            streamConfig = cfg
+        }
+        self.sseSession = URLSession(configuration: streamConfig)
+
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+    }
+
+    public func currentConfig() -> DaemonConnectionConfig {
+        config
+    }
+
+    public func updateConfig(_ newConfig: DaemonConnectionConfig, persist: Bool = true) {
+        self.config = DaemonConnectionConfig(
+            baseURL: newConfig.baseURL,
+            bearerToken: newConfig.bearerToken
+        )
+        if persist {
+            self.config.persist()
+        }
+    }
+
+    // MARK: - Health, Snapshot & Search
+
+    public func health() async throws -> HealthResponse {
+        try await send(method: "GET", path: "/api/health")
+    }
+
+    public func getSnapshot() async throws -> ControlPlaneSnapshot {
+        try await send(method: "GET", path: "/api/snapshot")
+    }
+
+    public func searchTranscripts(query: String, limit: Int = 25) async throws -> [SearchHit] {
+        let items = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(limit)),
+        ]
+        let response: SearchResponse = try await send(method: "GET", path: "/api/search", queryItems: items)
+        return response.results
+    }
+
+    // MARK: - Projects & Sessions
+
+    public func registerProject(
+        name: String,
+        rootPath: String,
+        harness: HarnessId? = nil,
+        defaultBranch: String? = nil,
+        autoMerge: Bool? = nil
+    ) async throws -> RegisterProjectResponse {
+        struct Body: Encodable {
+            let name: String
+            let rootPath: String
+            let harness: String?
+            let defaultBranch: String?
+            let autoMerge: Bool?
+        }
+        let body = Body(
+            name: name,
+            rootPath: rootPath,
+            harness: harness?.rawValue,
+            defaultBranch: defaultBranch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            autoMerge: autoMerge
+        )
+        return try await send(method: "POST", path: "/api/projects", body: body)
+    }
+
+    public func spawnSession(
+        projectId: String,
+        parentId: String? = nil,
+        harness: HarnessId? = nil,
+        permissionMode: PermissionMode? = nil,
+        accountId: String? = nil,
+        branch: String? = nil,
+        worktreePath: String? = nil
+    ) async throws -> SessionRecord {
+        struct Body: Encodable {
+            let projectId: String
+            let parentId: String?
+            let harness: String?
+            let permissionMode: String?
+            let accountId: String?
+            let branch: String?
+            let worktreePath: String?
+        }
+        let body = Body(
+            projectId: projectId,
+            parentId: parentId?.nilIfEmpty,
+            harness: harness?.rawValue,
+            permissionMode: permissionMode?.rawValue,
+            accountId: accountId?.nilIfEmpty,
+            branch: branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            worktreePath: worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        )
+        let response: SessionWrapperResponse = try await send(method: "POST", path: "/api/sessions", body: body)
+        return response.session
+    }
+
+    public func sendToSession(
+        sessionId: String,
+        text: String,
+        submit: Bool = true,
+        mode: SendMode = .auto,
+        paste: Bool? = nil,
+        fromAgent: String? = nil
+    ) async throws -> SendToSessionResponse {
+        struct Body: Encodable {
+            let text: String
+            let submit: Bool
+            let mode: String
+            let paste: Bool?
+            let fromAgent: String?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let body = Body(text: text, submit: submit, mode: mode.rawValue, paste: paste, fromAgent: fromAgent)
+        return try await send(method: "POST", path: "/api/sessions/\(encodedId)/send", body: body)
+    }
+
+    public func sendKey(sessionId: String, key: TerminalKey) async throws -> SendKeyResponse {
+        struct Body: Encodable {
+            let key: String
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(method: "POST", path: "/api/sessions/\(encodedId)/send-key", body: Body(key: key.rawValue))
+    }
+
+    public func cancelQueuedPrompt(sessionId: String, queueId: String) async throws -> CancelQueuedPromptResponse {
+        let sid = encodePathSegment(sessionId)
+        let qid = encodePathSegment(queueId)
+        return try await send(method: "DELETE", path: "/api/sessions/\(sid)/queue/\(qid)")
+    }
+
+    public func steerQueuedPrompt(sessionId: String, queueId: String) async throws -> SteerQueuedPromptResponse {
+        let sid = encodePathSegment(sessionId)
+        let qid = encodePathSegment(queueId)
+        return try await send(method: "POST", path: "/api/sessions/\(sid)/queue/\(qid)/steer", body: EmptyBody())
+    }
+
+    public func archiveSession(sessionId: String) async throws -> SessionRecord {
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/archive",
+            body: EmptyBody()
+        )
+        return response.session
+    }
+
+    public func reopenSession(sessionId: String) async throws -> SessionRecord {
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/reopen",
+            body: EmptyBody()
+        )
+        return response.session
+    }
+
+    public func stopSession(sessionId: String) async throws -> SessionRecord {
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/stop",
+            body: EmptyBody()
+        )
+        return response.session
+    }
+
+    public func listCheckpoints(sessionId: String) async throws -> [SessionCheckpointRecord] {
+        let encodedId = encodePathSegment(sessionId)
+        let response: CheckpointsResponse = try await send(method: "GET", path: "/api/sessions/\(encodedId)/checkpoints")
+        return response.checkpoints
+    }
+
+    public func getSessionDiff(
+        sessionId: String,
+        fromTurn: Int? = nil,
+        toTurn: Int? = nil
+    ) async throws -> SessionDiffResult {
+        let encodedId = encodePathSegment(sessionId)
+        var items: [URLQueryItem] = []
+        if let fromTurn {
+            items.append(URLQueryItem(name: "from", value: String(fromTurn)))
+        }
+        if let toTurn {
+            items.append(URLQueryItem(name: "to", value: String(toTurn)))
+        }
+        return try await send(method: "GET", path: "/api/sessions/\(encodedId)/diff", queryItems: items)
+    }
+
+    public func rollbackSession(sessionId: String, turn: Int) async throws -> RollbackSessionResponse {
+        struct Body: Encodable {
+            let turn: Int
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(method: "POST", path: "/api/sessions/\(encodedId)/rollback", body: Body(turn: turn))
+    }
+
+    // MARK: - Quotas & Accounts
+
+    public func registerAccount(
+        id: String,
+        provider: ProviderId,
+        label: String? = nil,
+        profileDir: String? = nil,
+        cap5h: Double? = nil,
+        capWeekly: Double? = nil
+    ) async throws -> AccountRecord {
+        struct Body: Encodable {
+            let id: String
+            let provider: String
+            let label: String?
+            let profileDir: String?
+            let cap5h: Double?
+            let capWeekly: Double?
+        }
+        let body = Body(
+            id: id,
+            provider: provider.rawValue,
+            label: label?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            profileDir: profileDir?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            cap5h: cap5h,
+            capWeekly: capWeekly
+        )
+        let response: AccountWrapperResponse = try await send(method: "POST", path: "/api/accounts", body: body)
+        return response.account
+    }
+
+    public func setQuotaPolicy(allowCrossProviderFailover: Bool) async throws -> QuotaPolicyResponse {
+        struct Body: Encodable {
+            let allowCrossProviderFailover: Bool
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/accounts/policy",
+            body: Body(allowCrossProviderFailover: allowCrossProviderFailover)
+        )
+    }
+
+    public func markAccountRateLimited(
+        accountId: String,
+        cooldownSeconds: Int = 60,
+        window: RateLimitWindow = .fiveHour
+    ) async throws -> RateLimitAccountResponse {
+        struct Body: Encodable {
+            let cooldownSeconds: Int
+            let window: String
+        }
+        let encodedId = encodePathSegment(accountId)
+        return try await send(
+            method: "POST",
+            path: "/api/accounts/\(encodedId)/rate-limit",
+            body: Body(cooldownSeconds: cooldownSeconds, window: window.rawValue)
+        )
+    }
+
+    // MARK: - Worktrees
+
+    public func scanWorktrees(roots: [String] = []) async throws -> [WorktreeRecord] {
+        struct Body: Encodable {
+            let roots: [String]
+        }
+        let response: WorktreesScanResponse = try await send(
+            method: "POST",
+            path: "/api/worktrees/scan",
+            body: Body(roots: roots)
+        )
+        return response.worktrees
+    }
+
+    public func verifyWorktree(worktreeId: String, target: VerifyTarget? = nil) async throws -> VerifyWorktreeResponse {
+        struct Body: Encodable {
+            let target: String?
+        }
+        let encodedId = encodePathSegment(worktreeId)
+        return try await send(
+            method: "POST",
+            path: "/api/worktrees/\(encodedId)/verify",
+            body: Body(target: target?.rawValue)
+        )
+    }
+
+    public func mergeWorktree(worktreeId: String) async throws -> MergeWorktreeResponse {
+        let encodedId = encodePathSegment(worktreeId)
+        return try await send(
+            method: "POST",
+            path: "/api/worktrees/\(encodedId)/merge",
+            body: EmptyBody()
+        )
+    }
+
+    public func backupWorktree(worktreeId: String, pushRemote: String? = nil) async throws -> BackupWorktreeResponse {
+        struct Body: Encodable {
+            let pushRemote: String?
+        }
+        let encodedId = encodePathSegment(worktreeId)
+        return try await send(
+            method: "POST",
+            path: "/api/worktrees/\(encodedId)/backup",
+            body: Body(pushRemote: pushRemote?.nilIfEmpty)
+        )
+    }
+
+    public func pruneWorktree(worktreeId: String) async throws -> PruneWorktreeResponse {
+        let encodedId = encodePathSegment(worktreeId)
+        return try await send(
+            method: "POST",
+            path: "/api/worktrees/\(encodedId)/prune",
+            body: EmptyBody()
+        )
+    }
+
+    // MARK: - Mesh Nodes & Bridge Approvals
+
+    public func registerNode(
+        id: String,
+        name: String,
+        kind: NodeDisplayKind,
+        endpoint: String? = nil,
+        capabilities: [String] = []
+    ) async throws -> NodeRecord {
+        struct Body: Encodable {
+            let id: String
+            let name: String
+            let kind: String
+            let endpoint: String?
+            let capabilities: [String]
+        }
+        let body = Body(
+            id: id,
+            name: name,
+            kind: kind.rawValue,
+            endpoint: endpoint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            capabilities: capabilities
+        )
+        let response: NodeWrapperResponse = try await send(method: "POST", path: "/api/nodes", body: body)
+        return response.node
+    }
+
+    public func setNodePolicy(
+        nodeId: String,
+        online: Bool? = nil,
+        allowedCapabilities: [String]? = nil
+    ) async throws -> NodeRecord {
+        struct Body: Encodable {
+            let online: Bool?
+            let allowedCapabilities: [String]?
+        }
+        let encodedId = encodePathSegment(nodeId)
+        let response: NodeWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/nodes/\(encodedId)/policy",
+            body: Body(online: online, allowedCapabilities: allowedCapabilities)
+        )
+        return response.node
+    }
+
+    public func dispatchBridgeTask(
+        targetNodeId: String,
+        targetHarness: String,
+        prompt: String,
+        sourceHarness: String = "human",
+        requiresApproval: Bool = false
+    ) async throws -> BridgeTaskRecord {
+        struct Body: Encodable {
+            let sourceHarness: String
+            let targetNodeId: String
+            let targetHarness: String
+            let prompt: String
+            let requiresApproval: Bool
+        }
+        let body = Body(
+            sourceHarness: sourceHarness,
+            targetNodeId: targetNodeId,
+            targetHarness: targetHarness,
+            prompt: prompt,
+            requiresApproval: requiresApproval
+        )
+        let response: TaskWrapperResponse = try await send(method: "POST", path: "/api/bridge/dispatch", body: body)
+        return response.task
+    }
+
+    public func approveBridgeTask(taskId: String) async throws -> BridgeTaskRecord {
+        let encodedId = encodePathSegment(taskId)
+        let response: TaskWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/bridge/tasks/\(encodedId)/approve",
+            body: EmptyBody()
+        )
+        return response.task
+    }
+
+    public func rejectBridgeTask(taskId: String) async throws -> BridgeTaskRecord {
+        let encodedId = encodePathSegment(taskId)
+        let response: TaskWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/bridge/tasks/\(encodedId)/reject",
+            body: EmptyBody()
+        )
+        return response.task
+    }
+
+    // MARK: - Mobile / Remote Pairing
+
+    public func createPairing(baseUrl: String? = nil) async throws -> PairingCreateResult {
+        struct Body: Encodable {
+            let baseUrl: String?
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/pair/create",
+            body: Body(baseUrl: baseUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+        )
+    }
+
+    public func redeemPairing(
+        targetBaseURL: String? = nil,
+        code: String,
+        label: String
+    ) async throws -> PairingRedeemResult {
+        struct Body: Encodable {
+            let code: String
+            let label: String
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/pair/redeem",
+            body: Body(code: code, label: label),
+            overrideBaseURL: targetBaseURL,
+            includeAuthHeader: false
+        )
+    }
+
+    // MARK: - Live SSE Streams (Bearer Header Auth)
+
+    public func eventsStream() -> AsyncThrowingStream<DaemonSSEEvent, Error> {
+        let current = self.config
+        let streamSession = self.sseSession
+        let jsonDecoder = self.decoder
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let request = try Self.makeRequest(
+                        config: current,
+                        method: "GET",
+                        path: "/api/events",
+                        queryItems: [],
+                        accept: "text/event-stream",
+                        includeAuthHeader: true
+                    )
+                    let (bytes, response) = try await streamSession.bytes(for: request)
+                    try Self.validateHTTPResponse(response: response, bodyData: nil)
+
+                    var parser = SSEParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        guard let frame = parser.feedLine(line),
+                              let payloadData = frame.data.data(using: .utf8)
+                        else { continue }
+
+                        switch frame.event {
+                        case "ready":
+                            struct ReadyPayload: Decodable { let ts: Double }
+                            if let ready = try? jsonDecoder.decode(ReadyPayload.self, from: payloadData) {
+                                continuation.yield(.ready(ts: ready.ts))
+                            }
+                        case "change":
+                            if let change = try? jsonDecoder.decode(DaemonChangeEvent.self, from: payloadData) {
+                                continuation.yield(.change(change))
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: Self.mapError(error))
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func sessionStream(sessionId: String) -> AsyncThrowingStream<SessionStreamEvent, Error> {
+        let current = self.config
+        let streamSession = self.sseSession
+        let jsonDecoder = self.decoder
+        let encodedId = encodePathSegment(sessionId)
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let request = try Self.makeRequest(
+                        config: current,
+                        method: "GET",
+                        path: "/api/sessions/\(encodedId)/stream",
+                        queryItems: [],
+                        accept: "text/event-stream",
+                        includeAuthHeader: true
+                    )
+                    let (bytes, response) = try await streamSession.bytes(for: request)
+                    try Self.validateHTTPResponse(response: response, bodyData: nil)
+
+                    var parser = SSEParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        guard let frame = parser.feedLine(line),
+                              frame.event == "chunk",
+                              let payloadData = frame.data.data(using: .utf8)
+                        else { continue }
+
+                        if let event = try? jsonDecoder.decode(SessionStreamEvent.self, from: payloadData) {
+                            continuation.yield(event)
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: Self.mapError(error))
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: - Internal Request Execution
+
+    private struct EmptyBody: Encodable {}
+
+    private func send<Response: Decodable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        overrideBaseURL: String? = nil,
+        includeAuthHeader: Bool = true
+    ) async throws -> Response {
+        let activeConfig: DaemonConnectionConfig
+        if let overrideBaseURL {
+            activeConfig = DaemonConnectionConfig(baseURL: overrideBaseURL, bearerToken: config.bearerToken)
+        } else {
+            activeConfig = config
+        }
+        let request = try Self.makeRequest(
+            config: activeConfig,
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            accept: "application/json",
+            includeAuthHeader: includeAuthHeader
+        )
+        return try await execute(request)
+    }
+
+    private func send<Body: Encodable, Response: Decodable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Body,
+        overrideBaseURL: String? = nil,
+        includeAuthHeader: Bool = true
+    ) async throws -> Response {
+        let activeConfig: DaemonConnectionConfig
+        if let overrideBaseURL {
+            activeConfig = DaemonConnectionConfig(baseURL: overrideBaseURL, bearerToken: config.bearerToken)
+        } else {
+            activeConfig = config
+        }
+        var request = try Self.makeRequest(
+            config: activeConfig,
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            accept: "application/json",
+            includeAuthHeader: includeAuthHeader
+        )
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(body)
+        return try await execute(request)
+    }
+
+    private func execute<Response: Decodable>(_ request: URLRequest) async throws -> Response {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw Self.mapError(error)
+        }
+
+        try Self.validateHTTPResponse(response: response, bodyData: data)
+
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw DaemonClientError.decodingError(error.localizedDescription)
+        }
+    }
+
+    private static func makeRequest(
+        config: DaemonConnectionConfig,
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem],
+        accept: String,
+        includeAuthHeader: Bool
+    ) throws -> URLRequest {
+        let base = DaemonConnectionConfig.normalizeBaseURL(config.baseURL)
+        guard var components = URLComponents(string: base + path) else {
+            throw DaemonClientError.invalidURL(base + path)
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        guard let url = components.url else {
+            throw DaemonClientError.invalidURL(base + path)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if includeAuthHeader, !config.bearerToken.isEmpty {
+            request.setValue("Bearer \(config.bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private static func validateHTTPResponse(response: URLResponse, bodyData: Data?) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw DaemonClientError.networkError("Invalid non-HTTP response from daemon.")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let envelope = bodyData.flatMap { try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: $0) }
+            let message = envelope?.error ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            if http.statusCode == 401 {
+                throw DaemonClientError.unauthorized(message)
+            }
+            throw DaemonClientError.httpError(status: http.statusCode, code: envelope?.code, message: message)
+        }
+    }
+
+    private static func mapError(_ error: Error) -> DaemonClientError {
+        if let clientError = error as? DaemonClientError {
+            return clientError
+        }
+        return DaemonClientError.networkError(error.localizedDescription)
+    }
+
+    private func encodePathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

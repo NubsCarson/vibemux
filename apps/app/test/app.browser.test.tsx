@@ -1,8 +1,7 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"
 import { ManagedRuntime } from "effect";
-import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterEach, beforeAll, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { machine, type Machine } from "../gen/app.effect.vibe";
 import { App } from "../src/App.tsx";
@@ -14,12 +13,10 @@ import {
 } from "../src/types.ts";
 
 const opened: { container: HTMLDivElement; root: Root; runtime: ManagedRuntime.ManagedRuntime<Machine, unknown> }[] = [];
-const environment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
-const previousActEnvironment = environment.IS_REACT_ACT_ENVIRONMENT;
 
 async function closeOpened() {
   for (const { container, root, runtime } of opened.splice(0)) {
-    await act(() => Promise.resolve(root.unmount()));
+    root.unmount();
     container.remove();
     await runtime.dispose();
   }
@@ -31,11 +28,8 @@ async function openWith(transport: ControlPlaneTransport) {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   opened.push({ container, root, runtime });
-  await act(async () => {
-    root.render(<App runtime={runtime} transport={transport} />);
-    await Promise.resolve();
-    await Promise.resolve();
-  });
+  root.render(<App runtime={runtime} transport={transport} />);
+  await Promise.resolve();
 }
 
 function makeLiveSnapshot(): ConnectedSnapshot {
@@ -324,15 +318,13 @@ function makeLiveSnapshot(): ConnectedSnapshot {
   };
 }
 
-beforeAll(() => {
-  environment.IS_REACT_ACT_ENVIRONMENT = true;
+beforeAll(async () => {
+  await page.viewport(1280, 720);
 });
 afterEach(async () => {
   await closeOpened();
+  await page.viewport(1280, 720);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
-});
-afterAll(() => {
-  environment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
 });
 
 it("shows honest offline empty state with zero fake data and switches all UiNav panels", async () => {
@@ -359,14 +351,14 @@ it("shows honest offline empty state with zero fake data and switches all UiNav 
   await expect.element(page.getByText("vibemux daemon start")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Retry Connection" })).toBeVisible();
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Quotas" })));
+  await userEvent.click(page.getByRole("button", { name: "Quotas" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelQuotas");
   await expect.element(page.getByRole("button", { name: "Quotas" })).toBeDisabled();
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Worktrees" })));
+  await userEvent.click(page.getByRole("button", { name: "Worktrees" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorktrees");
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Mesh" })));
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
   await expect.element(page.getByRole("button", { name: "Mesh" })).toBeDisabled();
 
@@ -378,7 +370,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   let current = makeLiveSnapshot();
   const posted: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
   const deleted: string[] = [];
-  let pushChunk: ((chunk: StreamChunkEvent) => void) | null = null;
+  const streamHooks: { pushChunk: ((chunk: StreamChunkEvent) => void) | null } = { pushChunk: null };
   let storedToken: string | null = null;
   let createPairingCalls = 0;
 
@@ -475,9 +467,9 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
     getAuthToken: () => storedToken,
     subscribeEvents: () => () => {},
     subscribeSessionStream: (_sessionId, onChunk) => {
-      pushChunk = onChunk;
+      streamHooks.pushChunk = onChunk;
       return () => {
-        pushChunk = null;
+        streamHooks.pushChunk = null;
       };
     },
   };
@@ -490,54 +482,60 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await expect.element(terminalLog.getByText("READY")).toBeVisible();
   await expect.element(terminalLog.getByText(/vibemux root session/)).toBeVisible();
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "vibemux" })));
+  await userEvent.click(page.getByRole("button", { name: "vibemux" }));
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("vibemux");
   await expect.element(page.getByRole("button", { name: "vibemux" })).toBeDisabled();
   await expect.element(page.getByRole("button", { name: "Archive" })).toBeDisabled();
 
-  await act(() => {
-    pushChunk?.({ seq: 3, text: "\u001b[36mSTREAMING\u001b[0m chunk arrived\n", oscState: "done", status: "done" });
-    return Promise.resolve();
-  });
+  streamHooks.pushChunk?.({ seq: 3, text: "\u001b[36mSTREAMING\u001b[0m chunk arrived\n", oscState: "done", status: "done" });
   await expect.element(terminalLog.getByText("STREAMING")).toBeVisible();
   await expect.element(terminalLog.getByText(/chunk arrived/)).toBeVisible();
 
   await expect.element(page.getByText(/Run lint after check completes/)).toBeVisible();
-  await act(() => userEvent.click(page.getByRole("button", { name: "Steer Now" })));
+  await userEvent.click(page.getByRole("button", { name: "Steer queued prompt 1" }));
   expect(posted.some((call) => call.path === "/api/sessions/vibemux/queue/q-1/steer")).toBe(true);
-  await act(() => userEvent.click(page.getByRole("button", { name: "Remove" })));
+  await userEvent.click(page.getByRole("button", { name: "Remove queued prompt 1" }));
   expect(deleted.includes("/api/sessions/vibemux/queue/q-1")).toBe(true);
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Diff & Checkpoints" })));
-  await expect.element(page.getByText("Turn 1")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Diff" }));
   await expect.element(page.getByText("src/App.tsx")).toBeVisible();
   await expect.element(page.getByText("+export const ok = true;")).toBeVisible();
-  await act(() => userEvent.click(page.getByRole("button", { name: "Rollback to Turn 1" })));
+  await userEvent.click(page.getByRole("button", { name: "Checkpoints (1)" }));
+  await expect.element(page.getByText("Turn 1")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Rollback to Turn 1" }));
   await expect
     .element(page.getByText("WORKTREE_SHARED: Another live session shares this worktree").first())
     .toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Close diff inspector" }));
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "@codex" })));
-  await act(() => userEvent.type(page.getByLabelText("Send command or @mention prompt"), "verify build"));
-  await act(() => userEvent.click(page.getByRole("button", { name: "Send Now (Steer)" })));
+  await userEvent.click(page.getByRole("button", { name: "Open command palette" }));
+  await expect.element(page.getByLabelText("Command palette and FTS5 archive search")).toBeVisible();
+  await userEvent.type(page.getByLabelText("Command palette and FTS5 archive search"), "verification");
+  await userEvent.click(page.getByRole("button", { name: "Search Archive" }));
+  await expect.element(page.getByText("Sub-agent finished verification")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  await userEvent.click(page.getByRole("button", { name: "@codex" }));
+  await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "verify build");
+  await userEvent.click(page.getByRole("button", { name: "Steer" }));
   expect(
     posted.some((call) => call.path === "/api/sessions/vibemux/send" && call.body.mode === "immediate"),
   ).toBe(true);
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Pair Mobile" })));
+  await userEvent.click(page.getByRole("button", { name: "Pair Mobile" }));
   await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toHaveAttribute(
     "src",
     expect.stringContaining("data:image/svg+xml;charset=utf-8,"),
   );
   await expect.element(page.getByText("tailscale")).toBeVisible();
   expect(createPairingCalls).toBe(1);
-  await act(() => userEvent.click(page.getByRole("button", { name: "Done" })));
-  await act(() => userEvent.click(page.getByRole("button", { name: "Pair Mobile" })));
+  await userEvent.click(page.getByRole("button", { name: "Done" }));
+  await userEvent.click(page.getByRole("button", { name: "Pair Mobile" }));
   await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toBeVisible();
   expect(createPairingCalls).toBe(2);
-  await act(() => userEvent.click(page.getByRole("button", { name: "Done" })));
+  await userEvent.click(page.getByRole("button", { name: "Done" }));
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Quotas" })));
+  await userEvent.click(page.getByRole("button", { name: "Quotas" }));
   await expect
     .element(page.getByRole("progressbar", { name: "Claude Max Personal 5-hour quota usage" }))
     .toHaveAttribute("aria-valuenow", "42");
@@ -545,17 +543,15 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
     .element(page.getByRole("progressbar", { name: "Claude Max Personal weekly quota usage" }))
     .toHaveAttribute("aria-valuenow", "180");
   const failoverCheckbox = page.getByRole("checkbox", { name: "Allow cross-provider failover" });
-  await act(async () => {
-    await userEvent.click(failoverCheckbox);
-    await expect.element(failoverCheckbox).toHaveAttribute("aria-checked", "true");
-  });
+  await userEvent.click(failoverCheckbox);
+  await expect.element(failoverCheckbox).toHaveAttribute("aria-checked", "true");
   expect(
     posted.some(
       (call) => call.path === "/api/accounts/policy" && call.body.allowCrossProviderFailover === true,
     ),
   ).toBe(true);
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Worktrees" })));
+  await userEvent.click(page.getByRole("button", { name: "Worktrees" }));
   await expect
     .element(page.getByRole("progressbar", { name: "Worktree disk budget usage" }))
     .toHaveAttribute("aria-valuenow", "960");
@@ -581,25 +577,25 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await expect.element(backedMergeButton).toBeDisabled();
   await expect.element(verifiedMergeButton).toBeEnabled();
 
-  await act(() => userEvent.click(page.getByRole("button", { name: "Mesh" })));
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByText("MacBook Studio")).toBeVisible();
   await expect.element(page.getByText("nubstack-kb")).toBeVisible();
   await expect.element(page.getByText("allow:").first()).toBeVisible();
   await expect.element(page.getByText("allow: * (unrestricted)")).toBeVisible();
   await expect.element(page.getByText("allow: none (deny-by-default)")).toBeVisible();
-  await act(() => userEvent.click(page.getByRole("button", { name: "Reset Unrestricted" }).first()));
+  await userEvent.click(page.getByRole("button", { name: "Reset Unrestricted" }).first());
   expect(
     posted.some(
       (call) =>
         call.path === "/api/nodes/mac-local/policy" && call.body.allowedCapabilities === null,
     ),
   ).toBe(true);
-  await act(() => userEvent.click(page.getByRole("button", { name: "Register Node" })));
-  await act(() => userEvent.type(page.getByLabelText("Node ID"), "gpu-win"));
-  await act(() => userEvent.type(page.getByLabelText("Name"), "Windows GPU"));
-  await act(() => userEvent.type(page.getByLabelText("Endpoint"), "http://100.64.0.22:4290"));
-  await act(() => userEvent.type(page.getByLabelText("Allowed capabilities"), "claude, shell"));
-  await act(() => userEvent.click(page.getByRole("button", { name: "Save Node" })));
+  await userEvent.click(page.getByRole("button", { name: "+ Register Node" }));
+  await userEvent.type(page.getByLabelText("Node ID"), "gpu-win");
+  await userEvent.type(page.getByLabelText("Name"), "Windows GPU");
+  await userEvent.type(page.getByLabelText("Endpoint"), "http://100.64.0.22:4290");
+  await userEvent.type(page.getByLabelText("Allowed capabilities"), "claude, shell");
+  await userEvent.click(page.getByRole("button", { name: "Save Node" }));
   expect(
     posted.some(
       (call) =>
@@ -611,7 +607,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   ).toBe(true);
 
   await expect.element(page.getByRole("button", { name: "Approve" })).toBeVisible();
-  await act(() => userEvent.click(page.getByRole("button", { name: "Approve" })));
+  await userEvent.click(page.getByRole("button", { name: "Approve" }));
   expect(posted.some((call) => call.path === "/api/bridge/tasks/task-approve-1/approve")).toBe(true);
 });
 
@@ -645,10 +641,10 @@ it("redeems #pair= hash fragment automatically, strips the URL hash, and stores 
 
   await openWith(pairTransport);
 
+  await expect.element(page.getByText("Paired")).toBeVisible();
   expect(redeemedCode).toBe("one-time-code");
   expect(savedToken).toBe("vbm_paired_secret");
   expect(window.location.hash).toBe("");
-  await expect.element(page.getByText("Paired")).toBeVisible();
 });
 
 it("strips malformed #pair= hash fragment and shows a visible destructive alert", async () => {
@@ -664,6 +660,28 @@ it("strips malformed #pair= hash fragment and shows a visible destructive alert"
 
   await openWith(transport);
 
-  expect(window.location.hash).toBe("");
   await expect.element(page.getByText(/Invalid mobile pairing link/)).toBeVisible();
+  expect(window.location.hash).toBe("");
+});
+
+it("renders clean mobile studio chrome with projects drawer and bottom navigation at 390x844", async () => {
+  await page.viewport(390, 844);
+  const mobileTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(mobileTransport);
+
+  await expect.element(page.getByRole("button", { name: "Open projects drawer" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Workspace" })).toBeDisabled();
+  await userEvent.click(page.getByRole("button", { name: "Open projects drawer" }));
+  await expect.element(page.getByRole("button", { name: "alpha" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "alpha" }));
+  await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("alpha");
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
 });

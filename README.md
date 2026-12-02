@@ -10,6 +10,26 @@
 - **Any Agent Through Any Agent:** Dispatch prompts across harnesses (`@claude`, `@codex`, `@agy`) and remote machines (`@mac-mini`, `@win-gpu`, `@linux-vps`, `@docker-swarm`) via MCP (`stdio` + Streamable HTTP `POST /mcp`), Rex-grade scriptable JSON CLI (`--json`), or [`skills/vibemux/SKILL.md`](skills/vibemux/SKILL.md) — with idempotency keys, deny-by-default node capability policies, human approval gates, and append-only audit logs.
 - **Zero-Data-Loss Git Worktree Lifecycle & Tailscale Mobile PWA:** Discovers managed and rogue (`.claude`/`.codex`/`.agy`) worktrees, enforces disk-space floors and active caps, runs test-gated merges to `develop`, creates secret-scanned attic bundles (`~/.vibemux/attic/*.bundle`), and **formally refuses (`HTTP 409`) to prune any dirty or unmerged worktree without a verified backup SHA**. Pair your phone in one scan via `pnpm cli pair` (single-use `#pair=` fragment QR over Tailscale/LAN) with zero-dep Web Speech browser voice dictation in the mobile PWA composer.
 
+- **Native SwiftUI macOS + iOS App (`apps/apple/`) & Conductor × Rex Workspace:** Real native macOS `.app` (`Vibemux.app`) + iOS companion sharing Swift 6 `VibemuxKit` over HTTP + Bearer SSE — quiet translucent left sidebar, edge-to-edge ANSI terminal canvas, `⌘D` right-hand Diff & Checkpoints split inspector, `⌘K` Command Palette with FTS5 archive search, and clean modal sheets (matching the redesigned `apps/app/` web fallback).
+
+---
+
+## Native macOS & iOS App (`apps/apple/`)
+
+Requires **Xcode / Swift 6+** on macOS:
+
+```bash
+# Build & ad-hoc sign the native macOS app bundle
+./apps/apple/scripts/build-app.sh release
+
+# Launch Vibemux.app natively on macOS (connects live to 127.0.0.1:4290)
+open apps/apple/build/Vibemux.app
+
+# Run Swift unit tests and verify iOS Simulator target
+(cd apps/apple && swift test)
+(cd apps/apple && xcodebuild -scheme VibemuxKit -destination 'generic/platform=iOS Simulator' build)
+```
+
 ---
 
 ## Formally Verified Core (138 / 138 Dafny 4.11 Proof Obligations)

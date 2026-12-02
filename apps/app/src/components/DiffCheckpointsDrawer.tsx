@@ -65,6 +65,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   onRollback,
   onClose,
 }: DiffCheckpointsDrawerProps) {
+  const [tab, setTab] = useState<"changes" | "checkpoints">("changes");
   const [fromTurn, setFromTurn] = useState("");
   const [toTurn, setToTurn] = useState("");
 
@@ -72,131 +73,137 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   const patchLines = useMemo(() => classifyPatchLines(patchText), [patchText]);
 
   return (
-    <section
+    <aside
       aria-label="Session diff and checkpoints"
-      className="flex min-w-0 flex-col gap-3 border-y border-border py-3"
+      className="fixed inset-y-0 right-0 z-30 flex min-h-0 w-full max-w-md flex-col border-l border-border bg-card shadow-lg lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:max-w-none lg:shrink-0 lg:bg-card/30 lg:shadow-none"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <h3 className="text-sm font-semibold text-foreground">Diff &amp; Checkpoints</h3>
-          {loading ? <Spinner size="sm" label="Loading diff and checkpoints" /> : null}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+        <div className="inline-flex items-center gap-0.5 rounded-md bg-muted/80 p-0.5">
+          <button
+            type="button"
+            aria-pressed={tab === "changes"}
+            onClick={() => setTab("changes")}
+            className={cn(
+              "min-h-9 rounded-sm px-2.5 text-xs font-medium transition-colors lg:min-h-7",
+              tab === "changes"
+                ? "bg-card text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            Changes{diff && diff.files.length > 0 ? ` (${diff.files.length})` : ""}
+          </button>
+          <button
+            type="button"
+            aria-pressed={tab === "checkpoints"}
+            onClick={() => setTab("checkpoints")}
+            className={cn(
+              "min-h-9 rounded-sm px-2.5 text-xs font-medium transition-colors lg:min-h-7",
+              tab === "checkpoints"
+                ? "bg-card text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            Checkpoints ({checkpoints.length})
+          </button>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5">
-            <Label htmlFor="diff-from-turn" className="text-xs text-muted-foreground">
-              From
-            </Label>
-            <Select
-              id="diff-from-turn"
-              value={fromTurn}
-              onChange={(event) => {
-                const next = event.target.value;
-                setFromTurn(next);
-                onRefresh(parseOptionalTurn(next), parseOptionalTurn(toTurn));
-              }}
-              className="h-8 min-h-11 w-auto px-2 font-mono text-xs sm:min-h-8"
-            >
-              <option value="">Latest</option>
-              {checkpoints.map((cp) => (
-                <option key={`from-${cp.turn}`} value={String(cp.turn)}>
-                  Turn {cp.turn} ({cp.label})
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Label htmlFor="diff-to-turn" className="text-xs text-muted-foreground">
-              To
-            </Label>
-            <Select
-              id="diff-to-turn"
-              value={toTurn}
-              onChange={(event) => {
-                const next = event.target.value;
-                setToTurn(next);
-                onRefresh(parseOptionalTurn(fromTurn), parseOptionalTurn(next));
-              }}
-              className="h-8 min-h-11 w-auto px-2 font-mono text-xs sm:min-h-8"
-            >
-              <option value="">Working tree</option>
-              {checkpoints.map((cp) => (
-                <option key={`to-${cp.turn}`} value={String(cp.turn)}>
-                  Turn {cp.turn} ({cp.label})
-                </option>
-              ))}
-            </Select>
-          </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {loading ? <Spinner size="sm" label="Loading diff and checkpoints" /> : null}
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
-            className="min-h-11 sm:min-h-8"
+            aria-label="Refresh Diff"
+            className="min-h-11 px-2 text-xs text-muted-foreground hover:text-foreground lg:h-7 lg:min-h-0"
             onClick={() => onRefresh(parseOptionalTurn(fromTurn), parseOptionalTurn(toTurn))}
           >
-            Refresh Diff
+            Refresh
           </Button>
-          <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8" onClick={onClose}>
-            Hide
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Close diff inspector"
+            className="min-h-11 px-2 text-muted-foreground hover:text-foreground lg:size-7 lg:min-h-0 lg:p-0"
+            onClick={onClose}
+          >
+            ×
           </Button>
         </div>
       </div>
 
-      {rollbackError ? <Alert variant="destructive">{rollbackError}</Alert> : null}
-
-      <div className="grid min-w-0 gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
-        <div className="flex min-w-0 flex-col gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            Checkpoints ({checkpoints.length})
-          </span>
-          {checkpoints.length === 0 ? (
-            <EmptyState title="No git checkpoints captured yet" className="p-4" />
-          ) : (
-            <ul className="flex max-h-64 flex-col divide-y divide-border overflow-auto">
-              {checkpoints.map((cp) => (
-                <li
-                  key={`${cp.sessionId}:${cp.turn}:${cp.commitSha}`}
-                  className="flex flex-col gap-1.5 py-2 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-foreground">Turn {cp.turn}</span>
-                    <span className="font-mono text-muted-foreground">{cp.commitSha.slice(0, 7)}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                    <span className="truncate font-mono">{cp.label}</span>
-                    <span className="shrink-0 font-mono tabular-nums">{formatShortTime(cp.createdAt)}</span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="min-h-11 w-full text-xs sm:h-7 sm:min-h-0"
-                    loading={busyAction === `rollback:${sessionId}:${cp.turn}`}
-                    onClick={() => onRollback(cp.turn)}
-                  >
-                    Rollback to Turn {cp.turn}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
+      {rollbackError ? (
+        <div className="shrink-0 px-3 pt-2.5">
+          <Alert variant="destructive" className="py-2 text-xs">
+            {rollbackError}
+          </Alert>
         </div>
+      ) : null}
 
-        <div className="flex min-w-0 flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="font-medium">Changed Files ({diff?.files.length ?? 0})</span>
-            {diff?.truncated ? <span className="font-mono text-warn">Patch truncated at byte cap</span> : null}
+      {tab === "changes" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2">
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="diff-from-turn" className="text-xs text-muted-foreground">
+                From
+              </Label>
+              <Select
+                id="diff-from-turn"
+                value={fromTurn}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setFromTurn(next);
+                  onRefresh(parseOptionalTurn(next), parseOptionalTurn(toTurn));
+                }}
+                className="h-7 min-h-11 w-auto px-2 font-mono text-xs lg:min-h-7"
+              >
+                <option value="">Latest</option>
+                {checkpoints.map((cp) => (
+                  <option key={`from-${cp.turn}`} value={String(cp.turn)}>
+                    Turn {cp.turn}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="diff-to-turn" className="text-xs text-muted-foreground">
+                To
+              </Label>
+              <Select
+                id="diff-to-turn"
+                value={toTurn}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setToTurn(next);
+                  onRefresh(parseOptionalTurn(fromTurn), parseOptionalTurn(next));
+                }}
+                className="h-7 min-h-11 w-auto px-2 font-mono text-xs lg:min-h-7"
+              >
+                <option value="">Working tree</option>
+                {checkpoints.map((cp) => (
+                  <option key={`to-${cp.turn}`} value={String(cp.turn)}>
+                    Turn {cp.turn}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            {diff?.truncated ? (
+              <span className="font-mono text-xs text-warn">Truncated</span>
+            ) : null}
           </div>
 
           {diff && diff.files.length > 0 ? (
-            <ul className="flex flex-wrap gap-1.5">
+            <ul className="max-h-36 shrink-0 divide-y divide-border/50 overflow-y-auto border-b border-border/60 px-3 py-1">
               {diff.files.map((file) => (
                 <li
                   key={file.path}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-sm bg-muted px-2 py-0.5 font-mono text-xs"
+                  className="flex items-center justify-between gap-2 py-1.5 font-mono text-xs"
                 >
-                  <span className="truncate text-foreground">{file.path}</span>
-                  <span className="shrink-0 tabular-nums text-ok">+{file.additions}</span>
-                  <span className="shrink-0 tabular-nums text-destructive">-{file.deletions}</span>
+                  <span className="min-w-0 truncate text-foreground">{file.path}</span>
+                  <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
+                    <span className="text-ok">+{file.additions}</span>
+                    <span className="text-destructive">-{file.deletions}</span>
+                  </span>
                 </li>
               ))}
             </ul>
@@ -205,7 +212,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
           <div
             role="region"
             aria-label="Unified diff patch"
-            className="max-h-72 min-h-32 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs leading-relaxed"
+            className="min-h-0 flex-1 overflow-auto bg-background/60 p-3 font-mono text-xs leading-relaxed"
           >
             {patchLines.length === 0 ? (
               <p className="text-muted-foreground">No uncommitted or turn-to-turn diff for this range.</p>
@@ -220,7 +227,43 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             )}
           </div>
         </div>
-      </div>
-    </section>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          {checkpoints.length === 0 ? (
+            <EmptyState title="No git checkpoints captured yet" className="p-6" />
+          ) : (
+            <ul className="flex flex-col divide-y divide-border">
+              {checkpoints.map((cp) => (
+                <li
+                  key={`${cp.sessionId}:${cp.turn}:${cp.commitSha}`}
+                  className="flex flex-col gap-2 py-3 text-xs first:pt-0 last:pb-0"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-foreground">Turn {cp.turn}</span>
+                    <span className="font-mono text-muted-foreground">{cp.commitSha.slice(0, 7)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                    <span className="truncate font-mono">{cp.label}</span>
+                    <span className="shrink-0 font-mono tabular-nums">
+                      {formatShortTime(cp.createdAt)}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="min-h-11 w-full text-xs lg:h-7 lg:min-h-0"
+                    loading={busyAction === `rollback:${sessionId}:${cp.turn}`}
+                    onClick={() => onRollback(cp.turn)}
+                  >
+                    Rollback to Turn {cp.turn}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </aside>
   );
 });

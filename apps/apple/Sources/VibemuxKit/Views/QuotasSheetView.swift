@@ -1,0 +1,313 @@
+import SwiftUI
+
+public struct QuotasSheetView: View {
+    @Bindable var store: VibemuxStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var showAddForm = false
+    @State private var accountId = ""
+    @State private var provider: ProviderId = .anthropic
+    @State private var label = ""
+    @State private var profileDir = ""
+    @State private var cap5hText = "1000"
+    @State private var capWeeklyText = "5000"
+    @State private var isSubmitting = false
+
+    public init(store: VibemuxStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            sheetHeader(title: "Quotas & Failover", subtitle: "Official CLI profile pools & 5h / weekly caps") {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
+                } label: {
+                    Label(showAddForm ? "Close Form" : "Add Account", systemImage: showAddForm ? "xmark" : "plus")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let policy = store.snapshot?.quotaPolicy {
+                        policyCard(policy)
+                    }
+
+                    if showAddForm {
+                        addAccountDisclosure
+                    }
+
+                    if store.accounts.isEmpty {
+                        emptyState
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(store.accounts) { account in
+                                accountRow(account)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        #if os(macOS)
+        .frame(width: 540, height: 480)
+        #endif
+    }
+
+    private func policyCard(_ policy: QuotaPolicySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cross-Provider Failover")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Allow switching between Claude, Codex, and Antigravity when all same-provider accounts hit cooldown.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { policy.allowCrossProviderFailover },
+                        set: { next in Task { await store.setCrossProviderFailover(next) } }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+
+            if !policy.blockedReason.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.amber)
+                    Text("Blocked: \(policy.blockedReason)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.amber)
+                }
+                .padding(.top, 2)
+            }
+
+            HStack(spacing: 14) {
+                Text("Failovers: \(policy.failoverCount)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if !policy.activeAccountId.isEmpty {
+                    Text("Active: \(policy.activeAccountId)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func accountRow(_ account: AccountRecord) -> some View {
+        let inCooldown = account.isInCooldown()
+        let remainingSec = account.remainingCooldownSeconds()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(inCooldown ? VibemuxTheme.amber : (account.active ? VibemuxTheme.emerald : VibemuxTheme.slate))
+                    .frame(width: 7, height: 7)
+
+                Text(account.label.isEmpty ? account.id : account.label)
+                    .font(.system(size: 13, weight: .semibold))
+
+                Text(account.provider.cliLabel)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+
+                if account.active {
+                    Text("ACTIVE")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.emerald)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(VibemuxTheme.emerald.opacity(0.14), in: Capsule())
+                }
+
+                Spacer()
+
+                if inCooldown {
+                    Text("Cooldown \(remainingSec)s")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.amber)
+                } else {
+                    Button("Rate-Limit (60s)") {
+                        Task { await store.markAccountRateLimited(account.id, cooldownSeconds: 60, window: .fiveHour) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            HStack(spacing: 16) {
+                quotaBar(
+                    title: "5h Window",
+                    fraction: account.fiveHourFraction,
+                    detail: "\(Int(account.used5h)) / \(Int(account.cap5h)) (\(account.fiveHourPercent)%)"
+                )
+                quotaBar(
+                    title: "Weekly",
+                    fraction: account.weeklyFraction,
+                    detail: "\(Int(account.usedWeekly)) / \(Int(account.capWeekly)) (\(account.weeklyPercent)%)"
+                )
+            }
+        }
+        .padding(12)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+        )
+    }
+
+    private func quotaBar(title: String, fraction: Double, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(VibemuxTheme.subtleFill(for: colorScheme))
+                    Capsule()
+                        .fill(VibemuxTheme.quotaColor(for: fraction))
+                        .frame(width: max(fraction > 0 ? 4 : 0, geo.size.width * fraction))
+                }
+            }
+            .frame(height: 4)
+        }
+    }
+
+    private var addAccountDisclosure: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Register CLI Profile")
+                .font(.system(size: 12.5, weight: .semibold))
+
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    Text("ID").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("e.g. claude-work", text: $accountId)
+                        .textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("Provider").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Picker("Provider", selection: $provider) {
+                        ForEach(ProviderId.allCases) { p in
+                            Text("\(p.cliLabel) (\(p.displayName))").tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                GridRow {
+                    Text("Label").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("e.g. Claude Max Work", text: $label)
+                        .textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("Profile Dir").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("Optional config directory", text: $profileDir)
+                        .textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("Caps (5h / wk)").font(.system(size: 12)).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("5h cap", text: $cap5hText)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("Weekly cap", text: $capWeeklyText)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { showAddForm = false }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Register") {
+                    Task {
+                        isSubmitting = true
+                        let ok = await store.registerAccount(
+                            id: accountId.trimmingCharacters(in: .whitespacesAndNewlines),
+                            provider: provider,
+                            label: label,
+                            profileDir: profileDir,
+                            cap5h: Double(cap5hText),
+                            capWeekly: Double(capWeeklyText)
+                        )
+                        isSubmitting = false
+                        if ok {
+                            accountId = ""
+                            label = ""
+                            profileDir = ""
+                            showAddForm = false
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
+            }
+        }
+        .padding(12)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Text("No quota profiles registered")
+                .font(.system(size: 13, weight: .medium))
+            Text("Add official CLI profiles (Claude, Codex, Antigravity) to track 5h/weekly caps and automatic failover.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+    }
+
+    private func sheetHeader<Trailing: View>(
+        title: String,
+        subtitle: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 15, weight: .semibold))
+                Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            trailing()
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+}

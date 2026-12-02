@@ -1,5 +1,16 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Button, Card, CardTitle, Checkbox, EmptyState, Input, Label, Textarea, cn } from "@repo/ui";
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+  EmptyState,
+  Input,
+  Label,
+  Textarea,
+} from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
@@ -17,12 +28,6 @@ export interface PanelMeshProps {
   readonly store: ControlPlaneStore;
 }
 
-interface RegisterNodeFormProps {
-  readonly busy: boolean;
-  readonly onSubmit: (payload: Record<string, unknown>) => Promise<boolean>;
-  readonly onCancel: () => void;
-}
-
 function parseCapabilityCsv(raw: string): string[] {
   return raw
     .split(",")
@@ -30,7 +35,14 @@ function parseCapabilityCsv(raw: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function RegisterNodeForm({ busy, onSubmit, onCancel }: RegisterNodeFormProps) {
+interface RegisterNodeDialogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly busy: boolean;
+  readonly onSubmit: (payload: Record<string, unknown>) => Promise<boolean>;
+}
+
+function RegisterNodeDialog({ open, onOpenChange, busy, onSubmit }: RegisterNodeDialogProps) {
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState("Mac");
@@ -53,84 +65,106 @@ function RegisterNodeForm({ busy, onSubmit, onCancel }: RegisterNodeFormProps) {
       setName("");
       setEndpoint("");
       setAllowedCapsInput("");
+      onOpenChange(false);
     }
   }
 
   return (
-    <form
-      onSubmit={(event) => {
-        void handleSubmit(event);
-      }}
-      className="grid gap-3 rounded-md bg-muted/40 p-3 sm:grid-cols-2 lg:grid-cols-5"
-    >
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="node-id">Node ID</Label>
-        <Input
-          id="node-id"
-          value={id}
-          onChange={(event) => setId(event.target.value)}
-          placeholder="pi-home"
-          required
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="node-name">Name</Label>
-        <Input
-          id="node-name"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          placeholder="Raspberry Pi Lab"
-          required
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="node-kind">Kind</Label>
-        <Select id="node-kind" value={kind} onChange={(event) => setKind(event.target.value)}>
-          <option value="Mac">Mac</option>
-          <option value="WindowsGpu">WindowsGpu</option>
-          <option value="LinuxVps">LinuxVps</option>
-          <option value="RaspberryPi">RaspberryPi</option>
-          <option value="DockerSwarm">DockerSwarm</option>
-        </Select>
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="node-endpoint">Endpoint</Label>
-        <Input
-          id="node-endpoint"
-          value={endpoint}
-          onChange={(event) => setEndpoint(event.target.value)}
-          placeholder="http://100.64.0.12:4290"
-          required
-        />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="node-allowed-caps">Allowed capabilities</Label>
-        <Input
-          id="node-allowed-caps"
-          value={allowedCapsInput}
-          onChange={(event) => setAllowedCapsInput(event.target.value)}
-          placeholder="claude, codex, shell"
-        />
-      </div>
-      <div className="flex items-center justify-end gap-2 sm:col-span-2 lg:col-span-5">
-        <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
-          Save Node
-        </Button>
-      </div>
-    </form>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogTitle>Register Mesh Node</DialogTitle>
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="flex flex-col gap-3.5"
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="node-id">Node ID</Label>
+              <Input
+                id="node-id"
+                value={id}
+                onChange={(event) => setId(event.target.value)}
+                placeholder="pi-home"
+                required
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="node-kind">Kind</Label>
+              <Select id="node-kind" value={kind} onChange={(event) => setKind(event.target.value)}>
+                <option value="Mac">Mac</option>
+                <option value="WindowsGpu">WindowsGpu</option>
+                <option value="LinuxVps">LinuxVps</option>
+                <option value="RaspberryPi">RaspberryPi</option>
+                <option value="DockerSwarm">DockerSwarm</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="node-name">Name</Label>
+            <Input
+              id="node-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Raspberry Pi Lab"
+              required
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="node-endpoint">Endpoint</Label>
+            <Input
+              id="node-endpoint"
+              value={endpoint}
+              onChange={(event) => setEndpoint(event.target.value)}
+              placeholder="http://100.64.0.12:4290"
+              required
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="node-allowed-caps">Allowed capabilities</Label>
+            <Input
+              id="node-allowed-caps"
+              value={allowedCapsInput}
+              onChange={(event) => setAllowedCapsInput(event.target.value)}
+              placeholder="claude, codex, shell"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <DialogClose asChild>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                Cancel
+              </Button>
+            </DialogClose>
+            <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
+              Save Node
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
-interface DispatchFormProps {
+interface DispatchTaskDialogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
   readonly nodes: readonly MeshNodeRecord[];
   readonly busy: boolean;
   readonly onDispatch: (payload: Record<string, unknown>) => Promise<boolean>;
 }
 
-function DispatchForm({ nodes, busy, onDispatch }: DispatchFormProps) {
+function DispatchTaskDialog({
+  open,
+  onOpenChange,
+  nodes,
+  busy,
+  onDispatch,
+}: DispatchTaskDialogProps) {
   const [sourceHarness, setSourceHarness] = useState("claude");
   const [targetNodeId, setTargetNodeId] = useState(nodes[0]?.id ?? "");
   const [targetHarness, setTargetHarness] = useState("codex");
@@ -149,93 +183,209 @@ function DispatchForm({ nodes, busy, onDispatch }: DispatchFormProps) {
       prompt: prompt.trim(),
       requiresApproval,
     });
-    if (ok) setPrompt("");
+    if (ok) {
+      setPrompt("");
+      onOpenChange(false);
+    }
   }
 
   return (
-    <form
-      onSubmit={(event) => {
-        void handleSubmit(event);
-      }}
-      className="flex flex-col gap-3"
-    >
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div className="flex flex-col gap-1">
-          <Label htmlFor="bridge-source">Source Agent</Label>
-          <Select
-            id="bridge-source"
-            value={sourceHarness}
-            onChange={(event) => setSourceHarness(event.target.value)}
-          >
-            <option value="claude">claude</option>
-            <option value="codex">codex</option>
-            <option value="agy">agy</option>
-            <option value="chatgpt-mobile">chatgpt-mobile</option>
-            <option value="alphaphone">alphaphone</option>
-          </Select>
-        </div>
-        <div className="flex flex-col gap-1">
-          <Label htmlFor="bridge-node">Target Node</Label>
-          <Select
-            id="bridge-node"
-            value={resolvedNodeId}
-            onChange={(event) => setTargetNodeId(event.target.value)}
-            disabled={nodes.length === 0}
-          >
-            {nodes.length === 0 ? <option value="">No nodes online</option> : null}
-            {nodes.map((node) => (
-              <option key={node.id} value={node.id}>
-                {node.name} ({node.kind}){node.online ? "" : " [offline]"}
-              </option>
-            ))}
-          </Select>
-        </div>
-        <div className="flex flex-col gap-1">
-          <Label htmlFor="bridge-target">Target Agent</Label>
-          <Select
-            id="bridge-target"
-            value={targetHarness}
-            onChange={(event) => setTargetHarness(event.target.value)}
-          >
-            <option value="codex">codex</option>
-            <option value="claude">claude</option>
-            <option value="agy">agy</option>
-            <option value="shell">shell</option>
-          </Select>
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-1">
-        <Label htmlFor="bridge-prompt">Cross-Agent Prompt</Label>
-        <Textarea
-          id="bridge-prompt"
-          value={prompt}
-          onChange={(event) => setPrompt(event.target.value)}
-          placeholder="Run pnpm check on the GPU workstation and report failures..."
-          rows={2}
-        />
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="bridge-approval"
-            checked={requiresApproval}
-            onCheckedChange={(checked) => setRequiresApproval(checked === true)}
-          />
-          <Label htmlFor="bridge-approval">Require human approval before execution</Label>
-        </div>
-        <Button
-          type="submit"
-          variant="primary"
-          className="min-h-11 sm:min-h-9"
-          disabled={!resolvedNodeId || !prompt.trim()}
-          loading={busy}
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogTitle>Dispatch Cross-Agent Task</DialogTitle>
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="flex flex-col gap-3.5"
         >
-          Dispatch Task
-        </Button>
-      </div>
-    </form>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="bridge-source">Source Agent</Label>
+              <Select
+                id="bridge-source"
+                value={sourceHarness}
+                onChange={(event) => setSourceHarness(event.target.value)}
+              >
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+                <option value="agy">agy</option>
+                <option value="chatgpt-mobile">chatgpt-mobile</option>
+                <option value="alphaphone">alphaphone</option>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="bridge-node">Target Node</Label>
+              <Select
+                id="bridge-node"
+                value={resolvedNodeId}
+                onChange={(event) => setTargetNodeId(event.target.value)}
+                disabled={nodes.length === 0}
+              >
+                {nodes.length === 0 ? <option value="">No nodes online</option> : null}
+                {nodes.map((node) => (
+                  <option key={node.id} value={node.id}>
+                    {node.name} ({node.kind}){node.online ? "" : " [offline]"}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="bridge-target">Target Agent</Label>
+              <Select
+                id="bridge-target"
+                value={targetHarness}
+                onChange={(event) => setTargetHarness(event.target.value)}
+              >
+                <option value="codex">codex</option>
+                <option value="claude">claude</option>
+                <option value="agy">agy</option>
+                <option value="shell">shell</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="bridge-prompt">Cross-Agent Prompt</Label>
+            <Textarea
+              id="bridge-prompt"
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              placeholder="Run pnpm check on the GPU workstation and report failures..."
+              rows={3}
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="bridge-approval"
+              checked={requiresApproval}
+              onCheckedChange={(checked) => setRequiresApproval(checked === true)}
+            />
+            <Label htmlFor="bridge-approval" className="font-normal">
+              Require human approval before execution
+            </Label>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <DialogClose asChild>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                Cancel
+              </Button>
+            </DialogClose>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              className="min-h-11 sm:min-h-8"
+              disabled={!resolvedNodeId || !prompt.trim()}
+              loading={busy}
+            >
+              Send Dispatch
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+interface AttachMcpDialogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly busy: boolean;
+  readonly onAttach: (payload: Record<string, unknown>) => Promise<boolean>;
+}
+
+function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialogProps) {
+  const [kind, setKind] = useState("nubstack");
+  const [name, setName] = useState("");
+  const [transport, setTransport] = useState("stdio");
+  const [commandOrUrl, setCommandOrUrl] = useState("");
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!name.trim() || !commandOrUrl.trim()) return;
+    const ok = await onAttach({
+      kind,
+      name: name.trim(),
+      transport,
+      commandOrUrl: commandOrUrl.trim(),
+    });
+    if (ok) {
+      setName("");
+      setCommandOrUrl("");
+      onOpenChange(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogTitle>Attach MCP Server</DialogTitle>
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="flex flex-col gap-3.5"
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="mcp-kind">Preset</Label>
+              <Select id="mcp-kind" value={kind} onChange={(event) => setKind(event.target.value)}>
+                <option value="nubstack">nubstack</option>
+                <option value="smthrs">smthrs</option>
+                <option value="custom">custom</option>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="mcp-transport">Transport</Label>
+              <Select
+                id="mcp-transport"
+                value={transport}
+                onChange={(event) => setTransport(event.target.value)}
+              >
+                <option value="stdio">stdio</option>
+                <option value="http">http</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="mcp-name">Server Name</Label>
+            <Input
+              id="mcp-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="nubstack-knowledge"
+              required
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="mcp-cmd">Command or URL</Label>
+            <Input
+              id="mcp-cmd"
+              value={commandOrUrl}
+              onChange={(event) => setCommandOrUrl(event.target.value)}
+              placeholder="nubstack mcp --data-dir ~/.nubstack"
+              required
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <DialogClose asChild>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                Cancel
+              </Button>
+            </DialogClose>
+            <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
+              Attach
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -258,7 +408,7 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
         : "info";
 
   return (
-    <li className={cn("flex flex-col gap-2 py-3 first:pt-0 last:pb-0", pending && "rounded-md bg-warn/5 px-2.5 py-3")}>
+    <li className="flex flex-col gap-2 px-4 py-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <HarnessTag harness={task.sourceHarness} />
@@ -266,7 +416,7 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
           <HarnessTag harness={task.targetHarness} />
           <span className="font-mono text-muted-foreground">@{task.targetNodeId}</span>
         </div>
-        <span className="inline-flex items-center gap-1.5 font-mono text-xs font-medium">
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
           <StatusDot tone={tone} label={`Task ${task.id} ${task.status}`} />
           <span>{task.status}</span>
         </span>
@@ -275,7 +425,7 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
       <p className="text-sm text-foreground">{task.prompt}</p>
 
       {task.response ? (
-        <p className="rounded-sm bg-muted px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+        <p className="rounded-md bg-muted/60 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
           {task.response}
         </p>
       ) : null}
@@ -289,8 +439,8 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
             <Button
               type="button"
               variant="primary"
-              size="md"
-              className="min-h-11 flex-1 sm:min-h-9 sm:flex-initial"
+              size="sm"
+              className="min-h-11 flex-1 sm:h-8 sm:min-h-0 sm:flex-initial"
               loading={busyAction === `approve:${task.id}`}
               onClick={onApprove}
             >
@@ -299,8 +449,8 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
             <Button
               type="button"
               variant="destructive"
-              size="md"
-              className="min-h-11 flex-1 sm:min-h-9 sm:flex-initial"
+              size="sm"
+              className="min-h-11 flex-1 sm:h-8 sm:min-h-0 sm:flex-initial"
               loading={busyAction === `reject:${task.id}`}
               onClick={onReject}
             >
@@ -313,160 +463,163 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
   );
 }
 
-interface McpEcosystemCardProps {
-  readonly attachments: readonly McpAttachmentRecord[];
+interface NodeRowProps {
+  readonly node: MeshNodeRecord;
   readonly busy: boolean;
-  readonly onAttach: (payload: Record<string, unknown>) => Promise<boolean>;
+  readonly onResetUnrestricted: () => void;
 }
 
-function McpEcosystemCard({ attachments, busy, onAttach }: McpEcosystemCardProps) {
-  const [showForm, setShowForm] = useState(false);
-  const [kind, setKind] = useState("nubstack");
-  const [name, setName] = useState("");
-  const [transport, setTransport] = useState("stdio");
-  const [commandOrUrl, setCommandOrUrl] = useState("");
-
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!name.trim() || !commandOrUrl.trim()) return;
-    const ok = await onAttach({
-      kind,
-      name: name.trim(),
-      transport,
-      commandOrUrl: commandOrUrl.trim(),
-    });
-    if (ok) {
-      setName("");
-      setCommandOrUrl("");
-      setShowForm(false);
-    }
-  }
-
+function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
   return (
-    <Card className="gap-3 p-4">
-      <div className="flex items-center justify-between gap-2">
-        <CardTitle>MCP Ecosystem</CardTitle>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11 sm:min-h-8"
-          onClick={() => setShowForm((prev) => !prev)}
-        >
-          {showForm ? "Close" : "Attach MCP"}
-        </Button>
+    <li className="flex flex-col gap-1.5 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <StatusDot
+            tone={node.online ? "ok" : "muted"}
+            label={`Node ${node.name} ${node.online ? "Online" : "Offline"}`}
+          />
+          <span className="truncate text-sm font-medium text-foreground">{node.name}</span>
+          <span className="font-mono text-xs text-muted-foreground">
+            {node.kind} · {node.id}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-xs text-muted-foreground">
+            {node.online ? "Online" : "Offline"}
+          </span>
+          {node.allowedCapabilities !== undefined ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
+              loading={busy}
+              onClick={onResetUnrestricted}
+            >
+              Reset Unrestricted
+            </Button>
+          ) : null}
+        </div>
       </div>
 
-      {showForm ? (
-        <form
-          onSubmit={(event) => {
-            void handleSubmit(event);
-          }}
-          className="grid gap-2.5 rounded-md bg-muted/40 p-3 sm:grid-cols-2"
-        >
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="mcp-kind">Preset</Label>
-            <Select id="mcp-kind" value={kind} onChange={(event) => setKind(event.target.value)}>
-              <option value="nubstack">nubstack</option>
-              <option value="smthrs">smthrs</option>
-              <option value="custom">custom</option>
-            </Select>
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="mcp-transport">Transport</Label>
-            <Select
-              id="mcp-transport"
-              value={transport}
-              onChange={(event) => setTransport(event.target.value)}
-            >
-              <option value="stdio">stdio</option>
-              <option value="http">http</option>
-            </Select>
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="mcp-name">Server Name</Label>
-            <Input
-              id="mcp-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder="nubstack-knowledge"
-              required
-            />
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="mcp-cmd">Command or URL</Label>
-            <Input
-              id="mcp-cmd"
-              value={commandOrUrl}
-              onChange={(event) => setCommandOrUrl(event.target.value)}
-              placeholder="nubstack mcp --data-dir ~/.nubstack"
-              required
-            />
-          </div>
-          <div className="flex justify-end gap-2 sm:col-span-2">
-            <Button type="submit" variant="primary" size="sm" className="min-h-11 sm:min-h-8" loading={busy}>
-              Attach
-            </Button>
-          </div>
-        </form>
-      ) : null}
+      <span className="truncate font-mono text-xs text-muted-foreground">{node.endpoint}</span>
 
-      {attachments.length === 0 ? (
-        <EmptyState title="No external MCP servers attached" className="p-4" />
-      ) : (
-        <ul className="flex flex-col divide-y divide-border">
-          {attachments.map((mcp) => (
-            <li key={mcp.id} className="flex items-start justify-between gap-2 py-2.5 text-xs first:pt-0 last:pb-0">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-foreground">{mcp.name}</span>
-                  <HarnessTag harness={mcp.kind} />
-                  <span className="font-mono text-muted-foreground">{mcp.transport}</span>
-                </div>
-                <span className="truncate font-mono text-muted-foreground">{mcp.commandOrUrl}</span>
-              </div>
-              <span className="shrink-0 font-mono text-muted-foreground">
-                {mcp.toolsCount} tools · {mcp.status}
+      <div className="flex flex-wrap items-center gap-3 pt-0.5">
+        {node.allowedCapabilities === undefined ? (
+          <span className="font-mono text-xs text-info">allow: * (unrestricted)</span>
+        ) : node.allowedCapabilities.length === 0 ? (
+          <span className="font-mono text-xs text-warn">allow: none (deny-by-default)</span>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="font-mono text-xs text-muted-foreground">allow:</span>
+            {node.allowedCapabilities.map((cap) => (
+              <span
+                key={`allow:${cap}`}
+                className="inline-flex items-center rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok"
+              >
+                {cap}
               </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Card>
+            ))}
+          </div>
+        )}
+        {node.capabilities.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="font-mono text-xs text-muted-foreground">caps:</span>
+            {node.capabilities.map((cap) => (
+              <HarnessTag key={`cap:${cap}`} harness={cap} />
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </li>
   );
 }
 
-interface AuditCardProps {
+interface McpAndAuditSectionProps {
+  readonly attachments: readonly McpAttachmentRecord[];
   readonly audit: readonly AuditEntry[];
+  readonly onOpenAttachMcp: () => void;
 }
 
-function AuditCard({ audit }: AuditCardProps) {
+function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAuditSectionProps) {
   return (
-    <Card className="gap-3 p-4">
-      <CardTitle>Append-Only Audit Log</CardTitle>
-      {audit.length === 0 ? (
-        <EmptyState title="No audit events recorded yet" className="p-4" />
-      ) : (
-        <ul className="flex max-h-80 flex-col divide-y divide-border overflow-auto">
-          {audit.map((entry) => (
-            <li key={entry.id} className="flex items-start justify-between gap-3 py-2 text-xs first:pt-0 last:pb-0">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <span className="font-mono font-medium text-primary">{entry.kind}</span>
-                <span className="text-foreground">{entry.summary}</span>
-              </div>
-              <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                {formatShortTime(entry.ts)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Card>
+    <div className="grid gap-6 lg:grid-cols-2">
+      <section className="flex min-w-0 flex-col gap-2">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <h2 className="text-xs font-medium text-muted-foreground">MCP Ecosystem</h2>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
+            onClick={onOpenAttachMcp}
+          >
+            + Attach MCP
+          </Button>
+        </div>
+        {attachments.length === 0 ? (
+          <div className="rounded-lg border border-border bg-card/40 p-4">
+            <EmptyState title="No external MCP servers attached" className="p-4" />
+          </div>
+        ) : (
+          <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+            {attachments.map((mcp) => (
+              <li
+                key={mcp.id}
+                className="flex items-start justify-between gap-2 px-4 py-3 text-xs"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-foreground">{mcp.name}</span>
+                    <HarnessTag harness={mcp.kind} />
+                    <span className="font-mono text-muted-foreground">{mcp.transport}</span>
+                  </div>
+                  <span className="truncate font-mono text-muted-foreground">
+                    {mcp.commandOrUrl}
+                  </span>
+                </div>
+                <span className="shrink-0 font-mono text-muted-foreground">
+                  {mcp.toolsCount} tools
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="flex min-w-0 flex-col gap-2">
+        <h2 className="px-1 text-xs font-medium text-muted-foreground">Audit Log</h2>
+        {audit.length === 0 ? (
+          <div className="rounded-lg border border-border bg-card/40 p-4">
+            <EmptyState title="No audit events recorded yet" className="p-4" />
+          </div>
+        ) : (
+          <ul className="max-h-72 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-card/40">
+            {audit.map((entry) => (
+              <li
+                key={entry.id}
+                className="flex items-start justify-between gap-3 px-4 py-2.5 text-xs"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="font-mono font-medium text-primary">{entry.kind}</span>
+                  <span className="text-foreground">{entry.summary}</span>
+                </div>
+                <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                  {formatShortTime(entry.ts)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
   );
 }
 
 export function PanelMesh({ state, store }: PanelMeshProps) {
-  const [showAddNode, setShowAddNode] = useState(false);
+  const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [attachMcpOpen, setAttachMcpOpen] = useState(false);
 
   if (!state.snapshot.connected) {
     return (
@@ -482,190 +635,175 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
   }
 
   const { nodes, tasks, mcpAttachments, audit } = state.snapshot;
-  const sortedTasks = [...tasks].sort((a, b) => {
-    const aPending = isTaskPendingApproval(a) ? 0 : 1;
-    const bPending = isTaskPendingApproval(b) ? 0 : 1;
-    if (aPending !== bPending) return aPending - bPending;
-    return b.updatedAt - a.updatedAt;
-  });
+  const onlineCount = nodes.filter((n) => n.online).length;
+  const pendingTasks = tasks
+    .filter((t) => isTaskPendingApproval(t))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const otherTasks = tasks
+    .filter((t) => !isTaskPendingApproval(t))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  function renderTaskRow(task: BridgeTaskRecord) {
+    return (
+      <TaskRow
+        key={task.id}
+        task={task}
+        busyAction={state.busyAction}
+        onApprove={() => {
+          void store.runAction(
+            `approve:${task.id}`,
+            `/api/bridge/tasks/${encodeURIComponent(task.id)}/approve`,
+            {},
+            `Approved task ${task.id}`,
+          );
+        }}
+        onReject={() => {
+          void store.runAction(
+            `reject:${task.id}`,
+            `/api/bridge/tasks/${encodeURIComponent(task.id)}/reject`,
+            {},
+            `Rejected task ${task.id}`,
+          );
+        }}
+      />
+    );
+  }
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <Card className="gap-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle>Mesh Nodes</CardTitle>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-11 sm:min-h-8"
-            onClick={() => setShowAddNode((prev) => !prev)}
-          >
-            {showAddNode ? "Close" : "Register Node"}
-          </Button>
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <h1 className="text-base font-semibold tracking-tight text-foreground">
+              Mesh &amp; Approvals
+            </h1>
+            <p className="font-mono text-xs text-muted-foreground">
+              {onlineCount}/{nodes.length} nodes online · {pendingTasks.length} pending approvals · {mcpAttachments.length} MCP
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11 sm:min-h-8"
+              onClick={() => setRegisterNodeOpen(true)}
+            >
+              + Register Node
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              className="min-h-11 sm:min-h-8"
+              onClick={() => setDispatchOpen(true)}
+            >
+              Dispatch Task
+            </Button>
+          </div>
         </div>
 
-        {showAddNode ? (
-          <RegisterNodeForm
-            busy={state.busyAction === "add-node"}
-            onCancel={() => setShowAddNode(false)}
-            onSubmit={async (payload) => {
-              const res = await store.runAction(
-                "add-node",
-                "/api/nodes",
-                payload,
-                `Registered node ${String(payload.name)}`,
-              );
-              if (res.ok) setShowAddNode(false);
-              return res.ok;
-            }}
-          />
+        {pendingTasks.length > 0 ? (
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center justify-between px-1">
+              <h2 className="text-xs font-medium text-warn">
+                Pending Human Approvals ({pendingTasks.length})
+              </h2>
+            </div>
+            <ul className="divide-y divide-warn/20 rounded-lg border border-warn/40 bg-warn/5">
+              {pendingTasks.map(renderTaskRow)}
+            </ul>
+          </section>
         ) : null}
 
-        {nodes.length === 0 ? (
-          <EmptyState title="No mesh nodes registered yet" className="p-4" />
-        ) : (
-          <ul className="flex flex-col divide-y divide-border">
-            {nodes.map((node) => (
-              <li key={node.id} className="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-semibold text-foreground">{node.name}</span>
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {node.kind} · {node.id}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium">
-                      <StatusDot
-                        tone={node.online ? "ok" : "muted"}
-                        label={`Node ${node.name} ${node.online ? "Online" : "Offline"}`}
-                      />
-                      <span>{node.online ? "Online" : "Offline"}</span>
-                    </span>
-                    {node.allowedCapabilities !== undefined ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
-                        loading={state.busyAction === `node-unrestrict:${node.id}`}
-                        onClick={() => {
-                          void store.runAction(
-                            `node-unrestrict:${node.id}`,
-                            `/api/nodes/${encodeURIComponent(node.id)}/policy`,
-                            { allowedCapabilities: null },
-                            `Reset ${node.name} to unrestricted capabilities`,
-                          );
-                        }}
-                      >
-                        Reset Unrestricted
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-                <span className="truncate font-mono text-xs text-muted-foreground">{node.endpoint}</span>
-                <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                  {node.allowedCapabilities === undefined ? (
-                    <span className="font-mono text-xs text-info">allow: * (unrestricted)</span>
-                  ) : node.allowedCapabilities.length === 0 ? (
-                    <span className="font-mono text-xs text-warn">allow: none (deny-by-default)</span>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="font-mono text-xs text-muted-foreground">allow:</span>
-                      {node.allowedCapabilities.map((cap) => (
-                        <span
-                          key={`allow:${cap}`}
-                          className="inline-flex items-center rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok"
-                        >
-                          {cap}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {node.capabilities.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="font-mono text-xs text-muted-foreground">caps:</span>
-                      {node.capabilities.map((cap) => (
-                        <HarnessTag key={`cap:${cap}`} harness={cap} />
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-
-      <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-        <Card className="gap-4 p-4">
-          <CardTitle>Any-Agent Dispatch</CardTitle>
-          <DispatchForm
-            nodes={nodes}
-            busy={state.busyAction === "bridge-dispatch"}
-            onDispatch={async (payload) => {
-              const res = await store.runAction(
-                "bridge-dispatch",
-                "/api/bridge/dispatch",
-                payload,
-                `Dispatched task to ${String(payload.targetHarness)}@${String(payload.targetNodeId)}`,
-              );
-              return res.ok;
-            }}
-          />
-        </Card>
-
-        <Card className="gap-3 p-4">
-          <CardTitle>Task &amp; Approval Queue</CardTitle>
-          {sortedTasks.length === 0 ? (
-            <EmptyState title="No cross-agent bridge tasks yet" className="p-4" />
+        <section className="flex flex-col gap-2">
+          <h2 className="px-1 text-xs font-medium text-muted-foreground">Mesh Nodes</h2>
+          {nodes.length === 0 ? (
+            <div className="rounded-lg border border-border bg-card/40 p-6">
+              <EmptyState title="No mesh nodes registered yet" className="p-4" />
+            </div>
           ) : (
-            <ul className="flex flex-col divide-y divide-border">
-              {sortedTasks.map((task) => (
-                <TaskRow
-                  key={task.id}
-                  task={task}
-                  busyAction={state.busyAction}
-                  onApprove={() => {
+            <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+              {nodes.map((node) => (
+                <NodeRow
+                  key={node.id}
+                  node={node}
+                  busy={state.busyAction === `node-unrestrict:${node.id}`}
+                  onResetUnrestricted={() => {
                     void store.runAction(
-                      `approve:${task.id}`,
-                      `/api/bridge/tasks/${encodeURIComponent(task.id)}/approve`,
-                      {},
-                      `Approved task ${task.id}`,
-                    );
-                  }}
-                  onReject={() => {
-                    void store.runAction(
-                      `reject:${task.id}`,
-                      `/api/bridge/tasks/${encodeURIComponent(task.id)}/reject`,
-                      {},
-                      `Rejected task ${task.id}`,
+                      `node-unrestrict:${node.id}`,
+                      `/api/nodes/${encodeURIComponent(node.id)}/policy`,
+                      { allowedCapabilities: null },
+                      `Reset ${node.name} to unrestricted capabilities`,
                     );
                   }}
                 />
               ))}
             </ul>
           )}
-        </Card>
+        </section>
+
+        {otherTasks.length > 0 ? (
+          <section className="flex flex-col gap-2">
+            <h2 className="px-1 text-xs font-medium text-muted-foreground">Recent Bridge Tasks</h2>
+            <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+              {otherTasks.map(renderTaskRow)}
+            </ul>
+          </section>
+        ) : null}
+
+        <McpAndAuditSection
+          attachments={mcpAttachments}
+          audit={audit}
+          onOpenAttachMcp={() => setAttachMcpOpen(true)}
+        />
       </div>
 
-      <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-        <McpEcosystemCard
-          attachments={mcpAttachments}
-          busy={state.busyAction === "add-mcp"}
-          onAttach={async (payload) => {
-            const res = await store.runAction(
-              "add-mcp",
-              "/api/mcp/attachments",
-              payload,
-              `Attached MCP server ${String(payload.name)}`,
-            );
-            return res.ok;
-          }}
-        />
-        <AuditCard audit={audit} />
-      </div>
+      <RegisterNodeDialog
+        open={registerNodeOpen}
+        onOpenChange={setRegisterNodeOpen}
+        busy={state.busyAction === "add-node"}
+        onSubmit={async (payload) => {
+          const res = await store.runAction(
+            "add-node",
+            "/api/nodes",
+            payload,
+            `Registered node ${String(payload.name)}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      <DispatchTaskDialog
+        open={dispatchOpen}
+        onOpenChange={setDispatchOpen}
+        nodes={nodes}
+        busy={state.busyAction === "bridge-dispatch"}
+        onDispatch={async (payload) => {
+          const res = await store.runAction(
+            "bridge-dispatch",
+            "/api/bridge/dispatch",
+            payload,
+            `Dispatched task to ${String(payload.targetHarness)}@${String(payload.targetNodeId)}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      <AttachMcpDialog
+        open={attachMcpOpen}
+        onOpenChange={setAttachMcpOpen}
+        busy={state.busyAction === "add-mcp"}
+        onAttach={async (payload) => {
+          const res = await store.runAction(
+            "add-mcp",
+            "/api/mcp/attachments",
+            payload,
+            `Attached MCP server ${String(payload.name)}`,
+          );
+          return res.ok;
+        }}
+      />
     </div>
   );
 }

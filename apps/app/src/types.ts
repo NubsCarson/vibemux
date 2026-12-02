@@ -798,3 +798,48 @@ export function formatShortTime(ts: number): string {
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
 }
+
+export function formatPathBasename(rawPath: string): string {
+  const cleaned = rawPath.replace(/[/\\]+$/g, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[/\\]/).filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? cleaned;
+}
+
+export function formatProjectLabel(project: Pick<ProjectRecord, "id" | "name" | "rootPath">): string {
+  const trimmedName = project.name.trim();
+  if (trimmedName && !trimmedName.includes("/") && !trimmedName.includes("\\")) {
+    return trimmedName;
+  }
+  const fromPath = formatPathBasename(project.rootPath);
+  if (fromPath) return fromPath;
+  const fromName = formatPathBasename(trimmedName);
+  return fromName || project.id;
+}
+
+export function formatCompactPath(rawPath: string, maxSegments = 3): string {
+  const cleaned = rawPath.replace(/[/\\]+$/g, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[/\\]/).filter((part) => part.length > 0);
+  if (parts.length <= maxSegments) return cleaned;
+  return `…/${parts.slice(-maxSegments).join("/")}`;
+}
+
+export function resolveActiveSession(
+  snapshot: ConnectedSnapshot,
+  selectedSessionId: string,
+  selectedProjectId: string,
+): SessionRecord | undefined {
+  const byId = snapshot.sessions.find((s) => s.id === selectedSessionId);
+  if (byId) return byId;
+  if (selectedProjectId) {
+    const project = snapshot.projects.find((p) => p.id === selectedProjectId);
+    if (project) {
+      const root = snapshot.sessions.find((s) => s.id === project.rootSessionId);
+      if (root) return root;
+    }
+    const inProject = snapshot.sessions.find((s) => s.projectId === selectedProjectId && !s.archived);
+    if (inProject) return inProject;
+  }
+  return snapshot.sessions.find((s) => !s.archived && s.parentId === null) ?? snapshot.sessions[0];
+}

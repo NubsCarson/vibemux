@@ -16,6 +16,7 @@ export interface StatusDotProps {
   readonly tone: "ok" | "warn" | "destructive" | "info" | "primary" | "muted";
   readonly label: string;
   readonly pulse?: boolean;
+  readonly className?: string;
 }
 
 const DOT_TONES: Readonly<Record<StatusDotProps["tone"], string>> = {
@@ -27,7 +28,7 @@ const DOT_TONES: Readonly<Record<StatusDotProps["tone"], string>> = {
   muted: "bg-muted-foreground",
 };
 
-export function StatusDot({ tone, label, pulse = false }: StatusDotProps) {
+export function StatusDot({ tone, label, pulse = false, className }: StatusDotProps) {
   return (
     <span
       role="img"
@@ -36,6 +37,7 @@ export function StatusDot({ tone, label, pulse = false }: StatusDotProps) {
         "inline-block size-2 shrink-0 rounded-full",
         DOT_TONES[tone],
         pulse && "motion-safe:animate-pulse",
+        className,
       )}
     />
   );
@@ -43,20 +45,33 @@ export function StatusDot({ tone, label, pulse = false }: StatusDotProps) {
 
 export interface OscStatusBadgeProps {
   readonly state: NormalizedOscState;
+  readonly dotOnly?: boolean;
 }
 
 const OSC_META: Readonly<
-  Record<NormalizedOscState, { readonly label: string; readonly tone: StatusDotProps["tone"]; readonly textClass: string }>
+  Record<
+    NormalizedOscState,
+    { readonly label: string; readonly tone: StatusDotProps["tone"]; readonly textClass: string }
+  >
 > = {
   working: { label: "Working", tone: "primary", textClass: "text-primary" },
   idle: { label: "Idle", tone: "ok", textClass: "text-ok" },
-  blocked: { label: "Blocked", tone: "destructive", textClass: "text-destructive" },
-  done: { label: "Done", tone: "info", textClass: "text-info" },
+  blocked: { label: "Blocked", tone: "warn", textClass: "text-warn" },
+  done: { label: "Done", tone: "ok", textClass: "text-ok" },
   archived: { label: "Archived", tone: "muted", textClass: "text-muted-foreground" },
 };
 
-export function OscStatusBadge({ state }: OscStatusBadgeProps) {
+export function OscStatusBadge({ state, dotOnly = false }: OscStatusBadgeProps) {
   const meta = OSC_META[state];
+  if (dotOnly) {
+    return (
+      <StatusDot
+        tone={meta.tone}
+        label={`Session status ${meta.label}`}
+        pulse={state === "working"}
+      />
+    );
+  }
   return (
     <span className={cn("inline-flex items-center gap-1.5 text-xs font-medium", meta.textClass)}>
       <StatusDot tone={meta.tone} label={`Session status ${meta.label}`} pulse={state === "working"} />
@@ -71,25 +86,9 @@ export interface HarnessTagProps {
 
 export function HarnessTag({ harness }: HarnessTagProps) {
   return (
-    <span className="inline-flex items-center rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-xs text-secondary-foreground">
+    <span className="inline-flex items-center rounded-sm bg-secondary/80 px-1.5 py-0.5 font-mono text-xs text-secondary-foreground">
       {harness}
     </span>
-  );
-}
-
-export interface MetricTileProps {
-  readonly label: string;
-  readonly value: string;
-  readonly detail?: string;
-}
-
-export function MetricTile({ label, value, detail }: MetricTileProps) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-md border border-border bg-card p-3">
-      <span className="text-xs font-medium text-muted-foreground">{label}</span>
-      <span className="font-mono text-xl font-semibold tabular-nums text-foreground">{value}</span>
-      {detail ? <span className="truncate font-mono text-xs text-muted-foreground">{detail}</span> : null}
-    </div>
   );
 }
 
@@ -99,7 +98,7 @@ export interface PanelLoadingFallbackProps {
 
 export function PanelLoadingFallback({ label = "Loading panel" }: PanelLoadingFallbackProps) {
   return (
-    <div className="flex min-h-40 items-center justify-center rounded-lg border border-border bg-card p-8">
+    <div className="flex flex-1 items-center justify-center p-8">
       <Spinner label={label} />
     </div>
   );
@@ -119,32 +118,42 @@ export function OfflinePanelState({
   onRetry,
 }: OfflinePanelStateProps) {
   return (
-    <div className="mx-auto max-w-xl py-8">
-      <EmptyState
-        title={reason}
-        className="rounded-lg border border-border bg-card shadow-sm"
-        icon={
-          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className="size-8">
-            <rect x="3" y="4" width="18" height="14" rx="2" />
-            <path d="M7 9l3 3-3 3M13 15h4M8 21h8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        }
-      >
-        {!authRequired ? (
-          <code className="rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-foreground">
-            vibemux daemon start
-          </code>
-        ) : null}
-        <Button
-          type="button"
-          variant="primary"
-          className="min-h-11 sm:min-h-9"
-          loading={refreshing}
-          onClick={onRetry}
+    <div className="flex flex-1 items-center justify-center p-6">
+      <div className="w-full max-w-md">
+        <EmptyState
+          title={reason}
+          className="rounded-xl border border-border bg-card/60 shadow-sm"
+          icon={
+            <svg
+              width="28"
+              height="28"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              className="size-7"
+            >
+              <rect x="3" y="4" width="18" height="14" rx="2" />
+              <path d="M7 9l3 3-3 3M13 15h4M8 21h8" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          }
         >
-          Retry Connection
-        </Button>
-      </EmptyState>
+          {!authRequired ? (
+            <code className="rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-foreground">
+              vibemux daemon start
+            </code>
+          ) : null}
+          <Button
+            type="button"
+            variant="primary"
+            className="min-h-11 sm:min-h-9"
+            loading={refreshing}
+            onClick={onRetry}
+          >
+            Retry Connection
+          </Button>
+        </EmptyState>
+      </div>
     </div>
   );
 }

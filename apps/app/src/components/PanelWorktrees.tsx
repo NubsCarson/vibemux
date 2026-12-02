@@ -1,28 +1,30 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Alert, Button, Card, CardTitle, EmptyState, Progress, cn } from "@repo/ui";
+import { Alert, Button, EmptyState, Progress, cn } from "@repo/ui";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
   type WorktreeRecord,
+  formatCompactPath,
+  formatPathBasename,
   isWorktreeAutoMergeable,
   isWorktreeBackupable,
   isWorktreePruneSafe,
   isWorktreeVerifiable,
   resolveWorktreeStatus,
 } from "../types.ts";
-import { MetricTile, OfflinePanelState, StatusDot } from "./StatusPrimitives.tsx";
+import { OfflinePanelState, StatusDot } from "./StatusPrimitives.tsx";
 
 export interface PanelWorktreesProps {
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
 }
 
-interface WorktreeCardProps {
+interface WorktreeRowProps {
   readonly wt: WorktreeRecord;
   readonly busyAction: string | null;
   readonly onAction: (kind: "verify" | "merge" | "backup" | "prune") => void;
 }
 
-function WorktreeCard({ wt, busyAction, onAction }: WorktreeCardProps) {
+function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
   const status = resolveWorktreeStatus(wt);
   const canVerify = isWorktreeVerifiable(wt);
   const canMerge = isWorktreeAutoMergeable(wt);
@@ -53,39 +55,54 @@ function WorktreeCard({ wt, busyAction, onAction }: WorktreeCardProps) {
               : "Active";
 
   return (
-    <Card className={cn("gap-3 p-4", wt.external && status !== "WtPruned" && "border-warn/60", status === "WtPruned" && "opacity-70")}>
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="font-mono">{wt.branch || wt.id}</CardTitle>
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium">
-              <StatusDot tone={tone} label={`Worktree ${wt.id} ${statusText}`} />
-              <span>{statusText}</span>
+    <li
+      className={cn(
+        "flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between",
+        wt.external && status !== "WtPruned" && "bg-warn/5",
+        status === "WtPruned" && "opacity-60",
+      )}
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusDot tone={tone} label={`Worktree ${wt.id} ${statusText}`} />
+          <span className="truncate font-mono text-sm font-medium text-foreground">
+            {wt.branch || wt.id}
+          </span>
+          <span className="font-mono text-xs text-muted-foreground">{statusText}</span>
+          {wt.external ? (
+            <span className="rounded-sm bg-warn/15 px-1.5 py-0.5 font-mono text-xs text-warn">
+              external · {wt.source}
             </span>
-            {wt.external ? (
-              <span className="font-mono text-xs font-medium text-warn">external · {wt.source}</span>
-            ) : (
-              <span className="font-mono text-xs text-muted-foreground">{wt.source}</span>
-            )}
-          </div>
-          <span className="break-all font-mono text-xs text-muted-foreground">{wt.path}</span>
-          <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-muted-foreground">
-            <span className="truncate">repo: {wt.repoRoot}</span>
-            {unpushed > 0 ? <span className="text-warn">{unpushed} unpushed</span> : null}
-            {wt.backedUp && wt.backupRef ? <span className="truncate text-info">backup: {wt.backupRef}</span> : null}
-          </div>
+          ) : (
+            <span className="font-mono text-xs text-muted-foreground">{wt.source}</span>
+          )}
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">
+            {wt.sizeMb} MB
+          </span>
         </div>
-        <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-foreground">
-          {wt.sizeMb} MB
-        </span>
+
+        <div className="flex flex-wrap items-center gap-2.5 font-mono text-xs text-muted-foreground">
+          <span title={wt.path} className="truncate">
+            {formatCompactPath(wt.path, 3)}
+          </span>
+          {wt.repoRoot ? (
+            <span title={wt.repoRoot} className="shrink-0">
+              repo:{formatPathBasename(wt.repoRoot)}
+            </span>
+          ) : null}
+          {unpushed > 0 ? <span className="shrink-0 text-warn">{unpushed} unpushed</span> : null}
+          {wt.backedUp && wt.backupRef ? (
+            <span className="truncate text-info">backup:{wt.backupRef}</span>
+          ) : null}
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         <Button
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:min-h-8"
+          className="min-h-11 sm:h-7 sm:min-h-0"
           disabled={!canVerify}
           loading={busyAction === `wt-verify:${wt.id}`}
           onClick={() => onAction("verify")}
@@ -96,18 +113,19 @@ function WorktreeCard({ wt, busyAction, onAction }: WorktreeCardProps) {
           type="button"
           variant="secondary"
           size="sm"
-          className="min-h-11 sm:min-h-8"
+          aria-label="Merge to develop"
+          className="min-h-11 sm:h-7 sm:min-h-0"
           disabled={!canMerge}
           loading={busyAction === `wt-merge:${wt.id}`}
           onClick={() => onAction("merge")}
         >
-          Merge to develop
+          Merge
         </Button>
         <Button
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:min-h-8"
+          className="min-h-11 sm:h-7 sm:min-h-0"
           disabled={!canBackup}
           loading={busyAction === `wt-backup:${wt.id}`}
           onClick={() => onAction("backup")}
@@ -116,9 +134,14 @@ function WorktreeCard({ wt, busyAction, onAction }: WorktreeCardProps) {
         </Button>
         <Button
           type="button"
-          variant="destructive"
+          variant={pruneSafe ? "destructive" : "outline"}
           size="sm"
-          className="min-h-11 sm:min-h-8"
+          title={
+            pruneSafe
+              ? "Prune worktree"
+              : "Locked: back up or merge dirty/unpushed worktree before pruning"
+          }
+          className="min-h-11 sm:h-7 sm:min-h-0"
           disabled={!pruneSafe}
           loading={busyAction === `wt-prune:${wt.id}`}
           onClick={() => onAction("prune")}
@@ -126,7 +149,7 @@ function WorktreeCard({ wt, busyAction, onAction }: WorktreeCardProps) {
           Prune
         </Button>
       </div>
-    </Card>
+    </li>
   );
 }
 
@@ -146,47 +169,27 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
 
   const { disk, worktrees } = state.snapshot;
   const activeCount = worktrees.filter((w) => resolveWorktreeStatus(w) !== "WtPruned").length;
-  const externalCount = worktrees.filter((w) => w.external && resolveWorktreeStatus(w) !== "WtPruned").length;
+  const externalCount = worktrees.filter(
+    (w) => w.external && resolveWorktreeStatus(w) !== "WtPruned",
+  ).length;
   const lowDisk = disk.freeDiskMb <= disk.minFreeDiskMb;
   const overBudget = disk.totalUsedMb > disk.budgetMb;
   const budgetPct = Math.min(100, Math.round((disk.totalUsedMb / Math.max(1, disk.budgetMb)) * 100));
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <div className="grid gap-3 sm:grid-cols-3">
-        <MetricTile label="Real Free Disk" value={`${disk.freeDiskMb} MB`} detail={`floor ${disk.minFreeDiskMb} MB`} />
-        <MetricTile label="Active Worktrees" value={String(activeCount)} />
-        <MetricTile label="External / Rogue" value={String(externalCount)} />
-      </div>
-
-      {lowDisk ? (
-        <Alert variant="destructive">
-          Free disk ({disk.freeDiskMb} MB) is at or below the {disk.minFreeDiskMb} MB safety floor.
-        </Alert>
-      ) : overBudget ? (
-        <Alert variant="warn">
-          Worktrees consume {disk.totalUsedMb} MB, exceeding the {disk.budgetMb} MB budget.
-        </Alert>
-      ) : null}
-
-      <Card className="gap-3 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-foreground">Disk budget consumption</span>
-              <span className="font-mono tabular-nums text-muted-foreground">
-                {disk.totalUsedMb} / {disk.budgetMb} MB ({budgetPct}%)
-              </span>
-            </div>
-            <Progress
-              aria-label="Worktree disk budget usage"
-              value={disk.totalUsedMb}
-              max={disk.budgetMb}
-            />
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <h1 className="text-base font-semibold tracking-tight text-foreground">Worktrees</h1>
+            <p className="font-mono text-xs text-muted-foreground">
+              {disk.freeDiskMb} MB free (floor {disk.minFreeDiskMb} MB) · {activeCount} active
+              {externalCount > 0 ? ` · ${externalCount} external` : ""}
+            </p>
           </div>
           <Button
             type="button"
-            variant="primary"
+            variant="outline"
             size="sm"
             className="min-h-11 sm:min-h-8"
             loading={state.busyAction === "wt-scan"}
@@ -194,57 +197,82 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
               void store.runAction("wt-scan", "/api/worktrees/scan", {}, "Scanned global worktrees");
             }}
           >
-            Scan Global Worktrees
+            Scan Worktrees
           </Button>
         </div>
-      </Card>
 
-      {worktrees.length === 0 ? (
-        <Card className="p-6">
-          <EmptyState title="No git worktrees discovered yet" />
-        </Card>
-      ) : (
-        <div className="grid gap-3 lg:grid-cols-2">
-          {worktrees.map((wt) => (
-            <WorktreeCard
-              key={wt.id}
-              wt={wt}
-              busyAction={state.busyAction}
-              onAction={(kind) => {
-                if (kind === "verify") {
-                  void store.runAction(
-                    `wt-verify:${wt.id}`,
-                    `/api/worktrees/${encodeURIComponent(wt.id)}/verify`,
-                    { target: "quick" },
-                    `Verified worktree ${wt.branch || wt.id}`,
-                  );
-                } else if (kind === "merge") {
-                  void store.runAction(
-                    `wt-merge:${wt.id}`,
-                    `/api/worktrees/${encodeURIComponent(wt.id)}/merge`,
-                    {},
-                    `Merged ${wt.branch || wt.id} into develop`,
-                  );
-                } else if (kind === "backup") {
-                  void store.runAction(
-                    `wt-backup:${wt.id}`,
-                    `/api/worktrees/${encodeURIComponent(wt.id)}/backup`,
-                    {},
-                    `Backed up worktree ${wt.branch || wt.id}`,
-                  );
-                } else {
-                  void store.runAction(
-                    `wt-prune:${wt.id}`,
-                    `/api/worktrees/${encodeURIComponent(wt.id)}/prune`,
-                    {},
-                    `Pruned worktree ${wt.branch || wt.id}`,
-                  );
-                }
-              }}
-            />
-          ))}
+        {lowDisk ? (
+          <Alert variant="destructive">
+            Free disk ({disk.freeDiskMb} MB) is at or below the {disk.minFreeDiskMb} MB safety floor.
+          </Alert>
+        ) : overBudget ? (
+          <Alert variant="warn">
+            Worktrees consume {disk.totalUsedMb} MB, exceeding the {disk.budgetMb} MB budget.
+          </Alert>
+        ) : null}
+
+        <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-card/40 px-4 py-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">Disk budget</span>
+            <span className="font-mono tabular-nums text-muted-foreground">
+              {disk.totalUsedMb} / {disk.budgetMb} MB ({budgetPct}%)
+            </span>
+          </div>
+          <Progress
+            aria-label="Worktree disk budget usage"
+            value={disk.totalUsedMb}
+            max={disk.budgetMb}
+            className="h-1.5"
+          />
         </div>
-      )}
+
+        {worktrees.length === 0 ? (
+          <div className="rounded-lg border border-border bg-card/40 p-6">
+            <EmptyState title="No git worktrees discovered yet" />
+          </div>
+        ) : (
+          <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+            {worktrees.map((wt) => (
+              <WorktreeRow
+                key={wt.id}
+                wt={wt}
+                busyAction={state.busyAction}
+                onAction={(kind) => {
+                  if (kind === "verify") {
+                    void store.runAction(
+                      `wt-verify:${wt.id}`,
+                      `/api/worktrees/${encodeURIComponent(wt.id)}/verify`,
+                      { target: "quick" },
+                      `Verified worktree ${wt.branch || wt.id}`,
+                    );
+                  } else if (kind === "merge") {
+                    void store.runAction(
+                      `wt-merge:${wt.id}`,
+                      `/api/worktrees/${encodeURIComponent(wt.id)}/merge`,
+                      {},
+                      `Merged ${wt.branch || wt.id} into develop`,
+                    );
+                  } else if (kind === "backup") {
+                    void store.runAction(
+                      `wt-backup:${wt.id}`,
+                      `/api/worktrees/${encodeURIComponent(wt.id)}/backup`,
+                      {},
+                      `Backed up worktree ${wt.branch || wt.id}`,
+                    );
+                  } else {
+                    void store.runAction(
+                      `wt-prune:${wt.id}`,
+                      `/api/worktrees/${encodeURIComponent(wt.id)}/prune`,
+                      {},
+                      `Pruned worktree ${wt.branch || wt.id}`,
+                    );
+                  }
+                }}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   );
 }

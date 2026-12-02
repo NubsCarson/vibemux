@@ -1,13 +1,23 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Alert, Button, cn } from "@repo/ui";
+import { Alert, Button, Dialog, DialogContent, DialogTitle, cn } from "@repo/ui";
 import { type ManagedRuntime } from "effect";
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useCallback, useState, useSyncExternalStore } from "react";
 import { type Machine, type PanelView } from "../gen/app.effect.vibe";
 import { useMachine } from "../gen/app.react.ts";
+import { AddProjectDialog } from "./components/AddProjectDialog.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
 import { PanelLoadingFallback, StatusDot } from "./components/StatusPrimitives.tsx";
-import { defaultHttpTransport, useControlPlane } from "./controlPlaneStore.ts";
-import { type ControlPlaneTransport, formatUptime } from "./types.ts";
+import { ProjectTreeList, StudioSidebar } from "./components/StudioSidebar.tsx";
+import { type ControlPlaneState, type ControlPlaneStore, defaultHttpTransport, useControlPlane } from "./controlPlaneStore.ts";
+import {
+  type ConnectedSnapshot,
+  type ControlPlaneTransport,
+  type ProjectRecord,
+  formatProjectLabel,
+  isTaskPendingApproval,
+  resolveActiveSession,
+  resolveWorktreeStatus,
+} from "./types.ts";
 
 const LazyPanelQuotas = lazy(() =>
   import("./components/PanelQuotas.tsx").then((m) => ({ default: m.PanelQuotas })),
@@ -21,27 +31,360 @@ const LazyPanelMesh = lazy(() =>
 const LazyPairMobileDialog = lazy(() =>
   import("./components/PairMobileDialog.tsx").then((m) => ({ default: m.PairMobileDialog })),
 );
+const LazyCommandPaletteDialog = lazy(() =>
+  import("./components/CommandPaletteDialog.tsx").then((m) => ({ default: m.CommandPaletteDialog })),
+);
 
 export interface AppProps {
   readonly runtime: ManagedRuntime.ManagedRuntime<Machine, unknown>;
   readonly transport?: ControlPlaneTransport;
 }
 
-const PANELS: readonly { readonly id: PanelView; readonly label: string }[] = [
+const DESKTOP_MEDIA_QUERY = "(min-width: 768px)";
+
+function subscribeDesktopMedia(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
+  mql.addEventListener("change", onChange);
+  return () => {
+    mql.removeEventListener("change", onChange);
+  };
+}
+
+function getIsDesktopSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
+}
+
+function useIsDesktop(): boolean {
+  return useSyncExternalStore(subscribeDesktopMedia, getIsDesktopSnapshot, () => true);
+}
+
+const MOBILE_PANELS: readonly { readonly id: PanelView; readonly label: string }[] = [
   { id: "PanelWorkspace", label: "Workspace" },
   { id: "PanelQuotas", label: "Quotas" },
   { id: "PanelWorktrees", label: "Worktrees" },
   { id: "PanelMesh", label: "Mesh" },
 ];
 
+interface MobileTopBarProps {
+  readonly connected: boolean;
+  readonly refreshing: boolean;
+  readonly paired: boolean;
+  readonly activeProject: ProjectRecord | undefined;
+  readonly onOpenProjects: () => void;
+  readonly onOpenPalette: () => void;
+  readonly onOpenPairMobile: () => void;
+}
+
+function MobileTopBar({
+  connected,
+  refreshing,
+  paired,
+  activeProject,
+  onOpenProjects,
+  onOpenPalette,
+  onOpenPairMobile,
+}: MobileTopBarProps) {
+  return (
+    <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/80 px-3">
+      <div className="flex min-w-0 items-center gap-2">
+        {connected ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Open projects drawer"
+            className="min-h-11 max-w-44 justify-start gap-1.5 px-2 font-mono text-xs"
+            onClick={onOpenProjects}
+          >
+            <StatusDot tone="ok" label="Daemon Live" pulse={refreshing} />
+            <span className="truncate font-semibold text-foreground">
+              {activeProject ? formatProjectLabel(activeProject) : "vibemux"}
+            </span>
+            <svg
+              aria-hidden
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-3 shrink-0 text-muted-foreground"
+            >
+              <path d="m4 6 4 4 4-4" />
+            </svg>
+          </Button>
+        ) : (
+          <div className="flex items-center gap-2">
+            <StatusDot tone="warn" label="Daemon Offline" pulse={refreshing} />
+            <span className="font-mono text-sm font-semibold text-foreground">vibemux</span>
+          </div>
+        )}
+        {paired ? (
+          <span className="shrink-0 rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok">
+            Paired
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Open command palette"
+          className="min-h-11 px-2.5 font-mono text-xs text-muted-foreground"
+          onClick={onOpenPalette}
+        >
+          ⌘K
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Pair Mobile"
+          className="min-h-11 px-2.5 text-xs"
+          onClick={onOpenPairMobile}
+        >
+          Pair
+        </Button>
+      </div>
+    </header>
+  );
+}
+
+interface MobileBottomNavProps {
+  readonly activePanel: PanelView;
+  readonly hasDirtyWorktrees: boolean;
+  readonly pendingApprovals: number;
+  readonly canSelectPanel: (panel: PanelView) => boolean;
+  readonly onSelectPanel: (panel: PanelView) => void;
+}
+
+function MobileBottomNav({
+  activePanel,
+  hasDirtyWorktrees,
+  pendingApprovals,
+  canSelectPanel,
+  onSelectPanel,
+}: MobileBottomNavProps) {
+  return (
+    <nav
+      aria-label="Control Plane panels"
+      className="grid shrink-0 grid-cols-4 gap-1 border-t border-border bg-card/95 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+    >
+      {MOBILE_PANELS.map((panel) => {
+        const active = activePanel === panel.id;
+        const showDirtyDot = panel.id === "PanelWorktrees" && hasDirtyWorktrees;
+        const showApprovalCount = panel.id === "PanelMesh" && pendingApprovals > 0;
+        return (
+          <button
+            key={panel.id}
+            type="button"
+            aria-label={panel.label}
+            disabled={!canSelectPanel(panel.id)}
+            onClick={() => onSelectPanel(panel.id)}
+            className={cn(
+              "flex min-h-11 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors",
+              active
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+            )}
+          >
+            <span aria-hidden>{panel.label}</span>
+            {showDirtyDot ? <span aria-hidden className="size-1.5 rounded-full bg-warn" /> : null}
+            {showApprovalCount ? (
+              <span aria-hidden className="rounded-sm bg-warn/15 px-1 font-mono text-xs text-warn">
+                {pendingApprovals}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+interface MobileProjectsDrawerProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly snapshot: ConnectedSnapshot;
+  readonly activePanel: PanelView;
+  readonly activeSessionId: string;
+  readonly selectedProjectId: string;
+  readonly canSelectProject: (projectId: string) => boolean;
+  readonly onSelectProjectSession: (projectId: string, sessionId: string) => void;
+  readonly onOpenAddProject: () => void;
+}
+
+function MobileProjectsDrawer({
+  open,
+  onOpenChange,
+  snapshot,
+  activePanel,
+  activeSessionId,
+  selectedProjectId,
+  canSelectProject,
+  onSelectProjectSession,
+  onOpenAddProject,
+}: MobileProjectsDrawerProps) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-sm gap-3 p-4">
+        <div className="flex items-center justify-between pr-8">
+          <DialogTitle>Projects</DialogTitle>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11 sm:h-7 sm:min-h-0"
+            onClick={() => {
+              onOpenChange(false);
+              onOpenAddProject();
+            }}
+          >
+            New Project
+          </Button>
+        </div>
+        <div className="max-h-80 overflow-y-auto">
+          <ProjectTreeList
+            snapshot={snapshot}
+            activePanel={activePanel}
+            activeSessionId={activeSessionId}
+            selectedProjectId={selectedProjectId}
+            canSelectProject={canSelectProject}
+            onSelectProjectSession={(projectId, sessionId) => {
+              onOpenChange(false);
+              onSelectProjectSession(projectId, sessionId);
+            }}
+            onOpenAddProject={() => {
+              onOpenChange(false);
+              onOpenAddProject();
+            }}
+          />
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+interface ActivePanelViewProps {
+  readonly panel: PanelView;
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly selectedProjectId: string;
+  readonly showDiff: boolean;
+  readonly onToggleDiff: () => void;
+  readonly onCloseDiff: () => void;
+  readonly onOpenAddProject: () => void;
+}
+
+function ActivePanelView({
+  panel,
+  state,
+  store,
+  selectedProjectId,
+  showDiff,
+  onToggleDiff,
+  onCloseDiff,
+  onOpenAddProject,
+}: ActivePanelViewProps) {
+  switch (panel) {
+    case "PanelWorkspace":
+      return (
+        <PanelWorkspace
+          state={state}
+          store={store}
+          selectedProjectId={selectedProjectId}
+          showDiff={showDiff}
+          onToggleDiff={onToggleDiff}
+          onCloseDiff={onCloseDiff}
+          onOpenAddProject={onOpenAddProject}
+        />
+      );
+    case "PanelQuotas":
+      return (
+        <Suspense fallback={<PanelLoadingFallback label="Loading quotas panel" />}>
+          <LazyPanelQuotas state={state} store={store} />
+        </Suspense>
+      );
+    case "PanelWorktrees":
+      return (
+        <Suspense fallback={<PanelLoadingFallback label="Loading worktrees panel" />}>
+          <LazyPanelWorktrees state={state} store={store} />
+        </Suspense>
+      );
+    case "PanelMesh":
+      return (
+        <Suspense fallback={<PanelLoadingFallback label="Loading mesh panel" />}>
+          <LazyPanelMesh state={state} store={store} />
+        </Suspense>
+      );
+    default: {
+      const exhaustive: never = panel;
+      return exhaustive;
+    }
+  }
+}
+
 export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   const { state, cause, can, send } = useMachine(runtime);
   const { state: cpState, store } = useControlPlane(transport);
+  const isDesktop = useIsDesktop();
   const [pairOpen, setPairOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+
+  const shortcutRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node || typeof window === "undefined") return;
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+        const key = event.key.toLowerCase();
+        if (key === "k") {
+          event.preventDefault();
+          setPaletteOpen((prev) => !prev);
+        } else if (key === "d" && !event.shiftKey) {
+          event.preventDefault();
+          setShowDiff((prev) => {
+            const next = !prev;
+            if (next) {
+              const snapState = store.getSnapshot();
+              if (snapState.snapshot.connected) {
+                const target = resolveActiveSession(
+                  snapState.snapshot,
+                  snapState.selectedSessionId,
+                  "",
+                );
+                if (target) {
+                  void store.loadDiffAndCheckpoints(target.id);
+                }
+              }
+            }
+            return next;
+          });
+        }
+      };
+      window.addEventListener("keydown", handleKeyDown);
+      return () => {
+        window.removeEventListener("keydown", handleKeyDown);
+      };
+    },
+    [store],
+  );
 
   if (cause) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-4 p-6">
+      <main className="mx-auto flex min-h-dvh max-w-xl flex-col justify-center gap-4 p-6">
         <Alert variant="destructive">Control plane navigation state failed to initialize.</Alert>
       </main>
     );
@@ -50,172 +393,191 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   if (!state) return null;
 
   const connected = cpState.snapshot.connected;
+  const connectedSnapshot = connected ? cpState.snapshot : null;
+  const activeSession = connectedSnapshot
+    ? resolveActiveSession(connectedSnapshot, cpState.selectedSessionId, state.selectedProjectId)
+    : undefined;
+  const activeProject = connectedSnapshot
+    ? connectedSnapshot.projects.find(
+        (p) => p.id === (activeSession?.projectId ?? state.selectedProjectId),
+      )
+    : undefined;
+  const hasDirtyWorktrees = connectedSnapshot
+    ? connectedSnapshot.worktrees.some(
+        (w) => resolveWorktreeStatus(w) !== "WtPruned" && w.dirty,
+      )
+    : false;
+  const pendingApprovals = connectedSnapshot
+    ? connectedSnapshot.tasks.filter((t) => isTaskPendingApproval(t)).length
+    : 0;
 
-  function renderPanel(panel: PanelView) {
-    switch (panel) {
-      case "PanelWorkspace":
-        return (
-          <PanelWorkspace
-            state={cpState}
-            store={store}
-            selectedProjectId={state?.selectedProjectId ?? ""}
-            canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
-            onSelectProject={(projectId) => {
-              void send({ type: "selectProject", projectId });
-            }}
-          />
-        );
-      case "PanelQuotas":
-        return (
-          <Suspense fallback={<PanelLoadingFallback label="Loading quotas panel" />}>
-            <LazyPanelQuotas state={cpState} store={store} />
-          </Suspense>
-        );
-      case "PanelWorktrees":
-        return (
-          <Suspense fallback={<PanelLoadingFallback label="Loading worktrees panel" />}>
-            <LazyPanelWorktrees state={cpState} store={store} />
-          </Suspense>
-        );
-      case "PanelMesh":
-        return (
-          <Suspense fallback={<PanelLoadingFallback label="Loading mesh panel" />}>
-            <LazyPanelMesh state={cpState} store={store} />
-          </Suspense>
-        );
-      default: {
-        const exhaustive: never = panel;
-        return exhaustive;
+  function handleSelectPanel(panel: PanelView) {
+    if (can({ type: "selectPanel", panel })) {
+      void send({ type: "selectPanel", panel });
+    }
+  }
+
+  function handleSelectProjectSession(projectId: string, sessionId: string) {
+    if (projectId && can({ type: "selectProject", projectId })) {
+      void send({ type: "selectProject", projectId });
+    }
+    if (can({ type: "selectPanel", panel: "PanelWorkspace" })) {
+      void send({ type: "selectPanel", panel: "PanelWorkspace" });
+    }
+    if (sessionId) {
+      store.selectSession(sessionId);
+      if (showDiff) {
+        void store.loadDiffAndCheckpoints(sessionId);
       }
     }
   }
 
+  function handleOpenPairMobile() {
+    setPairOpen(true);
+    void store.requestPairing();
+  }
+
+  function handleToggleDiff() {
+    if (!activeSession) return;
+    const next = !showDiff;
+    setShowDiff(next);
+    if (next) {
+      void store.loadDiffAndCheckpoints(activeSession.id);
+    }
+  }
+
   return (
-    <div className="flex min-h-screen flex-col overflow-x-hidden bg-background text-foreground">
-      <header className="sticky top-0 z-10 border-b border-border bg-card">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex items-center gap-2">
-              <svg
-                aria-hidden
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                className="size-5 shrink-0 text-primary"
+    <div
+      ref={shortcutRef}
+      className={cn(
+        "flex h-dvh overflow-hidden bg-background text-foreground",
+        isDesktop ? "flex-row" : "flex-col",
+      )}
+    >
+      <div className="sr-only">
+        <output aria-label="Active panel">{state.activePanel}</output>
+        <output aria-label="Selected project">{state.selectedProjectId || "none"}</output>
+      </div>
+
+      {isDesktop ? (
+        <StudioSidebar
+          state={cpState}
+          activePanel={state.activePanel}
+          activeSessionId={activeSession?.id ?? ""}
+          selectedProjectId={state.selectedProjectId}
+          canSelectPanel={(panel) => can({ type: "selectPanel", panel })}
+          canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
+          onSelectPanel={handleSelectPanel}
+          onSelectProjectSession={handleSelectProjectSession}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenAddProject={() => setAddProjectOpen(true)}
+          onOpenPairMobile={handleOpenPairMobile}
+          onRefresh={() => {
+            void store.refresh();
+          }}
+        />
+      ) : (
+        <MobileTopBar
+          connected={connected}
+          refreshing={cpState.refreshing}
+          paired={cpState.paired}
+          activeProject={activeProject}
+          onOpenProjects={() => setMobileDrawerOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPairMobile={handleOpenPairMobile}
+        />
+      )}
+
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {cpState.feedback ? (
+          <div className="shrink-0 border-b border-border bg-card/60 px-4 py-2">
+            <Alert variant={cpState.feedback.variant} className="flex items-center justify-between gap-3 py-2">
+              <span className="min-w-0 text-xs">{cpState.feedback.message}</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="min-h-11 shrink-0 sm:h-7 sm:min-h-0"
+                onClick={() => store.clearFeedback()}
               >
-                <rect x="3" y="3" width="7" height="18" rx="1.5" />
-                <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                <rect x="14" y="14" width="7" height="7" rx="1.5" />
-              </svg>
-              <h1 className="font-mono text-base font-semibold tracking-tight text-foreground">vibemux</h1>
-            </div>
-
-            <div className="flex items-center gap-2 border-l border-border pl-2.5 text-xs">
-              <StatusDot
-                tone={connected ? "ok" : "warn"}
-                label={connected ? "Daemon Live" : "Daemon Offline"}
-                pulse={cpState.refreshing}
-              />
-              <span className={cn("font-mono font-medium", connected ? "text-ok" : "text-muted-foreground")}>
-                {connected ? `Live :${cpState.snapshot.daemon.port}` : "Offline"}
-              </span>
-              {cpState.paired ? (
-                <span className="rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok">
-                  Paired
-                </span>
-              ) : null}
-              {connected ? (
-                <span className="hidden font-mono text-muted-foreground lg:inline">
-                  v{cpState.snapshot.version} · {formatUptime(cpState.snapshot.daemon.uptimeMs)}
-                </span>
-              ) : null}
-            </div>
+                Dismiss
+              </Button>
+            </Alert>
           </div>
+        ) : null}
 
-          <nav
-            aria-label="Control Plane panels"
-            className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-4 gap-1 border-t border-border bg-card/95 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-sm md:static md:inset-auto md:flex md:items-center md:gap-1.5 md:border-t-0 md:bg-transparent md:p-0"
-          >
-            {PANELS.map((panel) => {
-              const active = state.activePanel === panel.id;
-              return (
-                <Button
-                  key={panel.id}
-                  type="button"
-                  size="sm"
-                  className="min-h-11 md:min-h-8"
-                  variant={active ? "primary" : "outline"}
-                  disabled={!can({ type: "selectPanel", panel: panel.id })}
-                  onClick={() => {
-                    void send({ type: "selectPanel", panel: panel.id });
-                  }}
-                >
-                  {panel.label}
-                </Button>
-              );
-            })}
-          </nav>
+        <ActivePanelView
+          panel={state.activePanel}
+          state={cpState}
+          store={store}
+          selectedProjectId={state.selectedProjectId}
+          showDiff={showDiff}
+          onToggleDiff={handleToggleDiff}
+          onCloseDiff={() => setShowDiff(false)}
+          onOpenAddProject={() => setAddProjectOpen(true)}
+        />
+      </main>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <div className="sr-only">
-              <output aria-label="Active panel">{state.activePanel}</output>
-              <output aria-label="Selected project">{state.selectedProjectId || "none"}</output>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="min-h-11 sm:min-h-8"
-              onClick={() => {
-                setPairOpen(true);
-                void store.requestPairing();
-              }}
-            >
-              Pair Mobile
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="min-h-11 sm:min-h-8"
-              loading={cpState.refreshing}
-              onClick={() => {
-                void store.refresh();
-              }}
-            >
-              Refresh
-            </Button>
-          </div>
-        </div>
-      </header>
+      {!isDesktop ? (
+        <MobileBottomNav
+          activePanel={state.activePanel}
+          hasDirtyWorktrees={hasDirtyWorktrees}
+          pendingApprovals={pendingApprovals}
+          canSelectPanel={(panel) => can({ type: "selectPanel", panel })}
+          onSelectPanel={handleSelectPanel}
+        />
+      ) : null}
+
+      {mobileDrawerOpen && connectedSnapshot ? (
+        <MobileProjectsDrawer
+          open={mobileDrawerOpen}
+          onOpenChange={setMobileDrawerOpen}
+          snapshot={connectedSnapshot}
+          activePanel={state.activePanel}
+          activeSessionId={activeSession?.id ?? ""}
+          selectedProjectId={state.selectedProjectId}
+          canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
+          onSelectProjectSession={handleSelectProjectSession}
+          onOpenAddProject={() => setAddProjectOpen(true)}
+        />
+      ) : null}
+
+      <AddProjectDialog
+        open={addProjectOpen}
+        onOpenChange={setAddProjectOpen}
+        busy={cpState.busyAction === "add-project"}
+        onSubmit={async (name, rootPath, harness) => {
+          const res = await store.runAction(
+            "add-project",
+            "/api/projects",
+            { name, rootPath, harness },
+            `Added project ${name}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <LazyCommandPaletteDialog
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            state={cpState}
+            store={store}
+            activePanel={state.activePanel}
+            onNavigatePanel={handleSelectPanel}
+            onSelectProjectSession={handleSelectProjectSession}
+            onOpenAddProject={() => setAddProjectOpen(true)}
+            onOpenPairMobile={handleOpenPairMobile}
+          />
+        </Suspense>
+      ) : null}
 
       {pairOpen ? (
         <Suspense fallback={<PanelLoadingFallback label="Loading pairing dialog" />}>
           <LazyPairMobileDialog open={pairOpen} onOpenChange={setPairOpen} state={cpState} store={store} />
         </Suspense>
       ) : null}
-
-      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-4 py-4 pb-24 md:pb-6">
-        {cpState.feedback ? (
-          <Alert variant={cpState.feedback.variant} className="flex items-center justify-between gap-3">
-            <span>{cpState.feedback.message}</span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="min-h-11 sm:min-h-8"
-              onClick={() => store.clearFeedback()}
-            >
-              Dismiss
-            </Button>
-          </Alert>
-        ) : null}
-
-        {renderPanel(state.activePanel)}
-      </main>
     </div>
   );
 }
