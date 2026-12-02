@@ -1,0 +1,669 @@
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"
+import { ManagedRuntime } from "effect";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { machine, type Machine } from "../gen/app.effect.vibe";
+import { App } from "../src/App.tsx";
+import {
+  type ConnectedSnapshot,
+  type ControlPlaneTransport,
+  DEFAULT_OFFLINE_REASON,
+  type StreamChunkEvent,
+} from "../src/types.ts";
+
+const opened: { container: HTMLDivElement; root: Root; runtime: ManagedRuntime.ManagedRuntime<Machine, unknown> }[] = [];
+const environment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+const previousActEnvironment = environment.IS_REACT_ACT_ENVIRONMENT;
+
+async function closeOpened() {
+  for (const { container, root, runtime } of opened.splice(0)) {
+    await act(() => Promise.resolve(root.unmount()));
+    container.remove();
+    await runtime.dispose();
+  }
+}
+
+async function openWith(transport: ControlPlaneTransport) {
+  await closeOpened();
+  const runtime = ManagedRuntime.make(machine());
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  opened.push({ container, root, runtime });
+  await act(async () => {
+    root.render(<App runtime={runtime} transport={transport} />);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function makeLiveSnapshot(): ConnectedSnapshot {
+  return {
+    connected: true,
+    version: "0.1.0",
+    daemon: {
+      pid: 4242,
+      port: 4290,
+      uptimeMs: 125000,
+      dataDir: "/Users/dev/.vibemux",
+      harnesses: [
+        { id: "claude", available: true, path: "/opt/homebrew/bin/claude" },
+        { id: "codex", available: true, path: "/opt/homebrew/bin/codex" },
+        { id: "agy", available: true, path: "/usr/local/bin/agy" },
+      ],
+    },
+    projects: [
+      {
+        id: "vibemux",
+        name: "vibemux",
+        rootPath: "/Users/dev/repos/vibemux",
+        rootSessionId: "vibemux",
+        createdAt: 1700000000000,
+        activeSessions: 2,
+      },
+      {
+        id: "alpha",
+        name: "alpha",
+        rootPath: "/Users/dev/repos/alpha",
+        rootSessionId: "alpha",
+        createdAt: 1700000001000,
+        activeSessions: 1,
+      },
+    ],
+    sessions: [
+      {
+        id: "vibemux",
+        projectId: "vibemux",
+        parentId: null,
+        rootId: "vibemux",
+        harness: "claude",
+        permissionMode: "auto-edits",
+        accountId: "claude-a",
+        worktreePath: "/Users/dev/repos/vibemux",
+        branch: "develop",
+        status: "working",
+        oscState: "working",
+        oscMessage: "Running formal check",
+        pid: 8801,
+        alive: true,
+        archived: false,
+        createdAt: 1700000000000,
+        updatedAt: 1700000005000,
+        lineCount: 2,
+        recentOutput: "\u001b]7501;working\u0007\u001b[32mREADY\u001b[0m vibemux root session\n",
+        queuedPrompts: [
+          { id: "q-1", text: "Run lint after check completes", createdAt: 1700000005500 },
+        ],
+      },
+      {
+        id: "child-codex-1",
+        projectId: "vibemux",
+        parentId: "vibemux",
+        rootId: "vibemux",
+        harness: "codex",
+        permissionMode: "supervised",
+        accountId: "codex-a",
+        worktreePath: "/Users/dev/repos/vibemux/.worktrees/wt-1",
+        branch: "feat/mesh",
+        status: "done",
+        oscState: "done",
+        oscMessage: "",
+        pid: 8802,
+        alive: true,
+        archived: false,
+        createdAt: 1700000002000,
+        updatedAt: 1700000006000,
+        lineCount: 1,
+        recentOutput: "Sub-agent finished verification\n",
+        queuedPrompts: [],
+      },
+      {
+        id: "alpha",
+        projectId: "alpha",
+        parentId: null,
+        rootId: "alpha",
+        harness: "agy",
+        permissionMode: "plan",
+        accountId: "agy-a",
+        worktreePath: "/Users/dev/repos/alpha",
+        branch: "main",
+        status: "idle",
+        oscState: "idle",
+        oscMessage: "",
+        pid: 8803,
+        alive: true,
+        archived: false,
+        createdAt: 1700000003000,
+        updatedAt: 1700000004000,
+        lineCount: 1,
+        recentOutput: "Alpha idle\n",
+        queuedPrompts: [],
+      },
+    ],
+    accounts: [
+      {
+        id: "claude-a",
+        provider: "claude",
+        label: "Claude Max Personal",
+        profileDir: "~/.vibemux/profiles/claude-a",
+        used5h: 42,
+        cap5h: 100,
+        usedWeekly: 180,
+        capWeekly: 500,
+        cooldownUntil: 0,
+        active: true,
+        disabled: false,
+      },
+      {
+        id: "codex-a",
+        provider: "codex",
+        label: "Codex Pro",
+        profileDir: "~/.vibemux/profiles/codex-a",
+        used5h: 15,
+        cap5h: 100,
+        usedWeekly: 60,
+        capWeekly: 500,
+        cooldownUntil: 0,
+        active: false,
+        disabled: false,
+      },
+      {
+        id: "agy-a",
+        provider: "agy",
+        label: "Antigravity Team",
+        profileDir: "~/.vibemux/profiles/agy-a",
+        used5h: 10,
+        cap5h: 100,
+        usedWeekly: 45,
+        capWeekly: 500,
+        cooldownUntil: 0,
+        active: false,
+        disabled: false,
+      },
+    ],
+    quotaPolicy: {
+      allowCrossProviderFailover: false,
+      activeAccountId: "claude-a",
+      blockedReason: "",
+    },
+    worktrees: [
+      {
+        id: "wt-dirty",
+        repoRoot: "/Users/dev/repos/vibemux",
+        path: "/Users/dev/repos/vibemux/.claude/worktrees/wt-dirty",
+        branch: "feat/unbacked",
+        sizeMb: 640,
+        dirty: true,
+        unpushedCommits: 2,
+        mergedToDevelop: false,
+        testsPassed: false,
+        backedUp: false,
+        backupRef: "",
+        pruned: false,
+        external: true,
+        source: ".claude",
+        status: "WtDirty",
+      },
+      {
+        id: "wt-backed",
+        repoRoot: "/Users/dev/repos/vibemux",
+        path: "/Users/dev/repos/vibemux/.worktrees/wt-backed",
+        branch: "feat/ready-prune",
+        sizeMb: 320,
+        dirty: true,
+        unpushedCommits: 0,
+        mergedToDevelop: false,
+        testsPassed: false,
+        backedUp: true,
+        backupRef: "attic/wt-backed.bundle",
+        pruned: false,
+        external: false,
+        source: "managed",
+        status: "WtBackedUp",
+      },
+      {
+        id: "wt-verified",
+        repoRoot: "/Users/dev/repos/vibemux",
+        path: "/Users/dev/repos/vibemux/.worktrees/wt-verified",
+        branch: "feat/verified-merge",
+        sizeMb: 180,
+        dirty: false,
+        unpushedCommits: 0,
+        mergedToDevelop: false,
+        testsPassed: true,
+        backedUp: false,
+        backupRef: "",
+        pruned: false,
+        external: false,
+        source: "managed",
+        status: "WtVerified",
+      },
+    ],
+    disk: {
+      budgetMb: 8000,
+      freeDiskMb: 42000,
+      minFreeDiskMb: 10000,
+      totalUsedMb: 960,
+    },
+    nodes: [
+      {
+        id: "mac-local",
+        name: "MacBook Studio",
+        kind: "Mac",
+        endpoint: "http://127.0.0.1:4290",
+        online: true,
+        capabilities: ["claude", "codex", "agy"],
+        allowedCapabilities: ["claude", "codex"],
+        lastSeenAt: 1700000006000,
+      },
+      {
+        id: "pi-home",
+        name: "Raspberry Pi Home",
+        kind: "RaspberryPi",
+        endpoint: "http://100.64.0.12:4290",
+        online: true,
+        capabilities: ["shell"],
+        lastSeenAt: 1700000006000,
+      },
+      {
+        id: "locked-vps",
+        name: "Locked VPS",
+        kind: "LinuxVps",
+        endpoint: "http://100.64.0.19:4290",
+        online: true,
+        capabilities: [],
+        allowedCapabilities: [],
+        lastSeenAt: 1700000006000,
+      },
+    ],
+    tasks: [
+      {
+        id: "task-approve-1",
+        idempotencyKey: "idem-approve-1",
+        sourceHarness: "chatgpt-mobile",
+        targetNodeId: "pi-home",
+        targetHarness: "claude",
+        prompt: "Deploy staging container and verify health checks",
+        requiresApproval: true,
+        status: "pending_approval",
+        approved: false,
+        response: "",
+        createdAt: 1700000005000,
+        updatedAt: 1700000006000,
+      },
+    ],
+    mcpAttachments: [
+      {
+        id: "mcp-nubstack",
+        kind: "nubstack",
+        name: "nubstack-kb",
+        transport: "stdio",
+        commandOrUrl: "nubstack mcp --data-dir ~/.nubstack",
+        status: "connected",
+        toolsCount: 14,
+      },
+      {
+        id: "mcp-smthrs",
+        kind: "smthrs",
+        name: "smthrs-mesh",
+        transport: "http",
+        commandOrUrl: "http://127.0.0.1:4310/mcp",
+        status: "connected",
+        toolsCount: 9,
+      },
+    ],
+    audit: [
+      {
+        id: "aud-1",
+        ts: 1700000006000,
+        kind: "bridge.dispatch",
+        summary: "Queued approval-gated task task-approve-1 for pi-home",
+      },
+    ],
+  };
+}
+
+beforeAll(() => {
+  environment.IS_REACT_ACT_ENVIRONMENT = true;
+});
+afterEach(async () => {
+  await closeOpened();
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+});
+afterAll(() => {
+  environment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+});
+
+it("shows honest offline empty state with zero fake data and switches all UiNav panels", async () => {
+  let eventsCalls = 0;
+  let streamCalls = 0;
+  const offlineTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve({ connected: false, reason: DEFAULT_OFFLINE_REASON }),
+    postAction: () => Promise.resolve({ ok: false, offline: true, error: DEFAULT_OFFLINE_REASON }),
+    searchArchive: () => Promise.resolve([]),
+    subscribeEvents: () => {
+      eventsCalls += 1;
+      return () => {};
+    },
+    subscribeSessionStream: () => {
+      streamCalls += 1;
+      return () => {};
+    },
+  };
+
+  await openWith(offlineTransport);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorkspace");
+  await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("none");
+  await expect.element(page.getByRole("button", { name: "Workspace" })).toBeDisabled();
+  await expect.element(page.getByText("vibemux daemon start")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Retry Connection" })).toBeVisible();
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Quotas" })));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelQuotas");
+  await expect.element(page.getByRole("button", { name: "Quotas" })).toBeDisabled();
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Worktrees" })));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorktrees");
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Mesh" })));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
+  await expect.element(page.getByRole("button", { name: "Mesh" })).toBeDisabled();
+
+  expect(eventsCalls).toBe(0);
+  expect(streamCalls).toBe(0);
+});
+
+it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, Worktrees, Mesh, and QR pairing", async () => {
+  let current = makeLiveSnapshot();
+  const posted: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+  const deleted: string[] = [];
+  let pushChunk: ((chunk: StreamChunkEvent) => void) | null = null;
+  let storedToken: string | null = null;
+  let createPairingCalls = 0;
+
+  const liveTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(current),
+    postAction: (path, body) => {
+      posted.push({ path, body });
+      if (path === "/api/accounts/policy") {
+        current = {
+          ...current,
+          quotaPolicy: {
+            ...current.quotaPolicy,
+            allowCrossProviderFailover: body.allowCrossProviderFailover === true,
+          },
+        };
+      } else if (path === "/api/bridge/tasks/task-approve-1/approve") {
+        current = {
+          ...current,
+          tasks: current.tasks.map((t) =>
+            t.id === "task-approve-1" ? { ...t, approved: true, status: "queued" } : t,
+          ),
+        };
+      } else if (path === "/api/sessions/vibemux/rollback") {
+        return Promise.resolve({
+          ok: false,
+          code: "WORKTREE_SHARED",
+          error: "Another live session shares this worktree",
+        });
+      }
+      return Promise.resolve({ ok: true });
+    },
+    deleteAction: (path) => {
+      deleted.push(path);
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () =>
+      Promise.resolve([
+        {
+          sessionId: "child-codex-1",
+          projectId: "vibemux",
+          snippet: "Sub-agent finished verification",
+          archived: false,
+          updatedAt: 1700000006000,
+        },
+      ]),
+    fetchCheckpoints: () =>
+      Promise.resolve([
+        {
+          sessionId: "vibemux",
+          turn: 1,
+          refName: "refs/vibemux/checkpoints/vibemux/1",
+          commitSha: "a1b2c3d4e5f6",
+          label: "pre-prompt",
+          createdAt: 1700000001000,
+        },
+      ]),
+    fetchDiff: () =>
+      Promise.resolve({
+        sessionId: "vibemux",
+        fromTurn: 1,
+        toTurn: null,
+        files: [{ path: "src/App.tsx", additions: 14, deletions: 2 }],
+        patch: "--- a/src/App.tsx\n+++ b/src/App.tsx\n@@ -1,2 +1,3 @@\n+export const ok = true;\n-export const old = false;\n",
+        truncated: false,
+      }),
+    createPairing: () => {
+      createPairingCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        pairing: {
+          url: "http://100.64.0.9:4290",
+          fragmentUrl: "http://100.64.0.9:4290/#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuOTo0MjkwIiwiY29kZSI6ImFiYzEyMyJ9",
+          code: "abc123",
+          expiresAt: 1700000300000,
+          qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>',
+          qrAscii: "##",
+          network: {
+            preferredKind: "tailscale",
+            baseUrl: "http://100.64.0.9:4290",
+            tailscaleIp: "100.64.0.9",
+            loopbackUrl: "http://127.0.0.1:4290",
+          },
+        },
+      });
+    },
+    redeemPairing: () =>
+      Promise.resolve({
+        ok: true,
+        redeemed: { token: "vbm_live_token", expiresAt: null, label: "mobile-pwa" },
+      }),
+    setAuthToken: (token) => {
+      storedToken = token;
+    },
+    getAuthToken: () => storedToken,
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: (_sessionId, onChunk) => {
+      pushChunk = onChunk;
+      return () => {
+        pushChunk = null;
+      };
+    },
+  };
+
+  await openWith(liveTransport);
+
+  await expect.element(page.getByText("Live :4290")).toBeVisible();
+  await expect.element(page.getByText("mode:auto-edits")).toBeVisible();
+  const terminalLog = page.getByRole("log", { name: "Session terminal output" });
+  await expect.element(terminalLog.getByText("READY")).toBeVisible();
+  await expect.element(terminalLog.getByText(/vibemux root session/)).toBeVisible();
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "vibemux" })));
+  await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("vibemux");
+  await expect.element(page.getByRole("button", { name: "vibemux" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "Archive" })).toBeDisabled();
+
+  await act(() => {
+    pushChunk?.({ seq: 3, text: "\u001b[36mSTREAMING\u001b[0m chunk arrived\n", oscState: "done", status: "done" });
+    return Promise.resolve();
+  });
+  await expect.element(terminalLog.getByText("STREAMING")).toBeVisible();
+  await expect.element(terminalLog.getByText(/chunk arrived/)).toBeVisible();
+
+  await expect.element(page.getByText(/Run lint after check completes/)).toBeVisible();
+  await act(() => userEvent.click(page.getByRole("button", { name: "Steer Now" })));
+  expect(posted.some((call) => call.path === "/api/sessions/vibemux/queue/q-1/steer")).toBe(true);
+  await act(() => userEvent.click(page.getByRole("button", { name: "Remove" })));
+  expect(deleted.includes("/api/sessions/vibemux/queue/q-1")).toBe(true);
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Diff & Checkpoints" })));
+  await expect.element(page.getByText("Turn 1")).toBeVisible();
+  await expect.element(page.getByText("src/App.tsx")).toBeVisible();
+  await expect.element(page.getByText("+export const ok = true;")).toBeVisible();
+  await act(() => userEvent.click(page.getByRole("button", { name: "Rollback to Turn 1" })));
+  await expect
+    .element(page.getByText("WORKTREE_SHARED: Another live session shares this worktree").first())
+    .toBeVisible();
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "@codex" })));
+  await act(() => userEvent.type(page.getByLabelText("Send command or @mention prompt"), "verify build"));
+  await act(() => userEvent.click(page.getByRole("button", { name: "Send Now (Steer)" })));
+  expect(
+    posted.some((call) => call.path === "/api/sessions/vibemux/send" && call.body.mode === "immediate"),
+  ).toBe(true);
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Pair Mobile" })));
+  await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toHaveAttribute(
+    "src",
+    expect.stringContaining("data:image/svg+xml;charset=utf-8,"),
+  );
+  await expect.element(page.getByText("tailscale")).toBeVisible();
+  expect(createPairingCalls).toBe(1);
+  await act(() => userEvent.click(page.getByRole("button", { name: "Done" })));
+  await act(() => userEvent.click(page.getByRole("button", { name: "Pair Mobile" })));
+  await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toBeVisible();
+  expect(createPairingCalls).toBe(2);
+  await act(() => userEvent.click(page.getByRole("button", { name: "Done" })));
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Quotas" })));
+  await expect
+    .element(page.getByRole("progressbar", { name: "Claude Max Personal 5-hour quota usage" }))
+    .toHaveAttribute("aria-valuenow", "42");
+  await expect
+    .element(page.getByRole("progressbar", { name: "Claude Max Personal weekly quota usage" }))
+    .toHaveAttribute("aria-valuenow", "180");
+  const failoverCheckbox = page.getByRole("checkbox", { name: "Allow cross-provider failover" });
+  await act(async () => {
+    await userEvent.click(failoverCheckbox);
+    await expect.element(failoverCheckbox).toHaveAttribute("aria-checked", "true");
+  });
+  expect(
+    posted.some(
+      (call) => call.path === "/api/accounts/policy" && call.body.allowCrossProviderFailover === true,
+    ),
+  ).toBe(true);
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Worktrees" })));
+  await expect
+    .element(page.getByRole("progressbar", { name: "Worktree disk budget usage" }))
+    .toHaveAttribute("aria-valuenow", "960");
+  await expect.element(page.getByText("2 unpushed")).toBeVisible();
+  const [dirtyPruneButton, safePruneButton, verifiedPruneButton] = page.getByRole("button", { name: "Prune" }).all();
+  const [dirtyMergeButton, backedMergeButton, verifiedMergeButton] = page
+    .getByRole("button", { name: "Merge to develop" })
+    .all();
+  if (
+    !dirtyPruneButton ||
+    !safePruneButton ||
+    !verifiedPruneButton ||
+    !dirtyMergeButton ||
+    !backedMergeButton ||
+    !verifiedMergeButton
+  ) {
+    throw new Error("Expected three worktree action rows");
+  }
+  await expect.element(dirtyPruneButton).toBeDisabled();
+  await expect.element(safePruneButton).toBeEnabled();
+  await expect.element(verifiedPruneButton).toBeEnabled();
+  await expect.element(dirtyMergeButton).toBeDisabled();
+  await expect.element(backedMergeButton).toBeDisabled();
+  await expect.element(verifiedMergeButton).toBeEnabled();
+
+  await act(() => userEvent.click(page.getByRole("button", { name: "Mesh" })));
+  await expect.element(page.getByText("MacBook Studio")).toBeVisible();
+  await expect.element(page.getByText("nubstack-kb")).toBeVisible();
+  await expect.element(page.getByText("allow:").first()).toBeVisible();
+  await expect.element(page.getByText("allow: * (unrestricted)")).toBeVisible();
+  await expect.element(page.getByText("allow: none (deny-by-default)")).toBeVisible();
+  await act(() => userEvent.click(page.getByRole("button", { name: "Reset Unrestricted" }).first()));
+  expect(
+    posted.some(
+      (call) =>
+        call.path === "/api/nodes/mac-local/policy" && call.body.allowedCapabilities === null,
+    ),
+  ).toBe(true);
+  await act(() => userEvent.click(page.getByRole("button", { name: "Register Node" })));
+  await act(() => userEvent.type(page.getByLabelText("Node ID"), "gpu-win"));
+  await act(() => userEvent.type(page.getByLabelText("Name"), "Windows GPU"));
+  await act(() => userEvent.type(page.getByLabelText("Endpoint"), "http://100.64.0.22:4290"));
+  await act(() => userEvent.type(page.getByLabelText("Allowed capabilities"), "claude, shell"));
+  await act(() => userEvent.click(page.getByRole("button", { name: "Save Node" })));
+  expect(
+    posted.some(
+      (call) =>
+        call.path === "/api/nodes" &&
+        Array.isArray(call.body.allowedCapabilities) &&
+        call.body.allowedCapabilities[0] === "claude" &&
+        call.body.allowedCapabilities[1] === "shell",
+    ),
+  ).toBe(true);
+
+  await expect.element(page.getByRole("button", { name: "Approve" })).toBeVisible();
+  await act(() => userEvent.click(page.getByRole("button", { name: "Approve" })));
+  expect(posted.some((call) => call.path === "/api/bridge/tasks/task-approve-1/approve")).toBe(true);
+});
+
+it("redeems #pair= hash fragment automatically, strips the URL hash, and stores the bearer token", async () => {
+  const payload = btoa(JSON.stringify({ url: "http://100.64.0.9:4290", code: "one-time-code" }))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+  window.history.replaceState(null, "", `${window.location.pathname}#pair=${payload}`);
+
+  let redeemedCode = "";
+  let savedToken: string | null = null;
+  const pairTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    redeemPairing: (code) => {
+      redeemedCode = code;
+      return Promise.resolve({
+        ok: true,
+        redeemed: { token: "vbm_paired_secret", expiresAt: null, label: "mobile-pwa" },
+      });
+    },
+    setAuthToken: (token) => {
+      savedToken = token;
+    },
+    getAuthToken: () => savedToken,
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(pairTransport);
+
+  expect(redeemedCode).toBe("one-time-code");
+  expect(savedToken).toBe("vbm_paired_secret");
+  expect(window.location.hash).toBe("");
+  await expect.element(page.getByText("Paired")).toBeVisible();
+});
+
+it("strips malformed #pair= hash fragment and shows a visible destructive alert", async () => {
+  window.history.replaceState(null, "", `${window.location.pathname}#pair=!!!not-valid-base64!!!`);
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+
+  expect(window.location.hash).toBe("");
+  await expect.element(page.getByText(/Invalid mobile pairing link/)).toBeVisible();
+});

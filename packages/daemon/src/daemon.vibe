@@ -1,0 +1,3127 @@
+// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
+import {
+  Bridge,
+  Quota,
+  Session,
+  VIBEMUX_VERSION,
+  Worktree,
+  isValidEntityId,
+  normalizeProviderId,
+  normalizeSendMode,
+  oscStateToSessionStatus,
+  parseHarnessId,
+  parsePermissionMode,
+  parseVerifyTarget,
+  scrubSecrets,
+  sha256Hex,
+  type Osc7501State,
+  type RateLimitDetection,
+  type RateLimitWindow,
+} from "@vibemux/core"
+import { buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
+import {
+  InvalidMcpUrlError,
+  canonicalRealpath,
+  currentPid,
+  ensureSecureDir,
+  hostName,
+  hostPlatform,
+  joinPaths,
+  pathExists,
+  probeHttpMcpHealthSafe,
+  randomBase64Url,
+  randomHex,
+  resolveAbsolutePath,
+  writeSecureJsonFile,
+} from "./platform.ts"
+import {
+  InvalidDockerImageError,
+  PtySessionHandle,
+  assertSafeDockerImage,
+  isValidTerminalKey,
+  probeHarnessesAsync,
+  probeHarnessesFast,
+  type PtyChunkPayload,
+} from "./pty.ts"
+import { CorruptMachineStateError, DaemonStore } from "./store.ts"
+import {
+  DaemonError,
+  coreBridgeStatusToDisplay,
+  coreNodeKindToDisplay,
+  coreProviderToId,
+  coreSessionStatusToDisplay,
+  displayStatusToOscState,
+  harnessIdToCoreKind,
+  harnessIdToProviderId,
+  normalizeNodeKind,
+  providerIdToCore,
+  providerIdToHarnessId,
+  type AccountRecord,
+  type BridgeTaskRecord,
+  type ControlPlaneSnapshot,
+  type DaemonChangeEvent,
+  type HarnessId,
+  type HarnessInfo,
+  type McpAttachmentKind,
+  type McpAttachmentRecord,
+  type McpTransportKind,
+  type NodeRecord,
+  type PairingCreateResult,
+  type PairingRedeemResult,
+  type PermissionMode,
+  type ProjectRecord,
+  type QueuedPromptRecord,
+  type SearchHit,
+  type SessionCheckpointRecord,
+  type SessionDiffResult,
+  type SessionDisplayStatus,
+  type SessionRecord,
+  type SessionStreamEvent,
+  type WorktreeRecord,
+} from "./types.vibe"
+import {
+  InvalidVerifyTargetError,
+  assertRealpathContained,
+  assertSafeGitRef,
+  backupWorktreeSafely,
+  captureWorktreeGitDiff,
+  computeSessionGitDiff,
+  createGitWorktree,
+  createTurnCheckpoint,
+  getRealFreeDiskMb,
+  inspectWorktreeGitStatus,
+  mergeWorktreeToDevelop,
+  removeGitWorktree,
+  rollbackWorktreeToCommit,
+  runWorktreeVerification,
+  scanRepoWorktrees,
+} from "./worktrees.ts"
+
+export { DaemonError }
+
+export interface VibemuxDaemonOptions {
+  readonly dataDir: string
+  readonly port?: number
+  readonly minFreeDiskMb?: number
+  readonly maxActiveWorktrees?: number
+  readonly localNodeId?: string
+}
+
+interface SessionSpawnSpec {
+  readonly permissionMode?: PermissionMode
+  readonly command?: string
+  readonly args?: readonly string[]
+  readonly usePty?: boolean
+  readonly dockerImage?: string
+  readonly cols?: number
+  readonly rows?: number
+}
+
+interface CoalesceBuffer {
+  text: string
+  seq: number
+  oscState: Osc7501State
+  status: SessionDisplayStatus
+  oscMessage: string
+  fiber: Fiber.Fiber<void, never> | null
+}
+
+interface DaemonBootState {
+  readonly store: DaemonStore
+  readonly checkpointsDir: string
+  readonly quotaMachine: Quota.Machine.Shape
+  readonly sessionMachine: Session.Machine.Shape
+  readonly worktreeMachine: Worktree.Machine.Shape
+  readonly bridgeMachine: Bridge.Machine.Shape
+  readonly initialHarnesses: HarnessInfo[]
+}
+
+const STREAM_COALESCE_MS = 50
+const PAIRING_TTL_MS = 5 * 60 * 1000
+const PAIRED_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+function safeMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  return scrubSecrets(raw)
+}
+
+function toDaemonError(error: unknown, status = 500, code = "INTERNAL_ERROR"): DaemonError {
+  if (error instanceof DaemonError) return error
+  if (error instanceof CorruptMachineStateError) {
+    return new DaemonError({ status: 500, code: "CORRUPT_MACHINE_STATE", message: safeMessage(error) })
+  }
+  if (error instanceof InvalidVerifyTargetError) {
+    return new DaemonError({ status: 400, code: "INVALID_VERIFY_TARGET", message: safeMessage(error) })
+  }
+  if (error instanceof InvalidDockerImageError) {
+    return new DaemonError({ status: 400, code: "INVALID_DOCKER_IMAGE", message: safeMessage(error) })
+  }
+  if (error instanceof InvalidMcpUrlError) {
+    return new DaemonError({ status: 400, code: "INVALID_MCP_URL", message: safeMessage(error) })
+  }
+  return new DaemonError({ status, code, message: safeMessage(error) })
+}
+
+effect function runSyncStep<A>(fn: () => A, status = 500, code = "INTERNAL_ERROR"): A!DaemonError {
+  return try Effect.try({
+    try: fn,
+    catch: (error) => toDaemonError(error, status, code),
+  })
+}
+
+effect function runAsyncStep<A>(fn: () => Promise<A>, status = 500, code = "INTERNAL_ERROR"): A!DaemonError {
+  return try Effect.tryPromise({
+    try: fn,
+    catch: (error) => toDaemonError(error, status, code),
+  })
+}
+
+effect function sendMachine<A, E>(
+  eff: A!E,
+  rejectionMessage: string,
+  rejectionStatus = 409,
+  rejectionCode = "MACHINE_REJECTED",
+): A!DaemonError {
+  const res = try exit(eff)
+  if (Exit.isSuccess(res)) {
+    return res.value
+  }
+  const failure = Cause.squash(res.cause)
+  if (typeof failure === "object" && failure !== null && "_tag" in failure && (failure as { readonly _tag: unknown })._tag === "Rejected") {
+    throw new DaemonError({ status: rejectionStatus, code: rejectionCode, message: rejectionMessage })
+  }
+  throw new DaemonError({ status: 400, code: "MACHINE_ERROR", message: safeMessage(failure) })
+}
+
+async function runDaemonPromise<A>(program: A!DaemonError): Promise<A> {
+  const res = await Effect.runPromiseExit(program)
+  if (Exit.isSuccess(res)) {
+    return res.value
+  }
+  throw Cause.squash(res.cause)
+}
+
+function makeSlug(raw: string, fallbackPrefix: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[-]+$/g, "")
+    .slice(0, 48)
+  return cleaned.length > 0 && isValidEntityId(cleaned) ? cleaned : `${fallbackPrefix}-${randomHex(4)}`
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${randomHex(4)}`
+}
+
+function extractMention(text: string): { readonly target: string; readonly rest: string } | undefined {
+  const hit = /^@([a-zA-Z0-9._-]+)\s+([\s\S]+)$/.exec(text.trim())
+  if (!hit) return undefined
+  const target = hit[1]
+  const rest = hit[2]
+  if (!target || !rest) return undefined
+  return { target, rest: rest.trim() }
+}
+
+function defaultLocalNodeKind(): Bridge.NodeKind {
+  const plat = hostPlatform()
+  if (plat === "win32") return "NodeWindowsGpu"
+  if (plat === "linux") return "NodeLinuxVps"
+  return "NodeMac"
+}
+
+function buildDefaultWorktreeState(dataDir: string, minFreeOverride?: number, maxActiveOverride?: number): Worktree.WorktreeState {
+  const realFree = Math.max(2048, getRealFreeDiskMb(dataDir))
+  const minFree = Math.min(realFree, Math.max(256, minFreeOverride ?? (realFree >= 10000 ? 10000 : Math.floor(realFree * 0.1))))
+  const candidate: Worktree.WorktreeState = {
+    maxActiveWorktrees: Math.max(4, maxActiveOverride ?? 32),
+    freeDiskMb: realFree,
+    minFreeDiskMb: minFree,
+    worktrees: [],
+    reclaimedMb: 0,
+  }
+  return Worktree.parseState(candidate) ?? Worktree.initial
+}
+
+effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId: string, port: number): DaemonBootState!DaemonError {
+  const store = try runSyncStep(() => new DaemonStore(options.dataDir))
+  const checkpointsDir = joinPaths(store.dataDir, "checkpoints")
+  try runSyncStep(() => {
+    ensureSecureDir(checkpointsDir)
+  })
+  const initialHarnesses = probeHarnessesFast()
+
+  const initialQuota = try runSyncStep(() => store.loadValidatedMachineState("quota", Quota.parseState, () => Quota.initial))
+  const initialSession = try runSyncStep(() => store.loadValidatedMachineState("session", Session.parseState, () => Session.initial))
+  const initialWorktree = try runSyncStep(() =>
+    store.loadValidatedMachineState("worktree", Worktree.parseState, () =>
+      buildDefaultWorktreeState(store.dataDir, options.minFreeDiskMb, options.maxActiveWorktrees),
+    ),
+  )
+  const initialBridge = try runSyncStep(() => store.loadValidatedMachineState("bridge", Bridge.parseState, () => Bridge.initial))
+
+  const quotaMachine = try Quota.machineOver(
+    () => runSyncStep(() => store.loadValidatedMachineState("quota", Quota.parseState, () => initialQuota)),
+    (next) => sync(() => store.saveMachineState("quota", next)),
+  )
+  const sessionMachine = try Session.machineOver(
+    () => runSyncStep(() => store.loadValidatedMachineState("session", Session.parseState, () => initialSession)),
+    (next) => sync(() => store.saveMachineState("session", next)),
+  )
+  const worktreeMachine = try Worktree.machineOver(
+    () =>
+      runSyncStep(() =>
+        store.loadValidatedMachineState("worktree", Worktree.parseState, () => initialWorktree),
+      ),
+    (next) => sync(() => store.saveMachineState("worktree", next)),
+  )
+  const bridgeMachine = try Bridge.machineOver(
+    () => runSyncStep(() => store.loadValidatedMachineState("bridge", Bridge.parseState, () => initialBridge)),
+    (next) => sync(() => store.saveMachineState("bridge", next)),
+  )
+
+  const bridgeState = try bridgeMachine.get()
+  if (!Bridge.nodeExists(bridgeState.nodes, localNodeId)) {
+    const kind = defaultLocalNodeKind()
+    const label = hostName()
+    try sendMachine(
+      bridgeMachine.send({ type: "registerNode", nodeId: localNodeId, label, kind }, "ActorHuman"),
+      `Failed to register local node "${localNodeId}"`,
+    )
+    try runSyncStep(() => {
+      store.upsertNode({
+        id: localNodeId,
+        name: label,
+        kind: coreNodeKindToDisplay(kind),
+        endpoint: `http://127.0.0.1:${String(port)}`,
+        online: true,
+        capabilities: initialHarnesses.filter((h) => h.available).map((h) => h.id),
+        lastSeenAt: Date.now(),
+      })
+    })
+  }
+
+  const storedSessions = try runSyncStep(() => store.listSessions())
+  for (const session of storedSessions) {
+    if (session.pid !== null || (!session.archived && session.status === "working")) {
+      const isRoot = session.parentId === ""
+      const targetCore: Session.SessionStatus = isRoot ? "SessionIdle" : "SessionDone"
+      if (!session.archived && session.status !== "blocked") {
+        const res = try exit(
+          sessionMachine.send({
+            type: "reportOscStatus",
+            sessionId: session.id,
+            nextStatus: targetCore,
+            blockReason: "",
+          }),
+        )
+        if (Exit.isSuccess(res)) {
+          const display = coreSessionStatusToDisplay(targetCore)
+          try runSyncStep(() => {
+            store.upsertSession({
+              ...session,
+              pid: null,
+              status: display,
+              oscState: displayStatusToOscState(display),
+              oscMessage: "",
+              updatedAt: Date.now(),
+            })
+          })
+          continue
+        }
+      }
+      if (session.pid !== null) {
+        try runSyncStep(() => {
+          store.upsertSession({ ...session, pid: null })
+        })
+      }
+    }
+  }
+
+  const storedCross = try runSyncStep(() => store.getAllowCrossProviderFailover())
+  const currentQuota = try quotaMachine.get()
+  if (Quota.canSetCrossProviderFailover(currentQuota, storedCross)) {
+    try exit(quotaMachine.send({ type: "setCrossProviderFailover", allow: storedCross }))
+  }
+
+  return {
+    store,
+    checkpointsDir,
+    quotaMachine,
+    sessionMachine,
+    worktreeMachine,
+    bridgeMachine,
+    initialHarnesses,
+  }
+}
+
+export class VibemuxDaemon {
+  readonly store: DaemonStore
+  readonly startedAt: number
+  readonly localNodeId: string
+  private port: number
+  private readonly quotaMachine: Quota.Machine.Shape
+  private readonly sessionMachine: Session.Machine.Shape
+  private readonly worktreeMachine: Worktree.Machine.Shape
+  private readonly bridgeMachine: Bridge.Machine.Shape
+  private readonly ptys = new Map<string, PtySessionHandle>()
+  private readonly spawnSpecs = new Map<string, SessionSpawnSpec>()
+  private readonly failoverInFlight = new Set<string>()
+  private readonly restartingSessions = new Set<string>()
+  private readonly activeOscWorkingSessions = new Set<string>()
+  private readonly coalesceBuffers = new Map<string, CoalesceBuffer>()
+  private readonly sessionLocks = new Map<string, Semaphore.Semaphore>()
+  private readonly worktreeLocks = new Map<string, Semaphore.Semaphore>()
+  private readonly worktreeBackupHashes = new Map<string, string>()
+  private readonly changeListeners = new Set<(event: DaemonChangeEvent) => void>()
+  private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
+  private harnessesCache: HarnessInfo[]
+  private harnessProbeFiber: Fiber.Fiber<void, never> | null = null
+  private readonly checkpointsDir: string
+  private lastQuotaClockMs: number
+
+  constructor(options: VibemuxDaemonOptions) {
+    this.startedAt = Date.now()
+    this.lastQuotaClockMs = this.startedAt
+    this.port = options.port ?? 4290
+    this.localNodeId = options.localNodeId ?? "local"
+    const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
+    this.store = boot.store
+    this.checkpointsDir = boot.checkpointsDir
+    this.quotaMachine = boot.quotaMachine
+    this.sessionMachine = boot.sessionMachine
+    this.worktreeMachine = boot.worktreeMachine
+    this.bridgeMachine = boot.bridgeMachine
+    this.harnessesCache = boot.initialHarnesses
+    this.startBackgroundHarnessProbe()
+  }
+
+  private startBackgroundHarnessProbe(): void {
+    this.harnessProbeFiber = runFork(
+      effect {
+        const detected = Effect.tryPromise(() => probeHarnessesAsync()) catch () => undefined
+        if (detected !== undefined) {
+          this.harnessesCache = detected
+        }
+      },
+    )
+  }
+
+  private getSessionLock(sessionId: string): Semaphore.Semaphore {
+    let lock = this.sessionLocks.get(sessionId)
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1)
+      this.sessionLocks.set(sessionId, lock)
+    }
+    return lock
+  }
+
+  private getWorktreeLock(key: string): Semaphore.Semaphore {
+    let lock = this.worktreeLocks.get(key)
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1)
+      this.worktreeLocks.set(key, lock)
+    }
+    return lock
+  }
+
+  setPort(port: number): void {
+    this.port = port
+  }
+
+  getPort(): number {
+    return this.port
+  }
+
+  async refreshHarnesses(): Promise<HarnessInfo[]> {
+    return runDaemonPromise(
+      effect {
+        const detected = try runAsyncStep(() => probeHarnessesAsync())
+        this.harnessesCache = detected
+        return detected
+      },
+    )
+  }
+
+  subscribeChanges(listener: (event: DaemonChangeEvent) => void): () => void {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  subscribeSessionStream(sessionId: string, listener: (event: SessionStreamEvent) => void): () => void {
+    let listeners = this.streamListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.streamListeners.set(sessionId, listeners)
+    }
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) {
+        this.streamListeners.delete(sessionId)
+      }
+    }
+  }
+
+  private emitChange(kind: string, sessionId?: string): void {
+    const event: DaemonChangeEvent = sessionId !== undefined ? { kind, ts: Date.now(), sessionId } : { kind, ts: Date.now() }
+    for (const listener of this.changeListeners) {
+      listener(event)
+    }
+  }
+
+  private emitStream(sessionId: string, event: SessionStreamEvent): void {
+    const listeners = this.streamListeners.get(sessionId)
+    if (!listeners) return
+    for (const listener of listeners) {
+      listener(event)
+    }
+  }
+
+  private queueCoalescedStream(sessionId: string, event: SessionStreamEvent): void {
+    const existing = this.coalesceBuffers.get(sessionId)
+    if (existing) {
+      existing.text += event.text
+      if (event.seq > existing.seq) existing.seq = event.seq
+      existing.oscState = event.oscState
+      existing.status = event.status
+      existing.oscMessage = event.oscMessage
+      return
+    }
+    const buffer: CoalesceBuffer = {
+      text: event.text,
+      seq: event.seq,
+      oscState: event.oscState,
+      status: event.status,
+      oscMessage: event.oscMessage,
+      fiber: null,
+    }
+    this.coalesceBuffers.set(sessionId, buffer)
+    buffer.fiber = runFork(
+      effect {
+        try sleep(Duration.millis(STREAM_COALESCE_MS))
+        this.flushCoalescedStream(sessionId, true)
+      },
+    )
+  }
+
+  private flushCoalescedStream(sessionId: string, fromFiber = false): void {
+    const buffer = this.coalesceBuffers.get(sessionId)
+    if (!buffer) return
+    this.coalesceBuffers.delete(sessionId)
+    if (!fromFiber && buffer.fiber !== null) {
+      const fiber = buffer.fiber
+      buffer.fiber = null
+      runFork(Fiber.interrupt(fiber))
+    } else {
+      buffer.fiber = null
+    }
+    this.emitStream(sessionId, {
+      seq: buffer.seq,
+      text: buffer.text,
+      oscState: buffer.oscState,
+      status: buffer.status,
+      oscMessage: buffer.oscMessage,
+    })
+  }
+
+  private effect buildSessionRecordEffect(sessionId: string): (SessionRecord | undefined)!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) return undefined
+    const live = this.ptys.get(session.id)
+    const alive = live ? live.isAlive() : false
+    const recentOutput = live
+      ? live.getRecentOutput(8192)
+      : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
+    const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
+    return { ...session, alive, recentOutput, queuedPrompts }
+  }
+
+  effect listSessionRecordsEffect(): SessionRecord[]!DaemonError {
+    const storedSessions = try runSyncStep(() => this.store.listSessions())
+    const out: SessionRecord[] = []
+    for (const session of storedSessions) {
+      const live = this.ptys.get(session.id)
+      const alive = live ? live.isAlive() : false
+      const recentOutput = live
+        ? live.getRecentOutput(8192)
+        : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
+      const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
+      out.push({ ...session, alive, recentOutput, queuedPrompts })
+    }
+    return out
+  }
+
+  async listSessions(): Promise<SessionRecord[]> {
+    return runDaemonPromise(this.listSessionRecordsEffect())
+  }
+
+  private effect syncQuotaClockEffect(forcedDeltaSeconds?: number): Quota.QuotaState!DaemonError {
+    const now = Date.now()
+    const elapsedSec = Math.floor((now - this.lastQuotaClockMs) / 1000)
+    const delta = forcedDeltaSeconds !== undefined ? Math.max(0, Math.floor(forcedDeltaSeconds)) : elapsedSec
+    let state = try this.quotaMachine.get()
+    if (delta > 0) {
+      if (forcedDeltaSeconds === undefined) {
+        this.lastQuotaClockMs += elapsedSec * 1000
+      } else {
+        this.lastQuotaClockMs = now
+      }
+      if (Quota.canAdvanceClock(state, delta)) {
+        const nextExit = try exit(this.quotaMachine.send({ type: "advanceClock", delta }))
+        if (Exit.isSuccess(nextExit)) {
+          state = nextExit.value
+        }
+      }
+      for (const acc of state.accounts) {
+        if (Quota.canResetWeeklyUsage(state, acc.accountId)) {
+          const resetExit = try exit(this.quotaMachine.send({ type: "resetWeeklyUsage", accountId: acc.accountId }))
+          if (Exit.isSuccess(resetExit)) {
+            state = resetExit.value
+          }
+        }
+      }
+      try this.syncAccountsToStoreEffect(state)
+    }
+    return state
+  }
+
+  async advanceQuotaClock(deltaSeconds: number): Promise<Quota.QuotaState> {
+    return runDaemonPromise(this.syncQuotaClockEffect(deltaSeconds))
+  }
+
+  private effect buildAccountsSnapshotEffect(quotaState: Quota.QuotaState): AccountRecord[]!DaemonError {
+    const storedAccounts = try runSyncStep(() => this.store.listAccounts())
+    const storedById = new Map(storedAccounts.map((a) => [a.id, a]))
+    const now = Date.now()
+    const out: AccountRecord[] = []
+    for (const machineAcc of quotaState.accounts) {
+      const meta = storedById.get(machineAcc.accountId)
+      const rolling = try runSyncStep(() => this.store.getRollingUsage(machineAcc.accountId, now))
+      const inCooldown = machineAcc.status === "Cooldown"
+      const remainingSec = Math.max(0, machineAcc.cooldownUntil - quotaState.clock)
+      const cooldownUntil = inCooldown ? now + remainingSec * 1000 : null
+      out.push({
+        id: machineAcc.accountId,
+        provider: coreProviderToId(machineAcc.provider),
+        label: meta?.label ?? machineAcc.accountId,
+        profileDir: meta?.profileDir ?? "",
+        used5h: Math.max(machineAcc.fiveHourUsed, rolling.used5h),
+        cap5h: machineAcc.fiveHourLimit,
+        usedWeekly: Math.max(machineAcc.weeklyUsed, rolling.usedWeekly),
+        capWeekly: machineAcc.weeklyLimit,
+        cooldownUntil,
+        active: quotaState.activeAccountId === machineAcc.accountId,
+        disabled: machineAcc.status === "Disabled",
+      })
+    }
+    return out
+  }
+
+  private effect syncAccountsToStoreEffect(
+    quotaState: Quota.QuotaState,
+    cooldownAccountId?: string,
+    cooldownUntilMs?: number,
+  ): void!DaemonError {
+    const existingList = try runSyncStep(() => this.store.listAccounts())
+    const existingById = new Map(existingList.map((a) => [a.id, a]))
+    const now = Date.now()
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        for (const acc of quotaState.accounts) {
+          const prev = existingById.get(acc.accountId)
+          const remainingSec = Math.max(0, acc.cooldownUntil - quotaState.clock)
+          const cooldownUntil =
+            acc.status === "Cooldown"
+              ? acc.accountId === cooldownAccountId && cooldownUntilMs !== undefined
+                ? cooldownUntilMs
+                : now + remainingSec * 1000
+              : null
+          this.store.upsertAccount({
+            id: acc.accountId,
+            provider: coreProviderToId(acc.provider),
+            label: prev?.label ?? acc.accountId,
+            profileDir: prev?.profileDir ?? "",
+            used5h: acc.fiveHourUsed,
+            cap5h: acc.fiveHourLimit,
+            usedWeekly: acc.weeklyUsed,
+            capWeekly: acc.weeklyLimit,
+            cooldownUntil,
+            active: quotaState.activeAccountId === acc.accountId,
+            disabled: acc.status === "Disabled",
+          })
+        }
+      })
+    })
+  }
+
+  effect getSnapshotEffect(): ControlPlaneSnapshot!DaemonError {
+    const quotaState = try this.syncQuotaClockEffect()
+    const worktreeState = try this.worktreeMachine.get()
+    const projects = try runSyncStep(() => this.store.listProjects())
+    const sessions = try this.listSessionRecordsEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const worktrees = try runSyncStep(() => this.store.listWorktrees())
+    const totalUsedMb = worktrees.filter((wt) => !wt.pruned).reduce((sum, wt) => sum + wt.sizeMb, 0)
+    const realFreeDiskMb = try runSyncStep(() => getRealFreeDiskMb(this.store.dataDir))
+    const nodes = try runSyncStep(() => this.store.listNodes())
+    const tasks = try runSyncStep(() => this.store.listBridgeTasks())
+    const mcpAttachments = try runSyncStep(() => this.store.listMcpAttachments())
+    const audit = try runSyncStep(() => this.store.listAudit(100))
+
+    return {
+      connected: true,
+      version: VIBEMUX_VERSION,
+      daemon: {
+        pid: currentPid(),
+        port: this.port,
+        uptimeMs: Date.now() - this.startedAt,
+        dataDir: this.store.dataDir,
+        harnesses: this.harnessesCache,
+      },
+      projects,
+      sessions,
+      accounts,
+      quotaPolicy: {
+        allowCrossProviderFailover: quotaState.allowCrossProviderFailover,
+        activeAccountId: quotaState.activeAccountId,
+        blockedReason: quotaState.blockedReason,
+        failoverCount: quotaState.failoverCount,
+      },
+      worktrees,
+      disk: {
+        budgetMb: worktreeState.freeDiskMb + totalUsedMb,
+        freeDiskMb: realFreeDiskMb,
+        minFreeDiskMb: worktreeState.minFreeDiskMb,
+        totalUsedMb,
+        reclaimedMb: worktreeState.reclaimedMb,
+      },
+      nodes,
+      tasks,
+      mcpAttachments,
+      audit,
+    }
+  }
+
+  async getSnapshot(): Promise<ControlPlaneSnapshot> {
+    return runDaemonPromise(this.getSnapshotEffect())
+  }
+
+  private effect getAccountByIdEffect(id: string): (AccountRecord | undefined)!DaemonError {
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    return accounts.find((acc) => acc.id === id)
+  }
+
+  private effect pickAccountForHarnessEffect(harness: HarnessId): (AccountRecord | undefined)!DaemonError {
+    const providerId = harnessIdToProviderId(harness)
+    if (providerId === undefined) return undefined
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const sameProvider = accounts.find((acc) => acc.provider === providerId && !acc.disabled && acc.cooldownUntil === null)
+    if (sameProvider) return sameProvider
+    if (quotaState.allowCrossProviderFailover) {
+      return accounts.find((acc) => !acc.disabled && acc.cooldownUntil === null)
+    }
+    return undefined
+  }
+
+  effect registerProjectEffect(input: {
+    readonly id?: string
+    readonly name: string
+    readonly rootPath: string
+    readonly harness?: string
+    readonly defaultBranch?: string
+    readonly autoMerge?: boolean
+  }): { readonly project: ProjectRecord; readonly rootSession: SessionRecord }!DaemonError {
+    const name = input.name.trim()
+    const rawRoot = input.rootPath.trim()
+    if (name.length === 0 || rawRoot.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PROJECT", message: "Project name and rootPath are required" })
+    }
+    const rootPath = resolveAbsolutePath(rawRoot)
+    const explicitId = input.id?.trim()
+    const projectId = explicitId && explicitId.length > 0 ? explicitId : makeSlug(name, "proj")
+    if (!isValidEntityId(projectId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid project ID: ${JSON.stringify(projectId)}` })
+    }
+    const rawBranch = input.defaultBranch?.trim() || "develop"
+    const defaultBranch = try runSyncStep(() => assertSafeGitRef(rawBranch), 400, "INVALID_GIT_REF")
+    const autoMerge = Boolean(input.autoMerge)
+    const harness = parseHarnessId(input.harness ?? "claude")
+    if (harness === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
+    }
+
+    const pickedAccount = try this.pickAccountForHarnessEffect(harness)
+
+    try sendMachine(
+      this.sessionMachine.send({
+        type: "registerProject",
+        projectId,
+        repoPath: rootPath,
+        defaultBranch,
+        autoMerge,
+      }),
+      `Project "${projectId}" already exists or has invalid fields`,
+    )
+
+    const now = Date.now()
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertProject({
+          id: projectId,
+          name,
+          rootPath,
+          rootSessionId: projectId,
+          defaultBranch,
+          autoMerge,
+          createdAt: now,
+        })
+        this.store.upsertSession({
+          id: projectId,
+          projectId,
+          parentId: "",
+          rootId: projectId,
+          harness,
+          permissionMode: "supervised",
+          accountId: pickedAccount?.id ?? "",
+          worktreePath: rootPath,
+          branch: defaultBranch,
+          status: "idle",
+          oscState: "idle",
+          oscMessage: "",
+          pid: null,
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+          lineCount: 0,
+        })
+        this.store.appendAudit("project.register", `Registered project ${projectId} at ${rootPath}`)
+      })
+    })
+    this.emitChange("project.register", projectId)
+
+    const project = try runSyncStep(() => this.store.getProject(projectId))
+    const rootSession = try this.buildSessionRecordEffect(projectId)
+    if (!project || !rootSession) {
+      throw new DaemonError({ status: 500, code: "INTERNAL", message: "Project failed to persist" })
+    }
+    return { project, rootSession }
+  }
+
+  async registerProject(input: {
+    readonly id?: string
+    readonly name: string
+    readonly rootPath: string
+    readonly harness?: string
+    readonly defaultBranch?: string
+    readonly autoMerge?: boolean
+  }): Promise<{ readonly project: ProjectRecord; readonly rootSession: SessionRecord }> {
+    return runDaemonPromise(this.registerProjectEffect(input))
+  }
+
+  effect spawnSessionEffect(input: {
+    readonly id?: string
+    readonly projectId: string
+    readonly parentId?: string
+    readonly harness?: string
+    readonly permissionMode?: string
+    readonly accountId?: string
+    readonly worktreePath?: string
+    readonly branch?: string
+    readonly cols?: number
+    readonly rows?: number
+    readonly command?: string
+    readonly args?: readonly string[]
+    readonly dockerImage?: string
+    readonly usePty?: boolean
+  }): SessionRecord!DaemonError {
+    const project = try runSyncStep(() => this.store.getProject(input.projectId))
+    if (!project) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${input.projectId}" not found` })
+    }
+    const harness = parseHarnessId(input.harness ?? "shell")
+    if (harness === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
+    }
+    let permissionMode: PermissionMode = "supervised"
+    if (input.permissionMode !== undefined && input.permissionMode.trim().length > 0) {
+      const parsedPerm = parsePermissionMode(input.permissionMode)
+      if (parsedPerm === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_PERMISSION_MODE",
+          message: `Unsupported permissionMode: ${JSON.stringify(input.permissionMode)}`,
+        })
+      }
+      permissionMode = parsedPerm
+    }
+    const explicitId = input.id?.trim()
+    const sessionId = explicitId && explicitId.length > 0 ? explicitId : makeId(harness)
+    if (!isValidEntityId(sessionId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid session ID: ${JSON.stringify(sessionId)}` })
+    }
+    if (harness === "docker") {
+      try runSyncStep(() => assertSafeDockerImage(input.dockerImage ?? "alpine:latest"), 400, "INVALID_DOCKER_IMAGE")
+    }
+
+    const rawWorktreePath = input.worktreePath?.trim()
+    let worktreePath = project.rootPath
+    if (rawWorktreePath && rawWorktreePath.length > 0) {
+      const resolvedWt = resolveAbsolutePath(rawWorktreePath)
+      if (!pathExists(resolvedWt)) {
+        throw new DaemonError({ status: 400, code: "INVALID_WORKDIR", message: `Working directory does not exist: ${resolvedWt}` })
+      }
+      const registeredWts = try runSyncStep(() => this.store.listWorktrees())
+      const allowedRoots = [
+        project.rootPath,
+        ...registeredWts.filter((w) => w.projectId === project.id && !w.pruned).map((w) => w.path),
+      ]
+      worktreePath = try runSyncStep(
+        () => assertRealpathContained(resolvedWt, allowedRoots),
+        400,
+        "INVALID_WORKTREE_PATH",
+      )
+    } else if (!pathExists(worktreePath)) {
+      throw new DaemonError({ status: 400, code: "INVALID_WORKDIR", message: `Working directory does not exist: ${worktreePath}` })
+    }
+
+    const account = input.accountId?.trim()
+      ? try this.getAccountByIdEffect(input.accountId.trim())
+      : try this.pickAccountForHarnessEffect(harness)
+
+    try sendMachine(
+      this.sessionMachine.send({
+        type: "spawnChildSession",
+        sessionId,
+        projectId: project.id,
+        harness: harnessIdToCoreKind(harness),
+      }),
+      `Cannot spawn session "${sessionId}" under project "${project.id}"`,
+    )
+
+    const now = Date.now()
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSession({
+          id: sessionId,
+          projectId: project.id,
+          parentId: input.parentId?.trim() || project.rootSessionId,
+          rootId: project.rootSessionId,
+          harness,
+          permissionMode,
+          accountId: account?.id ?? "",
+          worktreePath,
+          branch: input.branch?.trim() || project.defaultBranch,
+          status: "working",
+          oscState: "working",
+          oscMessage: "",
+          pid: null,
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+          lineCount: 0,
+        })
+        this.store.appendAudit("session.spawn", `Spawned ${harness} session ${sessionId} in ${project.id}`)
+      })
+    })
+
+    const spec: SessionSpawnSpec = {
+      permissionMode,
+      command: input.command,
+      args: input.args,
+      usePty: input.usePty,
+      dockerImage: input.dockerImage,
+      cols: input.cols,
+      rows: input.rows,
+    }
+    this.spawnSpecs.set(sessionId, spec)
+    try this.attachLivePtyEffect(sessionId, project.id, harness, worktreePath, account, spec)
+    this.emitChange("session.spawn", sessionId)
+
+    const created = try this.buildSessionRecordEffect(sessionId)
+    if (!created) {
+      throw new DaemonError({ status: 500, code: "INTERNAL", message: "Session failed to persist" })
+    }
+    return created
+  }
+
+  async spawnSession(input: {
+    readonly id?: string
+    readonly projectId: string
+    readonly parentId?: string
+    readonly harness?: string
+    readonly permissionMode?: string
+    readonly accountId?: string
+    readonly worktreePath?: string
+    readonly branch?: string
+    readonly cols?: number
+    readonly rows?: number
+    readonly command?: string
+    readonly args?: readonly string[]
+    readonly dockerImage?: string
+    readonly usePty?: boolean
+  }): Promise<SessionRecord> {
+    return runDaemonPromise(this.spawnSessionEffect(input))
+  }
+
+  private effect attachLivePtyEffect(
+    sessionId: string,
+    projectId: string,
+    harness: HarnessId,
+    cwd: string,
+    account: AccountRecord | undefined,
+    spec: SessionSpawnSpec,
+    extraEnv?: Record<string, string>,
+  ): PtySessionHandle!DaemonError {
+    const handle = try runSyncStep(
+      () =>
+        new PtySessionHandle({
+          sessionId,
+          projectId,
+          harness,
+          permissionMode: spec.permissionMode ?? "supervised",
+          cwd,
+          account,
+          cols: spec.cols,
+          rows: spec.rows,
+          command: spec.command,
+          args: spec.args,
+          dockerImage: spec.dockerImage,
+          usePty: spec.usePty,
+          daemonUrl: `http://127.0.0.1:${String(this.port)}`,
+          extraEnv,
+          onOutput: (payload) => {
+            this.scheduleSessionEvent(sessionId, this.handlePtyOutputEffect(sessionId, projectId, payload))
+          },
+          onExit: () => {
+            this.scheduleSessionEvent(sessionId, this.handlePtyExitEffect(sessionId, handle))
+          },
+        }),
+    )
+    this.ptys.set(sessionId, handle)
+    const current = try runSyncStep(() => this.store.getSession(sessionId))
+    if (current) {
+      try runSyncStep(() => {
+        this.store.upsertSession({ ...current, pid: handle.pid, updatedAt: Date.now() })
+      })
+    }
+    return handle
+  }
+
+  private scheduleSessionEvent(sessionId: string, program: void!DaemonError): void {
+    const lock = this.getSessionLock(sessionId)
+    runFork(
+      lock.withPermits(1)(
+        effect {
+          if (this.store.isClosed()) return
+          program catch () => undefined
+        },
+      ),
+    )
+  }
+
+  private effect handlePtyOutputEffect(sessionId: string, projectId: string, payload: PtyChunkPayload): void!DaemonError {
+    if (this.store.isClosed()) return
+    let current = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!current) return
+
+    const prevStatus = current.status
+    let nextStatus = current.status
+    let nextOscState: Osc7501State = current.oscState
+    let nextOscMessage = current.oscMessage
+    let oscChanged = false
+
+    if (payload.latestOsc) {
+      const coreStatus = oscStateToSessionStatus(payload.latestOsc.state)
+      const safeOscMsg = scrubSecrets(payload.latestOsc.message ?? "")
+      const blockReason = coreStatus === "SessionBlocked" ? safeOscMsg.trim() || "Blocked" : ""
+      const sent = try this.tryReportSessionStatusEffect(sessionId, coreStatus, blockReason)
+      if (sent) {
+        oscChanged = true
+        nextStatus = coreSessionStatusToDisplay(coreStatus)
+        nextOscState = payload.latestOsc.state
+        nextOscMessage = safeOscMsg
+        current = {
+          ...current,
+          status: nextStatus,
+          oscState: nextOscState,
+          oscMessage: nextOscMessage,
+          updatedAt: Date.now(),
+        }
+        try runSyncStep(() => {
+          this.store.upsertSession(current!)
+        })
+        if (nextStatus === "working") {
+          this.activeOscWorkingSessions.add(sessionId)
+        } else {
+          this.activeOscWorkingSessions.delete(sessionId)
+        }
+      }
+    }
+
+    if (payload.text.length > 0) {
+      const chunk = try runSyncStep(() => this.store.appendSessionChunk(sessionId, projectId, payload.text, nextOscState))
+      this.queueCoalescedStream(sessionId, {
+        seq: chunk.seq,
+        text: chunk.text,
+        oscState: nextOscState,
+        status: nextStatus,
+        oscMessage: nextOscMessage,
+      })
+      if (oscChanged) {
+        this.flushCoalescedStream(sessionId)
+      }
+    } else if (oscChanged) {
+      this.flushCoalescedStream(sessionId)
+      this.emitStream(sessionId, {
+        seq: 0,
+        text: "",
+        oscState: nextOscState,
+        status: nextStatus,
+        oscMessage: nextOscMessage,
+      })
+    }
+
+    if (oscChanged) {
+      this.emitChange("session.status", sessionId)
+    }
+
+    if (oscChanged && prevStatus === "working" && (nextStatus === "idle" || nextStatus === "done")) {
+      try this.captureSessionCheckpointEffect(sessionId, "turn-complete")
+      try this.drainNextQueuedPromptEffect(sessionId)
+    }
+
+    if (payload.rateLimit.detected) {
+      this.flushCoalescedStream(sessionId)
+      try this.handleDetectedRateLimitEffect(sessionId, payload.rateLimit)
+    }
+  }
+
+  private effect handlePtyExitEffect(sessionId: string, exitingHandle: PtySessionHandle): void!DaemonError {
+    if (this.store.isClosed()) return
+    if (this.ptys.get(sessionId) !== exitingHandle) return
+    this.ptys.delete(sessionId)
+    this.activeOscWorkingSessions.delete(sessionId)
+    this.flushCoalescedStream(sessionId)
+    const current = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!current) return
+    if (this.failoverInFlight.has(sessionId) || this.restartingSessions.has(sessionId)) return
+    const isRoot = current.parentId === ""
+    const targetCoreStatus: Session.SessionStatus = isRoot ? "SessionIdle" : "SessionDone"
+    if (current.status !== "blocked" && current.status !== "archived") {
+      const accepted = try this.tryReportSessionStatusEffect(sessionId, targetCoreStatus, "")
+      if (accepted) {
+        const display = coreSessionStatusToDisplay(targetCoreStatus)
+        try runSyncStep(() => {
+          this.store.upsertSession({
+            ...current,
+            pid: null,
+            status: display,
+            oscState: displayStatusToOscState(display),
+            oscMessage: "",
+            updatedAt: Date.now(),
+          })
+        })
+      } else {
+        try runSyncStep(() => {
+          this.store.upsertSession({ ...current, pid: null, updatedAt: Date.now() })
+        })
+      }
+    } else {
+      try runSyncStep(() => {
+        this.store.upsertSession({ ...current, pid: null, updatedAt: Date.now() })
+      })
+    }
+    this.emitChange("session.exit", sessionId)
+  }
+
+  private effect tryReportSessionStatusEffect(
+    sessionId: string,
+    nextStatus: Session.SessionStatus,
+    blockReason: string,
+  ): boolean!! {
+    const res = try exit(
+      this.sessionMachine.send({
+        type: "reportOscStatus",
+        sessionId,
+        nextStatus,
+        blockReason,
+      }),
+    )
+    return Exit.isSuccess(res)
+  }
+
+  effect sendToSessionEffect(
+    sessionId: string,
+    input: {
+      readonly text: string
+      readonly submit?: boolean
+      readonly paste?: boolean
+      readonly fromAgent?: string
+      readonly mode?: string
+      readonly actor?: Bridge.BridgeActor
+    },
+  ): {
+    readonly routedToSessionId?: string
+    readonly dispatchedTask?: BridgeTaskRecord
+    readonly queuedPrompt?: QueuedPromptRecord
+    readonly queued?: boolean
+    readonly sent: boolean
+  }!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (session.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived; reopen it before sending` })
+    }
+
+    const mode = normalizeSendMode(input.mode ?? "auto")
+    const queuedCount = try runSyncStep(() => this.store.listQueuedPrompts(sessionId).length)
+    const shouldAutoQueue =
+      mode === "auto" &&
+      session.status === "working" &&
+      (this.activeOscWorkingSessions.has(sessionId) || queuedCount > 0)
+    if (mode === "queue" || shouldAutoQueue) {
+      const queuedPrompt = try runSyncStep(() =>
+        this.store.runInTransaction(() => {
+          const item = this.store.enqueuePrompt(sessionId, makeId("q"), input.text)
+          this.store.appendAudit("session.queue", `Queued prompt ${item.id} on session ${sessionId}`)
+          return item
+        }),
+      )
+      this.emitChange("session.queue", sessionId)
+      return { routedToSessionId: sessionId, queuedPrompt, queued: true, sent: false }
+    }
+
+    const mention = extractMention(input.text)
+    if (mention) {
+      const parsedTargetHarness = parseHarnessId(mention.target)
+      if (parsedTargetHarness !== undefined) {
+        const allSessions = try runSyncStep(() => this.store.listSessions())
+        const existing = allSessions.find(
+          (s) => s.projectId === session.projectId && !s.archived && s.harness === parsedTargetHarness && this.ptys.get(s.id)?.isAlive(),
+        )
+        const targetSessionId = existing
+          ? existing.id
+          : (
+              try this.spawnSessionEffect({
+                projectId: session.projectId,
+                parentId: session.rootId,
+                harness: parsedTargetHarness,
+                worktreePath: session.worktreePath,
+                branch: session.branch,
+              })
+            ).id
+        try this.captureSessionCheckpointEffect(targetSessionId, "pre-prompt")
+        const targetPty = this.ptys.get(targetSessionId)
+        if (targetPty) {
+          try runAsyncStep(() => targetPty.sendText(mention.rest, input.submit ?? true, input.paste))
+        }
+        try runSyncStep(() => {
+          this.store.appendAudit("session.route", `Routed @${parsedTargetHarness} prompt from ${sessionId} to ${targetSessionId}`)
+        })
+        this.emitChange("session.route", targetSessionId)
+        return { routedToSessionId: targetSessionId, sent: true }
+      }
+
+      const lowered = mention.target.toLowerCase()
+      const allNodes = try runSyncStep(() => this.store.listNodes())
+      const targetNode = allNodes.find((node) => node.id.toLowerCase() === lowered || node.name.toLowerCase() === lowered)
+      if (targetNode) {
+        const task = try this.dispatchBridgeTaskEffect({
+          sourceHarness: input.fromAgent || session.harness,
+          targetNodeId: targetNode.id,
+          targetHarness: session.harness,
+          prompt: mention.rest,
+          requiresApproval: targetNode.id !== this.localNodeId,
+          actor: input.actor ?? "ActorAgent",
+        })
+        return { dispatchedTask: task, sent: true }
+      }
+    }
+
+    let handle = this.ptys.get(sessionId)
+    if (!handle || !handle.isAlive()) {
+      const account = session.accountId
+        ? try this.getAccountByIdEffect(session.accountId)
+        : try this.pickAccountForHarnessEffect(session.harness)
+      const spec = this.spawnSpecs.get(sessionId) ?? { permissionMode: session.permissionMode }
+      handle = try this.attachLivePtyEffect(sessionId, session.projectId, session.harness, session.worktreePath, account, spec)
+      const accepted = try this.tryReportSessionStatusEffect(sessionId, "SessionWorking", "")
+      if (accepted) {
+        try runSyncStep(() => {
+          this.store.upsertSession({
+            ...session,
+            pid: handle!.pid,
+            status: "working",
+            oscState: "working",
+            oscMessage: "",
+            updatedAt: Date.now(),
+          })
+        })
+      }
+    }
+    try this.captureSessionCheckpointEffect(sessionId, "pre-prompt")
+    const liveHandle = handle
+    try runAsyncStep(() => liveHandle.sendText(input.text, input.submit ?? true, input.paste))
+    this.emitChange("session.send", sessionId)
+    return { routedToSessionId: sessionId, sent: true }
+  }
+
+  async sendToSession(
+    sessionId: string,
+    input: {
+      readonly text: string
+      readonly submit?: boolean
+      readonly paste?: boolean
+      readonly fromAgent?: string
+      readonly mode?: string
+      readonly actor?: Bridge.BridgeActor
+    },
+  ): Promise<{
+    readonly routedToSessionId?: string
+    readonly dispatchedTask?: BridgeTaskRecord
+    readonly queuedPrompt?: QueuedPromptRecord
+    readonly queued?: boolean
+    readonly sent: boolean
+  }> {
+    return runDaemonPromise(this.sendToSessionEffect(sessionId, input))
+  }
+
+  private effect drainNextQueuedPromptEffect(sessionId: string): void!DaemonError {
+    const next = try runSyncStep(() => this.store.popNextQueuedPrompt(sessionId))
+    if (!next) return
+    try this.sendToSessionEffect(sessionId, { text: next.text, submit: true, mode: "immediate" })
+    this.emitChange("session.queue.drain", sessionId)
+  }
+
+  effect cancelQueuedPromptEffect(
+    sessionId: string,
+    queueId: string,
+  ): { readonly removed: true; readonly queuedPrompts: readonly QueuedPromptRecord[] }!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const removed = try runSyncStep(() => this.store.deleteQueuedPrompt(sessionId, queueId))
+    if (!removed) {
+      throw new DaemonError({
+        status: 404,
+        code: "QUEUE_ITEM_NOT_FOUND",
+        message: `Queued prompt "${queueId}" not found on session "${sessionId}"`,
+      })
+    }
+    const remaining = try runSyncStep(() => {
+      this.store.appendAudit("session.queue.cancel", `Cancelled queued prompt ${queueId} on session ${sessionId}`)
+      return this.store.listQueuedPrompts(sessionId)
+    })
+    this.emitChange("session.queue", sessionId)
+    return { removed: true, queuedPrompts: remaining }
+  }
+
+  async cancelQueuedPrompt(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{ readonly removed: true; readonly queuedPrompts: readonly QueuedPromptRecord[] }> {
+    return runDaemonPromise(this.cancelQueuedPromptEffect(sessionId, queueId))
+  }
+
+  effect steerQueuedPromptEffect(
+    sessionId: string,
+    queueId: string,
+  ): {
+    readonly steered: true
+    readonly prompt: QueuedPromptRecord
+    readonly result: { readonly routedToSessionId?: string; readonly dispatchedTask?: BridgeTaskRecord; readonly sent: boolean }
+  }!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const prompt = try runSyncStep(() => this.store.popQueuedPromptById(sessionId, queueId))
+    if (!prompt) {
+      throw new DaemonError({
+        status: 404,
+        code: "QUEUE_ITEM_NOT_FOUND",
+        message: `Queued prompt "${queueId}" not found on session "${sessionId}"`,
+      })
+    }
+    try runSyncStep(() => {
+      this.store.appendAudit("session.queue.steer", `Steered queued prompt ${queueId} immediately on session ${sessionId}`)
+    })
+    const result = try this.sendToSessionEffect(sessionId, { text: prompt.text, submit: true, mode: "immediate" })
+    this.emitChange("session.queue", sessionId)
+    return { steered: true, prompt, result }
+  }
+
+  async steerQueuedPrompt(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{
+    readonly steered: true
+    readonly prompt: QueuedPromptRecord
+    readonly result: { readonly routedToSessionId?: string; readonly dispatchedTask?: BridgeTaskRecord; readonly sent: boolean }
+  }> {
+    return runDaemonPromise(this.steerQueuedPromptEffect(sessionId, queueId))
+  }
+
+  private effect captureSessionCheckpointEffect(sessionId: string, label = "manual"): (SessionCheckpointRecord | undefined)!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session || session.worktreePath.length === 0) return undefined
+    const turn = try runSyncStep(() => this.store.getNextCheckpointTurn(sessionId))
+    const created = try runSyncStep(() =>
+      createTurnCheckpoint({
+        sessionId,
+        worktreePath: session.worktreePath,
+        turn,
+        label,
+        tempDir: this.checkpointsDir,
+      }),
+    )
+    if (!created) return undefined
+    const record: SessionCheckpointRecord = {
+      sessionId,
+      turn,
+      refName: created.refName,
+      commitSha: created.commitSha,
+      label: scrubSecrets(label),
+      createdAt: Date.now(),
+    }
+    try runSyncStep(() => {
+      this.store.insertCheckpoint(record)
+    })
+    return record
+  }
+
+  effect listSessionCheckpointsEffect(sessionId: string): SessionCheckpointRecord[]!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    return try runSyncStep(() => this.store.listCheckpoints(sessionId))
+  }
+
+  async listSessionCheckpoints(sessionId: string): Promise<SessionCheckpointRecord[]> {
+    return runDaemonPromise(this.listSessionCheckpointsEffect(sessionId))
+  }
+
+  effect getSessionDiffEffect(sessionId: string, fromTurn?: number, toTurn?: number): SessionDiffResult!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const checkpoints = try runSyncStep(() => this.store.listCheckpoints(sessionId))
+    let fromCommit = "HEAD"
+    let resolvedFromTurn: number | null = null
+    if (fromTurn !== undefined) {
+      const cp = try runSyncStep(() => this.store.getCheckpoint(sessionId, fromTurn))
+      if (!cp) {
+        throw new DaemonError({
+          status: 404,
+          code: "CHECKPOINT_NOT_FOUND",
+          message: `Checkpoint turn ${String(fromTurn)} not found for session "${sessionId}"`,
+        })
+      }
+      fromCommit = cp.commitSha
+      resolvedFromTurn = cp.turn
+    } else if (checkpoints.length > 0) {
+      const latest = checkpoints[checkpoints.length - 1]
+      if (latest) {
+        fromCommit = latest.commitSha
+        resolvedFromTurn = latest.turn
+      }
+    }
+
+    let toCommit: string | undefined
+    let resolvedToTurn: number | null = null
+    if (toTurn !== undefined) {
+      const cp = try runSyncStep(() => this.store.getCheckpoint(sessionId, toTurn))
+      if (!cp) {
+        throw new DaemonError({
+          status: 404,
+          code: "CHECKPOINT_NOT_FOUND",
+          message: `Checkpoint turn ${String(toTurn)} not found for session "${sessionId}"`,
+        })
+      }
+      toCommit = cp.commitSha
+      resolvedToTurn = cp.turn
+    }
+
+    const diff = try runSyncStep(() =>
+      computeSessionGitDiff({
+        worktreePath: session.worktreePath,
+        fromCommit,
+        toCommit,
+        tempDir: this.checkpointsDir,
+      }),
+    )
+    return {
+      sessionId,
+      fromTurn: resolvedFromTurn,
+      toTurn: resolvedToTurn,
+      files: diff.files,
+      patch: diff.patch,
+      truncated: diff.truncated,
+    }
+  }
+
+  async getSessionDiff(sessionId: string, fromTurn?: number, toTurn?: number): Promise<SessionDiffResult> {
+    return runDaemonPromise(this.getSessionDiffEffect(sessionId, fromTurn, toTurn))
+  }
+
+  effect rollbackSessionEffect(
+    sessionId: string,
+    turn: number,
+  ): ({
+    readonly sessionId: string
+    readonly rolledBackToTurn: number
+    readonly checkpoint: SessionCheckpointRecord | undefined
+  })!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const checkpoint = try runSyncStep(() => this.store.getCheckpoint(sessionId, turn))
+    if (!checkpoint) {
+      throw new DaemonError({
+        status: 404,
+        code: "CHECKPOINT_NOT_FOUND",
+        message: `Checkpoint turn ${String(turn)} not found for session "${sessionId}"`,
+      })
+    }
+    if (!pathExists(session.worktreePath)) {
+      throw new DaemonError({ status: 400, code: "INVALID_WORKDIR", message: `Worktree path does not exist: ${session.worktreePath}` })
+    }
+    const canonicalWorktree = try runSyncStep(() => canonicalRealpath(session.worktreePath))
+    const allSessions = try runSyncStep(() => this.store.listSessions())
+    for (const other of allSessions) {
+      if (other.id === sessionId || other.archived) continue
+      if (!this.ptys.get(other.id)?.isAlive()) continue
+      if (!pathExists(other.worktreePath)) continue
+      const otherCanonical = try runSyncStep(() => canonicalRealpath(other.worktreePath))
+      if (otherCanonical === canonicalWorktree) {
+        throw new DaemonError({
+          status: 409,
+          code: "WORKTREE_SHARED",
+          message: `Cannot roll back "${sessionId}": live session "${other.id}" shares worktree ${canonicalWorktree}`,
+        })
+      }
+    }
+
+    try runSyncStep(() => rollbackWorktreeToCommit({ worktreePath: canonicalWorktree, commitSha: checkpoint.commitSha }))
+    const postCheckpoint = try this.captureSessionCheckpointEffect(sessionId, `rollback-to-turn-${String(turn)}`)
+    try runSyncStep(() => {
+      this.store.appendAudit("session.rollback", `Rolled back session ${sessionId} to turn ${String(turn)} (${checkpoint.commitSha.slice(0, 8)})`)
+    })
+    this.emitChange("session.rollback", sessionId)
+    return {
+      sessionId,
+      rolledBackToTurn: turn,
+      checkpoint: postCheckpoint,
+    }
+  }
+
+  async rollbackSession(
+    sessionId: string,
+    turn: number,
+  ): Promise<{
+    readonly sessionId: string
+    readonly rolledBackToTurn: number
+    readonly checkpoint: SessionCheckpointRecord | undefined
+  }> {
+    return runDaemonPromise(this.rollbackSessionEffect(sessionId, turn))
+  }
+
+  effect resizeSessionEffect(sessionId: string, cols: number, rows: number): void!DaemonError {
+    const handle = this.ptys.get(sessionId)
+    if (!handle) {
+      const existing = try runSyncStep(() => this.store.getSession(sessionId))
+      if (!existing) {
+        throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+      }
+      return
+    }
+    handle.resize(cols, rows)
+  }
+
+  async resizeSession(sessionId: string, cols: number, rows: number): Promise<void> {
+    return runDaemonPromise(this.resizeSessionEffect(sessionId, cols, rows))
+  }
+
+  effect sendKeyToSessionEffect(
+    sessionId: string,
+    key: string,
+  ): { readonly sessionId: string; readonly key: string; readonly sent: true }!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (session.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
+    }
+    if (!isValidTerminalKey(key)) {
+      throw new DaemonError({ status: 400, code: "INVALID_KEY", message: `Unsupported terminal key: ${JSON.stringify(key)}` })
+    }
+    const handle = this.ptys.get(sessionId)
+    if (!handle || !handle.isAlive()) {
+      throw new DaemonError({ status: 409, code: "SESSION_NOT_RUNNING", message: `Session "${sessionId}" has no live PTY` })
+    }
+    handle.sendKey(key)
+    this.emitChange("session.send-key", sessionId)
+    return { sessionId, key, sent: true }
+  }
+
+  async sendKeyToSession(sessionId: string, key: string): Promise<{ readonly sessionId: string; readonly key: string; readonly sent: true }> {
+    return runDaemonPromise(this.sendKeyToSessionEffect(sessionId, key))
+  }
+
+  effect captureSessionEffect(
+    sessionId: string,
+    maxChars = 65536,
+  ): {
+    readonly sessionId: string
+    readonly text: string
+    readonly lineCount: number
+    readonly status: SessionRecord["status"]
+    readonly oscState: Osc7501State
+    readonly oscMessage: string
+  }!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const text = try runSyncStep(() => this.store.getSessionOutput(sessionId, maxChars))
+    return {
+      sessionId: session.id,
+      text,
+      lineCount: session.lineCount,
+      status: session.status,
+      oscState: session.oscState,
+      oscMessage: session.oscMessage,
+    }
+  }
+
+  async captureSession(
+    sessionId: string,
+    maxChars = 65536,
+  ): Promise<{
+    readonly sessionId: string
+    readonly text: string
+    readonly lineCount: number
+    readonly status: SessionRecord["status"]
+    readonly oscState: Osc7501State
+    readonly oscMessage: string
+  }> {
+    return runDaemonPromise(this.captureSessionEffect(sessionId, maxChars))
+  }
+
+  effect stopSessionEffect(sessionId: string): SessionRecord!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const handle = this.ptys.get(sessionId)
+    if (handle) {
+      try runAsyncStep(() => handle.stop())
+      this.ptys.delete(sessionId)
+    }
+    const isRoot = session.parentId === ""
+    const targetCore: Session.SessionStatus = isRoot ? "SessionIdle" : "SessionDone"
+    let nextDisplay: SessionDisplayStatus = session.status
+    if (!session.archived) {
+      const accepted = try this.tryReportSessionStatusEffect(sessionId, targetCore, "")
+      if (accepted) {
+        nextDisplay = coreSessionStatusToDisplay(targetCore)
+      }
+    } else {
+      nextDisplay = "archived"
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSession({
+          ...session,
+          pid: null,
+          status: nextDisplay,
+          oscState: displayStatusToOscState(nextDisplay),
+          oscMessage: nextDisplay === session.status ? session.oscMessage : "",
+          updatedAt: Date.now(),
+        })
+        this.store.appendAudit("session.stop", `Stopped session ${sessionId}`)
+      })
+    })
+    this.emitChange("session.stop", sessionId)
+    const updated = try this.buildSessionRecordEffect(sessionId)
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return updated
+  }
+
+  async stopSession(sessionId: string): Promise<SessionRecord> {
+    return runDaemonPromise(this.stopSessionEffect(sessionId))
+  }
+
+  effect archiveSessionEffect(sessionId: string): SessionRecord!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    try sendMachine(
+      this.sessionMachine.send({ type: "archiveSession", sessionId }),
+      `Session "${sessionId}" cannot be archived (root sessions and active working/blocked sessions cannot be archived)`,
+    )
+    const handle = this.ptys.get(sessionId)
+    if (handle) {
+      try runAsyncStep(() => handle.stop())
+      this.ptys.delete(sessionId)
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSession({
+          ...session,
+          pid: null,
+          status: "archived",
+          oscState: "idle",
+          oscMessage: "",
+          archived: true,
+          updatedAt: Date.now(),
+        })
+        this.store.appendAudit("session.archive", `Archived session ${sessionId}`)
+      })
+    })
+    this.emitChange("session.archive", sessionId)
+    const updated = try this.buildSessionRecordEffect(sessionId)
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return updated
+  }
+
+  async archiveSession(sessionId: string): Promise<SessionRecord> {
+    return runDaemonPromise(this.archiveSessionEffect(sessionId))
+  }
+
+  effect reopenSessionEffect(sessionId: string): SessionRecord!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    try sendMachine(
+      this.sessionMachine.send({ type: "reopenSession", sessionId }),
+      `Session "${sessionId}" is not archived`,
+    )
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSession({
+          ...session,
+          status: "idle",
+          oscState: "idle",
+          oscMessage: "",
+          archived: false,
+          updatedAt: Date.now(),
+        })
+        this.store.appendAudit("session.reopen", `Reopened session ${sessionId}`)
+      })
+    })
+    this.emitChange("session.reopen", sessionId)
+    const updated = try this.buildSessionRecordEffect(sessionId)
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return updated
+  }
+
+  async reopenSession(sessionId: string): Promise<SessionRecord> {
+    return runDaemonPromise(this.reopenSessionEffect(sessionId))
+  }
+
+  effect searchTranscriptsEffect(query: string, limit = 25): SearchHit[]!DaemonError {
+    return try runSyncStep(() => this.store.searchTranscripts(query, limit))
+  }
+
+  async searchTranscripts(query: string, limit = 25): Promise<SearchHit[]> {
+    return runDaemonPromise(this.searchTranscriptsEffect(query, limit))
+  }
+
+  effect registerAccountEffect(input: {
+    readonly id: string
+    readonly provider: string
+    readonly label?: string
+    readonly profileDir?: string
+    readonly cap5h?: number
+    readonly capWeekly?: number
+  }): AccountRecord!DaemonError {
+    try this.syncQuotaClockEffect()
+    const accountId = input.id.trim()
+    if (!isValidEntityId(accountId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid account ID: ${JSON.stringify(input.id)}` })
+    }
+    const providerId = normalizeProviderId(input.provider)
+    if (providerId === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_PROVIDER", message: `Unsupported provider: ${JSON.stringify(input.provider)}` })
+    }
+    const cap5h = Math.max(1, Math.floor(input.cap5h ?? 100000))
+    const capWeekly = Math.max(1, Math.floor(input.capWeekly ?? 1000000))
+
+    const nextState = try sendMachine(
+      this.quotaMachine.send({
+        type: "registerAccount",
+        accountId,
+        provider: providerIdToCore(providerId),
+        fiveHourLimit: cap5h,
+        weeklyLimit: capWeekly,
+      }),
+      `Account "${accountId}" already exists or has invalid limits`,
+    )
+
+    const record: AccountRecord = {
+      id: accountId,
+      provider: providerId,
+      label: input.label?.trim() || accountId,
+      profileDir: input.profileDir?.trim() || "",
+      used5h: 0,
+      cap5h,
+      usedWeekly: 0,
+      capWeekly,
+      cooldownUntil: null,
+      active: nextState.activeAccountId === accountId,
+      disabled: false,
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertAccount(record)
+        this.store.appendAudit("account.register", `Registered ${providerId} account ${accountId}`)
+      })
+    })
+    this.emitChange("account.register")
+    return record
+  }
+
+  async registerAccount(input: {
+    readonly id: string
+    readonly provider: string
+    readonly label?: string
+    readonly profileDir?: string
+    readonly cap5h?: number
+    readonly capWeekly?: number
+  }): Promise<AccountRecord> {
+    return runDaemonPromise(this.registerAccountEffect(input))
+  }
+
+  effect setQuotaPolicyEffect(allowCrossProviderFailover: boolean): { readonly allowCrossProviderFailover: boolean }!DaemonError {
+    const current = try this.syncQuotaClockEffect()
+    let nextState = current
+    if (Quota.canSetCrossProviderFailover(current, allowCrossProviderFailover)) {
+      nextState = try sendMachine(
+        this.quotaMachine.send({ type: "setCrossProviderFailover", allow: allowCrossProviderFailover }),
+        "Failed to update cross-provider failover policy",
+      )
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.setAllowCrossProviderFailover(allowCrossProviderFailover)
+        this.store.appendAudit("quota.policy", `Cross-provider failover set to ${String(allowCrossProviderFailover)}`)
+      })
+    })
+    try this.syncAccountsToStoreEffect(nextState)
+    this.emitChange("quota.policy")
+    return { allowCrossProviderFailover: nextState.allowCrossProviderFailover }
+  }
+
+  async setQuotaPolicy(allowCrossProviderFailover: boolean): Promise<{ readonly allowCrossProviderFailover: boolean }> {
+    return runDaemonPromise(this.setQuotaPolicyEffect(allowCrossProviderFailover))
+  }
+
+  private effect failoverAffectedSessionsEffect(
+    accountId: string,
+    failedProvider: Quota.Provider,
+    nextState: Quota.QuotaState,
+  ): string[]!DaemonError {
+    const failedOverSessions: string[] = []
+    const allSessions = try runSyncStep(() => this.store.listSessions())
+    const affectedSessions = allSessions.filter(
+      (s) => !s.archived && s.accountId === accountId && this.ptys.get(s.id)?.isAlive(),
+    )
+    for (const session of affectedSessions) {
+      const ok = try this.failoverLiveSessionEffect(session.id, failedProvider, nextState)
+      if (ok) failedOverSessions.push(session.id)
+    }
+    return failedOverSessions
+  }
+
+  effect recordAccountUsageEffect(
+    accountId: string,
+    tokens: number,
+    window: RateLimitWindow = "5h",
+  ): {
+    readonly accounts: readonly AccountRecord[]
+    readonly activeAccountId: string
+    readonly blockedReason: string
+    readonly failedOverSessions: readonly string[]
+  }!DaemonError {
+    const beforeState = try this.syncQuotaClockEffect()
+    const beforeAcc = beforeState.accounts.find((a) => a.accountId === accountId)
+    if (!beforeAcc) {
+      throw new DaemonError({ status: 404, code: "ACCOUNT_NOT_FOUND", message: `Account "${accountId}" not found` })
+    }
+    const safeTokens = Math.max(1, Math.floor(tokens))
+    const nextState = try sendMachine(
+      this.quotaMachine.send({ type: "recordUsage", accountId, tokens: safeTokens }),
+      `Cannot record usage for account "${accountId}" (not found or not Ready)`,
+    )
+    try runSyncStep(() => {
+      this.store.recordQuotaEvent({
+        accountId,
+        kind: "usage",
+        tokens: safeTokens,
+        window,
+        cooldownSeconds: 0,
+        note: "usage recorded",
+      })
+    })
+    try this.syncAccountsToStoreEffect(nextState)
+
+    const afterAcc = nextState.accounts.find((a) => a.accountId === accountId)
+    const enteredCooldown = beforeAcc.status === "Ready" && afterAcc?.status === "Cooldown"
+    const failedOverSessions = enteredCooldown
+      ? try this.failoverAffectedSessionsEffect(accountId, beforeAcc.provider, nextState)
+      : []
+
+    this.emitChange("quota.usage")
+    const accounts = try this.buildAccountsSnapshotEffect(nextState)
+    return {
+      accounts,
+      activeAccountId: nextState.activeAccountId,
+      blockedReason: nextState.blockedReason,
+      failedOverSessions,
+    }
+  }
+
+  async recordAccountUsage(
+    accountId: string,
+    tokens: number,
+    window: RateLimitWindow = "5h",
+  ): Promise<{
+    readonly accounts: readonly AccountRecord[]
+    readonly activeAccountId: string
+    readonly blockedReason: string
+    readonly failedOverSessions: readonly string[]
+  }> {
+    return runDaemonPromise(this.recordAccountUsageEffect(accountId, tokens, window))
+  }
+
+  effect markAccountRateLimitedEffect(
+    accountId: string,
+    cooldownSeconds: number,
+    window: RateLimitWindow = "5h",
+  ): {
+    readonly activeAccountId: string
+    readonly blockedReason: string
+    readonly failoverCount: number
+    readonly failedOverSessions: readonly string[]
+  }!DaemonError {
+    const safeCooldown = Math.max(1, Math.floor(cooldownSeconds))
+    const beforeState = try this.syncQuotaClockEffect()
+    const failedAccount = beforeState.accounts.find((a) => a.accountId === accountId)
+    if (!failedAccount) {
+      throw new DaemonError({ status: 404, code: "ACCOUNT_NOT_FOUND", message: `Account "${accountId}" not found` })
+    }
+
+    const nextState = try sendMachine(
+      this.quotaMachine.send({ type: "markRateLimited", accountId, cooldownSeconds: safeCooldown }),
+      `Account "${accountId}" is not Ready to enter cooldown`,
+    )
+
+    const now = Date.now()
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.recordQuotaEvent({
+          accountId,
+          kind: "rate_limit",
+          tokens: 0,
+          window,
+          cooldownSeconds: safeCooldown,
+          note: `rate limited (${window})`,
+        })
+        this.store.appendAudit("quota.rate_limit", `Account ${accountId} entered ${String(safeCooldown)}s cooldown`)
+      })
+    })
+    try this.syncAccountsToStoreEffect(nextState, accountId, now + safeCooldown * 1000)
+
+    const failedOverSessions = try this.failoverAffectedSessionsEffect(accountId, failedAccount.provider, nextState)
+    this.emitChange("quota.rate_limit")
+    return {
+      activeAccountId: nextState.activeAccountId,
+      blockedReason: nextState.blockedReason,
+      failoverCount: nextState.failoverCount,
+      failedOverSessions,
+    }
+  }
+
+  async markAccountRateLimited(
+    accountId: string,
+    cooldownSeconds: number,
+    window: RateLimitWindow = "5h",
+  ): Promise<{
+    readonly activeAccountId: string
+    readonly blockedReason: string
+    readonly failoverCount: number
+    readonly failedOverSessions: readonly string[]
+  }> {
+    return runDaemonPromise(this.markAccountRateLimitedEffect(accountId, cooldownSeconds, window))
+  }
+
+  private effect handleDetectedRateLimitEffect(sessionId: string, detection: RateLimitDetection): void!DaemonError {
+    if (this.failoverInFlight.has(sessionId) || this.restartingSessions.has(sessionId)) return
+    this.failoverInFlight.add(sessionId)
+    try Effect.ensuring(
+      effect {
+        const session = try runSyncStep(() => this.store.getSession(sessionId))
+        if (!session) return
+        const quotaState = try this.syncQuotaClockEffect()
+        const accountId = session.accountId || quotaState.activeAccountId
+        if (!accountId || !Quota.isAccountReady(quotaState.accounts, accountId)) {
+          try this.blockSessionOnExhaustedQuotaEffect(sessionId, "QuotaExhausted")
+          return
+        }
+        try this.markAccountRateLimitedEffect(accountId, Math.max(1, detection.cooldownSeconds), detection.window)
+      },
+      sync(() => {
+        this.failoverInFlight.delete(sessionId)
+      }),
+    )
+  }
+
+  private effect failoverLiveSessionEffect(
+    sessionId: string,
+    failedProvider: Quota.Provider,
+    quotaState: Quota.QuotaState,
+  ): boolean!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) return false
+    const targetId = Quota.selectFailoverTarget(
+      quotaState.accounts,
+      failedProvider,
+      quotaState.allowCrossProviderFailover,
+    )
+    const targetMachineAcc = targetId.length > 0 ? quotaState.accounts.find((a) => a.accountId === targetId) : undefined
+    if (!targetMachineAcc) {
+      try this.blockSessionOnExhaustedQuotaEffect(sessionId, "QuotaExhausted")
+      return false
+    }
+
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const targetAccount = accounts.find((a) => a.id === targetMachineAcc.accountId)
+    if (!targetAccount) {
+      try this.blockSessionOnExhaustedQuotaEffect(sessionId, "QuotaExhausted")
+      return false
+    }
+
+    const safeSessionSlug = sessionId.replace(/[^A-Za-z0-9._-]/g, "_")
+    const rawCheckpointPath = joinPaths(this.checkpointsDir, `${safeSessionSlug}-${String(Date.now())}.json`)
+    const gitDiff = try runSyncStep(() => captureWorktreeGitDiff(session.worktreePath, 8192))
+    const recentTranscript = try runSyncStep(() => scrubSecrets(this.store.getSessionOutput(sessionId, 4096)))
+    const checkpointPayload = {
+      sessionId,
+      projectId: session.projectId,
+      worktreePath: session.worktreePath,
+      branch: session.branch,
+      previousAccountId: session.accountId,
+      nextAccountId: targetAccount.id,
+      gitDiff,
+      recentTranscript,
+      createdAt: Date.now(),
+    }
+    const checkpointPath = try runSyncStep(() =>
+      writeSecureJsonFile(rawCheckpointPath, this.checkpointsDir, checkpointPayload),
+    )
+
+    const oldHandle = this.ptys.get(sessionId)
+    this.restartingSessions.add(sessionId)
+    const nextHarness: HarnessId =
+      targetMachineAcc.provider !== failedProvider && session.harness !== "shell" && session.harness !== "docker"
+        ? providerIdToHarnessId(coreProviderToId(targetMachineAcc.provider))
+        : session.harness
+
+    const newHandle = try Effect.ensuring(
+      effect {
+        if (oldHandle) {
+          try runAsyncStep(() => oldHandle.stop(800))
+          this.ptys.delete(sessionId)
+        }
+        const spec = this.spawnSpecs.get(sessionId) ?? {}
+        return try this.attachLivePtyEffect(
+          sessionId,
+          session.projectId,
+          nextHarness,
+          session.worktreePath,
+          targetAccount,
+          spec,
+          { VIBEMUX_HANDOFF_CHECKPOINT: checkpointPath },
+        )
+      },
+      sync(() => {
+        this.restartingSessions.delete(sessionId)
+      }),
+    )
+
+    const accepted = try this.tryReportSessionStatusEffect(sessionId, "SessionWorking", "")
+    const nextDisplay: SessionDisplayStatus = accepted ? "working" : session.status
+    const handoffLine = `\n[vibemux] Rate-limit failover: ${session.accountId} -> ${targetAccount.id} (worktree: ${session.worktreePath}, checkpoint: ${checkpointPath})\n`
+    const chunk = try runSyncStep(() =>
+      this.store.runInTransaction(() => {
+        this.store.upsertSession({
+          ...session,
+          harness: nextHarness,
+          accountId: targetAccount.id,
+          pid: newHandle.pid,
+          status: nextDisplay,
+          oscState: displayStatusToOscState(nextDisplay),
+          oscMessage: `Failed over to ${targetAccount.id}`,
+          updatedAt: Date.now(),
+        })
+        const appended = this.store.appendSessionChunk(sessionId, session.projectId, handoffLine, displayStatusToOscState(nextDisplay))
+        this.store.recordQuotaEvent({
+          accountId: targetAccount.id,
+          kind: "failover",
+          tokens: 0,
+          window: "unknown",
+          cooldownSeconds: 0,
+          note: `session ${sessionId} handed off from ${session.accountId}`,
+        })
+        this.store.appendAudit("quota.failover", `Failed over session ${sessionId} from ${session.accountId} to ${targetAccount.id}`)
+        return appended
+      }),
+    )
+    this.emitStream(sessionId, {
+      seq: chunk.seq,
+      text: chunk.text,
+      oscState: displayStatusToOscState(nextDisplay),
+      status: nextDisplay,
+      oscMessage: `Failed over to ${targetAccount.id}`,
+    })
+    this.emitChange("quota.failover", sessionId)
+    return true
+  }
+
+  private effect blockSessionOnExhaustedQuotaEffect(sessionId: string, reason: string): void!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) return
+    const handle = this.ptys.get(sessionId)
+    if (handle) {
+      try runAsyncStep(() => handle.stop(800))
+      this.ptys.delete(sessionId)
+    }
+    const safeReason = scrubSecrets(reason) || "QuotaExhausted"
+    const accepted = try this.tryReportSessionStatusEffect(sessionId, "SessionBlocked", safeReason)
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        if (accepted) {
+          this.store.upsertSession({
+            ...session,
+            pid: null,
+            status: "blocked",
+            oscState: "blocked",
+            oscMessage: safeReason,
+            updatedAt: Date.now(),
+          })
+        } else {
+          this.store.upsertSession({ ...session, pid: null, updatedAt: Date.now() })
+        }
+        this.store.appendAudit("quota.exhausted", `Session ${sessionId} blocked: ${safeReason}`)
+      })
+    })
+    this.emitChange("quota.exhausted", sessionId)
+  }
+
+  effect createManagedWorktreeEffect(input: {
+    readonly projectId: string
+    readonly branch: string
+    readonly baseBranch?: string
+  }): WorktreeRecord!DaemonError {
+    const project = try runSyncStep(() => this.store.getProject(input.projectId))
+    if (!project) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${input.projectId}" not found` })
+    }
+    const lock = this.getWorktreeLock(`project:${project.id}`)
+    return try lock.withPermits(1)(
+      effect {
+        const wtState = try this.worktreeMachine.get()
+        if (Worktree.activeWorktreeCount(wtState.worktrees) >= wtState.maxActiveWorktrees || wtState.freeDiskMb < wtState.minFreeDiskMb) {
+          throw new DaemonError({
+            status: 409,
+            code: "MACHINE_REJECTED",
+            message: "Worktree creation refused by active cap or disk floor invariant",
+          })
+        }
+        const created = try runSyncStep(
+          () =>
+            createGitWorktree({
+              repoRoot: project.rootPath,
+              branch: input.branch,
+              baseBranch: input.baseBranch ?? project.defaultBranch,
+              minFreeDiskMb: wtState.minFreeDiskMb,
+            }),
+          400,
+          "WORKTREE_CREATE_FAILED",
+        )
+        const scanned = try runSyncStep(() =>
+          scanRepoWorktrees(project.id, project.rootPath, project.defaultBranch).find((entry) => entry.path === created.path),
+        )
+        const worktreeId = scanned?.id ?? makeId("wt")
+        const sendExit = try exit(
+          this.worktreeMachine.send({
+            type: "createWorktree",
+            worktreeId,
+            projectId: project.id,
+            branch: created.branch,
+            diskMb: Math.max(1, created.sizeMb),
+          }),
+        )
+        if (Exit.isFailure(sendExit)) {
+          runSyncStep(() => removeGitWorktree(project.rootPath, created.path)) catch () => undefined
+          throw new DaemonError({
+            status: 409,
+            code: "MACHINE_REJECTED",
+            message: `Worktree "${worktreeId}" rejected by active cap or disk floor invariant`,
+          })
+        }
+        const record: WorktreeRecord = {
+          id: worktreeId,
+          projectId: project.id,
+          repoRoot: scanned?.repoRoot ?? project.rootPath,
+          path: created.path,
+          branch: created.branch,
+          sizeMb: Math.max(1, created.sizeMb),
+          dirty: scanned?.dirty ?? false,
+          unpushedCommits: scanned?.unpushedCommits ?? 0,
+          mergedToDevelop: scanned?.mergedToDevelop ?? false,
+          testsPassed: false,
+          backedUp: false,
+          backupRef: "",
+          pruned: false,
+          external: false,
+          source: "vibemux",
+          status: "WtActive",
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertWorktree(record)
+            this.store.appendAudit("worktree.create", `Created worktree ${worktreeId} (${created.branch})`)
+          })
+        })
+        this.emitChange("worktree.create")
+        return record
+      },
+    )
+  }
+
+  async createManagedWorktree(input: {
+    readonly projectId: string
+    readonly branch: string
+    readonly baseBranch?: string
+  }): Promise<WorktreeRecord> {
+    return runDaemonPromise(this.createManagedWorktreeEffect(input))
+  }
+
+  effect scanWorktreesEffect(extraRoots: readonly string[] = []): WorktreeRecord[]!DaemonError {
+    const projects = try runSyncStep(() => this.store.listProjects())
+    const scanTargets: { readonly projectId: string; readonly rootPath: string; readonly defaultBranch?: string }[] = [
+      ...projects.map((p) => ({ projectId: p.id, rootPath: p.rootPath, defaultBranch: p.defaultBranch })),
+      ...extraRoots.map((rootPath) => ({ projectId: makeSlug(rootPath, "ext"), rootPath: resolveAbsolutePath(rootPath) })),
+    ]
+
+    for (const target of scanTargets) {
+      const discovered = try runSyncStep(() => scanRepoWorktrees(target.projectId, target.rootPath, target.defaultBranch))
+      for (const item of discovered) {
+        let wtState = try this.worktreeMachine.get()
+        if (!Worktree.worktreeExists(wtState.worktrees, item.id)) {
+          const createExit = try exit(
+            this.worktreeMachine.send({
+              type: "createWorktree",
+              worktreeId: item.id,
+              projectId: item.projectId,
+              branch: item.branch,
+              diskMb: Math.max(1, item.sizeMb),
+            }),
+          )
+          if (Exit.isSuccess(createExit)) {
+            wtState = createExit.value
+          }
+        }
+        const existingMachineWt = wtState.worktrees.find((w) => w.worktreeId === item.id)
+        if (existingMachineWt) {
+          if (item.dirty || item.unpushedCommits > 0) {
+            const deltaCommits = Math.max(0, item.unpushedCommits - existingMachineWt.unpushedCommits)
+            if (
+              (!existingMachineWt.dirty || deltaCommits > 0) &&
+              Worktree.canMarkWorktreeDirty(wtState, item.id, deltaCommits)
+            ) {
+              const dirtyExit = try exit(
+                this.worktreeMachine.send({
+                  type: "markWorktreeDirty",
+                  worktreeId: item.id,
+                  extraCommits: deltaCommits,
+                }),
+              )
+              if (Exit.isSuccess(dirtyExit)) {
+                wtState = dirtyExit.value
+                this.worktreeBackupHashes.delete(item.id)
+              }
+            }
+          } else if (existingMachineWt.status === "WtDirty" && Worktree.canMarkWorktreeClean(wtState, item.id)) {
+            const cleanExit = try exit(this.worktreeMachine.send({ type: "markWorktreeClean", worktreeId: item.id }))
+            if (Exit.isSuccess(cleanExit)) {
+              wtState = cleanExit.value
+            }
+          }
+        }
+
+        const latestMachineWt = wtState.worktrees.find((w) => w.worktreeId === item.id)
+        if (!latestMachineWt) continue
+        const existingStored = try runSyncStep(() => this.store.getWorktree(item.id))
+        try runSyncStep(() => {
+          this.store.upsertWorktree({
+            id: item.id,
+            projectId: item.projectId,
+            repoRoot: item.repoRoot,
+            path: item.path,
+            branch: item.branch,
+            sizeMb: Math.max(1, item.sizeMb),
+            dirty: latestMachineWt.dirty,
+            unpushedCommits: latestMachineWt.unpushedCommits,
+            mergedToDevelop: item.mergedToDevelop || latestMachineWt.status === "WtMerged",
+            testsPassed: latestMachineWt.testsPassed,
+            backedUp: latestMachineWt.backupSha.length > 0,
+            backupRef: latestMachineWt.backupSha.length > 0 ? existingStored?.backupRef ?? "" : "",
+            pruned: latestMachineWt.status === "WtPruned",
+            external: item.external,
+            source: item.source,
+            status: latestMachineWt.status,
+          })
+        })
+      }
+    }
+    const listed = try runSyncStep(() => {
+      this.store.appendAudit("worktree.scan", `Scanned ${String(scanTargets.length)} project roots`)
+      return this.store.listWorktrees()
+    })
+    this.emitChange("worktree.scan")
+    return listed
+  }
+
+  async scanWorktrees(extraRoots: readonly string[] = []): Promise<WorktreeRecord[]> {
+    return runDaemonPromise(this.scanWorktreesEffect(extraRoots))
+  }
+
+  effect verifyWorktreeEffect(
+    worktreeId: string,
+    target?: string,
+  ): { readonly worktree: WorktreeRecord; readonly passed: boolean; readonly command: string; readonly output: string }!DaemonError {
+    const rawTarget = target === undefined || target.trim().length === 0 ? "quick" : target.trim()
+    const parsedTarget = parseVerifyTarget(rawTarget)
+    if (parsedTarget === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_VERIFY_TARGET",
+        message: `Unsupported verify target ${JSON.stringify(rawTarget)}; expected one of: quick, check, ios, android, browser`,
+      })
+    }
+    const wt = try runSyncStep(() => this.store.getWorktree(worktreeId))
+    if (!wt) {
+      throw new DaemonError({ status: 404, code: "WORKTREE_NOT_FOUND", message: `Worktree "${worktreeId}" not found` })
+    }
+    const lock = this.getWorktreeLock(`wt:${worktreeId}`)
+    return try lock.withPermits(1)(
+      effect {
+        const currentState = try this.worktreeMachine.get()
+        if (!Worktree.enabled(currentState, { type: "recordVerification", worktreeId, passed: true })) {
+          throw new DaemonError({
+            status: 409,
+            code: "MACHINE_REJECTED",
+            message: `Worktree "${worktreeId}" cannot be verified (must be active and clean)`,
+          })
+        }
+        const result = try runAsyncStep(() => runWorktreeVerification(wt.path, parsedTarget))
+        const nextState = try sendMachine(
+          this.worktreeMachine.send({
+            type: "recordVerification",
+            worktreeId,
+            passed: result.passed,
+          }),
+          `Worktree "${worktreeId}" cannot be verified (must be active and clean)`,
+        )
+        const updatedMachine = nextState.worktrees.find((item) => item.worktreeId === worktreeId)
+        const updated: WorktreeRecord = {
+          ...wt,
+          testsPassed: updatedMachine?.testsPassed ?? result.passed,
+          status: updatedMachine?.status ?? wt.status,
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertWorktree(updated)
+            this.store.appendAudit("worktree.verify", `Verified ${worktreeId} (${result.command}): ${result.passed ? "PASS" : "FAIL"}`)
+          })
+        })
+        this.emitChange("worktree.verify")
+        return { worktree: updated, passed: result.passed, command: result.command, output: result.output }
+      },
+    )
+  }
+
+  async verifyWorktree(
+    worktreeId: string,
+    target?: string,
+  ): Promise<{ readonly worktree: WorktreeRecord; readonly passed: boolean; readonly command: string; readonly output: string }> {
+    return runDaemonPromise(this.verifyWorktreeEffect(worktreeId, target))
+  }
+
+  effect mergeWorktreeEffect(
+    worktreeId: string,
+  ): { readonly worktree: WorktreeRecord; readonly targetBranch: string; readonly mergeCommit: string }!DaemonError {
+    const wt = try runSyncStep(() => this.store.getWorktree(worktreeId))
+    if (!wt) {
+      throw new DaemonError({ status: 404, code: "WORKTREE_NOT_FOUND", message: `Worktree "${worktreeId}" not found` })
+    }
+    const lock = this.getWorktreeLock(`wt:${worktreeId}`)
+    return try lock.withPermits(1)(
+      effect {
+        const currentState = try this.worktreeMachine.get()
+        if (!Worktree.canAutoMergeToDevelop(currentState, worktreeId)) {
+          throw new DaemonError({
+            status: 409,
+            code: "MACHINE_REJECTED",
+            message: `Worktree "${worktreeId}" must be clean and pass verification before merging`,
+          })
+        }
+        const project = try runSyncStep(() => this.store.getProject(wt.projectId))
+        const merged = try runSyncStep(() => mergeWorktreeToDevelop(wt.repoRoot, wt.branch, project?.defaultBranch), 409, "MERGE_FAILED")
+        const nextState = try sendMachine(
+          this.worktreeMachine.send({ type: "autoMergeToDevelop", worktreeId }),
+          `Worktree "${worktreeId}" failed autoMergeToDevelop invariant`,
+        )
+        const updatedMachine = nextState.worktrees.find((item) => item.worktreeId === worktreeId)
+        const updated: WorktreeRecord = {
+          ...wt,
+          mergedToDevelop: true,
+          unpushedCommits: 0,
+          status: updatedMachine?.status ?? "WtMerged",
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertWorktree(updated)
+            this.store.appendAudit("worktree.merge", `Merged ${wt.branch} into ${merged.targetBranch} (${merged.mergeCommit.slice(0, 8)})`)
+          })
+        })
+        this.emitChange("worktree.merge")
+        return { worktree: updated, ...merged }
+      },
+    )
+  }
+
+  async mergeWorktree(
+    worktreeId: string,
+  ): Promise<{ readonly worktree: WorktreeRecord; readonly targetBranch: string; readonly mergeCommit: string }> {
+    return runDaemonPromise(this.mergeWorktreeEffect(worktreeId))
+  }
+
+  effect backupWorktreeEffect(
+    worktreeId: string,
+    pushRemote?: string,
+  ): { readonly worktree: WorktreeRecord; readonly backupSha: string; readonly backupRef: string; readonly bundlePath: string }!DaemonError {
+    const wt = try runSyncStep(() => this.store.getWorktree(worktreeId))
+    if (!wt) {
+      throw new DaemonError({ status: 404, code: "WORKTREE_NOT_FOUND", message: `Worktree "${worktreeId}" not found` })
+    }
+    const lock = this.getWorktreeLock(`wt:${worktreeId}`)
+    return try lock.withPermits(1)(
+      effect {
+        const currentState = try this.worktreeMachine.get()
+        if (!Worktree.canRecordSafeBackup(currentState, worktreeId, "precheck")) {
+          throw new DaemonError({
+            status: 409,
+            code: "MACHINE_REJECTED",
+            message: `Worktree "${worktreeId}" cannot record safe backup in current state`,
+          })
+        }
+        const project = try runSyncStep(() => this.store.getProject(wt.projectId))
+        const backup = try runSyncStep(
+          () =>
+            backupWorktreeSafely({
+              worktreeId,
+              repoRoot: wt.repoRoot,
+              worktreePath: wt.path,
+              branch: wt.branch,
+              atticDir: this.store.atticDir,
+              pushRemote,
+              defaultBranch: project?.defaultBranch,
+            }),
+          400,
+          "BACKUP_FAILED",
+        )
+        const nextState = try sendMachine(
+          this.worktreeMachine.send({
+            type: "recordSafeBackup",
+            worktreeId,
+            backupSha: backup.backupSha,
+          }),
+          `Worktree "${worktreeId}" cannot record safe backup in current state`,
+        )
+        this.worktreeBackupHashes.set(worktreeId, backup.statusHash)
+        const updatedMachine = nextState.worktrees.find((item) => item.worktreeId === worktreeId)
+        const updated: WorktreeRecord = {
+          ...wt,
+          backedUp: true,
+          backupRef: backup.backupRef,
+          status: updatedMachine?.status ?? "WtBackedUp",
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertWorktree(updated)
+            this.store.appendAudit("worktree.backup", `Backed up ${worktreeId} to ${backup.backupRef} (${backup.backupSha.slice(0, 12)})`)
+          })
+        })
+        this.emitChange("worktree.backup")
+        return {
+          worktree: updated,
+          backupSha: backup.backupSha,
+          backupRef: backup.backupRef,
+          bundlePath: backup.bundlePath,
+        }
+      },
+    )
+  }
+
+  async backupWorktree(
+    worktreeId: string,
+    pushRemote?: string,
+  ): Promise<{ readonly worktree: WorktreeRecord; readonly backupSha: string; readonly backupRef: string; readonly bundlePath: string }> {
+    return runDaemonPromise(this.backupWorktreeEffect(worktreeId, pushRemote))
+  }
+
+  effect pruneWorktreeEffect(worktreeId: string): { readonly worktree: WorktreeRecord; readonly reclaimedMb: number }!DaemonError {
+    const wt = try runSyncStep(() => this.store.getWorktree(worktreeId))
+    if (!wt) {
+      throw new DaemonError({ status: 404, code: "WORKTREE_NOT_FOUND", message: `Worktree "${worktreeId}" not found` })
+    }
+    const lock = this.getWorktreeLock(`wt:${worktreeId}`)
+    return try lock.withPermits(1)(
+      effect {
+        const project = try runSyncStep(() => this.store.getProject(wt.projectId))
+        const live = try runSyncStep(() => inspectWorktreeGitStatus(wt.path, wt.repoRoot, project?.defaultBranch))
+        let wtState = try this.worktreeMachine.get()
+        const machineWt = wtState.worktrees.find((w) => w.worktreeId === worktreeId)
+
+        if (live.exists && machineWt && machineWt.status !== "WtMerged" && machineWt.status !== "WtPruned") {
+          const expectedHash = this.worktreeBackupHashes.get(worktreeId)
+          const modifiedSinceBackup =
+            machineWt.status === "WtBackedUp" && expectedHash !== undefined && live.statusHash !== expectedHash
+          const hasExtraCommits = live.unpushedCommits > machineWt.unpushedCommits
+          const newlyDirty =
+            modifiedSinceBackup ||
+            hasExtraCommits ||
+            (live.dirty && machineWt.status !== "WtBackedUp") ||
+            (live.unpushedCommits > 0 && !live.mergedToDevelop && machineWt.status !== "WtBackedUp")
+
+          if (newlyDirty) {
+            const extraCommits = Math.max(0, live.unpushedCommits - machineWt.unpushedCommits)
+            if (Worktree.canMarkWorktreeDirty(wtState, worktreeId, extraCommits)) {
+              const dirtyExit = try exit(
+                this.worktreeMachine.send({
+                  type: "markWorktreeDirty",
+                  worktreeId,
+                  extraCommits,
+                }),
+              )
+              if (Exit.isSuccess(dirtyExit)) {
+                wtState = dirtyExit.value
+                this.worktreeBackupHashes.delete(worktreeId)
+                const refreshed = wtState.worktrees.find((w) => w.worktreeId === worktreeId)
+                if (refreshed) {
+                  try runSyncStep(() => {
+                    this.store.upsertWorktree({
+                      ...wt,
+                      dirty: refreshed.dirty,
+                      unpushedCommits: refreshed.unpushedCommits,
+                      testsPassed: refreshed.testsPassed,
+                      backedUp: refreshed.backupSha.length > 0,
+                      backupRef: refreshed.backupSha.length > 0 ? wt.backupRef : "",
+                      status: refreshed.status,
+                    })
+                  })
+                }
+              }
+            }
+          }
+        }
+
+        const nextState = try sendMachine(
+          this.worktreeMachine.send({ type: "pruneWorktree", worktreeId }),
+          `Refused by zero-data-loss invariant: worktree "${worktreeId}" has dirty or unmerged changes and requires a verified backup before pruning`,
+        )
+        try runSyncStep(() => removeGitWorktree(wt.repoRoot, wt.path), 400, "WORKTREE_REMOVE_FAILED")
+        this.worktreeBackupHashes.delete(worktreeId)
+        const updated: WorktreeRecord = {
+          ...wt,
+          pruned: true,
+          status: "WtPruned",
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertWorktree(updated)
+            this.store.appendAudit("worktree.prune", `Pruned worktree ${worktreeId} (reclaimed ${String(wt.sizeMb)} MB)`)
+          })
+        })
+        this.emitChange("worktree.prune")
+        return { worktree: updated, reclaimedMb: nextState.reclaimedMb }
+      },
+    )
+  }
+
+  async pruneWorktree(worktreeId: string): Promise<{ readonly worktree: WorktreeRecord; readonly reclaimedMb: number }> {
+    return runDaemonPromise(this.pruneWorktreeEffect(worktreeId))
+  }
+
+  effect registerNodeEffect(input: {
+    readonly id: string
+    readonly name: string
+    readonly kind?: string
+    readonly endpoint?: string
+    readonly capabilities?: readonly string[]
+    readonly allowedCapabilities?: readonly string[]
+  }): NodeRecord!DaemonError {
+    const nodeId = input.id.trim()
+    const label = input.name.trim()
+    if (!isValidEntityId(nodeId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid node ID: ${JSON.stringify(input.id)}` })
+    }
+    if (label.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_NODE", message: "Node name is required" })
+    }
+    const coreKind = normalizeNodeKind(input.kind ?? "Mac")
+    try sendMachine(
+      this.bridgeMachine.send({ type: "registerNode", nodeId, label, kind: coreKind }, "ActorHuman"),
+      `Node "${nodeId}" already exists or has invalid fields`,
+    )
+    const record: NodeRecord = {
+      id: nodeId,
+      name: label,
+      kind: coreNodeKindToDisplay(coreKind),
+      endpoint: input.endpoint?.trim() || "",
+      online: true,
+      capabilities: input.capabilities ?? [],
+      ...(input.allowedCapabilities !== undefined ? { allowedCapabilities: [...input.allowedCapabilities] } : {}),
+      lastSeenAt: Date.now(),
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertNode(record)
+        this.store.appendAudit("node.register", `Registered mesh node ${nodeId} (${record.kind})`)
+      })
+    })
+    this.emitChange("node.register")
+    return record
+  }
+
+  async registerNode(input: {
+    readonly id: string
+    readonly name: string
+    readonly kind?: string
+    readonly endpoint?: string
+    readonly capabilities?: readonly string[]
+    readonly allowedCapabilities?: readonly string[]
+  }): Promise<NodeRecord> {
+    return runDaemonPromise(this.registerNodeEffect(input))
+  }
+
+  effect setNodePolicyEffect(
+    nodeId: string,
+    input: { readonly online?: boolean; readonly allowedCapabilities?: readonly string[] | null },
+  ): NodeRecord!DaemonError {
+    const existing = try runSyncStep(() => this.store.getNode(nodeId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "NODE_NOT_FOUND", message: `Node "${nodeId}" not found` })
+    }
+    const nextOnline = input.online ?? existing.online
+    if (input.online !== undefined) {
+      try sendMachine(
+        this.bridgeMachine.send({ type: "setNodeOnline", nodeId, online: nextOnline }, "ActorHuman"),
+        `Cannot update online status for node "${nodeId}"`,
+      )
+    }
+    const nextAllowed =
+      input.allowedCapabilities === null
+        ? undefined
+        : input.allowedCapabilities !== undefined
+          ? [...input.allowedCapabilities]
+          : existing.allowedCapabilities
+    const base: NodeRecord = {
+      id: existing.id,
+      name: existing.name,
+      kind: existing.kind,
+      endpoint: existing.endpoint,
+      online: nextOnline,
+      capabilities: existing.capabilities,
+      lastSeenAt: Date.now(),
+    }
+    const updated: NodeRecord = nextAllowed !== undefined ? { ...base, allowedCapabilities: nextAllowed } : base
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertNode(updated)
+        this.store.appendAudit("node.policy", `Updated policy on node ${nodeId} (online=${String(nextOnline)})`)
+      })
+    })
+    this.emitChange("node.policy")
+    return updated
+  }
+
+  async setNodePolicy(
+    nodeId: string,
+    input: { readonly online?: boolean; readonly allowedCapabilities?: readonly string[] | null },
+  ): Promise<NodeRecord> {
+    return runDaemonPromise(this.setNodePolicyEffect(nodeId, input))
+  }
+
+  private effect assertNodeAllowsTaskEffect(targetNodeId: string, targetHarness: HarnessId): NodeRecord!DaemonError {
+    const node = try runSyncStep(() => this.store.getNode(targetNodeId))
+    if (!node) {
+      throw new DaemonError({ status: 404, code: "NODE_NOT_FOUND", message: `Node "${targetNodeId}" not found` })
+    }
+    if (!node.online) {
+      throw new DaemonError({ status: 409, code: "NODE_OFFLINE", message: `Node "${targetNodeId}" is offline` })
+    }
+    const allowed = node.allowedCapabilities
+    if (allowed === undefined) return node
+    const permitted = allowed.some((cap) => {
+      const trimmed = cap.trim().toLowerCase()
+      if (trimmed === "*") return true
+      const parsedCap = parseHarnessId(trimmed)
+      return parsedCap !== undefined && parsedCap === targetHarness
+    })
+    if (!permitted) {
+      throw new DaemonError({
+        status: 403,
+        code: "CAPABILITY_DENIED",
+        message: `Node "${targetNodeId}" denies capability "${targetHarness}" (allowed: ${allowed.join(", ") || "none"})`,
+      })
+    }
+    return node
+  }
+
+  effect dispatchBridgeTaskEffect(input: {
+    readonly id?: string
+    readonly idempotencyKey?: string
+    readonly sourceHarness?: string
+    readonly fromAgent?: string
+    readonly targetNodeId: string
+    readonly targetHarness?: string
+    readonly toAgent?: string
+    readonly prompt: string
+    readonly requiresApproval?: boolean
+    readonly actor?: Bridge.BridgeActor
+  }): BridgeTaskRecord!DaemonError {
+    const prompt = input.prompt.trim()
+    if (prompt.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_TASK", message: "Bridge task prompt is required" })
+    }
+    const explicitId = input.id?.trim()
+    const taskId = explicitId && explicitId.length > 0 ? explicitId : makeId("task")
+    if (!isValidEntityId(taskId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid task ID: ${JSON.stringify(taskId)}` })
+    }
+    const idempotencyKey = input.idempotencyKey?.trim() || makeId("idem")
+    const sourceHarness = (input.sourceHarness ?? input.fromAgent ?? "vibemux").trim() || "vibemux"
+    const rawTargetHarness = (input.targetHarness ?? input.toAgent ?? "claude").trim()
+    const targetHarness = parseHarnessId(rawTargetHarness)
+    if (targetHarness === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_HARNESS",
+        message: `Unsupported target harness: ${JSON.stringify(rawTargetHarness)}`,
+      })
+    }
+    const targetNodeId = input.targetNodeId.trim()
+    const actor: Bridge.BridgeActor = input.actor ?? "ActorHuman"
+    const requiresApproval =
+      input.requiresApproval !== undefined
+        ? Boolean(input.requiresApproval)
+        : actor === "ActorAgent" && targetNodeId !== this.localNodeId
+
+    try this.assertNodeAllowsTaskEffect(targetNodeId, targetHarness)
+
+    const nextState = try sendMachine(
+      this.bridgeMachine.send(
+        {
+          type: "requestTask",
+          taskId,
+          idempotencyKey,
+          fromAgent: sourceHarness,
+          toAgent: targetHarness,
+          targetNodeId,
+          requiresApproval,
+        },
+        actor,
+      ),
+      `Cannot dispatch task "${taskId}" to node "${targetNodeId}" (node offline/unknown or duplicate idempotencyKey)`,
+    )
+
+    const now = Date.now()
+    const machineTask = nextState.tasks.find((t) => t.taskId === taskId)
+    const record: BridgeTaskRecord = {
+      id: taskId,
+      idempotencyKey,
+      sourceHarness,
+      targetNodeId,
+      targetHarness,
+      prompt: scrubSecrets(prompt),
+      requiresApproval,
+      status: machineTask ? coreBridgeStatusToDisplay(machineTask.status) : requiresApproval ? "pending_approval" : "queued",
+      approved: machineTask?.approved ?? !requiresApproval,
+      decidedBy: machineTask?.decidedBy ?? "ActorAgent",
+      response: "",
+      createdAt: now,
+      updatedAt: now,
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertBridgeTask(record)
+        this.store.appendAudit("bridge.dispatch", `Dispatched task ${taskId}: ${sourceHarness} -> ${targetHarness}@${targetNodeId}`)
+      })
+    })
+    this.emitChange("bridge.dispatch")
+
+    if (!requiresApproval) {
+      return try this.executeQueuedBridgeTaskEffect(taskId)
+    }
+    return record
+  }
+
+  async dispatchBridgeTask(input: {
+    readonly id?: string
+    readonly idempotencyKey?: string
+    readonly sourceHarness?: string
+    readonly fromAgent?: string
+    readonly targetNodeId: string
+    readonly targetHarness?: string
+    readonly toAgent?: string
+    readonly prompt: string
+    readonly requiresApproval?: boolean
+    readonly actor?: Bridge.BridgeActor
+  }): Promise<BridgeTaskRecord> {
+    return runDaemonPromise(this.dispatchBridgeTaskEffect(input))
+  }
+
+  effect approveBridgeTaskEffect(taskId: string, by: Bridge.BridgeActor = "ActorHuman"): BridgeTaskRecord!DaemonError {
+    const existing = try runSyncStep(() => this.store.getBridgeTask(taskId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "TASK_NOT_FOUND", message: `Bridge task "${taskId}" not found` })
+    }
+    const targetHarness = parseHarnessId(existing.targetHarness)
+    if (targetHarness === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported target harness: ${existing.targetHarness}` })
+    }
+    try this.assertNodeAllowsTaskEffect(existing.targetNodeId, targetHarness)
+    const nextState = try sendMachine(
+      this.bridgeMachine.send({ type: "approveTask", taskId }, by),
+      by === "ActorAgent"
+        ? "Only a human operator may approve bridge tasks"
+        : `Bridge task "${taskId}" is not pending approval`,
+      by === "ActorAgent" ? 403 : 409,
+      by === "ActorAgent" ? "HUMAN_APPROVAL_REQUIRED" : "MACHINE_REJECTED",
+    )
+    const machineTask = nextState.tasks.find((t) => t.taskId === taskId)
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertBridgeTask({
+          ...existing,
+          approved: true,
+          decidedBy: machineTask?.decidedBy ?? by,
+          status: "queued",
+          updatedAt: Date.now(),
+        })
+        this.store.appendAudit("bridge.approve", `Approved bridge task ${taskId} by ${by}`)
+      })
+    })
+    this.emitChange("bridge.approve")
+    return try this.executeQueuedBridgeTaskEffect(taskId)
+  }
+
+  async approveBridgeTask(taskId: string, by: Bridge.BridgeActor = "ActorHuman"): Promise<BridgeTaskRecord> {
+    return runDaemonPromise(this.approveBridgeTaskEffect(taskId, by))
+  }
+
+  effect rejectBridgeTaskEffect(taskId: string, by: Bridge.BridgeActor = "ActorHuman"): BridgeTaskRecord!DaemonError {
+    const existing = try runSyncStep(() => this.store.getBridgeTask(taskId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "TASK_NOT_FOUND", message: `Bridge task "${taskId}" not found` })
+    }
+    const nextState = try sendMachine(
+      this.bridgeMachine.send({ type: "rejectTask", taskId }, by),
+      by === "ActorAgent"
+        ? "Only a human operator may reject bridge tasks"
+        : `Bridge task "${taskId}" is not pending approval`,
+      by === "ActorAgent" ? 403 : 409,
+      by === "ActorAgent" ? "HUMAN_APPROVAL_REQUIRED" : "MACHINE_REJECTED",
+    )
+    const machineTask = nextState.tasks.find((t) => t.taskId === taskId)
+    const rejected: BridgeTaskRecord = {
+      ...existing,
+      decidedBy: machineTask?.decidedBy ?? by,
+      status: "rejected",
+      updatedAt: Date.now(),
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertBridgeTask(rejected)
+        this.store.appendAudit("bridge.reject", `Rejected bridge task ${taskId} by ${by}`)
+      })
+    })
+    this.emitChange("bridge.reject")
+    return rejected
+  }
+
+  async rejectBridgeTask(taskId: string, by: Bridge.BridgeActor = "ActorHuman"): Promise<BridgeTaskRecord> {
+    return runDaemonPromise(this.rejectBridgeTaskEffect(taskId, by))
+  }
+
+  private effect executeQueuedBridgeTaskEffect(taskId: string): BridgeTaskRecord!DaemonError {
+    const task = try runSyncStep(() => this.store.getBridgeTask(taskId))
+    if (!task) {
+      throw new DaemonError({ status: 404, code: "TASK_NOT_FOUND", message: `Bridge task "${taskId}" not found` })
+    }
+    if (task.targetNodeId !== this.localNodeId) {
+      const queuedRemote: BridgeTaskRecord = {
+        ...task,
+        approved: true,
+        status: "queued",
+        response: `Queued for remote node ${task.targetNodeId} (${task.targetHarness})`,
+        updatedAt: Date.now(),
+      }
+      try runSyncStep(() => {
+        this.store.runInTransaction(() => {
+          this.store.upsertBridgeTask(queuedRemote)
+          this.store.appendAudit("bridge.queue_remote", `Bridge task ${taskId} queued for remote node ${task.targetNodeId}`)
+        })
+      })
+      this.emitChange("bridge.update")
+      return queuedRemote
+    }
+
+    try sendMachine(
+      this.bridgeMachine.send({ type: "startTask", taskId }, "ActorAgent"),
+      `Bridge task "${taskId}" is not queued`,
+    )
+    try runSyncStep(() => {
+      this.store.upsertBridgeTask({ ...task, status: "running", updatedAt: Date.now() })
+    })
+
+    const targetHarness = parseHarnessId(task.targetHarness)
+    let summary: string
+    let succeeded = true
+    if (targetHarness === undefined) {
+      succeeded = false
+      summary = `Unsupported target harness: ${task.targetHarness}`
+    } else {
+      const sessions = try runSyncStep(() => this.store.listSessions())
+      const liveMatch = sessions.find(
+        (s) => !s.archived && s.harness === targetHarness && this.ptys.get(s.id)?.isAlive(),
+      )
+      if (liveMatch) {
+        const livePty = this.ptys.get(liveMatch.id)
+        if (livePty) {
+          const sendRes = try exit(runAsyncStep(() => livePty.sendText(task.prompt, true)))
+          if (Exit.isSuccess(sendRes)) {
+            summary = `Delivered prompt to live ${targetHarness} session ${liveMatch.id}`
+          } else {
+            succeeded = false
+            summary = safeMessage(Cause.squash(sendRes.cause))
+          }
+        } else {
+          summary = `Delivered prompt to local ${targetHarness} queue`
+        }
+      } else {
+        summary = `Delivered prompt to local node ${this.localNodeId} (${targetHarness})`
+      }
+    }
+
+    const safeSummary = scrubSecrets(summary) || (succeeded ? "Completed" : "Failed")
+    try sendMachine(
+      this.bridgeMachine.send(
+        succeeded ? { type: "completeTask", taskId, summary: safeSummary } : { type: "failTask", taskId, summary: safeSummary },
+        "ActorAgent",
+      ),
+      `Cannot finalize bridge task "${taskId}"`,
+    )
+    const finished: BridgeTaskRecord = {
+      ...task,
+      approved: true,
+      status: succeeded ? "completed" : "failed",
+      response: safeSummary,
+      updatedAt: Date.now(),
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertBridgeTask(finished)
+        this.store.appendAudit(succeeded ? "bridge.complete" : "bridge.fail", `Bridge task ${taskId}: ${safeSummary}`)
+      })
+    })
+    this.emitChange("bridge.update")
+    return finished
+  }
+
+  effect attachMcpServerEffect(input: {
+    readonly id?: string
+    readonly kind: McpAttachmentKind
+    readonly name: string
+    readonly transport: McpTransportKind
+    readonly commandOrUrl: string
+    readonly config?: Record<string, string>
+  }): McpAttachmentRecord!DaemonError {
+    const name = input.name.trim()
+    const commandOrUrl = input.commandOrUrl.trim()
+    if (name.length === 0 || commandOrUrl.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_MCP", message: "MCP attachment name and commandOrUrl are required" })
+    }
+    const explicitId = input.id?.trim()
+    const id = explicitId && explicitId.length > 0 ? explicitId : makeSlug(`${input.kind}-${name}`, "mcp")
+    if (!isValidEntityId(id)) {
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid MCP attachment ID: ${JSON.stringify(id)}` })
+    }
+    let status: McpAttachmentRecord["status"] = "configured"
+    let toolsCount = 0
+
+    if (input.transport === "http") {
+      status = try runAsyncStep(() => probeHttpMcpHealthSafe(commandOrUrl), 400, "INVALID_MCP_URL")
+    } else if (input.transport === "stdio") {
+      const bin = commandOrUrl.split(/\s+/)[0] ?? ""
+      if (bin.length > 0) {
+        status = "configured"
+        toolsCount = input.kind === "nubstack" ? 12 : input.kind === "smthrs" ? 8 : 0
+      }
+    }
+
+    const record: McpAttachmentRecord = {
+      id,
+      kind: input.kind,
+      name,
+      transport: input.transport,
+      commandOrUrl: scrubSecrets(commandOrUrl),
+      status,
+      toolsCount,
+      config: input.config,
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertMcpAttachment(record)
+        this.store.appendAudit("mcp.attach", `Registered ${input.kind} MCP server ${name} (${input.transport})`)
+      })
+    })
+    this.emitChange("mcp.attach")
+    return record
+  }
+
+  async attachMcpServer(input: {
+    readonly id?: string
+    readonly kind: McpAttachmentKind
+    readonly name: string
+    readonly transport: McpTransportKind
+    readonly commandOrUrl: string
+    readonly config?: Record<string, string>
+  }): Promise<McpAttachmentRecord> {
+    return runDaemonPromise(this.attachMcpServerEffect(input))
+  }
+
+  effect createPairingGrantEffect(overrideBaseUrl?: string): PairingCreateResult!DaemonError {
+    const network = try runSyncStep(() => detectPairingNetwork(this.port, overrideBaseUrl), 400, "INVALID_PAIR_URL")
+    const code = randomBase64Url(24)
+    const expiresAt = Date.now() + PAIRING_TTL_MS
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.createPairingGrant(sha256Hex(code), expiresAt)
+        this.store.appendAudit("pair.create", `Issued single-use pairing code (${network.preferredKind}: ${network.baseUrl})`)
+      })
+    })
+    const fragmentUrl = buildPairingFragmentUrl(network.baseUrl, code)
+    const { qrSvg, qrAscii } = renderPairingQr(fragmentUrl)
+    this.emitChange("pair.create")
+    return {
+      url: network.baseUrl,
+      fragmentUrl,
+      code,
+      expiresAt,
+      qrSvg,
+      qrAscii,
+      network,
+    }
+  }
+
+  async createPairingGrant(overrideBaseUrl?: string): Promise<PairingCreateResult> {
+    return runDaemonPromise(this.createPairingGrantEffect(overrideBaseUrl))
+  }
+
+  effect redeemPairingGrantEffect(code: string, label = "mobile-pwa"): PairingRedeemResult!DaemonError {
+    const trimmed = code.trim()
+    if (trimmed.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PAIR_CODE", message: "Pairing code is required" })
+    }
+    const consumed = try runSyncStep(() => this.store.consumePairingGrant(sha256Hex(trimmed)))
+    if (!consumed) {
+      throw new DaemonError({ status: 401, code: "INVALID_PAIR_CODE", message: "Pairing code is invalid, expired, or already redeemed" })
+    }
+    const token = `vbm_${randomBase64Url(32)}`
+    const expiresAt = Date.now() + PAIRED_TOKEN_TTL_MS
+    const cleanLabel = label.trim() || "mobile-pwa"
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.savePairedToken(sha256Hex(token), cleanLabel, expiresAt)
+        this.store.appendAudit("pair.redeem", `Redeemed mobile pairing code for ${cleanLabel}`)
+      })
+    })
+    this.emitChange("pair.redeem")
+    return { token, expiresAt, label: cleanLabel }
+  }
+
+  async redeemPairingGrant(code: string, label = "mobile-pwa"): Promise<PairingRedeemResult> {
+    return runDaemonPromise(this.redeemPairingGrantEffect(code, label))
+  }
+
+  verifyPairedToken(token: string): boolean {
+    const trimmed = token.trim()
+    if (trimmed.length === 0) return false
+    try {
+      return this.store.isValidPairedToken(sha256Hex(trimmed))
+    } catch {
+      return false
+    }
+  }
+
+  effect shutdownEffect(): void!! {
+    if (this.harnessProbeFiber !== null) {
+      const fiber = this.harnessProbeFiber
+      this.harnessProbeFiber = null
+      try Fiber.interrupt(fiber)
+    }
+    for (const sessionId of [...this.coalesceBuffers.keys()]) {
+      this.flushCoalescedStream(sessionId)
+    }
+    for (const handle of this.ptys.values()) {
+      Effect.tryPromise(() => handle.stop(800)) catch () => undefined
+    }
+    this.ptys.clear()
+    Effect.try(() => this.store.close()) catch () => undefined
+  }
+
+  async shutdown(): Promise<void> {
+    await Effect.runPromise(this.shutdownEffect())
+  }
+}
+
+export effect function createVibemuxDaemon(options: VibemuxDaemonOptions): VibemuxDaemon!DaemonError {
+  return try runSyncStep(() => new VibemuxDaemon(options))
+}

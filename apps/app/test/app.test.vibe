@@ -1,0 +1,283 @@
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+import { assert, it } from "@effect/vitest"
+import { Machine, machine } from "../gen/app.effect.vibe"
+import { parseAnsiLines } from "../src/ansi.ts"
+import { App } from "../src/App.tsx"
+import { createControlPlaneStore } from "../src/controlPlaneStore.ts"
+import {
+  type ConnectedSnapshot,
+  type StreamChunkEvent,
+  hasPairFragmentParam,
+  isSafeQrSvg,
+  isWorktreeAutoMergeable,
+  isWorktreeBackupable,
+  isWorktreePruneSafe,
+  isWorktreeVerifiable,
+  normalizePermissionMode,
+  normalizeProvider,
+  parseCheckpoints,
+  parsePairFragment,
+  parsePairingCreate,
+  parsePairingRedeem,
+  parseSessionDiff,
+  parseSnapshot,
+} from "../src/types.ts"
+
+const sampleConnectedSnapshot: ConnectedSnapshot = {
+  connected: true,
+  version: "0.1.0",
+  daemon: { pid: 100, port: 4290, uptimeMs: 5000, dataDir: "/tmp/vibemux", harnesses: [] },
+  projects: [
+    { id: "p1", name: "p1", rootPath: "/repos/p1", rootSessionId: "s1", createdAt: 1, activeSessions: 1 },
+  ],
+  sessions: [
+    {
+      id: "s1",
+      projectId: "p1",
+      parentId: null,
+      rootId: "s1",
+      harness: "claude",
+      accountId: null,
+      worktreePath: "/repos/p1",
+      branch: "develop",
+      status: "working",
+      oscState: "working",
+      oscMessage: "building",
+      pid: 200,
+      alive: true,
+      archived: false,
+      createdAt: 1,
+      updatedAt: 2,
+      lineCount: 1,
+      recentOutput: "init\n",
+    },
+  ],
+  accounts: [],
+  quotaPolicy: { allowCrossProviderFailover: false, activeAccountId: "", blockedReason: "" },
+  worktrees: [],
+  disk: { budgetMb: 8000, freeDiskMb: 40000, minFreeDiskMb: 10000, totalUsedMb: 0 },
+  nodes: [],
+  tasks: [],
+  mcpAttachments: [],
+  audit: [],
+}
+
+it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store safety guarantees", () => effect {
+  provide machine() {
+    const m = try Machine
+    const mesh = try m.send({ type: "selectPanel", panel: "PanelMesh" })
+    const withProject = try m.send({ type: "selectProject", projectId: "vibemux" })
+    const samePanelTag = m.send({ type: "selectPanel", panel: "PanelMesh" }) catch (error) => error._tag
+
+    const storeCheck = try Effect.tryPromise(async () => {
+      let eventsOpened = 0
+      let streamOpened = 0
+      const offlineStore = createControlPlaneStore({
+        fetchSnapshot: () => Promise.resolve({ connected: false, reason: "Daemon offline" }),
+        postAction: () => Promise.resolve({ ok: false, offline: true, error: "Daemon offline" }),
+        searchArchive: () => Promise.resolve([]),
+        subscribeEvents: () => {
+          eventsOpened += 1
+          return () => {}
+        },
+        subscribeSessionStream: () => {
+          streamOpened += 1
+          return () => {}
+        },
+      })
+      const unsub = offlineStore.subscribe(() => {})
+      await offlineStore.refresh()
+      unsub()
+
+      let fetchCalls = 0
+      const pendingResolvers: ((snap: ConnectedSnapshot) => void)[] = []
+      const hooks: {
+        pushChunk: ((chunk: StreamChunkEvent) => void) | null
+      } = { pushChunk: null }
+      const liveStore = createControlPlaneStore({
+        fetchSnapshot: () => {
+          fetchCalls += 1
+          return new Promise<ConnectedSnapshot>((resolve) => {
+            pendingResolvers.push(resolve)
+          })
+        },
+        postAction: () => Promise.resolve({ ok: true }),
+        searchArchive: () => Promise.resolve([]),
+        subscribeEvents: () => () => {},
+        subscribeSessionStream: (_id, onChunk) => {
+          hooks.pushChunk = onChunk
+          return () => {
+            hooks.pushChunk = null
+          }
+        },
+      })
+      const unsubLive = liveStore.subscribe(() => {})
+      await Promise.resolve()
+      pendingResolvers.shift()?.(sampleConnectedSnapshot)
+      await Promise.resolve()
+      await Promise.resolve()
+      const p1 = liveStore.refresh()
+      const p2 = liveStore.refresh()
+      const p3 = liveStore.refresh()
+      const callsWhileInFlight = fetchCalls
+      pendingResolvers.shift()?.(sampleConnectedSnapshot)
+      await Promise.all([p1, p2, p3])
+      await Promise.resolve()
+      pendingResolvers.shift()?.(sampleConnectedSnapshot)
+      await Promise.resolve()
+      await Promise.resolve()
+      const beforeChunkSnapshot = liveStore.getSnapshot().snapshot
+      hooks.pushChunk?.({ seq: 2, text: "line2\n", oscState: "working", status: "working", oscMessage: "building" })
+      const afterSameMetaSnapshot = liveStore.getSnapshot().snapshot
+      hooks.pushChunk?.({ seq: 3, text: "done\n", oscState: "done", status: "done", oscMessage: "" })
+      const afterChangedMetaSnapshot = liveStore.getSnapshot().snapshot
+      unsubLive()
+
+      let tokenState: string | null = "stale_token"
+      const authStore = createControlPlaneStore({
+        fetchSnapshot: () =>
+          Promise.resolve({ connected: false, reason: "Auth required", authRequired: true }),
+        postAction: () => Promise.resolve({ ok: false, status: 401, error: "Unauthorized" }),
+        searchArchive: () => Promise.resolve([]),
+        getAuthToken: () => tokenState,
+        setAuthToken: (next) => {
+          tokenState = next
+        },
+        subscribeEvents: () => () => {},
+        subscribeSessionStream: () => () => {},
+      })
+      const unsubAuth = authStore.subscribe(() => {})
+      await authStore.refresh()
+      const authState = authStore.getSnapshot()
+      unsubAuth()
+
+      return {
+        eventsOpened,
+        streamOpened,
+        connected: offlineStore.getSnapshot().snapshot.connected,
+        coalescedFetchCalls: callsWhileInFlight,
+        totalFetchCalls: fetchCalls,
+        sameRefOnUnchangedMeta: beforeChunkSnapshot === afterSameMetaSnapshot,
+        newRefOnChangedMeta: beforeChunkSnapshot !== afterChangedMetaSnapshot,
+        authClearedToken: tokenState === null,
+        authPaired: authState.paired,
+        authRequired: !authState.snapshot.connected && authState.snapshot.authRequired === true,
+      }
+    })
+
+    try Effect.try(() => {
+      const ansiLines = parseAnsiLines("\u001b]7501;working\u0007\u001b[32mPASS\u001b[0m build \u001b[31mERR\u001b[0m")
+      const offlineParsed = parseSnapshot("<!doctype html><html></html>")
+      const pairPayload = btoa(JSON.stringify({ url: "http://100.64.0.9:4290", code: "abc123xyz" }))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replaceAll("=", "")
+      const parsedPair = parsePairFragment(`#pair=${pairPayload}`)
+      const malformedHasPair = hasPairFragmentParam("#pair=!!!bad!!!")
+      const malformedParsedPair = parsePairFragment("#pair=!!!bad!!!")
+      const parsedCheckpoints = parseCheckpoints({
+        checkpoints: [
+          { sessionId: "vibemux", turn: 1, refName: "refs/vibemux/checkpoints/vibemux/1", commitSha: "deadbeef1234", label: "pre-prompt", createdAt: 1700000001000 },
+        ],
+      })
+      const parsedDiff = parseSessionDiff({
+        sessionId: "vibemux",
+        fromTurn: 1,
+        toTurn: 2,
+        files: [{ path: "src/App.tsx", additions: 12, deletions: 3 }],
+        patch: "+const ok = true;\n-const ok = false;\n",
+        truncated: false,
+      })
+      const safeSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/><path d="M0 0h2v2H0z"/></svg>'
+      const parsedPairing = parsePairingCreate({
+        url: "http://100.64.0.9:4290",
+        fragmentUrl: `http://100.64.0.9:4290/#pair=${pairPayload}`,
+        code: "abc123xyz",
+        expiresAt: 1700000300000,
+        qrSvg: safeSvg,
+        qrAscii: "##",
+        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4290", tailscaleIp: "100.64.0.9", loopbackUrl: "http://127.0.0.1:4290" },
+      })
+      const maliciousPairing = parsePairingCreate({
+        url: "http://100.64.0.9:4290",
+        fragmentUrl: `http://100.64.0.9:4290/#pair=${pairPayload}`,
+        code: "abc123xyz",
+        expiresAt: 1700000300000,
+        qrSvg: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        qrAscii: "##",
+        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4290", loopbackUrl: "http://127.0.0.1:4290" },
+      })
+      const parsedRedeem = parsePairingRedeem({ token: "vbm_test_token", expiresAt: null, label: "mobile-pwa" })
+      const baseWt = {
+        id: "wt-1",
+        repoRoot: "/repos/vibemux",
+        path: "/repos/vibemux/.worktrees/wt-1",
+        branch: "feat/test",
+        sizeMb: 420,
+        dirty: false,
+        unpushedCommits: 0,
+        mergedToDevelop: false,
+        testsPassed: false,
+        backedUp: false,
+        backupRef: "",
+        pruned: false,
+        external: false,
+        source: "managed",
+      }
+      const dirtyUnbackedWt = { ...baseWt, dirty: true, status: "WtDirty" as const }
+      const dirtyBackedUpWt = { ...baseWt, dirty: true, backedUp: true, backupRef: "attic/wt.bundle", status: "WtBackedUp" as const }
+      const activeUnpushedWt = { ...baseWt, dirty: false, unpushedCommits: 2, status: "WtActive" as const }
+      const verifiedWt = { ...baseWt, dirty: false, testsPassed: true, status: "WtVerified" as const }
+      const prunedWt = { ...baseWt, pruned: true, status: "WtPruned" as const }
+
+      assert.strictEqual(typeof App, "function")
+      assert.strictEqual(mesh.activePanel, "PanelMesh")
+      assert.strictEqual(withProject.selectedProjectId, "vibemux")
+      assert.strictEqual(samePanelTag, "Rejected")
+      assert.strictEqual(storeCheck.eventsOpened, 0)
+      assert.strictEqual(storeCheck.streamOpened, 0)
+      assert.strictEqual(storeCheck.connected, false)
+      assert.strictEqual(storeCheck.coalescedFetchCalls, 2)
+      assert.strictEqual(storeCheck.totalFetchCalls, 3)
+      assert.strictEqual(storeCheck.sameRefOnUnchangedMeta, true)
+      assert.strictEqual(storeCheck.newRefOnChangedMeta, true)
+      assert.strictEqual(storeCheck.authClearedToken, true)
+      assert.strictEqual(storeCheck.authPaired, false)
+      assert.strictEqual(storeCheck.authRequired, true)
+      assert.strictEqual(offlineParsed.connected, false)
+      assert.strictEqual(ansiLines.length, 1)
+      assert.strictEqual(ansiLines[0]?.segments[0]?.text, "PASS")
+      assert.strictEqual(ansiLines[0]?.segments[0]?.className, "text-ok")
+      assert.strictEqual(ansiLines[0]?.segments[2]?.text, "ERR")
+      assert.strictEqual(ansiLines[0]?.segments[2]?.className, "text-destructive")
+      assert.strictEqual(isSafeQrSvg(safeSvg), true)
+      assert.strictEqual(isSafeQrSvg('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject/></svg>'), false)
+      assert.strictEqual(isSafeQrSvg('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>'), false)
+      assert.strictEqual(isSafeQrSvg('<svg xmlns="http://www.w3.org/2000/svg"><rect href="javascript:alert(1)"/></svg>'), false)
+      assert.strictEqual(maliciousPairing, null)
+      assert.strictEqual(isWorktreeVerifiable(activeUnpushedWt), true)
+      assert.strictEqual(isWorktreeVerifiable(dirtyUnbackedWt), false)
+      assert.strictEqual(isWorktreeAutoMergeable(verifiedWt), true)
+      assert.strictEqual(isWorktreeAutoMergeable(activeUnpushedWt), false)
+      assert.strictEqual(isWorktreeBackupable(dirtyUnbackedWt), true)
+      assert.strictEqual(isWorktreeBackupable(dirtyBackedUpWt), false)
+      assert.strictEqual(isWorktreePruneSafe(dirtyUnbackedWt), false)
+      assert.strictEqual(isWorktreePruneSafe(activeUnpushedWt), false)
+      assert.strictEqual(isWorktreePruneSafe(dirtyBackedUpWt), true)
+      assert.strictEqual(isWorktreePruneSafe(prunedWt), false)
+      assert.strictEqual(normalizePermissionMode("auto-edits"), "auto-edits")
+      assert.strictEqual(normalizePermissionMode("plan"), "plan")
+      assert.strictEqual(normalizeProvider("google"), "agy")
+      assert.strictEqual(normalizeProvider("openai"), "codex")
+      assert.strictEqual(parsedPair?.code, "abc123xyz")
+      assert.strictEqual(parsedPair?.url, "http://100.64.0.9:4290")
+      assert.strictEqual(malformedHasPair, true)
+      assert.strictEqual(malformedParsedPair, null)
+      assert.strictEqual(parsedCheckpoints.length, 1)
+      assert.strictEqual(parsedCheckpoints[0]?.turn, 1)
+      assert.strictEqual(parsedDiff?.files[0]?.additions, 12)
+      assert.strictEqual(parsedPairing?.network.preferredKind, "tailscale")
+      assert.strictEqual(parsedRedeem?.token, "vbm_test_token")
+    })
+  }
+})

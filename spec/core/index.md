@@ -1,0 +1,8 @@
+# Core Models
+
+Formal state machines owned by `@vibemux/core`:
+
+- [Quota Router](./quota.md) — multi-account 5-hour and weekly quota tracking with deterministic failover across Claude, Codex, and Antigravity profiles.
+- [Session Multiplexer](./session.md) — strict 1-root-chat-per-project hierarchy, persistent child sub-agents, `OSC 7501` status transitions, and archival.
+- [Worktree Lifecycle](./worktree.md) — disk budget guards, test-gated auto-merge to `develop`, safe WIP backup pushes, and zero-data-loss pruning.
+- [Agent Bridge](./bridge.md) — Any-Agent-Through-Any-Agent cross-harness and cross-machine task dispatch with human approval gates and append-only audit.

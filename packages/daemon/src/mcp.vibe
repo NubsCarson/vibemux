@@ -1,0 +1,529 @@
+// spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
+import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core"
+import { DaemonError, type VibemuxDaemon } from "./daemon.vibe"
+import { parseRateLimitWindow } from "./types.vibe"
+
+export interface McpToolDefinition {
+  readonly name: string
+  readonly description: string
+  readonly inputSchema: Record<string, unknown>
+}
+
+export interface JsonRpcRequest {
+  readonly jsonrpc?: unknown
+  readonly id?: unknown
+  readonly method?: unknown
+  readonly params?: unknown
+}
+
+export interface JsonRpcResponse {
+  readonly jsonrpc: "2.0"
+  readonly id: string | number | null
+  readonly result?: unknown
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown }
+}
+
+export const VIBEMUX_MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "vibemux_status",
+    description: "Return live vibemux control plane status, projects, sessions, quotas, disk budget, mesh nodes, and pending tasks.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "vibemux_ls",
+    description: "List projects, active or archived sessions, and detected official CLI harnesses.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string" },
+        includeArchived: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "vibemux_spawn",
+    description: "Spawn a persistent child agent or shell session under an existing project.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId"],
+      properties: {
+        projectId: { type: "string" },
+        harness: { type: "string", enum: ["claude", "codex", "agy", "shell", "docker"] },
+        permissionMode: { type: "string", enum: ["supervised", "auto-edits", "full-access", "plan"] },
+        accountId: { type: "string" },
+        worktreePath: { type: "string" },
+        branch: { type: "string" },
+        dockerImage: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "vibemux_send",
+    description: "Send input or an @claude/@codex/@agy/@node routed prompt to a session.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId", "text"],
+      properties: {
+        sessionId: { type: "string" },
+        text: { type: "string" },
+        submit: { type: "boolean" },
+        paste: { type: "boolean" },
+        mode: { type: "string", enum: ["auto", "queue", "immediate"] },
+      },
+    },
+  },
+  {
+    name: "vibemux_capture",
+    description: "Capture recent secret-scrubbed terminal output and OSC 7501 status for a session.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        maxChars: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "vibemux_ask",
+    description: "Send a prompt to a session, harness, or mesh node and return the captured snippet or dispatched bridge task.",
+    inputSchema: {
+      type: "object",
+      required: ["prompt"],
+      properties: {
+        sessionId: { type: "string" },
+        projectId: { type: "string" },
+        target: { type: "string" },
+        prompt: { type: "string" },
+        waitMs: { type: "number" },
+        requiresApproval: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "vibemux_search",
+    description: "Search live and archived session transcripts using SQLite FTS5.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "vibemux_quota",
+    description: "Inspect accounts and rolling 5h/weekly quotas, record usage, trigger rate-limit cooldown, or toggle cross-provider failover.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["status", "register", "usage", "rate_limit", "policy"] },
+        accountId: { type: "string" },
+        provider: { type: "string" },
+        label: { type: "string" },
+        profileDir: { type: "string" },
+        cap5h: { type: "number" },
+        capWeekly: { type: "number" },
+        tokens: { type: "number" },
+        cooldownSeconds: { type: "number" },
+        window: { type: "string", enum: ["5h", "weekly", "unknown"] },
+        allowCrossProviderFailover: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "vibemux_worktrees",
+    description: "List, scan, verify (preset targets only), merge to develop, safely back up, or zero-data-loss prune git worktrees.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "scan", "verify", "merge", "backup", "prune"] },
+        worktreeId: { type: "string" },
+        target: { type: "string", enum: ["quick", "check", "ios", "android", "browser"] },
+        pushRemote: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "vibemux_bridge_dispatch",
+    description: "Dispatch a cross-agent or cross-machine prompt with idempotency and human approval gates.",
+    inputSchema: {
+      type: "object",
+      required: ["targetNodeId", "prompt"],
+      properties: {
+        targetNodeId: { type: "string" },
+        targetHarness: { type: "string" },
+        sourceHarness: { type: "string" },
+        prompt: { type: "string" },
+        idempotencyKey: { type: "string" },
+        requiresApproval: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "vibemux_bridge_approve",
+    description: "Human-gated bridge approval/rejection endpoint (formally refused for agent actors; use CLI or Control Plane UI).",
+    inputSchema: {
+      type: "object",
+      required: ["taskId"],
+      properties: {
+        taskId: { type: "string" },
+        decision: { type: "string", enum: ["approve", "reject"] },
+      },
+    },
+  },
+  {
+    name: "vibemux_diff",
+    description: "Return per-turn or working-tree git numstat and secret-scrubbed unified diff for a session.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        fromTurn: { type: "number" },
+        toTurn: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "vibemux_rollback",
+    description: "Roll back a session's isolated worktree to a captured hidden git checkpoint turn.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId", "turn"],
+      properties: {
+        sessionId: { type: "string" },
+        turn: { type: "number" },
+      },
+    },
+  },
+]
+
+function readStr(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key]
+  return typeof value === "string" ? value : undefined
+}
+
+function readNum(obj: Record<string, unknown>, key: string): number | undefined {
+  const value = obj[key]
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function readBool(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const value = obj[key]
+  return typeof value === "boolean" ? value : undefined
+}
+
+function isValidRpcId(value: unknown): value is string | number | null {
+  return value === null || typeof value === "string" || (typeof value === "number" && Number.isFinite(value))
+}
+
+effect function executeMcpToolEffect(
+  daemon: VibemuxDaemon,
+  name: string,
+  args: Record<string, unknown>,
+): unknown!DaemonError {
+  if (name === "vibemux_status") {
+    return try daemon.getSnapshotEffect()
+  }
+  if (name === "vibemux_ls") {
+    const snap = try daemon.getSnapshotEffect()
+    const projectId = readStr(args, "projectId")
+    const includeArchived = readBool(args, "includeArchived") ?? false
+    const sessions = snap.sessions.filter(
+      (s) => (projectId ? s.projectId === projectId : true) && (includeArchived || !s.archived),
+    )
+    return { projects: snap.projects, sessions, harnesses: snap.daemon.harnesses }
+  }
+  if (name === "vibemux_spawn") {
+    const projectId = readStr(args, "projectId") ?? ""
+    return try daemon.spawnSessionEffect({
+      projectId,
+      harness: readStr(args, "harness"),
+      permissionMode: readStr(args, "permissionMode"),
+      accountId: readStr(args, "accountId"),
+      worktreePath: readStr(args, "worktreePath"),
+      branch: readStr(args, "branch"),
+      dockerImage: readStr(args, "dockerImage"),
+    })
+  }
+  if (name === "vibemux_send") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const text = readStr(args, "text") ?? ""
+    return try daemon.sendToSessionEffect(sessionId, {
+      text,
+      submit: readBool(args, "submit") ?? true,
+      paste: readBool(args, "paste"),
+      mode: readStr(args, "mode"),
+      actor: "ActorAgent",
+    })
+  }
+  if (name === "vibemux_capture") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    return try daemon.captureSessionEffect(sessionId, readNum(args, "maxChars") ?? 16384)
+  }
+  if (name === "vibemux_ask") {
+    const prompt = readStr(args, "prompt") ?? ""
+    const target = readStr(args, "target")
+    const sessionId = readStr(args, "sessionId")
+    const projectId = readStr(args, "projectId")
+    const waitMs = Math.max(0, Math.min(10000, Math.floor(readNum(args, "waitMs") ?? 250)))
+    const snap = try daemon.getSnapshotEffect()
+    if (target) {
+      const node = snap.nodes.find((n) => n.id === target || n.name === target)
+      if (node) {
+        const reqApproval = readBool(args, "requiresApproval")
+        return try daemon.dispatchBridgeTaskEffect({
+          sourceHarness: "mcp",
+          targetNodeId: node.id,
+          targetHarness: "claude",
+          prompt,
+          requiresApproval: reqApproval ?? (node.id !== daemon.localNodeId),
+          actor: "ActorAgent",
+        })
+      }
+    }
+    const chosenSessionId =
+      sessionId ??
+      snap.sessions.find((s) => !s.archived && (!projectId || s.projectId === projectId))?.id
+    if (!chosenSessionId) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: "No active session available for vibemux_ask" })
+    }
+    const formattedPrompt = target ? `@${target} ${prompt}` : prompt
+    const routed = try daemon.sendToSessionEffect(chosenSessionId, {
+      text: formattedPrompt,
+      submit: true,
+      actor: "ActorAgent",
+    })
+    if (routed.dispatchedTask) return routed.dispatchedTask
+    if (waitMs > 0) {
+      try sleep(Duration.millis(waitMs))
+    }
+    const finalSessionId = routed.routedToSessionId ?? chosenSessionId
+    return try daemon.captureSessionEffect(finalSessionId, 8192)
+  }
+  if (name === "vibemux_search") {
+    const query = readStr(args, "query") ?? ""
+    const results = try daemon.searchTranscriptsEffect(query, readNum(args, "limit") ?? 25)
+    return { results }
+  }
+  if (name === "vibemux_quota") {
+    const action = readStr(args, "action") ?? "status"
+    const rawWindow = readStr(args, "window")
+    const parsedWindow = rawWindow !== undefined ? parseRateLimitWindow(rawWindow) : "5h"
+    if (parsedWindow === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_WINDOW",
+        message: `Unsupported quota window ${JSON.stringify(rawWindow)}; expected 5h, weekly, or unknown`,
+      })
+    }
+    if (action === "register") {
+      return try daemon.registerAccountEffect({
+        id: readStr(args, "accountId") ?? "",
+        provider: readStr(args, "provider") ?? "claude",
+        label: readStr(args, "label"),
+        profileDir: readStr(args, "profileDir"),
+        cap5h: readNum(args, "cap5h"),
+        capWeekly: readNum(args, "capWeekly"),
+      })
+    }
+    if (action === "usage") {
+      return try daemon.recordAccountUsageEffect(
+        readStr(args, "accountId") ?? "",
+        readNum(args, "tokens") ?? 1,
+        parsedWindow,
+      )
+    }
+    if (action === "rate_limit") {
+      return try daemon.markAccountRateLimitedEffect(
+        readStr(args, "accountId") ?? "",
+        readNum(args, "cooldownSeconds") ?? 60,
+        parsedWindow,
+      )
+    }
+    if (action === "policy") {
+      return try daemon.setQuotaPolicyEffect(readBool(args, "allowCrossProviderFailover") ?? false)
+    }
+    const snap = try daemon.getSnapshotEffect()
+    return { accounts: snap.accounts, quotaPolicy: snap.quotaPolicy }
+  }
+  if (name === "vibemux_worktrees") {
+    const action = readStr(args, "action") ?? "list"
+    const worktreeId = readStr(args, "worktreeId") ?? ""
+    if (action === "scan") {
+      const worktrees = try daemon.scanWorktreesEffect()
+      return { worktrees }
+    }
+    if (action === "verify") {
+      if (readStr(args, "command") !== undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_VERIFY_TARGET",
+          message: "Custom shell commands are disabled over MCP; pass preset target: quick, check, ios, android, or browser",
+        })
+      }
+      return try daemon.verifyWorktreeEffect(worktreeId, readStr(args, "target"))
+    }
+    if (action === "merge") return try daemon.mergeWorktreeEffect(worktreeId)
+    if (action === "backup") return try daemon.backupWorktreeEffect(worktreeId, readStr(args, "pushRemote"))
+    if (action === "prune") return try daemon.pruneWorktreeEffect(worktreeId)
+    const snap = try daemon.getSnapshotEffect()
+    return { worktrees: snap.worktrees, disk: snap.disk }
+  }
+  if (name === "vibemux_bridge_dispatch") {
+    const targetNodeId = readStr(args, "targetNodeId") ?? ""
+    const explicitApproval = readBool(args, "requiresApproval")
+    return try daemon.dispatchBridgeTaskEffect({
+      sourceHarness: readStr(args, "sourceHarness") ?? "mcp",
+      targetNodeId,
+      targetHarness: readStr(args, "targetHarness") ?? "claude",
+      prompt: readStr(args, "prompt") ?? "",
+      idempotencyKey: readStr(args, "idempotencyKey"),
+      requiresApproval: explicitApproval ?? (targetNodeId !== daemon.localNodeId),
+      actor: "ActorAgent",
+    })
+  }
+  if (name === "vibemux_bridge_approve") {
+    const taskId = readStr(args, "taskId") ?? ""
+    const decision = readStr(args, "decision") ?? "approve"
+    if (decision === "reject") {
+      return try daemon.rejectBridgeTaskEffect(taskId, "ActorAgent")
+    }
+    return try daemon.approveBridgeTaskEffect(taskId, "ActorAgent")
+  }
+  if (name === "vibemux_diff") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    return try daemon.getSessionDiffEffect(sessionId, readNum(args, "fromTurn"), readNum(args, "toTurn"))
+  }
+  if (name === "vibemux_rollback") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const turn = readNum(args, "turn")
+    if (turn === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_TURN", message: "Checkpoint turn number is required" })
+    }
+    return try daemon.rollbackSessionEffect(sessionId, turn)
+  }
+  throw new DaemonError({ status: 404, code: "UNKNOWN_TOOL", message: `Unknown MCP tool: ${name}` })
+}
+
+export effect function handleMcpJsonRpcEffect(
+  daemon: VibemuxDaemon,
+  payload: unknown,
+): (JsonRpcResponse | null)!! {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC request" },
+    }
+  }
+  const req = payload as JsonRpcRequest
+  if (req.jsonrpc !== "2.0") {
+    return {
+      jsonrpc: "2.0",
+      id: isValidRpcId(req.id) ? req.id : null,
+      error: { code: -32600, message: 'Invalid JSON-RPC version; expected "2.0"' },
+    }
+  }
+  if (req.id !== undefined && !isValidRpcId(req.id)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC request id" },
+    }
+  }
+  const id: string | number | null = req.id === undefined ? null : req.id
+  if (typeof req.method !== "string" || req.method.trim().length === 0) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32600, message: "Invalid JSON-RPC method" },
+    }
+  }
+  if (req.params !== undefined && (typeof req.params !== "object" || req.params === null || Array.isArray(req.params))) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "JSON-RPC params must be an object" },
+    }
+  }
+  const method = req.method
+  const isNotification = req.id === undefined
+
+  if (method === "notifications/initialized") {
+    return null
+  }
+  if (method === "initialize") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "vibemux-daemon", version: VIBEMUX_VERSION },
+      },
+    }
+  }
+  if (method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} }
+  }
+  if (method === "tools/list") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: { tools: VIBEMUX_MCP_TOOLS },
+    }
+  }
+  if (method === "tools/call") {
+    const params = (req.params ?? {}) as Record<string, unknown>
+    const toolName = readStr(params, "name") ?? ""
+    const rawArgs = params.arguments
+    if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Tool arguments must be an object" },
+      }
+    }
+    const args = (rawArgs ?? {}) as Record<string, unknown>
+    const outExit = try exit(executeMcpToolEffect(daemon, toolName, args))
+    if (Exit.isSuccess(outExit)) {
+      const output = outExit.value
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
+          structuredContent: output,
+          isError: false,
+        },
+      }
+    }
+    const failure = Cause.squash(outExit.cause)
+    const message = scrubSecrets(failure instanceof Error ? failure.message : String(failure))
+    const code = failure instanceof DaemonError ? failure.code : "TOOL_ERROR"
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ error: message, code }) }],
+        isError: true,
+      },
+    }
+  }
+  if (isNotification) return null
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  }
+}
+
+export async function handleMcpJsonRpc(
+  daemon: VibemuxDaemon,
+  payload: unknown,
+): Promise<JsonRpcResponse | null> {
+  return Effect.runPromise(handleMcpJsonRpcEffect(daemon, payload))
+}

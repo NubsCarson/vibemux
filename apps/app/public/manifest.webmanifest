@@ -1,0 +1,19 @@
+{
+  "name": "vibemux — Agent Multiplexer & Swarm Control Plane",
+  "short_name": "vibemux",
+  "description": "Local-first terminal multiplexer, multi-account quota router, worktree lifecycle guardian, and cross-agent mesh control plane.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#1e1e26",
+  "theme_color": "#6c63ff",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

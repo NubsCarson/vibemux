@@ -1,0 +1,764 @@
+// spec/core/session.md, "OSC 7501 status updates require a reason when blocked and never archive directly"; spec/core/quota.md, "Rate-limited accounts enter cooldown and trigger failover or block cleanly"
+import type * as Session from "../gen/core__session.effect.vibe"
+
+export const VIBEMUX_VERSION = "0.1.0"
+
+export type HarnessId = "claude" | "codex" | "agy" | "shell" | "docker"
+export type ProviderId = "anthropic" | "openai" | "google"
+export type PermissionMode = "supervised" | "auto-edits" | "full-access" | "plan"
+export type SendMode = "auto" | "queue" | "immediate"
+export type VerifyTarget = "quick" | "check" | "ios" | "android" | "browser"
+
+export type Osc7501State = "idle" | "working" | "blocked" | "done"
+
+export interface Osc7501Event {
+  readonly state: Osc7501State
+  readonly kind?: string
+  readonly app?: string
+  readonly id?: string
+  readonly progress?: number
+  readonly message?: string
+}
+
+export interface Osc7501ParseResult {
+  readonly events: readonly Osc7501Event[]
+  readonly latest?: Osc7501Event
+  readonly text: string
+}
+
+export type RateLimitWindow = "5h" | "weekly" | "unknown"
+
+export interface RateLimitDetection {
+  readonly detected: boolean
+  readonly cooldownSeconds: number
+  readonly window: RateLimitWindow
+  readonly matchedText?: string
+}
+
+const ENTITY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export function parseHarnessId(raw: unknown): HarnessId | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "claude" || value === "harnessclaude") return "claude"
+  if (value === "codex" || value === "harnesscodex") return "codex"
+  if (value === "agy" || value === "antigravity" || value === "harnessantigravity") return "agy"
+  if (value === "shell" || value === "harnessshell") return "shell"
+  if (value === "docker") return "docker"
+  return undefined
+}
+
+export function parsePermissionMode(raw: unknown): PermissionMode | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "supervised") return "supervised"
+  if (value === "auto-edits" || value === "acceptedits") return "auto-edits"
+  if (value === "full-access" || value === "bypass" || value === "danger-full-access") return "full-access"
+  if (value === "plan") return "plan"
+  return undefined
+}
+
+export function normalizePermissionMode(raw: unknown): PermissionMode {
+  return parsePermissionMode(raw) ?? "supervised"
+}
+
+export function normalizeProviderId(raw: unknown): ProviderId | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "anthropic" || value === "claude") return "anthropic"
+  if (value === "openai" || value === "codex") return "openai"
+  if (value === "google" || value === "agy" || value === "antigravity" || value === "gemini") return "google"
+  return undefined
+}
+
+export function normalizeSendMode(raw: unknown): SendMode {
+  if (typeof raw !== "string") return "auto"
+  const value = raw.trim().toLowerCase()
+  if (value === "queue") return "queue"
+  if (value === "immediate" || value === "steer") return "immediate"
+  return "auto"
+}
+
+export function parseVerifyTarget(raw: unknown): VerifyTarget | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "quick" || value === "check" || value === "ios" || value === "android" || value === "browser") {
+    return value
+  }
+  return undefined
+}
+
+export function isValidEntityId(raw: unknown): raw is string {
+  return typeof raw === "string" && ENTITY_ID_RE.test(raw)
+}
+
+const OSC7501_PREFIX = "\u001b]7501;"
+const OSC_BEL = "\u0007"
+const OSC_ST = "\u001b\\"
+
+const RATE_LIMIT_SIGNAL_RE =
+  /(?:http\s*429|\bstatus(?:\s+code)?\s*:?\s*429\b|\berror\s*429\b|\b429\b[^\n]{0,40}(?:too many|rate|limit|quota|exhausted)|too many requests|rate[_ -]?limit(?:ed|_exceeded)?|usage limit|quota[_ ]?exceeded|resource_exhausted|overloaded_error|hit (?:your|the) (?:5[- ]?hour|five[- ]?hour|weekly|usage|rate) limit|(?:5[- ]?hour|five[- ]?hour|weekly)\s+(?:usage\s+)?(?:limit|cap|quota))/i
+
+const WEEKLY_WINDOW_RE = /\b(?:weekly|7[- ]?day|per\s+week|week\s+(?:limit|cap|quota))\b/i
+const FIVE_HOUR_WINDOW_RE = /\b(?:5[- ]?hour|five[- ]?hour|5h(?:\s+(?:limit|cap|window|quota))?|session\s+limit)\b/i
+const RETRY_AFTER_SECONDS_RE = /\bretry[- ]after\s*:?\s*(\d+)\b/i
+
+const SHA256_K: readonly number[] = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+type ScrubRuleMode =
+  | "replace"
+  | "auth_prefix"
+  | "url_credentials"
+  | "query_token"
+  | "json_assignment"
+  | "quoted_assignment"
+  | "plain_assignment"
+
+interface ScrubRule {
+  readonly kind: string
+  readonly mode: ScrubRuleMode
+  readonly pattern: RegExp
+}
+
+const SCRUB_RULES: readonly ScrubRule[] = [
+  {
+    kind: "PRIVATE_KEY",
+    mode: "replace",
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  },
+  {
+    kind: "PRIVATE_KEY",
+    mode: "replace",
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g,
+  },
+  {
+    kind: "ANTHROPIC_KEY",
+    mode: "replace",
+    pattern: /\bsk-ant-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "OPENAI_KEY",
+    mode: "replace",
+    pattern: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "GITHUB_TOKEN",
+    mode: "replace",
+    pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b|\bgithub_pat_[A-Za-z0-9_]{10,}\b/g,
+  },
+  {
+    kind: "SLACK_TOKEN",
+    mode: "replace",
+    pattern: /\bxox[baprs]-[A-Za-z0-9-]{6,}(?![A-Za-z0-9-])/g,
+  },
+  {
+    kind: "AWS_ACCESS_KEY",
+    mode: "replace",
+    pattern: /\bAKIA[0-9A-Z]{12,}\b/g,
+  },
+  {
+    kind: "GOOGLE_API_KEY",
+    mode: "replace",
+    pattern: /\bAIza[0-9A-Za-z_-]{20,}(?![0-9A-Za-z_-])/g,
+  },
+  {
+    kind: "BEARER_TOKEN",
+    mode: "replace",
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=-])/gi,
+  },
+  {
+    kind: "BASIC_AUTH",
+    mode: "auth_prefix",
+    pattern: /\b(Authorization\s*:\s*)Basic\s+[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=-])/gi,
+  },
+  {
+    kind: "BASIC_AUTH",
+    mode: "replace",
+    pattern: /\bBasic\s+(?=[a-z._~]*[A-Z0-9+/=-])[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=-])/g,
+  },
+  {
+    kind: "URL_CREDENTIALS",
+    mode: "url_credentials",
+    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+  },
+  {
+    kind: "QUERY_TOKEN",
+    mode: "query_token",
+    pattern: /([?&](?:token|api[_-]?key|access[_-]?token)=)(?!\[REDACTED:)([^&\s#'"]+)/gi,
+  },
+  {
+    kind: "VIBEMUX_ADMIN_TOKEN",
+    mode: "json_assignment",
+    pattern: /"(VIBEMUX_TOKEN)"\s*:\s*"(?!\[REDACTED:)([^"\r\n]{4,})"/gi,
+  },
+  {
+    kind: "VIBEMUX_ADMIN_TOKEN",
+    mode: "quoted_assignment",
+    pattern: /\b(VIBEMUX_TOKEN)\s*([:=])\s*(["'])(?!\[REDACTED:)([^\r\n'"]{4,})\3/gi,
+  },
+  {
+    kind: "VIBEMUX_ADMIN_TOKEN",
+    mode: "plain_assignment",
+    pattern: /\b(VIBEMUX_TOKEN)\s*([:=])\s*(?!\[REDACTED:)([^\s'",;]{4,})/gi,
+  },
+  {
+    kind: "VIBEMUX_PAIRED_TOKEN",
+    mode: "replace",
+    pattern: /\bvbm_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "SECRET_ASSIGNMENT",
+    mode: "json_assignment",
+    pattern: /"(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|secret[_-]?token|client[_-]?secret|password|passwd|private[_-]?key)"\s*:\s*"(?!\[REDACTED:)([^"]+)"/gi,
+  },
+  {
+    kind: "SECRET_ASSIGNMENT",
+    mode: "quoted_assignment",
+    pattern: /\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|secret[_-]?token|client[_-]?secret|password|passwd|private[_-]?key)\s*([:=])\s*(["'])(?!\[REDACTED:)(?!(?:string|number|boolean|unknown|undefined|null|never|void|true|false)\3)([^\r\n'"]{4,})\3/gi,
+  },
+  {
+    kind: "SECRET_ASSIGNMENT",
+    mode: "plain_assignment",
+    pattern: /\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|secret[_-]?token|client[_-]?secret|password|passwd|private[_-]?key)\s*([:=])\s*(?!\[REDACTED:)(?!(?:string|number|boolean|unknown|undefined|null|never|void|true|false)\b)([^\s'",;]{4,})/gi,
+  },
+]
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const MAX_OSC7501_MSG_BYTES = 2048
+const MAX_BASE64URL_UTF8_BYTES = 65536
+
+function normalizeOsc7501State(raw: string): { readonly state: Osc7501State; readonly inferredKind?: string } | undefined {
+  const lower = raw.trim().toLowerCase()
+  if (lower === "idle" || lower === "clear") return { state: "idle" }
+  if (lower === "working") return { state: "working" }
+  if (lower === "blocked") return { state: "blocked" }
+  if (lower === "error" || lower === "failed") return { state: "blocked", inferredKind: "error" }
+  if (lower === "done" || lower === "finished") return { state: "done" }
+  return undefined
+}
+
+function decodeBase64ToBytes(raw: string, maxDecodedBytes: number): number[] | undefined {
+  const normalized = raw.replaceAll("-", "+").replaceAll("_", "/")
+  const maxEncodedChars = Math.ceil((maxDecodedBytes * 4) / 3) + 4
+  if (normalized.length < 2 || normalized.length > maxEncodedChars) return undefined
+  let padded = normalized
+  const rem = padded.length % 4
+  if (rem === 1) return undefined
+  if (rem === 2) padded += "=="
+  else if (rem === 3) padded += "="
+
+  const bytes: number[] = []
+  for (let i = 0; i < padded.length; i += 4) {
+    const c0 = padded[i] ?? ""
+    const c1 = padded[i + 1] ?? ""
+    const c2 = padded[i + 2] ?? ""
+    const c3 = padded[i + 3] ?? ""
+    const v0 = BASE64_ALPHABET.indexOf(c0)
+    const v1 = BASE64_ALPHABET.indexOf(c1)
+    if (v0 < 0 || v1 < 0) return undefined
+    const pad2 = c2 === "="
+    const pad3 = c3 === "="
+    if (pad2 && !pad3) return undefined
+    if ((pad2 || pad3) && i + 4 < padded.length) return undefined
+    const v2 = pad2 ? 0 : BASE64_ALPHABET.indexOf(c2)
+    const v3 = pad3 ? 0 : BASE64_ALPHABET.indexOf(c3)
+    if (v2 < 0 || v3 < 0) return undefined
+    bytes.push((v0 << 2) | (v1 >> 4))
+    if (!pad2) bytes.push(((v1 & 0x0f) << 4) | (v2 >> 2))
+    if (!pad3) bytes.push(((v2 & 0x03) << 6) | v3)
+    if (bytes.length > maxDecodedBytes) return undefined
+  }
+  return bytes
+}
+
+function decodeUtf8Bytes(bytes: readonly number[], strictPrintable: boolean): string | undefined {
+  let out = ""
+  let i = 0
+  while (i < bytes.length) {
+    const b0 = bytes[i] ?? 0
+    let codePoint: number
+    if (b0 < 0x80) {
+      codePoint = b0
+      i += 1
+    } else if ((b0 & 0xe0) === 0xc0) {
+      if (i + 1 >= bytes.length) return undefined
+      const b1 = bytes[i + 1] ?? 0
+      if ((b1 & 0xc0) !== 0x80) return undefined
+      codePoint = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+      if (codePoint < 0x80) return undefined
+      i += 2
+    } else if ((b0 & 0xf0) === 0xe0) {
+      if (i + 2 >= bytes.length) return undefined
+      const b1 = bytes[i + 1] ?? 0
+      const b2 = bytes[i + 2] ?? 0
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return undefined
+      codePoint = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+      if (codePoint < 0x800 || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return undefined
+      i += 3
+    } else if ((b0 & 0xf8) === 0xf0) {
+      if (i + 3 >= bytes.length) return undefined
+      const b1 = bytes[i + 1] ?? 0
+      const b2 = bytes[i + 2] ?? 0
+      const b3 = bytes[i + 3] ?? 0
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return undefined
+      codePoint = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+      if (codePoint < 0x10000 || codePoint > 0x10ffff) return undefined
+      i += 4
+    } else {
+      return undefined
+    }
+    if (strictPrintable) {
+      const isAllowedControl = codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d
+      if ((codePoint < 0x20 && !isAllowedControl) || codePoint === 0x7f) {
+        return undefined
+      }
+    }
+    out += String.fromCodePoint(codePoint)
+  }
+  return out
+}
+
+export function decodeBase64UrlToUtf8(input: string): string | undefined {
+  const bytes = decodeBase64ToBytes(input.trim(), MAX_BASE64URL_UTF8_BYTES)
+  if (bytes === undefined) return undefined
+  return decodeUtf8Bytes(bytes, false)
+}
+
+function decodeOsc7501Message(raw: string): string {
+  const bytes = decodeBase64ToBytes(raw, MAX_OSC7501_MSG_BYTES)
+  if (bytes === undefined || bytes.length === 0) {
+    return raw.slice(0, MAX_OSC7501_MSG_BYTES)
+  }
+  const decoded = decodeUtf8Bytes(bytes, true)
+  if (decoded === undefined || decoded.length === 0) {
+    return raw.slice(0, MAX_OSC7501_MSG_BYTES)
+  }
+  const hasBase64Hint = /[+/=_-]/.test(raw) || /\d/.test(raw)
+  if (!hasBase64Hint && !/[\s.,?!:;()[\]{}'"/\\-]/.test(decoded)) {
+    return raw.slice(0, MAX_OSC7501_MSG_BYTES)
+  }
+  return decoded
+}
+
+function splitOsc7501KeyValuePairs(trimmed: string): string[] {
+  const semiParts = trimmed.split(";")
+  const pairs: string[] = []
+  for (const segment of semiParts) {
+    const colonParts = segment.split(":")
+    let current = ""
+    for (const piece of colonParts) {
+      const eq = piece.indexOf("=")
+      const maybeKey = eq > 0 ? piece.slice(0, eq).trim().toLowerCase() : ""
+      const isKnownKey =
+        maybeKey === "state" ||
+        maybeKey === "status" ||
+        maybeKey === "kind" ||
+        maybeKey === "app" ||
+        maybeKey === "id" ||
+        maybeKey === "progress" ||
+        maybeKey === "msg" ||
+        maybeKey === "message" ||
+        maybeKey === "reason"
+      if (current.length === 0) {
+        current = piece
+      } else if (isKnownKey) {
+        pairs.push(current)
+        current = piece
+      } else {
+        current = `${current}:${piece}`
+      }
+    }
+    if (current.length > 0) {
+      pairs.push(current)
+    }
+  }
+  return pairs
+}
+
+function parseOsc7501Payload(payload: string): Osc7501Event | undefined {
+  const trimmed = payload.trim()
+  if (trimmed.length === 0 || trimmed === "?") {
+    return undefined
+  }
+  const fields = trimmed.split(";")
+  let parsedState: Osc7501State | undefined
+  let parsedKind: string | undefined
+  let parsedApp: string | undefined
+  let parsedId: string | undefined
+  let parsedProgress: number | undefined
+  let parsedMessage: string | undefined
+
+  if (fields.some((part) => part.includes("="))) {
+    const pairs = splitOsc7501KeyValuePairs(trimmed)
+    for (const part of pairs) {
+      const eq = part.indexOf("=")
+      if (eq < 0) {
+        continue
+      }
+      const key = part.slice(0, eq).trim().toLowerCase()
+      const value = part.slice(eq + 1).trim()
+      if ((key === "state" || key === "status") && parsedState === undefined) {
+        const normalized = normalizeOsc7501State(value)
+        if (normalized !== undefined) {
+          parsedState = normalized.state
+          if (normalized.inferredKind !== undefined && parsedKind === undefined) {
+            parsedKind = normalized.inferredKind
+          }
+        }
+      } else if (key === "kind" && value.length > 0) {
+        parsedKind = value
+      } else if (key === "app" && value.length > 0) {
+        parsedApp = value
+      } else if (key === "id" && value.length > 0) {
+        parsedId = value
+      } else if (key === "progress" && value.length > 0) {
+        const num = Number(value)
+        if (Number.isFinite(num)) {
+          parsedProgress = num
+        }
+      } else if ((key === "message" || key === "msg" || key === "reason") && value.length > 0) {
+        parsedMessage = key === "msg" ? decodeOsc7501Message(value) : value.slice(0, MAX_OSC7501_MSG_BYTES)
+      }
+    }
+  } else {
+    const first = fields[0] ?? ""
+    const colonIdx = first.indexOf(":")
+    if (colonIdx >= 0 && fields.length === 1) {
+      const normalized = normalizeOsc7501State(first.slice(0, colonIdx))
+      parsedState = normalized?.state
+      parsedKind = normalized?.inferredKind
+      const rest = first.slice(colonIdx + 1).trim()
+      if (rest.length > 0) {
+        parsedMessage = rest
+      }
+    } else {
+      const normalized = normalizeOsc7501State(first)
+      parsedState = normalized?.state
+      parsedKind = normalized?.inferredKind
+      const rest = fields.slice(1).join(";").trim()
+      if (rest.length > 0) {
+        parsedMessage = rest
+      }
+    }
+  }
+
+  if (parsedState === undefined) {
+    return undefined
+  }
+  return {
+    state: parsedState,
+    ...(parsedKind !== undefined ? { kind: parsedKind } : {}),
+    ...(parsedApp !== undefined ? { app: parsedApp } : {}),
+    ...(parsedId !== undefined ? { id: parsedId } : {}),
+    ...(parsedProgress !== undefined ? { progress: parsedProgress } : {}),
+    ...(parsedMessage !== undefined ? { message: parsedMessage } : {}),
+  }
+}
+
+export function parseOsc7501(chunk: string): Osc7501ParseResult {
+  const events: Osc7501Event[] = []
+  const visible: string[] = []
+  let cursor = 0
+
+  while (cursor < chunk.length) {
+    const start = chunk.indexOf(OSC7501_PREFIX, cursor)
+    if (start < 0) {
+      visible.push(chunk.slice(cursor))
+      break
+    }
+    visible.push(chunk.slice(cursor, start))
+    const payloadStart = start + OSC7501_PREFIX.length
+    const belIdx = chunk.indexOf(OSC_BEL, payloadStart)
+    const stIdx = chunk.indexOf(OSC_ST, payloadStart)
+
+    let endIdx = -1
+    let terminatorLen = 0
+    if (belIdx >= 0 && (stIdx < 0 || belIdx < stIdx)) {
+      endIdx = belIdx
+      terminatorLen = OSC_BEL.length
+    } else if (stIdx >= 0) {
+      endIdx = stIdx
+      terminatorLen = OSC_ST.length
+    }
+
+    if (endIdx < 0) {
+      visible.push(chunk.slice(start))
+      break
+    }
+
+    const parsed = parseOsc7501Payload(chunk.slice(payloadStart, endIdx))
+    if (parsed !== undefined) {
+      events.push(parsed)
+    }
+    cursor = endIdx + terminatorLen
+  }
+
+  const latest = events.length > 0 ? events[events.length - 1] : undefined
+  return latest !== undefined
+    ? { events, latest, text: visible.join("") }
+    : { events, text: visible.join("") }
+}
+
+export function oscStateToSessionStatus(state: Osc7501State): Session.SessionStatus {
+  return match (state) {
+    when "idle": "SessionIdle";
+    when "working": "SessionWorking";
+    when "blocked": "SessionBlocked";
+    when "done": "SessionDone";
+  }
+}
+
+function unitToSeconds(unit: string): number {
+  const lower = unit.toLowerCase()
+  if (lower.startsWith("d")) return 86400
+  if (lower.startsWith("h")) return 3600
+  if (lower.startsWith("m")) return 60
+  return 1
+}
+
+function extractDurationSeconds(text: string): number | undefined {
+  const retryAfter = RETRY_AFTER_SECONDS_RE.exec(text)
+  if (retryAfter !== null) {
+    const value = Number(retryAfter[1])
+    if (Number.isSafeInteger(value) && value > 0) {
+      return value
+    }
+  }
+
+  const windowStart = text.search(/\b(?:try again|retry|resets?|wait|available|back|cooldown)\b/i)
+  const searchSlice = windowStart >= 0 ? text.slice(windowStart) : text
+  const matcher = /(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b/gi
+  let total = 0
+  let found = false
+  let hit = matcher.exec(searchSlice)
+  while (hit !== null) {
+    const amount = Number(hit[1])
+    const unit = hit[2] ?? ""
+    const prefix = searchSlice.slice(Math.max(0, hit.index - 12), hit.index).toLowerCase()
+    const isWindowLabel =
+      (amount === 5 && unit.toLowerCase().startsWith("h") && /\b5[- ]?(?:hour|h)\s+(?:limit|cap|window|quota)/i.test(searchSlice.slice(hit.index))) ||
+      (amount === 7 && unit.toLowerCase().startsWith("d") && /7[- ]?day/i.test(searchSlice.slice(hit.index))) ||
+      prefix.endsWith("your ")
+    if (!isWindowLabel && Number.isSafeInteger(amount) && amount > 0) {
+      total += amount * unitToSeconds(unit)
+      found = true
+    }
+    hit = matcher.exec(searchSlice)
+  }
+
+  return found && total > 0 ? total : undefined
+}
+
+export function parseRateLimitOutput(text: string): RateLimitDetection {
+  const signal = RATE_LIMIT_SIGNAL_RE.exec(text)
+  if (signal === null) {
+    return { detected: false, cooldownSeconds: 0, window: "unknown" }
+  }
+
+  const window: RateLimitWindow = WEEKLY_WINDOW_RE.test(text)
+    ? "weekly"
+    : FIVE_HOUR_WINDOW_RE.test(text)
+      ? "5h"
+      : "unknown"
+
+  const parsedSeconds = extractDurationSeconds(text)
+  const fallbackSeconds = window === "weekly" ? 86400 : window === "5h" ? 1800 : 60
+
+  return {
+    detected: true,
+    cooldownSeconds: parsedSeconds ?? fallbackSeconds,
+    window,
+    matchedText: signal[0],
+  }
+}
+
+export function scrubSecrets(text: string): string {
+  let out = text
+  for (const rule of SCRUB_RULES) {
+    if (rule.mode === "url_credentials") {
+      out = out.replace(rule.pattern, (_match, scheme: string) => `${scheme}[REDACTED:${rule.kind}]@`)
+    } else if (rule.mode === "query_token") {
+      out = out.replace(rule.pattern, (_match, prefix: string) => `${prefix}[REDACTED:${rule.kind}]`)
+    } else if (rule.mode === "auth_prefix") {
+      out = out.replace(rule.pattern, (_match, prefix: string) => `${prefix}[REDACTED:${rule.kind}]`)
+    } else if (rule.mode === "json_assignment") {
+      out = out.replace(rule.pattern, (_match, key: string) => `"${key}":"[REDACTED:${rule.kind}]"`)
+    } else if (rule.mode === "quoted_assignment") {
+      out = out.replace(
+        rule.pattern,
+        (_match, key: string, sep: string, quote: string) =>
+          `${key}${sep}${quote}[REDACTED:${rule.kind}]${quote}`,
+      )
+    } else if (rule.mode === "plain_assignment") {
+      out = out.replace(
+        rule.pattern,
+        (_match, key: string, sep: string) =>
+          `${key}${sep}[REDACTED:${rule.kind}]`,
+      )
+    } else {
+      out = out.replace(rule.pattern, `[REDACTED:${rule.kind}]`)
+    }
+  }
+  return out
+}
+
+function rotr(value: number, bits: number): number {
+  return (value >>> bits) | (value << (32 - bits))
+}
+
+function utf8Encode(text: string): Uint8Array {
+  const out: number[] = []
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i++
+      }
+    }
+    if (code < 0x80) {
+      out.push(code)
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f))
+    } else if (code < 0x10000) {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))
+    } else {
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      )
+    }
+  }
+  return new Uint8Array(out)
+}
+
+export function sha256Hex(input: string | Uint8Array): string {
+  const raw = typeof input === "string" ? utf8Encode(input) : input
+  const len = raw.length
+  const bytes: number[] = new Array<number>(len)
+  for (let i = 0; i < len; i++) {
+    bytes[i] = (raw[i] ?? 0) & 0xff
+  }
+  const bitLenHi = Math.floor((len * 8) / 0x100000000)
+  const bitLenLo = (len * 8) >>> 0
+  bytes.push(0x80)
+  while (bytes.length % 64 !== 56) {
+    bytes.push(0)
+  }
+  bytes.push(
+    (bitLenHi >>> 24) & 0xff,
+    (bitLenHi >>> 16) & 0xff,
+    (bitLenHi >>> 8) & 0xff,
+    bitLenHi & 0xff,
+    (bitLenLo >>> 24) & 0xff,
+    (bitLenLo >>> 16) & 0xff,
+    (bitLenLo >>> 8) & 0xff,
+    bitLenLo & 0xff,
+  )
+
+  let h0 = 0x6a09e667
+  let h1 = 0xbb67ae85
+  let h2 = 0x3c6ef372
+  let h3 = 0xa54ff53a
+  let h4 = 0x510e527f
+  let h5 = 0x9b05688c
+  let h6 = 0x1f83d9ab
+  let h7 = 0x5be0cd19
+  const w: number[] = new Array<number>(64).fill(0)
+
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      const idx = offset + i * 4
+      w[i] =
+        (((bytes[idx] ?? 0) << 24) |
+          ((bytes[idx + 1] ?? 0) << 16) |
+          ((bytes[idx + 2] ?? 0) << 8) |
+          (bytes[idx + 3] ?? 0)) >>>
+        0
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15] ?? 0
+      const w2 = w[i - 2] ?? 0
+      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3)
+      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10)
+      w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0
+    }
+
+    let a = h0
+    let b = h1
+    let c = h2
+    let d = h3
+    let e = h4
+    let f = h5
+    let g = h6
+    let h = h7
+
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+      const ch = (e & f) ^ (~e & g)
+      const temp1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) >>> 0
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const temp2 = (s0 + maj) >>> 0
+
+      h = g
+      g = f
+      f = e
+      e = (d + temp1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) >>> 0
+    }
+
+    h0 = (h0 + a) >>> 0
+    h1 = (h1 + b) >>> 0
+    h2 = (h2 + c) >>> 0
+    h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0
+    h5 = (h5 + f) >>> 0
+    h6 = (h6 + g) >>> 0
+    h7 = (h7 + h) >>> 0
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, "0"))
+    .join("")
+}
+
+function formatScaledUnit(value: number, unit: string): string {
+  const fixed = value >= 100 ? value.toFixed(0) : value.toFixed(1)
+  const clean = fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed
+  return `${clean} ${unit}`
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B"
+  }
+  const kb = 1024
+  const mb = kb * 1024
+  const gb = mb * 1024
+  if (bytes < kb) {
+    return `${String(Math.round(bytes))} B`
+  }
+  if (bytes < mb) {
+    return formatScaledUnit(bytes / kb, "KB")
+  }
+  if (bytes < gb) {
+    return formatScaledUnit(bytes / mb, "MB")
+  }
+  return formatScaledUnit(bytes / gb, "GB")
+}

@@ -1,0 +1,402 @@
+// spec/core/quota.md, "Quota state tracks registered profiles, usage windows, cooldowns, and the active account"; spec/core/session.md, "Projects own one canonical root session and zero or more child sessions"; spec/core/worktree.md, "Worktree state tracks active count, disk floor, verification, and backup SHA"; spec/core/bridge.md, "Mesh nodes and cross-agent tasks enforce idempotency and approval state"
+import {
+  isValidEntityId,
+  normalizePermissionMode,
+  normalizeProviderId,
+  normalizeSendMode,
+  parseHarnessId,
+  parsePermissionMode,
+  parseVerifyTarget,
+  type Bridge,
+  type HarnessId,
+  type Osc7501State,
+  type PermissionMode,
+  type ProviderId,
+  type Quota,
+  type RateLimitWindow,
+  type SendMode,
+  type Session,
+  type VerifyTarget,
+  type Worktree,
+} from "@vibemux/core"
+
+export {
+  isValidEntityId,
+  normalizePermissionMode,
+  normalizeProviderId,
+  normalizeSendMode,
+  parseHarnessId,
+  parsePermissionMode,
+  parseVerifyTarget,
+  type HarnessId,
+  type PermissionMode,
+  type ProviderId,
+  type SendMode,
+  type VerifyTarget,
+}
+
+export error DaemonError {
+  status: number
+  code: string
+  message: string
+}
+
+export type SessionDisplayStatus = "idle" | "working" | "blocked" | "done" | "archived"
+export type NodeDisplayKind = "Mac" | "WindowsGpu" | "LinuxVps" | "RaspberryPi" | "DockerSwarm"
+export type BridgeTaskDisplayStatus = "pending_approval" | "queued" | "running" | "completed" | "failed" | "rejected"
+export type McpAttachmentKind = "nubstack" | "smthrs" | "custom"
+export type McpTransportKind = "stdio" | "http"
+
+export interface QueuedPromptRecord {
+  readonly id: string
+  readonly text: string
+  readonly createdAt: number
+}
+
+export interface SessionCheckpointRecord {
+  readonly sessionId: string
+  readonly turn: number
+  readonly refName: string
+  readonly commitSha: string
+  readonly label: string
+  readonly createdAt: number
+}
+
+export interface DiffFileStat {
+  readonly path: string
+  readonly additions: number
+  readonly deletions: number
+}
+
+export interface SessionDiffResult {
+  readonly sessionId: string
+  readonly fromTurn: number | null
+  readonly toTurn: number | null
+  readonly files: readonly DiffFileStat[]
+  readonly patch: string
+  readonly truncated: boolean
+}
+
+export interface PairingNetworkInfo {
+  readonly preferredKind: "tailscale" | "lan" | "loopback"
+  readonly baseUrl: string
+  readonly tailscaleIp?: string
+  readonly tailscaleIpv6?: string
+  readonly lanIp?: string
+  readonly loopbackUrl: string
+}
+
+export interface PairingCreateResult {
+  readonly url: string
+  readonly fragmentUrl: string
+  readonly code: string
+  readonly expiresAt: number
+  readonly qrSvg: string
+  readonly qrAscii: string
+  readonly network: PairingNetworkInfo
+}
+
+export interface PairingRedeemResult {
+  readonly token: string
+  readonly expiresAt: number | null
+  readonly label: string
+}
+
+export interface HarnessInfo {
+  readonly id: HarnessId
+  readonly available: boolean
+  readonly path?: string
+  readonly version?: string
+}
+
+export interface ProjectRecord {
+  readonly id: string
+  readonly name: string
+  readonly rootPath: string
+  readonly rootSessionId: string
+  readonly defaultBranch: string
+  readonly autoMerge: boolean
+  readonly createdAt: number
+  readonly activeSessions: number
+}
+
+export interface SessionRecord {
+  readonly id: string
+  readonly projectId: string
+  readonly parentId: string
+  readonly rootId: string
+  readonly harness: HarnessId
+  readonly permissionMode: PermissionMode
+  readonly accountId: string
+  readonly worktreePath: string
+  readonly branch: string
+  readonly status: SessionDisplayStatus
+  readonly oscState: Osc7501State
+  readonly oscMessage: string
+  readonly pid: number | null
+  readonly alive: boolean
+  readonly archived: boolean
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly lineCount: number
+  readonly recentOutput: string
+  readonly queuedPrompts: readonly QueuedPromptRecord[]
+}
+
+export interface SessionChunkRecord {
+  readonly seq: number
+  readonly sessionId: string
+  readonly projectId: string
+  readonly ts: number
+  readonly text: string
+  readonly oscState: Osc7501State
+}
+
+export interface SearchHit {
+  readonly sessionId: string
+  readonly projectId: string
+  readonly snippet: string
+  readonly archived: boolean
+  readonly updatedAt: number
+}
+
+export interface AccountRecord {
+  readonly id: string
+  readonly provider: ProviderId
+  readonly label: string
+  readonly profileDir: string
+  readonly used5h: number
+  readonly cap5h: number
+  readonly usedWeekly: number
+  readonly capWeekly: number
+  readonly cooldownUntil: number | null
+  readonly active: boolean
+  readonly disabled: boolean
+}
+
+export interface QuotaEventRecord {
+  readonly id: number
+  readonly accountId: string
+  readonly kind: "usage" | "rate_limit" | "failover" | "recover"
+  readonly tokens: number
+  readonly window: RateLimitWindow
+  readonly cooldownSeconds: number
+  readonly note: string
+  readonly ts: number
+}
+
+export interface QuotaPolicySnapshot {
+  readonly allowCrossProviderFailover: boolean
+  readonly activeAccountId: string
+  readonly blockedReason: string
+  readonly failoverCount: number
+}
+
+export interface WorktreeRecord {
+  readonly id: string
+  readonly projectId: string
+  readonly repoRoot: string
+  readonly path: string
+  readonly branch: string
+  readonly sizeMb: number
+  readonly dirty: boolean
+  readonly unpushedCommits: number
+  readonly mergedToDevelop: boolean
+  readonly testsPassed: boolean
+  readonly backedUp: boolean
+  readonly backupRef: string
+  readonly pruned: boolean
+  readonly external: boolean
+  readonly source: string
+  readonly status: Worktree.WorktreeStatus
+}
+
+export interface DiskSnapshot {
+  readonly budgetMb: number
+  readonly freeDiskMb: number
+  readonly minFreeDiskMb: number
+  readonly totalUsedMb: number
+  readonly reclaimedMb: number
+}
+
+export interface NodeRecord {
+  readonly id: string
+  readonly name: string
+  readonly kind: NodeDisplayKind
+  readonly endpoint: string
+  readonly online: boolean
+  readonly capabilities: readonly string[]
+  readonly allowedCapabilities?: readonly string[]
+  readonly lastSeenAt: number
+}
+
+export interface BridgeTaskRecord {
+  readonly id: string
+  readonly idempotencyKey: string
+  readonly sourceHarness: string
+  readonly targetNodeId: string
+  readonly targetHarness: string
+  readonly prompt: string
+  readonly requiresApproval: boolean
+  readonly status: BridgeTaskDisplayStatus
+  readonly approved: boolean
+  readonly decidedBy?: Bridge.BridgeActor
+  readonly response: string
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface McpAttachmentRecord {
+  readonly id: string
+  readonly kind: McpAttachmentKind
+  readonly name: string
+  readonly transport: McpTransportKind
+  readonly commandOrUrl: string
+  readonly status: "attached" | "configured" | "error"
+  readonly toolsCount: number
+  readonly config?: Record<string, string>
+}
+
+export interface AuditRecord {
+  readonly id: number
+  readonly ts: number
+  readonly kind: string
+  readonly summary: string
+}
+
+export interface ControlPlaneSnapshot {
+  readonly connected: true
+  readonly version: string
+  readonly daemon: {
+    readonly pid: number
+    readonly port: number
+    readonly uptimeMs: number
+    readonly dataDir: string
+    readonly harnesses: readonly HarnessInfo[]
+  }
+  readonly projects: readonly ProjectRecord[]
+  readonly sessions: readonly SessionRecord[]
+  readonly accounts: readonly AccountRecord[]
+  readonly quotaPolicy: QuotaPolicySnapshot
+  readonly worktrees: readonly WorktreeRecord[]
+  readonly disk: DiskSnapshot
+  readonly nodes: readonly NodeRecord[]
+  readonly tasks: readonly BridgeTaskRecord[]
+  readonly mcpAttachments: readonly McpAttachmentRecord[]
+  readonly audit: readonly AuditRecord[]
+}
+
+export interface SessionStreamEvent {
+  readonly seq: number
+  readonly text: string
+  readonly oscState: Osc7501State
+  readonly status: SessionDisplayStatus
+  readonly oscMessage: string
+}
+
+export interface DaemonChangeEvent {
+  readonly kind: string
+  readonly ts: number
+  readonly sessionId?: string
+}
+
+export function harnessIdToCoreKind(harness: HarnessId): Session.HarnessKind {
+  return match (harness) {
+    when "claude": "HarnessClaude";
+    when "codex": "HarnessCodex";
+    when "agy": "HarnessAntigravity";
+    when "shell": "HarnessShell";
+    when "docker": "HarnessShell";
+  }
+}
+
+export function harnessIdToProviderId(harness: HarnessId): ProviderId | undefined {
+  return match (harness) {
+    when "claude": "anthropic";
+    when "codex": "openai";
+    when "agy": "google";
+    when "shell": undefined;
+    when "docker": undefined;
+  }
+}
+
+export function providerIdToHarnessId(provider: ProviderId): HarnessId {
+  return match (provider) {
+    when "anthropic": "claude";
+    when "openai": "codex";
+    when "google": "agy";
+  }
+}
+
+export function providerIdToCore(provider: ProviderId): Quota.Provider {
+  return match (provider) {
+    when "anthropic": "Claude";
+    when "openai": "Codex";
+    when "google": "Antigravity";
+  }
+}
+
+export function coreProviderToId(provider: Quota.Provider): ProviderId {
+  return match (provider) {
+    when "Claude": "anthropic";
+    when "Codex": "openai";
+    when "Antigravity": "google";
+  }
+}
+
+export function coreSessionStatusToDisplay(status: Session.SessionStatus): SessionDisplayStatus {
+  return match (status) {
+    when "SessionWorking": "working";
+    when "SessionBlocked": "blocked";
+    when "SessionDone": "done";
+    when "SessionArchived": "archived";
+    when "SessionIdle": "idle";
+  }
+}
+
+export function displayStatusToOscState(status: SessionDisplayStatus): Osc7501State {
+  return match (status) {
+    when "working": "working";
+    when "blocked": "blocked";
+    when "done": "done";
+    when "idle": "idle";
+    when "archived": "idle";
+  }
+}
+
+export function normalizeNodeKind(raw: unknown): Bridge.NodeKind {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : ""
+  if (value === "nodewindowsgpu" || value === "windowsgpu" || value === "windows") return "NodeWindowsGpu"
+  if (value === "nodelinuxvps" || value === "linuxvps" || value === "linux" || value === "vps") return "NodeLinuxVps"
+  if (value === "noderaspberrypi" || value === "raspberrypi" || value === "pi") return "NodeRaspberryPi"
+  if (value === "nodedockerswarm" || value === "dockerswarm" || value === "docker") return "NodeDockerSwarm"
+  return "NodeMac"
+}
+
+export function coreNodeKindToDisplay(kind: Bridge.NodeKind): NodeDisplayKind {
+  return match (kind) {
+    when "NodeWindowsGpu": "WindowsGpu";
+    when "NodeLinuxVps": "LinuxVps";
+    when "NodeRaspberryPi": "RaspberryPi";
+    when "NodeDockerSwarm": "DockerSwarm";
+    when "NodeMac": "Mac";
+  }
+}
+
+export function coreBridgeStatusToDisplay(status: Bridge.BridgeTaskStatus): BridgeTaskDisplayStatus {
+  return match (status) {
+    when "TaskPendingApproval": "pending_approval";
+    when "TaskQueued": "queued";
+    when "TaskRunning": "running";
+    when "TaskCompleted": "completed";
+    when "TaskFailed": "failed";
+    when "TaskRejected": "rejected";
+  }
+}
+
+export function parseRateLimitWindow(raw: unknown): RateLimitWindow | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "5h" || value === "weekly" || value === "unknown") return value
+  return undefined
+}

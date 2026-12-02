@@ -1,0 +1,913 @@
+// spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
+import { timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { extname, join, resolve } from "node:path";
+import { Duration, Effect, Fiber, Schedule } from "effect";
+import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core";
+import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
+import { handleMcpJsonRpc } from "./mcp.vibe";
+import { IpRateLimiter } from "./pairing.ts";
+import { parseRateLimitWindow, type McpAttachmentKind, type McpTransportKind } from "./types.vibe";
+import { assertRealpathContained } from "./worktrees.ts";
+
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_CONCURRENT_SSE_CLIENTS = 64;
+const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+const PROXY_HEADERS = [
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  "via",
+  "cf-connecting-ip",
+  "x-real-ip",
+  "true-client-ip",
+] as const;
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+const CONTENT_SECURITY_POLICY =
+  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+
+function buildSecurityHeaders(noStore: boolean): Record<string, string> {
+  return {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": CONTENT_SECURITY_POLICY,
+    ...(noStore ? { "cache-control": "no-store" } : {}),
+  };
+}
+
+function isLoopbackBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+function isLoopbackOrigin(originHeader: string): boolean {
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+export function checkDirectLoopbackRequest(req: IncomingMessage): { readonly ok: boolean; readonly reason?: string } {
+  const remoteAddress = req.socket.remoteAddress ?? "";
+  if (!LOOPBACK_ADDRESSES.has(remoteAddress)) {
+    return { ok: false, reason: `Non-loopback socket address rejected: ${remoteAddress}` };
+  }
+  for (const header of PROXY_HEADERS) {
+    if (req.headers[header] !== undefined) {
+      return { ok: false, reason: `Proxy header "${header}" rejected on local control plane` };
+    }
+  }
+  const host = req.headers.host;
+  if (typeof host !== "string" || !LOOPBACK_HOST_RE.test(host.trim())) {
+    return { ok: false, reason: `Non-loopback Host header rejected: ${String(host ?? "")}` };
+  }
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return { ok: false, reason: 'Cross-site request rejected ("Sec-Fetch-Site: cross-site")' };
+  }
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && origin.trim().length > 0 && !isLoopbackOrigin(origin.trim())) {
+    return { ok: false, reason: `Non-loopback Origin header rejected: ${origin}` };
+  }
+  return { ok: true };
+}
+
+function extractBearerHeader(req: IncomingMessage): string | undefined {
+  const header = req.headers.authorization;
+  if (typeof header === "string" && header.startsWith("Bearer ")) {
+    const trimmed = header.slice("Bearer ".length).trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return undefined;
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+function verifyAdminBearerToken(req: IncomingMessage, expectedToken: string): boolean {
+  if (expectedToken.length === 0) return false;
+  const raw = extractBearerHeader(req);
+  if (!raw) return false;
+  return constantTimeEquals(raw, expectedToken);
+}
+
+function verifyBearerToken(
+  req: IncomingMessage,
+  expectedToken: string,
+  daemon?: VibemuxDaemon,
+): boolean {
+  const raw = extractBearerHeader(req);
+  if (!raw) return false;
+  if (expectedToken.length > 0 && constantTimeEquals(raw, expectedToken)) {
+    return true;
+  }
+  return daemon ? daemon.verifyPairedToken(raw) : false;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    ...buildSecurityHeaders(true),
+    "content-type": "application/json; charset=utf-8",
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "Malformed URL path encoding" });
+  }
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const rawChunk of req) {
+    const buf = typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : (rawChunk as Buffer);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new DaemonError({ status: 413, code: "PAYLOAD_TOO_LARGE", message: `Request body exceeds ${String(maxBytes)} bytes` });
+    }
+    chunks.push(buf);
+  }
+  if (total === 0) return {};
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (text.length === 0) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    throw new DaemonError({ status: 400, code: "INVALID_JSON", message: "Malformed JSON request body" });
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new DaemonError({ status: 400, code: "INVALID_JSON", message: "JSON request body must be an object" });
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function asOptionalString(body: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = body[key];
+    if (typeof val === "string" && val.trim().length > 0) return val;
+  }
+  return undefined;
+}
+
+function asOptionalNumber(body: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const val = body[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+  }
+  return undefined;
+}
+
+function asOptionalBoolean(body: Record<string, unknown>, ...keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const val = body[key];
+    if (typeof val === "boolean") return val;
+  }
+  return undefined;
+}
+
+function asOptionalStringArray(body: Record<string, unknown>, key: string): string[] | undefined {
+  const val = body[key];
+  if (!Array.isArray(val)) return undefined;
+  return val.filter((item): item is string => typeof item === "string");
+}
+
+function asOptionalStringRecord(body: Record<string, unknown>, key: string): Record<string, string> | undefined {
+  const val = body[key];
+  if (typeof val !== "object" || val === null || Array.isArray(val)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+interface SseTracker {
+  active: number;
+}
+
+function openSse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  tracker: SseTracker,
+  setup: (writeEvent: (event: string, data: unknown) => void) => () => void,
+): void {
+  if (tracker.active >= MAX_CONCURRENT_SSE_CLIENTS) {
+    sendJson(res, 503, { error: "Too many concurrent SSE streams", code: "SSE_LIMIT_REACHED" });
+    return;
+  }
+  tracker.active += 1;
+  res.writeHead(200, {
+    ...buildSecurityHeaders(false),
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-store, no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+
+  let cleaned = false;
+  let unsubscribe = (): void => undefined;
+  let heartbeatFiber: Fiber.Fiber<unknown, never> | null = null;
+
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    tracker.active = Math.max(0, tracker.active - 1);
+    unsubscribe();
+    if (heartbeatFiber !== null) {
+      const fiber = heartbeatFiber;
+      heartbeatFiber = null;
+      void Effect.runPromise(Fiber.interrupt(fiber));
+    }
+  };
+
+  const writeRaw = (frame: string): void => {
+    if (cleaned || res.writableEnded || res.destroyed) return;
+    try {
+      res.write(frame);
+    } catch {
+      cleanup();
+    }
+  };
+
+  const writeEvent = (event: string, data: unknown): void => {
+    writeRaw(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  unsubscribe = setup(writeEvent);
+  heartbeatFiber = Effect.runFork(
+    Effect.repeat(
+      Effect.sync(() => {
+        writeRaw(": ping\n\n");
+      }),
+      Schedule.spaced(Duration.seconds(15)),
+    ),
+  );
+
+  req.once("close", cleanup);
+  res.once("close", cleanup);
+  res.once("error", cleanup);
+}
+
+function serveStaticFile(staticDir: string, pathname: string, res: ServerResponse, headOnly = false): boolean {
+  if (!existsSync(staticDir)) return false;
+  const canonicalRoot = realpathSync(staticDir);
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  const cleanPath = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+  let candidate = resolve(canonicalRoot, cleanPath);
+  try {
+    candidate = assertRealpathContained(candidate, [canonicalRoot]);
+  } catch {
+    return false;
+  }
+  if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+    candidate = join(canonicalRoot, "index.html");
+  }
+  if (!existsSync(candidate)) return false;
+  let canonicalFile: string;
+  try {
+    canonicalFile = assertRealpathContained(candidate, [canonicalRoot]);
+  } catch {
+    return false;
+  }
+  const mime = MIME_TYPES[extname(canonicalFile).toLowerCase()] ?? "application/octet-stream";
+  const content = readFileSync(canonicalFile);
+  res.writeHead(200, {
+    ...buildSecurityHeaders(false),
+    "content-type": mime,
+    "content-length": String(content.length),
+    "cache-control": extname(canonicalFile) === ".html" ? "no-cache" : "public, max-age=31536000, immutable",
+  });
+  res.end(headOnly ? undefined : content);
+  return true;
+}
+
+async function routeApiRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  sseTracker: SseTracker,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+
+  if (path === "/mcp") {
+    if (method !== "POST") {
+      sendJson(res, 405, { error: "Method Not Allowed; use POST /mcp" }, { allow: "POST" });
+      return true;
+    }
+    const body = await readJsonBody(req);
+    const rpcResponse = await handleMcpJsonRpc(daemon, body);
+    if (rpcResponse === null) {
+      res.writeHead(202, buildSecurityHeaders(true));
+      res.end();
+      return true;
+    }
+    sendJson(res, 200, rpcResponse);
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/health") {
+    sendJson(res, 200, {
+      ok: true,
+      service: "vibemux-daemon",
+      version: VIBEMUX_VERSION,
+      pid: process.pid,
+      uptimeMs: Date.now() - daemon.startedAt,
+    });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/snapshot") {
+    sendJson(res, 200, await daemon.getSnapshot());
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/events") {
+    openSse(req, res, sseTracker, (writeEvent) => {
+      writeEvent("ready", { ts: Date.now() });
+      return daemon.subscribeChanges((event) => writeEvent("change", event));
+    });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/sessions") {
+    sendJson(res, 200, { sessions: await daemon.listSessions() });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/search") {
+    const q = url.searchParams.get("q") ?? "";
+    const limitParam = Number(url.searchParams.get("limit") ?? "25");
+    sendJson(res, 200, { results: await daemon.searchTranscripts(q, Number.isFinite(limitParam) ? limitParam : 25) });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/projects") {
+    const body = await readJsonBody(req);
+    const result = await daemon.registerProject({
+      id: asOptionalString(body, "id", "projectId"),
+      name: asOptionalString(body, "name", "projectId") ?? "",
+      rootPath: asOptionalString(body, "rootPath", "repoPath") ?? "",
+      harness: asOptionalString(body, "harness"),
+      defaultBranch: asOptionalString(body, "defaultBranch"),
+      autoMerge: asOptionalBoolean(body, "autoMerge"),
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/sessions") {
+    const body = await readJsonBody(req);
+    const session = await daemon.spawnSession({
+      id: asOptionalString(body, "id", "sessionId"),
+      projectId: asOptionalString(body, "projectId") ?? "",
+      parentId: asOptionalString(body, "parentId"),
+      harness: asOptionalString(body, "harness"),
+      permissionMode: asOptionalString(body, "permissionMode"),
+      accountId: asOptionalString(body, "accountId"),
+      worktreePath: asOptionalString(body, "worktreePath"),
+      branch: asOptionalString(body, "branch"),
+      cols: asOptionalNumber(body, "cols"),
+      rows: asOptionalNumber(body, "rows"),
+      command: asOptionalString(body, "command"),
+      args: asOptionalStringArray(body, "args"),
+      dockerImage: asOptionalString(body, "dockerImage"),
+      usePty: asOptionalBoolean(body, "usePty"),
+    });
+    sendJson(res, 201, { session });
+    return true;
+  }
+
+  const queueDeleteMatch = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/.exec(path);
+  if (method === "DELETE" && queueDeleteMatch) {
+    const sessionId = safeDecodeParam(queueDeleteMatch[1] ?? "");
+    const queueId = safeDecodeParam(queueDeleteMatch[2] ?? "");
+    sendJson(res, 200, await daemon.cancelQueuedPrompt(sessionId, queueId));
+    return true;
+  }
+
+  const queueSteerMatch = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/.exec(path);
+  if (method === "POST" && queueSteerMatch) {
+    const sessionId = safeDecodeParam(queueSteerMatch[1] ?? "");
+    const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
+    await readJsonBody(req);
+    sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
+    return true;
+  }
+
+  const sessionMatch = /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback)$/.exec(path);
+  if (sessionMatch) {
+    return routeSessionAction(
+      daemon,
+      req,
+      res,
+      url,
+      safeDecodeParam(sessionMatch[1] ?? ""),
+      sessionMatch[2] ?? "",
+      sseTracker,
+    );
+  }
+
+  return routeControlSubsystems(daemon, req, res, method, path);
+}
+
+async function routeSessionAction(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  sessionId: string,
+  action: string,
+  sseTracker: SseTracker,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  if (method === "GET" && action === "capture") {
+    const maxChars = Number(url.searchParams.get("maxChars") ?? "65536");
+    sendJson(res, 200, await daemon.captureSession(sessionId, Number.isFinite(maxChars) ? maxChars : 65536));
+    return true;
+  }
+  if (method === "GET" && action === "stream") {
+    const captured = await daemon.captureSession(sessionId, 16384);
+    openSse(req, res, sseTracker, (writeEvent) => {
+      writeEvent("chunk", {
+        seq: 0,
+        text: captured.text,
+        oscState: captured.oscState,
+        status: captured.status,
+        oscMessage: captured.oscMessage,
+      });
+      return daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
+    });
+    return true;
+  }
+  if (method === "GET" && action === "checkpoints") {
+    sendJson(res, 200, { sessionId, checkpoints: await daemon.listSessionCheckpoints(sessionId) });
+    return true;
+  }
+  if (method === "GET" && action === "diff") {
+    const rawFrom = url.searchParams.get("from");
+    const rawTo = url.searchParams.get("to");
+    const fromTurn = rawFrom !== null && rawFrom.trim().length > 0 ? Number(rawFrom) : undefined;
+    const toTurn = rawTo !== null && rawTo.trim().length > 0 ? Number(rawTo) : undefined;
+    sendJson(
+      res,
+      200,
+      await daemon.getSessionDiff(
+        sessionId,
+        fromTurn !== undefined && Number.isFinite(fromTurn) ? fromTurn : undefined,
+        toTurn !== undefined && Number.isFinite(toTurn) ? toTurn : undefined,
+      ),
+    );
+    return true;
+  }
+  if (method === "POST" && action === "rollback") {
+    const body = await readJsonBody(req);
+    const turn = asOptionalNumber(body, "turn");
+    if (turn === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_TURN", message: "Checkpoint turn number is required" });
+    }
+    sendJson(res, 200, await daemon.rollbackSession(sessionId, turn));
+    return true;
+  }
+  if (method === "POST" && action === "send") {
+    const body = await readJsonBody(req);
+    const result = await daemon.sendToSession(sessionId, {
+      text: typeof body.text === "string" ? body.text : "",
+      submit: asOptionalBoolean(body, "submit") ?? true,
+      paste: asOptionalBoolean(body, "paste"),
+      fromAgent: asOptionalString(body, "fromAgent"),
+      mode: asOptionalString(body, "mode"),
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+  if (method === "POST" && action === "send-key") {
+    const body = await readJsonBody(req);
+    const key = asOptionalString(body, "key") ?? "";
+    sendJson(res, 200, await daemon.sendKeyToSession(sessionId, key));
+    return true;
+  }
+  if (method === "POST" && action === "resize") {
+    const body = await readJsonBody(req);
+    await daemon.resizeSession(sessionId, asOptionalNumber(body, "cols") ?? 120, asOptionalNumber(body, "rows") ?? 30);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+  if (method === "POST" && action === "archive") {
+    await readJsonBody(req);
+    sendJson(res, 200, { session: await daemon.archiveSession(sessionId) });
+    return true;
+  }
+  if (method === "POST" && action === "reopen") {
+    await readJsonBody(req);
+    sendJson(res, 200, { session: await daemon.reopenSession(sessionId) });
+    return true;
+  }
+  if (method === "POST" && action === "stop") {
+    await readJsonBody(req);
+    sendJson(res, 200, { session: await daemon.stopSession(sessionId) });
+    return true;
+  }
+  return false;
+}
+
+async function routeControlSubsystems(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (method === "POST" && path === "/api/accounts") {
+    const body = await readJsonBody(req);
+    const account = await daemon.registerAccount({
+      id: asOptionalString(body, "id", "accountId") ?? "",
+      provider: asOptionalString(body, "provider") ?? "claude",
+      label: asOptionalString(body, "label"),
+      profileDir: asOptionalString(body, "profileDir"),
+      cap5h: asOptionalNumber(body, "cap5h", "fiveHourLimit"),
+      capWeekly: asOptionalNumber(body, "capWeekly", "weeklyLimit"),
+    });
+    sendJson(res, 201, { account });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/accounts/policy") {
+    const body = await readJsonBody(req);
+    const result = await daemon.setQuotaPolicy(asOptionalBoolean(body, "allowCrossProviderFailover") ?? false);
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  const accountMatch = /^\/api\/accounts\/([^/]+)\/(rate-limit|usage)$/.exec(path);
+  if (method === "POST" && accountMatch) {
+    const accountId = safeDecodeParam(accountMatch[1] ?? "");
+    const action = accountMatch[2] ?? "";
+    const body = await readJsonBody(req);
+    const rawWindow = asOptionalString(body, "window");
+    const window = rawWindow !== undefined ? parseRateLimitWindow(rawWindow) : "5h";
+    if (window === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_WINDOW",
+        message: `Unsupported quota window ${JSON.stringify(rawWindow)}; expected 5h, weekly, or unknown`,
+      });
+    }
+    if (action === "rate-limit") {
+      const result = await daemon.markAccountRateLimited(
+        accountId,
+        asOptionalNumber(body, "cooldownSeconds") ?? 60,
+        window,
+      );
+      sendJson(res, 200, result);
+      return true;
+    }
+    const result = await daemon.recordAccountUsage(accountId, asOptionalNumber(body, "tokens") ?? 1, window);
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/worktrees") {
+    const body = await readJsonBody(req);
+    const worktree = await daemon.createManagedWorktree({
+      projectId: asOptionalString(body, "projectId") ?? "",
+      branch: asOptionalString(body, "branch") ?? "",
+      baseBranch: asOptionalString(body, "baseBranch"),
+    });
+    sendJson(res, 201, { worktree });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/worktrees/scan") {
+    const body = await readJsonBody(req);
+    const worktrees = await daemon.scanWorktrees(asOptionalStringArray(body, "roots") ?? []);
+    sendJson(res, 200, { worktrees });
+    return true;
+  }
+
+  const wtMatch = /^\/api\/worktrees\/([^/]+)\/(verify|merge|backup|prune)$/.exec(path);
+  if (method === "POST" && wtMatch) {
+    const worktreeId = safeDecodeParam(wtMatch[1] ?? "");
+    const action = wtMatch[2] ?? "";
+    const body = await readJsonBody(req);
+    if (action === "verify") {
+      if (body.command !== undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_VERIFY_TARGET",
+          message: "Custom shell commands are disabled over HTTP; pass preset target: quick, check, ios, android, or browser",
+        });
+      }
+      sendJson(res, 200, await daemon.verifyWorktree(worktreeId, asOptionalString(body, "target")));
+      return true;
+    }
+    if (action === "merge") {
+      sendJson(res, 200, await daemon.mergeWorktree(worktreeId));
+      return true;
+    }
+    if (action === "backup") {
+      sendJson(res, 200, await daemon.backupWorktree(worktreeId, asOptionalString(body, "pushRemote")));
+      return true;
+    }
+    sendJson(res, 200, await daemon.pruneWorktree(worktreeId));
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/nodes") {
+    const body = await readJsonBody(req);
+    const node = await daemon.registerNode({
+      id: asOptionalString(body, "id", "nodeId") ?? "",
+      name: asOptionalString(body, "name", "label") ?? "",
+      kind: asOptionalString(body, "kind"),
+      endpoint: asOptionalString(body, "endpoint"),
+      capabilities: asOptionalStringArray(body, "capabilities"),
+      allowedCapabilities: asOptionalStringArray(body, "allowedCapabilities"),
+    });
+    sendJson(res, 201, { node });
+    return true;
+  }
+
+  const nodePolicyMatch = /^\/api\/nodes\/([^/]+)\/policy$/.exec(path);
+  if (method === "POST" && nodePolicyMatch) {
+    const nodeId = safeDecodeParam(nodePolicyMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const hasAllowed = Object.hasOwn(body, "allowedCapabilities");
+    let allowedCapabilities: readonly string[] | null | undefined;
+    if (hasAllowed) {
+      if (body.allowedCapabilities === null) {
+        allowedCapabilities = null;
+      } else if (Array.isArray(body.allowedCapabilities)) {
+        allowedCapabilities = body.allowedCapabilities.filter((item): item is string => typeof item === "string");
+      } else {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_POLICY",
+          message: "allowedCapabilities must be an array of strings or null",
+        });
+      }
+    }
+    const node = await daemon.setNodePolicy(nodeId, {
+      online: asOptionalBoolean(body, "online"),
+      ...(hasAllowed ? { allowedCapabilities } : {}),
+    });
+    sendJson(res, 200, { node });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/bridge/dispatch") {
+    const body = await readJsonBody(req);
+    const task = await daemon.dispatchBridgeTask({
+      id: asOptionalString(body, "id", "taskId"),
+      idempotencyKey: asOptionalString(body, "idempotencyKey"),
+      sourceHarness: asOptionalString(body, "sourceHarness", "fromAgent"),
+      targetNodeId: asOptionalString(body, "targetNodeId") ?? "",
+      targetHarness: asOptionalString(body, "targetHarness", "toAgent"),
+      prompt: asOptionalString(body, "prompt") ?? "",
+      requiresApproval: asOptionalBoolean(body, "requiresApproval") ?? false,
+      actor: "ActorHuman",
+    });
+    sendJson(res, 201, { task });
+    return true;
+  }
+
+  const taskMatch = /^\/api\/bridge\/tasks\/([^/]+)\/(approve|reject)$/.exec(path);
+  if (method === "POST" && taskMatch) {
+    const taskId = safeDecodeParam(taskMatch[1] ?? "");
+    const action = taskMatch[2] ?? "";
+    await readJsonBody(req);
+    const task =
+      action === "approve"
+        ? await daemon.approveBridgeTask(taskId, "ActorHuman")
+        : await daemon.rejectBridgeTask(taskId, "ActorHuman");
+    sendJson(res, 200, { task });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/mcp/attachments") {
+    const body = await readJsonBody(req);
+    const rawKind = asOptionalString(body, "kind") ?? "custom";
+    const kind: McpAttachmentKind = rawKind === "nubstack" || rawKind === "smthrs" ? rawKind : "custom";
+    const rawTransport = asOptionalString(body, "transport") ?? "stdio";
+    const transport: McpTransportKind = rawTransport === "http" ? "http" : "stdio";
+    const attachment = await daemon.attachMcpServer({
+      id: asOptionalString(body, "id"),
+      kind,
+      name: asOptionalString(body, "name") ?? "",
+      transport,
+      commandOrUrl: asOptionalString(body, "commandOrUrl") ?? "",
+      config: asOptionalStringRecord(body, "config"),
+    });
+    sendJson(res, 201, { attachment });
+    return true;
+  }
+
+  return false;
+}
+
+export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
+  readonly host?: string;
+  readonly port?: number;
+  readonly token?: string;
+  readonly staticDir?: string;
+  readonly daemon?: VibemuxDaemon;
+}
+
+export interface RunningDaemonServer {
+  readonly daemon: VibemuxDaemon;
+  readonly server: Server;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly close: () => Promise<void>;
+}
+
+export async function startDaemonServer(options: StartDaemonServerOptions): Promise<RunningDaemonServer> {
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? 4290;
+  const loopbackOnly = isLoopbackBindHost(host);
+  const authToken = options.token ?? process.env.VIBEMUX_TOKEN ?? "";
+  if (!loopbackOnly && authToken.length === 0) {
+    throw new DaemonError({
+      status: 400,
+      code: "AUTH_TOKEN_REQUIRED",
+      message: "Binding to a non-loopback host requires VIBEMUX_TOKEN or options.token",
+    });
+  }
+
+  const ownsDaemon = options.daemon === undefined;
+  const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
+  const pairRateLimiter = new IpRateLimiter(10, 60_000, 4096);
+  const sseTracker: SseTracker = { active: 0 };
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      try {
+        if (loopbackOnly) {
+          const preCheck = checkDirectLoopbackRequest(req);
+          if (!preCheck.ok) {
+            sendJson(res, 403, { error: scrubSecrets(preCheck.reason ?? "Forbidden") });
+            return;
+          }
+        }
+
+        let url: URL;
+        try {
+          url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+        } catch {
+          sendJson(res, 400, { error: "Malformed request URL or Host header", code: "INVALID_REQUEST" });
+          return;
+        }
+
+        const method = req.method ?? "GET";
+        const isPairCreate = method === "POST" && url.pathname === "/api/pair/create";
+        const isPairRedeem = method === "POST" && url.pathname === "/api/pair/redeem";
+        const isSsePath = url.pathname === "/api/events" || /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname);
+        const isPublicStaticRequest =
+          (method === "GET" || method === "HEAD") &&
+          Boolean(options.staticDir) &&
+          !url.pathname.startsWith("/api/") &&
+          url.pathname !== "/mcp";
+
+        if (isPublicStaticRequest && options.staticDir) {
+          if (serveStaticFile(options.staticDir, url.pathname, res, method === "HEAD")) {
+            return;
+          }
+          sendJson(res, 404, { error: `Not found: ${url.pathname}` });
+          return;
+        }
+
+        if (isSsePath && url.searchParams.has("token")) {
+          sendJson(res, 401, {
+            error: "Query-string token authentication is disabled; send Authorization: Bearer header",
+            code: "QUERY_TOKEN_FORBIDDEN",
+          });
+          return;
+        }
+
+        if (isPairCreate) {
+          if (loopbackOnly) {
+            if (req.headers.authorization && !verifyAdminBearerToken(req, authToken)) {
+              sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes" });
+              return;
+            }
+          } else if (!verifyAdminBearerToken(req, authToken)) {
+            sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes on non-loopback listener" });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const created = await daemon.createPairingGrant(asOptionalString(body, "baseUrl", "url"));
+          sendJson(res, 201, created);
+          return;
+        }
+
+        if (isPairRedeem) {
+          if (!pairRateLimiter.consume(req.socket.remoteAddress ?? "")) {
+            sendJson(res, 429, { error: "Too many pairing attempts; try again later", code: "RATE_LIMITED" });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const redeemed = await daemon.redeemPairingGrant(
+            asOptionalString(body, "code") ?? "",
+            asOptionalString(body, "label") ?? "mobile-pwa",
+          );
+          sendJson(res, 200, redeemed);
+          return;
+        }
+
+        if (loopbackOnly) {
+          if (req.headers.authorization && !verifyBearerToken(req, authToken, daemon)) {
+            sendJson(res, 401, { error: "Invalid Bearer token" });
+            return;
+          }
+        } else if (!verifyBearerToken(req, authToken, daemon)) {
+          sendJson(res, 401, { error: "Bearer token required on non-loopback listener" });
+          return;
+        }
+
+        const handled = await routeApiRequest(daemon, req, res, url, sseTracker);
+        if (handled) return;
+
+        sendJson(res, 404, { error: `Not found: ${url.pathname}` });
+      } catch (error) {
+        if (res.headersSent) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (error instanceof DaemonError) {
+          sendJson(res, error.status, { error: scrubSecrets(error.message), code: error.code });
+          return;
+        }
+        const message = scrubSecrets(error instanceof Error ? error.message : String(error));
+        sendJson(res, 500, { error: message, code: "INTERNAL_ERROR" });
+      }
+    })();
+  });
+
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(requestedPort, host, () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+
+  const address = server.address() as AddressInfo | null;
+  const actualPort = address ? address.port : requestedPort;
+  daemon.setPort(actualPort);
+  const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
+
+  return {
+    daemon,
+    server,
+    host,
+    port: actualPort,
+    url,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+      if (ownsDaemon) {
+        await daemon.shutdown();
+      }
+    },
+  };
+}

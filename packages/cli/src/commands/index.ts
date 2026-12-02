@@ -1,0 +1,49 @@
+import type { RegisteredCommand } from "../runner.ts";
+import { daemonCommand } from "./daemon.ts";
+import { deployCommand } from "./deploy.ts";
+import { deviceCommand } from "./device.ts";
+import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
+import { accountCommand, quotaCommand } from "./quota.ts";
+import {
+  captureCommand,
+  checkpointsCommand,
+  diffCommand,
+  lsCommand,
+  projectCommand,
+  rollbackCommand,
+  runCommand,
+  searchCommand,
+  sendCommand,
+  sendKeyCommand,
+  spawnCommand,
+  waitCommand,
+} from "./sessions.ts";
+import { statusCommand } from "./status.ts";
+import { worktreeCommand } from "./worktree.ts";
+
+export const commands: readonly RegisteredCommand[] = [
+  statusCommand,
+  deployCommand,
+  deviceCommand,
+  daemonCommand,
+  projectCommand,
+  lsCommand,
+  spawnCommand,
+  runCommand,
+  sendCommand,
+  sendKeyCommand,
+  captureCommand,
+  checkpointsCommand,
+  diffCommand,
+  rollbackCommand,
+  waitCommand,
+  askCommand,
+  searchCommand,
+  accountCommand,
+  quotaCommand,
+  worktreeCommand,
+  nodeCommand,
+  pairCommand,
+  mcpCommand,
+  skillCommand,
+];

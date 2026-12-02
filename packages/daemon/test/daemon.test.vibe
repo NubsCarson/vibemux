@@ -1,0 +1,1135 @@
+// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
+import { afterEach, assert, describe, it } from "@effect/vitest"
+import {
+  DecReplyDecoder,
+  VIBEMUX_MCP_TOOLS,
+  VibemuxDaemon,
+  assertSafeDockerImage,
+  assertSafeGitRef,
+  assertSafeGitRemote,
+  buildPermissionModeArgs,
+  probeHarnesses,
+  resolveTerminalKeyBytes,
+  sanitizePtyEnv,
+  serveMcpStdio,
+  splitUtf8Chunks,
+  startDaemonServer,
+  validatePairingBaseUrl,
+} from "../src/index.vibe"
+import {
+  bufferToUtf8,
+  cleanupTempDirs,
+  concatBuffersToUtf8,
+  corruptMachineStateInDb,
+  createStdioStreams,
+  fetchHttp,
+  fileExists,
+  fileMode,
+  initGitRepo,
+  joinPath,
+  makeDir,
+  makeOversizedPayload,
+  makeTempDir,
+  rawHttpRequest,
+  readSseUntil,
+  readTestFile,
+  removeTestPath,
+  runGitCommand,
+  waitForCondition,
+  withEnvVar,
+  writeLargeTestFile,
+  writeTestFile,
+} from "./helpers.ts"
+
+afterEach(() => {
+  cleanupTempDirs()
+})
+
+describe('SQLite WAL + FTS5 persistence across daemon restart and fail-closed hydration (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("persists projects, 0o600 DB, scrubbed transcripts, FTS5 search, restart hydration, and fails closed on corrupt machine_states", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-store-"))
+    const dataDir = joinPath(root, "data")
+    const projectDir = joinPath(root, "repo")
+    try Effect.try(() => makeDir(projectDir))
+
+    const daemon1 = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    try Effect.ensuring(
+      effect {
+        const dataMode = try Effect.try(() => fileMode(dataDir))
+        const atticMode = try Effect.try(() => fileMode(joinPath(dataDir, "attic")))
+        const dbMode = try Effect.try(() => fileMode(joinPath(dataDir, "vibemux.db")))
+        try Effect.try(() => {
+          assert.strictEqual(dataMode, 0o700)
+          assert.strictEqual(atticMode, 0o700)
+          assert.strictEqual(dbMode, 0o600)
+        })
+
+        const { project } = try daemon1.registerProjectEffect({
+          id: "alpha",
+          name: "Alpha Repo",
+          rootPath: projectDir,
+          harness: "shell",
+        })
+        try Effect.try(() => assert.strictEqual(project.rootSessionId, "alpha"))
+
+        const rootArchiveStatus = daemon1.archiveSessionEffect("alpha") catch (error) => error.status
+        try Effect.try(() => assert.strictEqual(rootArchiveStatus, 409))
+
+        const child = try daemon1.spawnSessionEffect({
+          id: "child-fts",
+          projectId: "alpha",
+          harness: "shell",
+          command: "/bin/sh",
+        })
+        try daemon1.sendToSessionEffect(child.id, {
+          text: "echo 'quantum_zephyr_marker sk-ant-secretvalue1234567890'",
+          submit: true,
+        })
+
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await daemon1.captureSession(child.id)).text.includes("quantum_zephyr_marker")),
+        )
+        const captured = try daemon1.captureSessionEffect(child.id)
+        try Effect.try(() => {
+          assert.strictEqual(captured.text.includes("sk-ant-secretvalue1234567890"), false)
+          assert.strictEqual(captured.text.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+        })
+
+        try daemon1.stopSessionEffect(child.id)
+        const archived = try daemon1.archiveSessionEffect(child.id)
+        const hitsBefore = try daemon1.searchTranscriptsEffect("quantum_zephyr_marker")
+        try Effect.try(() => {
+          assert.strictEqual(archived.archived, true)
+          assert.strictEqual(hitsBefore.length >= 1, true)
+          assert.strictEqual(hitsBefore[0]?.sessionId, child.id)
+          assert.strictEqual(hitsBefore[0]?.archived, true)
+        })
+
+        try daemon1.spawnSessionEffect({
+          id: "child-crash-working",
+          projectId: "alpha",
+          harness: "shell",
+          command: "/bin/sh",
+        })
+      },
+      daemon1.shutdownEffect(),
+    )
+
+    const daemon2 = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    try Effect.ensuring(
+      effect {
+        const snap = try daemon2.getSnapshotEffect()
+        const hydratedChild = snap.sessions.find((s) => s.id === "child-fts")
+        const crashedChild = snap.sessions.find((s) => s.id === "child-crash-working")
+        const hitsAfter = try daemon2.searchTranscriptsEffect("quantum_zephyr_marker")
+        const archivedCrashed = try daemon2.archiveSessionEffect("child-crash-working")
+        try Effect.try(() => {
+          assert.strictEqual(snap.projects.some((p) => p.id === "alpha"), true)
+          assert.strictEqual(hydratedChild?.archived, true)
+          assert.strictEqual(hydratedChild?.alive, false)
+          assert.strictEqual(crashedChild?.status, "done")
+          assert.strictEqual(crashedChild?.pid, null)
+          assert.strictEqual(archivedCrashed.archived, true)
+          assert.strictEqual(hitsAfter.length >= 1, true)
+          assert.strictEqual(hitsAfter[0]?.sessionId, "child-fts")
+        })
+      },
+      daemon2.shutdownEffect(),
+    )
+
+    try Effect.try(() => corruptMachineStateInDb(joinPath(dataDir, "vibemux.db"), "quota", "{not-valid-json"))
+    const corruptBootFailed = Effect.try(() => new VibemuxDaemon({ dataDir })) catch () => "failed"
+    try Effect.try(() => assert.strictEqual(corruptBootFailed, "failed"))
+  })
+})
+
+describe('PTY adapter, security isolation, OSC 7501, quota advanceClock and failover (spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover")', () => {
+  it.live("strips VIBEMUX_TOKEN, guards keys/dockerImage/worktreePath/IDs, runs same-worktree failover, and expires cooldowns via advanceClock", () => effect {
+    const decoder = try Effect.try(() => new DecReplyDecoder(40, 132))
+    const firstFeed = decoder.feed("\u001b[?2004h\u001b[")
+    const pasteOn = decoder.isBracketedPasteEnabled()
+    const secondFeed = decoder.feed("6n\u001b[>q\u001b[18t\u001b[c\u001b[?2004l")
+    const pasteOff = decoder.isBracketedPasteEnabled()
+    const oscQueryFeed = decoder.feed("\u001b]7501;?\u001b\\\u001b]7501;?\u0007")
+
+    const emojiText = "🚀".repeat(200)
+    const chunks = splitUtf8Chunks(emojiText, 512)
+    const env = sanitizePtyEnv(
+      {
+        PATH: "/usr/bin",
+        CLAUDECODE: "1",
+        AI_AGENT: "claude",
+        CLAUDE_CODE_SESSION_ID: "nested-1",
+        VIBEMUX_TOKEN: "top-secret-admin-token",
+        VIBEMUX_ADMIN_KEY: "secret-admin-key",
+        ANTHROPIC_API_KEY: "keep-oauth-env",
+      },
+      "claude",
+      {
+        id: "claude-a",
+        provider: "anthropic",
+        label: "Work",
+        profileDir: "/tmp/claude-profile-a",
+        used5h: 0,
+        cap5h: 100,
+        usedWeekly: 0,
+        capWeekly: 500,
+        cooldownUntil: null,
+        active: true,
+        disabled: false,
+      },
+      "sess-1",
+      "proj-1",
+      { VIBEMUX_TOKEN: "sneaky-reinject" },
+    )
+    const harnesses = probeHarnesses()
+
+    try Effect.try(() => {
+      assert.deepStrictEqual(firstFeed, [])
+      assert.strictEqual(pasteOn, true)
+      assert.deepStrictEqual(secondFeed, [
+        "\u001b[1;1R",
+        "\u001bP>|vibemux 0.1.0\u001b\\",
+        "\u001b[8;40;132t",
+        "\u001b[?62;22c",
+      ])
+      assert.strictEqual(pasteOff, false)
+      assert.deepStrictEqual(oscQueryFeed, ["\u001b]7501;ok\u001b\\", "\u001b]7501;ok\u001b\\"])
+      assert.strictEqual(bufferToUtf8(resolveTerminalKeyBytes("Enter")), "\r")
+      assert.strictEqual(bufferToUtf8(resolveTerminalKeyBytes("C-c")), "\u0003")
+      assert.strictEqual(bufferToUtf8(resolveTerminalKeyBytes("Up")), "\u001b[A")
+      assert.strictEqual(resolveTerminalKeyBytes("UnknownKey"), undefined)
+      assert.strictEqual(resolveTerminalKeyBytes("toString"), undefined)
+      assert.strictEqual(resolveTerminalKeyBytes("constructor"), undefined)
+      assert.strictEqual(chunks.length, 2)
+      assert.strictEqual(chunks.every((buf) => buf.length <= 512), true)
+      assert.strictEqual(concatBuffersToUtf8(chunks), emojiText)
+      assert.strictEqual(env.CLAUDECODE, undefined)
+      assert.strictEqual(env.AI_AGENT, undefined)
+      assert.strictEqual(env.CLAUDE_CODE_SESSION_ID, undefined)
+      assert.strictEqual(env.VIBEMUX_TOKEN, undefined)
+      assert.strictEqual(env.VIBEMUX_ADMIN_KEY, undefined)
+      assert.strictEqual(env.CLAUDE_CONFIG_DIR, "/tmp/claude-profile-a")
+      assert.strictEqual(env.ANTHROPIC_API_KEY, "keep-oauth-env")
+      assert.strictEqual(harnesses.some((h) => h.id === "shell" && h.available), true)
+      assert.strictEqual(assertSafeDockerImage("alpine:latest"), "alpine:latest")
+      assert.throws(() => assertSafeDockerImage("--privileged"))
+      assert.throws(() => assertSafeDockerImage("-v /:/host"))
+    })
+
+    const root = try Effect.try(() => makeTempDir("vibemux-failover-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    const outsideDir = joinPath(root, "outside")
+    try Effect.try(() => {
+      initGitRepo(repoDir)
+      makeDir(outsideDir)
+      writeTestFile(joinPath(repoDir, "README.md"), "# edited for checkpoint\n")
+    })
+
+    const daemon = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    try Effect.ensuring(
+      effect {
+        try daemon.registerProjectEffect({ id: "mux", name: "Mux", rootPath: repoDir, harness: "claude" })
+
+        const badIdCode = daemon.spawnSessionEffect({ id: "../escape", projectId: "mux", harness: "shell" }) catch (e) => e.code
+        const badHarnessCode = daemon.spawnSessionEffect({ projectId: "mux", harness: "evil-unknown" }) catch (e) => e.code
+        const badDockerCode = daemon.spawnSessionEffect({ projectId: "mux", harness: "docker", dockerImage: "--privileged" }) catch (e) => e.code
+        const badWorktreeCode = daemon.spawnSessionEffect({ projectId: "mux", harness: "shell", worktreePath: outsideDir }) catch (e) => e.code
+        try Effect.try(() => {
+          assert.strictEqual(badIdCode, "INVALID_ID")
+          assert.strictEqual(badHarnessCode, "INVALID_HARNESS")
+          assert.strictEqual(badDockerCode, "INVALID_DOCKER_IMAGE")
+          assert.strictEqual(badWorktreeCode, "INVALID_WORKTREE_PATH")
+        })
+
+        try daemon.registerAccountEffect({
+          id: "claude-a",
+          provider: "claude",
+          label: "Claude A",
+          profileDir: joinPath(root, "profile-a"),
+          cap5h: 100,
+          capWeekly: 500,
+        })
+        try daemon.registerAccountEffect({
+          id: "claude-b",
+          provider: "claude",
+          label: "Claude B",
+          profileDir: joinPath(root, "profile-b"),
+          cap5h: 100,
+          capWeekly: 500,
+        })
+        try daemon.registerAccountEffect({
+          id: "codex-a",
+          provider: "codex",
+          label: "Codex A",
+          profileDir: joinPath(root, "profile-codex"),
+          cap5h: 100,
+          capWeekly: 500,
+        })
+
+        const sess = try Effect.tryPromise(() =>
+          withEnvVar("VIBEMUX_TOKEN", "admin-must-never-leak-99", () =>
+            daemon.spawnSession({
+              id: "agent-1",
+              projectId: "mux",
+              harness: "claude",
+              accountId: "claude-a",
+              worktreePath: repoDir,
+              command: "/bin/sh",
+            }),
+          ),
+        )
+        try Effect.try(() => assert.strictEqual(sess.accountId, "claude-a"))
+
+        try daemon.sendToSessionEffect("agent-1", {
+          text: 'echo "TOK_LEAK=[$VIBEMUX_TOKEN]"',
+          submit: true,
+        })
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await daemon.captureSession("agent-1")).text.includes("TOK_LEAK=[]")),
+        )
+        const leakCheck = try daemon.captureSessionEffect("agent-1")
+        try Effect.try(() => assert.strictEqual(leakCheck.text.includes("admin-must-never-leak-99"), false))
+
+        try daemon.sendToSessionEffect("agent-1", {
+          text: "printf '\\033]7501;blocked;NeedHumanReview\\007'",
+          submit: true,
+        })
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await daemon.captureSession("agent-1")).status === "blocked"),
+        )
+        const blockedCap = try daemon.captureSessionEffect("agent-1")
+        try Effect.try(() => assert.strictEqual(blockedCap.oscMessage, "NeedHumanReview"))
+
+        try daemon.sendToSessionEffect("agent-1", {
+          text: "echo \"Error 429: You've hit your 5-hour usage limit. Try again in 30m.\"",
+          submit: true,
+        })
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => {
+            const snap = await daemon.getSnapshot()
+            const current = snap.sessions.find((s) => s.id === "agent-1")
+            return current?.accountId === "claude-b" && current.alive
+          }),
+        )
+
+        const afterFailover = try daemon.getSnapshotEffect()
+        const switched = afterFailover.sessions.find((s) => s.id === "agent-1")
+        try Effect.try(() => {
+          assert.strictEqual(switched?.accountId, "claude-b")
+          assert.strictEqual(switched?.worktreePath, repoDir)
+          assert.strictEqual(afterFailover.quotaPolicy.failoverCount, 1)
+        })
+
+        try daemon.sendToSessionEffect("agent-1", {
+          text: "echo \"PROFILE=$CLAUDE_CONFIG_DIR CP=$VIBEMUX_HANDOFF_CHECKPOINT\"",
+          submit: true,
+        })
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => /CP=(\/[^\s\r\n"]+\.json)/.test((await daemon.captureSession("agent-1")).text)),
+        )
+        const postOutput = (try daemon.captureSessionEffect("agent-1")).text
+        const cpMatch = /CP=(\/[^\s\r\n"]+\.json)/.exec(postOutput)
+        const cpPath = cpMatch?.[1] ?? ""
+        const cpJson = try Effect.try(() => JSON.parse(readTestFile(cpPath)) as {
+          readonly worktreePath: string
+          readonly gitDiff: string
+          readonly nextAccountId: string
+        })
+        try Effect.try(() => {
+          assert.strictEqual(postOutput.includes("profile-b"), true)
+          assert.strictEqual(cpMatch !== null && fileExists(cpPath), true)
+          assert.strictEqual(cpJson.worktreePath, repoDir)
+          assert.strictEqual(cpJson.nextAccountId, "claude-b")
+          assert.strictEqual(cpJson.gitDiff.includes("edited for checkpoint"), true)
+        })
+
+        const usageRes = try daemon.recordAccountUsageEffect("claude-b", 100, "5h")
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await daemon.captureSession("agent-1")).oscMessage === "QuotaExhausted"),
+        )
+        const exhaustedSnap = try daemon.getSnapshotEffect()
+        try Effect.try(() => {
+          assert.strictEqual(usageRes.blockedReason, "QuotaExhausted")
+          assert.strictEqual(exhaustedSnap.quotaPolicy.blockedReason, "QuotaExhausted")
+          assert.strictEqual(exhaustedSnap.quotaPolicy.activeAccountId, "")
+        })
+
+        try daemon.setQuotaPolicyEffect(true)
+        const crossSnap = try daemon.getSnapshotEffect()
+        try Effect.try(() => {
+          assert.strictEqual(crossSnap.quotaPolicy.allowCrossProviderFailover, true)
+          assert.strictEqual(crossSnap.quotaPolicy.activeAccountId, "codex-a")
+        })
+
+        try Effect.tryPromise(() => daemon.advanceQuotaClock(3600))
+        const recoveredSnap = try daemon.getSnapshotEffect()
+        const claudeARecovered = recoveredSnap.accounts.find((a) => a.id === "claude-a")
+        const claudeBRecovered = recoveredSnap.accounts.find((a) => a.id === "claude-b")
+        try Effect.try(() => {
+          assert.strictEqual(claudeARecovered?.cooldownUntil, null)
+          assert.strictEqual(claudeBRecovered?.cooldownUntil, null)
+        })
+      },
+      daemon.shutdownEffect(),
+    )
+  })
+})
+
+describe('Real git worktree scanning, live-recheck zero-data-loss prune, clean recovery, attic bundle backup, and merge (spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning")', () => {
+  it.live("enforces live dirty re-check on prune, cleans recovered dirty trees, blocks oversized/secret backups, and auto-merges verified branches", () => effect {
+    try Effect.try(() => {
+      assert.throws(() => assertSafeGitRef("--evil"))
+      assert.throws(() => assertSafeGitRef("feat/..bad"))
+      assert.throws(() => assertSafeGitRef("HEAD@{1}"))
+      assert.throws(() => assertSafeGitRemote("ext::sh -c evil"))
+      assert.throws(() => assertSafeGitRemote("file:///etc/passwd"))
+      assert.throws(() => assertSafeGitRemote("--upload-pack=evil"))
+      assert.strictEqual(assertSafeGitRef("feat/safe-branch"), "feat/safe-branch")
+    })
+
+    const root = try Effect.try(() => makeTempDir("vibemux-wt-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    try Effect.try(() => initGitRepo(repoDir))
+
+    const daemon = try Effect.try(() => new VibemuxDaemon({ dataDir, minFreeDiskMb: 128 }))
+    try Effect.ensuring(
+      effect {
+        try daemon.registerProjectEffect({ id: "repo", name: "Repo", rootPath: repoDir, defaultBranch: "develop", autoMerge: true })
+
+        const cleanWt = try daemon.createManagedWorktreeEffect({ projectId: "repo", branch: "feat/clean" })
+        try Effect.try(() => {
+          writeTestFile(joinPath(cleanWt.path, "clean.txt"), "verified feature\n")
+          assert.strictEqual(runGitCommand(cleanWt.path, ["add", "clean.txt"]).status, 0)
+          assert.strictEqual(runGitCommand(cleanWt.path, ["commit", "-m", "add clean feature"]).status, 0)
+        })
+
+        const badBranchStatus = daemon.registerProjectEffect({ id: "bad-branch", name: "Bad", rootPath: repoDir, defaultBranch: "--evil" }) catch (e) => e.status
+        const badTargetStatus = daemon.verifyWorktreeEffect(cleanWt.id, "echo injected") catch (e) => e.status
+        try Effect.try(() => {
+          assert.strictEqual(badBranchStatus, 400)
+          assert.strictEqual(badTargetStatus, 400)
+        })
+
+        const verified = try daemon.verifyWorktreeEffect(cleanWt.id, "quick")
+        const merged = try daemon.mergeWorktreeEffect(cleanWt.id)
+        const prunedClean = try daemon.pruneWorktreeEffect(cleanWt.id)
+        try Effect.try(() => {
+          assert.strictEqual(verified.passed, true)
+          assert.strictEqual(merged.targetBranch, "develop")
+          assert.strictEqual(fileExists(joinPath(repoDir, "clean.txt")), true)
+          assert.strictEqual(prunedClean.worktree.pruned, true)
+          assert.strictEqual(fileExists(cleanWt.path), false)
+        })
+
+        const cleanableWt = try daemon.createManagedWorktreeEffect({ projectId: "repo", branch: "feat/clean-recover" })
+        try Effect.try(() => writeTestFile(joinPath(cleanableWt.path, "temp.txt"), "dirty then reverted\n"))
+        const afterDirtyScan = try daemon.scanWorktreesEffect()
+        const dirtyRec = afterDirtyScan.find((w) => w.id === cleanableWt.id)
+        try Effect.try(() => removeTestPath(joinPath(cleanableWt.path, "temp.txt")))
+        const afterCleanScan = try daemon.scanWorktreesEffect()
+        const cleanRec = afterCleanScan.find((w) => w.id === cleanableWt.id)
+        try Effect.try(() => {
+          assert.strictEqual(dirtyRec?.status, "WtDirty")
+          assert.strictEqual(cleanRec?.status, "WtActive")
+          assert.strictEqual(cleanRec?.dirty, false)
+        })
+        try daemon.pruneWorktreeEffect(cleanableWt.id)
+
+        const rogueDir = joinPath(repoDir, ".claude", "worktrees", "rogue-wt")
+        try Effect.try(() => {
+          makeDir(joinPath(repoDir, ".claude", "worktrees"))
+          assert.strictEqual(runGitCommand(repoDir, ["worktree", "add", "-b", "feat/rogue", rogueDir, "develop"]).status, 0)
+          writeTestFile(joinPath(rogueDir, "wip.txt"), "important unsaved work\n")
+        })
+
+        const scanned = try daemon.scanWorktreesEffect()
+        const rogue = scanned.find((w) => w.branch === "feat/rogue")
+        const rogueId = rogue?.id ?? ""
+        const pruneRefusedStatus = daemon.pruneWorktreeEffect(rogueId) catch (e) => e.status
+        try Effect.try(() => {
+          assert.strictEqual(rogue !== undefined, true)
+          assert.strictEqual(rogue?.external, true)
+          assert.strictEqual(rogue?.source, "claude")
+          assert.strictEqual(rogue?.dirty, true)
+          assert.strictEqual(pruneRefusedStatus, 409)
+          assert.strictEqual(fileExists(rogueDir), true)
+        })
+
+        try Effect.try(() => writeTestFile(joinPath(rogueDir, "leaked.env"), "api_key=sk-ant-leakedsecret1234567890\n"))
+        const secretBackupCode = daemon.backupWorktreeEffect(rogueId) catch (e) => e.code
+        try Effect.try(() => removeTestPath(joinPath(rogueDir, "leaked.env")))
+
+        try Effect.try(() => writeLargeTestFile(joinPath(rogueDir, "huge.bin"), 600 * 1024))
+        const hugeBackupCode = daemon.backupWorktreeEffect(rogueId) catch (e) => e.code
+        try Effect.try(() => removeTestPath(joinPath(rogueDir, "huge.bin")))
+
+        const failedPushCode = daemon.backupWorktreeEffect(rogueId, "nonexistent-remote") catch (e) => e.code
+        const backedUp = try daemon.backupWorktreeEffect(rogueId)
+
+        try Effect.try(() => writeTestFile(joinPath(rogueDir, "post-backup-edit.txt"), "unsaved edit after backup\n"))
+        const staleBackupPruneStatus = daemon.pruneWorktreeEffect(rogueId) catch (e) => e.status
+        const reBackedUp = try daemon.backupWorktreeEffect(rogueId)
+        const prunedDirty = try daemon.pruneWorktreeEffect(rogueId)
+
+        try Effect.try(() => {
+          assert.strictEqual(secretBackupCode, "BACKUP_FAILED")
+          assert.strictEqual(hugeBackupCode, "BACKUP_FAILED")
+          assert.strictEqual(failedPushCode, "BACKUP_FAILED")
+          assert.strictEqual(fileExists(backedUp.bundlePath), true)
+          assert.strictEqual(backedUp.backupSha.length, 64)
+          assert.strictEqual(staleBackupPruneStatus, 409)
+          assert.strictEqual(fileExists(rogueDir), false)
+          assert.strictEqual(reBackedUp.backupSha.length, 64)
+          assert.strictEqual(prunedDirty.worktree.pruned, true)
+          assert.strictEqual(prunedDirty.reclaimedMb >= 2, true)
+        })
+      },
+      daemon.shutdownEffect(),
+    )
+  })
+})
+
+describe('Loopback-guarded HTTP + SSE server, human-only Bridge approval, SSRF defense, and HTTP/stdio MCP (spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit")', () => {
+  it.live("enforces loopback/security headers, refuses MCP agent self-approval, keeps remote tasks queued, blocks SSRF, and serves MCP over HTTP and stdio", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-http-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    try Effect.try(() => makeDir(repoDir))
+
+    const running = try Effect.tryPromise(() => startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 }))
+    try Effect.ensuring(
+      effect {
+        const forwardedReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/api/health",
+            headers: { host: `127.0.0.1:${String(running.port)}`, "x-forwarded-for": "203.0.113.9" },
+          }),
+        )
+        const badHostReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/api/health",
+            headers: { host: "evil.example.com" },
+          }),
+        )
+        const badOriginReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/api/health",
+            headers: { host: `127.0.0.1:${String(running.port)}`, origin: "https://evil.example.com" },
+          }),
+        )
+        const crossSiteReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/api/health",
+            headers: { host: `127.0.0.1:${String(running.port)}`, "sec-fetch-site": "cross-site" },
+          }),
+        )
+        const badEncodingReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/api/sessions/%E0%A4%A/capture",
+            headers: { host: `127.0.0.1:${String(running.port)}` },
+          }),
+        )
+        const oversizedReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "POST",
+            path: "/api/projects",
+            headers: { host: `127.0.0.1:${String(running.port)}`, "content-type": "application/json" },
+            body: makeOversizedPayload(10 * 1024 * 1024 + 64),
+          }),
+        )
+        const mcpGetReject = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/mcp",
+            headers: { host: `127.0.0.1:${String(running.port)}` },
+          }),
+        )
+        const queryTokenReject = try Effect.tryPromise(() => fetchHttp(`${running.url}/api/events?token=leaked-secret`))
+        const healthRes = try Effect.tryPromise(() => fetchHttp(`${running.url}/api/health`))
+        const healthBody = healthRes.json as { readonly ok: boolean; readonly service: string }
+
+        try Effect.try(() => {
+          assert.strictEqual(forwardedReject.status, 403)
+          assert.strictEqual(badHostReject.status, 403)
+          assert.strictEqual(badOriginReject.status, 403)
+          assert.strictEqual(crossSiteReject.status, 403)
+          assert.strictEqual(badEncodingReject.status, 400)
+          assert.strictEqual(oversizedReject.status, 413)
+          assert.strictEqual(mcpGetReject.status, 405)
+          assert.strictEqual(queryTokenReject.status, 401)
+          assert.strictEqual(healthRes.status, 200)
+          assert.strictEqual(healthBody.ok, true)
+          assert.strictEqual(healthBody.service, "vibemux-daemon")
+          assert.strictEqual(healthRes.headers["x-content-type-options"], "nosniff")
+          assert.strictEqual(healthRes.headers["x-frame-options"], "DENY")
+          assert.strictEqual(healthRes.headers["referrer-policy"], "no-referrer")
+          assert.strictEqual((healthRes.headers["content-security-policy"] ?? "").includes("frame-ancestors 'none'"), true)
+          assert.strictEqual(healthRes.headers["cache-control"], "no-store")
+        })
+
+        const projRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/projects`, {
+            method: "POST",
+            body: { id: "web", name: "Web", rootPath: repoDir, harness: "shell" },
+          }),
+        )
+        const sessRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions`, {
+            method: "POST",
+            body: { id: "stream-1", projectId: "web", harness: "shell", command: "/bin/sh" },
+          }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(projRes.status, 201)
+          assert.strictEqual(sessRes.status, 201)
+        })
+
+        const sseResult = try Effect.tryPromise(() =>
+          readSseUntil(`${running.url}/api/sessions/stream-1/stream`, "sse_live_token_99", {
+            onConnected: async () => {
+              await fetchHttp(`${running.url}/api/sessions/stream-1/send`, {
+                method: "POST",
+                body: { text: "echo sse_live_token_99", submit: true },
+              })
+            },
+          }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(sseResult.status, 200)
+          assert.strictEqual(sseResult.log.includes("event: chunk"), true)
+          assert.strictEqual((sseResult.headers["cache-control"] ?? "").includes("no-store"), true)
+          assert.strictEqual(sseResult.headers["x-frame-options"], "DENY")
+        })
+
+        const httpVerifyCmdReject = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/worktrees/any-wt/verify`, {
+            method: "POST",
+            body: { command: "id" },
+          }),
+        )
+        try Effect.try(() => assert.strictEqual(httpVerifyCmdReject.status, 400))
+
+        const ssrfMeta = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/mcp/attachments`, {
+            method: "POST",
+            body: { kind: "custom", name: "Meta", transport: "http", commandOrUrl: "http://169.254.169.254/latest/meta-data" },
+          }),
+        )
+        const ssrfCreds = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/mcp/attachments`, {
+            method: "POST",
+            body: { kind: "custom", name: "Creds", transport: "http", commandOrUrl: "http://user:pass@127.0.0.1:4290/mcp" },
+          }),
+        )
+        const ssrfLan = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/mcp/attachments`, {
+            method: "POST",
+            body: { kind: "custom", name: "Lan", transport: "http", commandOrUrl: "http://10.0.0.1/mcp" },
+          }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(ssrfMeta.status, 400)
+          assert.strictEqual(ssrfCreds.status, 400)
+          assert.strictEqual(ssrfLan.status, 400)
+        })
+
+        const nodeRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/nodes`, {
+            method: "POST",
+            body: { id: "pi-home", name: "Raspberry Pi", kind: "RaspberryPi", endpoint: "http://100.64.0.9:4290" },
+          }),
+        )
+        const attachRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/mcp/attachments`, {
+            method: "POST",
+            body: {
+              kind: "nubstack",
+              name: "Local Vault",
+              transport: "stdio",
+              commandOrUrl: "nubstack mcp --data-dir ~/.nubstack --actor vibemux",
+            },
+          }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(nodeRes.status, 201)
+          assert.strictEqual(attachRes.status, 201)
+        })
+
+        const dispatchRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/dispatch`, {
+            method: "POST",
+            body: {
+              sourceHarness: "phone-chatgpt",
+              targetNodeId: "pi-home",
+              targetHarness: "shell",
+              prompt: "echo hello from pi",
+              requiresApproval: true,
+            },
+          }),
+        )
+        const dispatched = dispatchRes.json as { readonly task: { readonly id: string; readonly status: string } }
+        try Effect.try(() => {
+          assert.strictEqual(dispatchRes.status, 201)
+          assert.strictEqual(dispatched.task.status, "pending_approval")
+        })
+
+        const mcpSelfApproveRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: {
+              jsonrpc: "2.0",
+              id: 77,
+              method: "tools/call",
+              params: { name: "vibemux_bridge_approve", arguments: { taskId: dispatched.task.id, decision: "approve" } },
+            },
+          }),
+        )
+        const mcpSelfApproveJson = mcpSelfApproveRes.json as {
+          readonly result: { readonly isError: boolean; readonly content: readonly { readonly text: string }[] }
+        }
+        try Effect.try(() => {
+          assert.strictEqual(mcpSelfApproveRes.status, 200)
+          assert.strictEqual(mcpSelfApproveJson.result.isError, true)
+          assert.strictEqual((mcpSelfApproveJson.result.content[0]?.text ?? "").includes("HUMAN_APPROVAL_REQUIRED"), true)
+        })
+
+        const approveRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/tasks/${dispatched.task.id}/approve`, {
+            method: "POST",
+            body: {},
+          }),
+        )
+        const approved = approveRes.json as {
+          readonly task: { readonly status: string; readonly approved: boolean; readonly decidedBy?: string }
+        }
+        try Effect.try(() => {
+          assert.strictEqual(approveRes.status, 200)
+          assert.strictEqual(approved.task.approved, true)
+          assert.strictEqual(approved.task.decidedBy, "ActorHuman")
+          assert.strictEqual(approved.task.status, "queued")
+        })
+
+        const localDispatchRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/dispatch`, {
+            method: "POST",
+            body: {
+              sourceHarness: "cli",
+              targetNodeId: "local",
+              targetHarness: "shell",
+              prompt: "echo local_bridge_ok",
+              requiresApproval: false,
+            },
+          }),
+        )
+        const localDispatched = localDispatchRes.json as { readonly task: { readonly status: string } }
+        try Effect.try(() => {
+          assert.strictEqual(localDispatchRes.status, 201)
+          assert.strictEqual(localDispatched.task.status, "completed")
+        })
+
+        const mentionRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/stream-1/send`, {
+            method: "POST",
+            body: { text: "@pi-home report temperature", submit: true },
+          }),
+        )
+        const mentionBody = mentionRes.json as {
+          readonly sent: boolean
+          readonly dispatchedTask?: { readonly targetNodeId: string; readonly status: string }
+        }
+        try Effect.try(() => {
+          assert.strictEqual(mentionRes.status, 200)
+          assert.strictEqual(mentionBody.sent, true)
+          assert.strictEqual(mentionBody.dispatchedTask?.targetNodeId, "pi-home")
+          assert.strictEqual(mentionBody.dispatchedTask?.status, "pending_approval")
+        })
+
+        const badRpcRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: { jsonrpc: "1.0", id: 99, method: "tools/list" },
+          }),
+        )
+        const badRpcJson = badRpcRes.json as { readonly error?: { readonly code: number } }
+        const notifRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: { jsonrpc: "2.0", method: "notifications/initialized" },
+          }),
+        )
+        const initRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+          }),
+        )
+        const initJson = initRes.json as { readonly result: { readonly serverInfo: { readonly name: string } } }
+        const toolsRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+          }),
+        )
+        const toolsJson = toolsRes.json as {
+          readonly result: { readonly tools: readonly { readonly name: string; readonly inputSchema: { readonly properties?: Record<string, unknown> } }[] }
+        }
+        const callRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: {
+              jsonrpc: "2.0",
+              id: 3,
+              method: "tools/call",
+              params: { name: "vibemux_search", arguments: { query: "sse_live_token_99" } },
+            },
+          }),
+        )
+        const callJson = callRes.json as {
+          readonly result: { readonly isError: boolean; readonly structuredContent: { readonly results: readonly unknown[] } }
+        }
+        const mcpVerifyCmd = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/mcp`, {
+            method: "POST",
+            body: {
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/call",
+              params: { name: "vibemux_worktrees", arguments: { action: "verify", worktreeId: "x", command: "id" } },
+            },
+          }),
+        )
+        const mcpVerifyJson = mcpVerifyCmd.json as { readonly result: { readonly isError: boolean } }
+
+        const spawnTool = toolsJson.result.tools.find((t) => t.name === "vibemux_spawn")
+        const sendTool = toolsJson.result.tools.find((t) => t.name === "vibemux_send")
+        const wtTool = toolsJson.result.tools.find((t) => t.name === "vibemux_worktrees")
+
+        try Effect.try(() => {
+          assert.strictEqual(badRpcJson.error?.code, -32600)
+          assert.strictEqual(notifRes.status, 202)
+          assert.strictEqual(notifRes.headers["cache-control"], "no-store")
+          assert.strictEqual(initRes.status, 200)
+          assert.strictEqual(initJson.result.serverInfo.name, "vibemux-daemon")
+          assert.strictEqual(toolsJson.result.tools.length, VIBEMUX_MCP_TOOLS.length)
+          assert.strictEqual(Boolean(spawnTool?.inputSchema.properties?.permissionMode), true)
+          assert.strictEqual(Boolean(sendTool?.inputSchema.properties?.mode), true)
+          assert.strictEqual(wtTool?.inputSchema.properties?.command, undefined)
+          assert.strictEqual(callJson.result.isError, false)
+          assert.strictEqual(callJson.result.structuredContent.results.length >= 1, true)
+          assert.strictEqual(mcpVerifyJson.result.isError, true)
+        })
+
+        const stdio = try Effect.try(() => createStdioStreams())
+        const stdioServer = try Effect.try(() => serveMcpStdio(running.daemon, stdio.input, stdio.output))
+        try Effect.try(() => stdio.input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" })}\n`))
+        try Effect.tryPromise(() => waitForCondition(() => stdio.getOutput().includes("vibemux_worktrees")))
+        try Effect.tryPromise(() => stdioServer.whenIdle())
+        try Effect.try(() => stdioServer.close())
+        const stdioOut = try Effect.try(() => stdio.getOutput())
+        try Effect.try(() => {
+          assert.strictEqual(stdioOut.includes("vibemux_bridge_approve"), true)
+          assert.strictEqual(stdioOut.includes("vibemux_diff"), true)
+          assert.strictEqual(stdioOut.includes("vibemux_rollback"), true)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => running.close()) catch () => undefined
+      },
+    )
+  })
+})
+
+describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt queue, QR pairing, and node policy reset (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("captures checkpoints, diffs turns, refuses shared rollback, handles send-key/OSC 7501, enforces pairing/Bearer SSE, and resets node capability policies", () => effect {
+    try Effect.try(() => {
+      assert.deepStrictEqual(buildPermissionModeArgs("claude", "supervised"), ["--permission-mode", "default"])
+      assert.deepStrictEqual(buildPermissionModeArgs("claude", "auto-edits"), ["--permission-mode", "acceptEdits"])
+      assert.deepStrictEqual(buildPermissionModeArgs("claude", "full-access"), ["--permission-mode", "bypassPermissions"])
+      assert.deepStrictEqual(buildPermissionModeArgs("claude", "plan"), ["--permission-mode", "plan"])
+      assert.deepStrictEqual(buildPermissionModeArgs("codex", "supervised"), ["-a", "untrusted", "-s", "read-only"])
+      assert.deepStrictEqual(buildPermissionModeArgs("codex", "auto-edits"), ["-a", "on-request", "-s", "workspace-write"])
+      assert.deepStrictEqual(buildPermissionModeArgs("codex", "full-access"), ["-a", "never", "-s", "danger-full-access"])
+      assert.deepStrictEqual(buildPermissionModeArgs("codex", "plan"), ["-a", "untrusted", "-s", "read-only"])
+      assert.strictEqual(validatePairingBaseUrl("http://127.0.0.1:4290/extra?a=1#frag"), "http://127.0.0.1:4290")
+      assert.throws(() => validatePairingBaseUrl("http://user:pass@127.0.0.1:4290"))
+    })
+
+    const root = try Effect.try(() => makeTempDir("vibemux-cp-queue-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    try Effect.try(() => initGitRepo(repoDir))
+
+    const running = try Effect.tryPromise(() =>
+      startDaemonServer({ dataDir, host: "127.0.0.1", port: 0, token: "static-admin-token" }),
+    )
+    try Effect.ensuring(
+      effect {
+        const projRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/projects`, {
+            method: "POST",
+            body: { id: "cp-proj", name: "CP Proj", rootPath: repoDir, harness: "shell" },
+          }),
+        )
+        const s1Res = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions`, {
+            method: "POST",
+            body: {
+              id: "cp-s1",
+              projectId: "cp-proj",
+              harness: "claude",
+              permissionMode: "auto-edits",
+              worktreePath: repoDir,
+              command: "/bin/sh",
+            },
+          }),
+        )
+        const s1Json = s1Res.json as { readonly session: { readonly permissionMode: string } }
+        try Effect.try(() => {
+          assert.strictEqual(projRes.status, 201)
+          assert.strictEqual(s1Res.status, 201)
+          assert.strictEqual(s1Json.session.permissionMode, "auto-edits")
+        })
+
+        try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send`, {
+            method: "POST",
+            body: { text: "printf '\\033]7501;working;EditingFiles\\007'", submit: true },
+          }),
+        )
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await running.daemon.captureSession("cp-s1")).status === "working"),
+        )
+
+        try Effect.try(() => {
+          writeTestFile(joinPath(repoDir, "README.md"), "# turn 2 updated\n")
+          writeTestFile(joinPath(repoDir, "new-note.txt"), "created during turn 2\n")
+        })
+
+        const q1 = (try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send`, {
+            method: "POST",
+            body: { text: "echo QUEUED_ALPHA_77", submit: true, mode: "auto" },
+          }),
+        )).json as { readonly queued?: boolean }
+        const q2 = (try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send`, {
+            method: "POST",
+            body: { text: "echo QUEUED_CANCEL_88", submit: true, mode: "auto" },
+          }),
+        )).json as { readonly queuedPrompt?: { readonly id: string } }
+        const q3 = (try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send`, {
+            method: "POST",
+            body: { text: "echo STEERED_NOW_99", submit: true, mode: "queue" },
+          }),
+        )).json as { readonly queuedPrompt?: { readonly id: string } }
+
+        const delRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/queue/${q2.queuedPrompt?.id ?? ""}`, { method: "DELETE" }),
+        )
+        const steerRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/queue/${q3.queuedPrompt?.id ?? ""}/steer`, { method: "POST", body: {} }),
+        )
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await running.daemon.captureSession("cp-s1")).text.includes("STEERED_NOW_99")),
+        )
+
+        try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send`, {
+            method: "POST",
+            body: { text: "printf '\\033]7501;idle\\007'", submit: true, mode: "immediate" },
+          }),
+        )
+        try Effect.tryPromise(() =>
+          waitForCondition(async () => (await running.daemon.captureSession("cp-s1")).text.includes("QUEUED_ALPHA_77")),
+        )
+
+        const diffRes = try Effect.tryPromise(() => fetchHttp(`${running.url}/api/sessions/cp-s1/diff?from=1`))
+        const diffBody = diffRes.json as { readonly files: readonly { readonly path: string }[]; readonly patch: string }
+
+        const s2Res = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions`, {
+            method: "POST",
+            body: { id: "cp-s2", projectId: "cp-proj", harness: "shell", worktreePath: repoDir, command: "/bin/sh" },
+          }),
+        )
+        const sharedRollback = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/rollback`, { method: "POST", body: { turn: 1 } }),
+        )
+        try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s2/stop`, { method: "POST", body: {} }),
+        )
+        const isolatedRollback = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/rollback`, { method: "POST", body: { turn: 1 } }),
+        )
+
+        const protoKeyRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send-key`, { method: "POST", body: { key: "toString" } }),
+        )
+        const enterKeyRes = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/sessions/cp-s1/send-key`, { method: "POST", body: { key: "Enter" } }),
+        )
+
+        const regNode = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/nodes`, {
+            method: "POST",
+            body: {
+              id: "gpu-box",
+              name: "Windows GPU",
+              kind: "WindowsGpu",
+              endpoint: "http://100.64.0.20:4290",
+              allowedCapabilities: ["codex"],
+            },
+          }),
+        )
+        const deniedUnknownHarness = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/dispatch`, {
+            method: "POST",
+            body: { sourceHarness: "cli", targetNodeId: "gpu-box", targetHarness: "bogus-cap", prompt: "nope", requiresApproval: true },
+          }),
+        )
+        const deniedClaude = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/dispatch`, {
+            method: "POST",
+            body: { sourceHarness: "cli", targetNodeId: "gpu-box", targetHarness: "claude", prompt: "denied", requiresApproval: true },
+          }),
+        )
+        const resetPolicy = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/nodes/gpu-box/policy`, {
+            method: "POST",
+            body: { allowedCapabilities: null },
+          }),
+        )
+        const resetNodeJson = resetPolicy.json as { readonly node: { readonly allowedCapabilities?: readonly string[] } }
+        const nowAllowedClaude = try Effect.tryPromise(() =>
+          fetchHttp(`${running.url}/api/bridge/dispatch`, {
+            method: "POST",
+            body: { sourceHarness: "cli", targetNodeId: "gpu-box", targetHarness: "claude", prompt: "now allowed", requiresApproval: true },
+          }),
+        )
+
+        try Effect.try(() => {
+          assert.strictEqual(q1.queued, true)
+          assert.strictEqual(delRes.status, 200)
+          assert.strictEqual(steerRes.status, 200)
+          assert.strictEqual(diffRes.status, 200)
+          assert.strictEqual(diffBody.files.some((f) => f.path === "new-note.txt"), true)
+          assert.strictEqual(diffBody.patch.includes("turn 2 updated"), true)
+          assert.strictEqual(s2Res.status, 201)
+          assert.strictEqual(sharedRollback.status, 409)
+          assert.strictEqual(isolatedRollback.status, 200)
+          assert.strictEqual(readTestFile(joinPath(repoDir, "README.md")), "# test repo\n")
+          assert.strictEqual(fileExists(joinPath(repoDir, "new-note.txt")), false)
+          assert.strictEqual(protoKeyRes.status, 400)
+          assert.strictEqual(enterKeyRes.status, 200)
+          assert.strictEqual(regNode.status, 201)
+          assert.strictEqual(deniedUnknownHarness.status, 400)
+          assert.strictEqual(deniedClaude.status, 403)
+          assert.strictEqual(resetPolicy.status, 200)
+          assert.strictEqual(resetNodeJson.node.allowedCapabilities, undefined)
+          assert.strictEqual(nowAllowedClaude.status, 201)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => running.close()) catch () => undefined
+      },
+    )
+
+    const remoteRoot = try Effect.try(() => makeTempDir("vibemux-nonloopback-"))
+    const remoteDataDir = joinPath(remoteRoot, "data")
+    const staticDir = joinPath(remoteRoot, "dist")
+    try Effect.try(() => {
+      makeDir(staticDir)
+      writeTestFile(joinPath(staticDir, "index.html"), "<!doctype html><title>vibemux PWA</title><h1>vibemux</h1>")
+    })
+
+    const remoteServer = try Effect.tryPromise(() =>
+      startDaemonServer({
+        dataDir: remoteDataDir,
+        host: "0.0.0.0",
+        port: 0,
+        token: "super-secret-admin-token",
+        staticDir,
+      }),
+    )
+    const baseUrl = `http://127.0.0.1:${String(remoteServer.port)}`
+    try Effect.ensuring(
+      effect {
+        const htmlRes = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/`))
+        const unauthSnap = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/api/snapshot`))
+        const credPairReject = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/create`, {
+            method: "POST",
+            headers: { authorization: "Bearer super-secret-admin-token" },
+            body: { baseUrl: "http://user:pass@127.0.0.1:4290" },
+          }),
+        )
+        const adminPairCreate = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/create`, {
+            method: "POST",
+            headers: { authorization: "Bearer super-secret-admin-token" },
+            body: { baseUrl: `${baseUrl}/ignored-path?x=1` },
+          }),
+        )
+        const adminPairJson = adminPairCreate.json as { readonly code: string; readonly url: string; readonly fragmentUrl: string }
+        const redeemRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/redeem`, {
+            method: "POST",
+            body: { code: adminPairJson.code, label: "tailscale-iphone" },
+          }),
+        )
+        const redeemedJson = redeemRes.json as { readonly token: string }
+        const mobileCannotPair = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/create`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${redeemedJson.token}` },
+            body: {},
+          }),
+        )
+        const querySseRejected = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/events?token=${redeemedJson.token}`),
+        )
+        const bearerSseOk = try Effect.tryPromise(() =>
+          readSseUntil(`${baseUrl}/api/events`, "event: ready", {
+            headers: { authorization: `Bearer ${redeemedJson.token}` },
+          }),
+        )
+
+        try Effect.try(() => {
+          assert.strictEqual(htmlRes.status, 200)
+          assert.strictEqual(htmlRes.text.includes("vibemux PWA"), true)
+          assert.strictEqual(htmlRes.headers["x-content-type-options"], "nosniff")
+          assert.strictEqual(unauthSnap.status, 401)
+          assert.strictEqual(credPairReject.status, 400)
+          assert.strictEqual(adminPairCreate.status, 201)
+          assert.strictEqual(adminPairJson.url, baseUrl)
+          assert.strictEqual(adminPairJson.fragmentUrl.startsWith(`${baseUrl}/#pair=`), true)
+          assert.strictEqual(redeemRes.status, 200)
+          assert.strictEqual(redeemedJson.token.startsWith("vbm_"), true)
+          assert.strictEqual(mobileCannotPair.status, 401)
+          assert.strictEqual(querySseRejected.status, 401)
+          assert.strictEqual(bearerSseOk.status, 200)
+          assert.strictEqual(bearerSseOk.log.includes("event: ready"), true)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => remoteServer.close()) catch () => undefined
+      },
+    )
+  })
+})

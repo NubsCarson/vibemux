@@ -1,0 +1,1284 @@
+// spec/core/quota.md, "Quota state tracks registered profiles, usage windows, cooldowns, and the active account"; spec/core/session.md, "Projects own one canonical root session and zero or more child sessions"; spec/core/worktree.md, "Worktree state tracks active count, disk floor, verification, and backup SHA"; spec/core/bridge.md, "Mesh nodes and cross-agent tasks enforce idempotency and approval state"
+import { chmodSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  normalizePermissionMode,
+  normalizeProviderId,
+  parseHarnessId,
+  scrubSecrets,
+  type Bridge,
+  type Osc7501State,
+  type RateLimitWindow,
+  type Worktree,
+} from "@vibemux/core";
+import type {
+  AccountRecord,
+  AuditRecord,
+  BridgeTaskDisplayStatus,
+  BridgeTaskRecord,
+  HarnessId,
+  McpAttachmentKind,
+  McpAttachmentRecord,
+  McpTransportKind,
+  NodeDisplayKind,
+  NodeRecord,
+  PermissionMode,
+  ProjectRecord,
+  ProviderId,
+  QueuedPromptRecord,
+  QuotaEventRecord,
+  SearchHit,
+  SessionCheckpointRecord,
+  SessionChunkRecord,
+  SessionDisplayStatus,
+  SessionRecord,
+  WorktreeRecord,
+} from "./types.vibe";
+
+export type MachineName = "quota" | "session" | "worktree" | "bridge";
+
+export class CorruptMachineStateError extends Error {
+  readonly machine: MachineName;
+
+  constructor(machine: MachineName, detail: string) {
+    super(`Corrupt persisted machine state for "${machine}": ${detail}`);
+    this.name = "CorruptMachineStateError";
+    this.machine = machine;
+  }
+}
+
+interface SqlRow {
+  readonly [key: string]: unknown;
+}
+
+const MAX_FTS_QUERY_CHARS = 256;
+const MAX_FTS_TOKENS = 12;
+const MAX_FTS_TOKEN_CHARS = 64;
+const MAX_AUDIT_ROWS = 10_000;
+const MAX_CHUNKS_PER_SESSION = 20_000;
+const MAX_QUOTA_EVENTS = 50_000;
+const QUOTA_EVENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const USED_GRANT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function asBool(value: unknown): boolean {
+  return value === 1 || value === true;
+}
+
+function asStringArray(value: unknown): readonly string[] {
+  if (typeof value !== "string" || value.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function asOptionalStringArray(value: unknown): readonly string[] | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function asStringMap(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const out: Record<string, string> = {};
+    for (const [key, item] of Object.entries(parsed)) {
+      if (typeof item === "string") out[key] = item;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sliceTailSafe(text: string, maxChars: number): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (text.length <= limit) return text;
+  if (limit === 0) return "";
+  let start = text.length - limit;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < text.length) {
+    start += 1;
+  }
+  return text.slice(start);
+}
+
+function toFtsQuery(raw: string): string {
+  const bounded = raw.trim().slice(0, MAX_FTS_QUERY_CHARS);
+  if (bounded.length === 0) return "";
+  const tokens = bounded
+    .split(/\s+/)
+    .map((token) => token.replaceAll('"', "").replaceAll("\u0000", "").trim().slice(0, MAX_FTS_TOKEN_CHARS))
+    .filter((token) => token.length > 0)
+    .slice(0, MAX_FTS_TOKENS);
+  if (tokens.length === 0) return "";
+  return tokens.map((token) => `"${token}"*`).join(" AND ");
+}
+
+function mapProjectRow(row: SqlRow): ProjectRecord {
+  return {
+    id: asString(row.id),
+    name: asString(row.name),
+    rootPath: asString(row.root_path),
+    rootSessionId: asString(row.root_session_id),
+    defaultBranch: asString(row.default_branch, "develop"),
+    autoMerge: asBool(row.auto_merge),
+    createdAt: asNumber(row.created_at),
+    activeSessions: asNumber(row.active_sessions),
+  };
+}
+
+function mapSessionRow(row: SqlRow): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> {
+  const harness: HarnessId = parseHarnessId(row.harness) ?? "shell";
+  const permissionMode: PermissionMode = normalizePermissionMode(row.permission_mode);
+  return {
+    id: asString(row.id),
+    projectId: asString(row.project_id),
+    parentId: asString(row.parent_id),
+    rootId: asString(row.root_id),
+    harness,
+    permissionMode,
+    accountId: asString(row.account_id),
+    worktreePath: asString(row.worktree_path),
+    branch: asString(row.branch),
+    status: asString(row.status, "idle") as SessionDisplayStatus,
+    oscState: asString(row.osc_state, "idle") as Osc7501State,
+    oscMessage: asString(row.osc_message),
+    pid: asNullableNumber(row.pid),
+    archived: asBool(row.archived),
+    createdAt: asNumber(row.created_at),
+    updatedAt: asNumber(row.updated_at),
+    lineCount: asNumber(row.line_count),
+  };
+}
+
+function mapAccountRow(row: SqlRow): AccountRecord {
+  const provider: ProviderId = normalizeProviderId(row.provider) ?? "anthropic";
+  return {
+    id: asString(row.id),
+    provider,
+    label: asString(row.label),
+    profileDir: asString(row.profile_dir),
+    used5h: asNumber(row.used_5h),
+    cap5h: asNumber(row.cap_5h, 100000),
+    usedWeekly: asNumber(row.used_weekly),
+    capWeekly: asNumber(row.cap_weekly, 1000000),
+    cooldownUntil: asNullableNumber(row.cooldown_until),
+    active: asBool(row.active),
+    disabled: asBool(row.disabled),
+  };
+}
+
+function mapWorktreeRow(row: SqlRow): WorktreeRecord {
+  return {
+    id: asString(row.id),
+    projectId: asString(row.project_id),
+    repoRoot: asString(row.repo_root),
+    path: asString(row.path),
+    branch: asString(row.branch),
+    sizeMb: asNumber(row.size_mb, 1),
+    dirty: asBool(row.dirty),
+    unpushedCommits: asNumber(row.unpushed_commits),
+    mergedToDevelop: asBool(row.merged_to_develop),
+    testsPassed: asBool(row.tests_passed),
+    backedUp: asBool(row.backed_up),
+    backupRef: asString(row.backup_ref),
+    pruned: asBool(row.pruned),
+    external: asBool(row.external),
+    source: asString(row.source, "vibemux"),
+    status: asString(row.status, "WtActive") as Worktree.WorktreeStatus,
+  };
+}
+
+function mapNodeRow(row: SqlRow): NodeRecord {
+  const allowed = asOptionalStringArray(row.allowed_capabilities_json);
+  const base: NodeRecord = {
+    id: asString(row.id),
+    name: asString(row.name),
+    kind: asString(row.kind, "Mac") as NodeDisplayKind,
+    endpoint: asString(row.endpoint),
+    online: asBool(row.online),
+    capabilities: asStringArray(row.capabilities_json),
+    lastSeenAt: asNumber(row.last_seen_at),
+  };
+  return allowed !== undefined ? { ...base, allowedCapabilities: allowed } : base;
+}
+
+function mapBridgeTaskRow(row: SqlRow): BridgeTaskRecord {
+  const rawActor = asString(row.decided_by);
+  const decidedBy: Bridge.BridgeActor = rawActor === "ActorHuman" ? "ActorHuman" : "ActorAgent";
+  return {
+    id: asString(row.id),
+    idempotencyKey: asString(row.idempotency_key),
+    sourceHarness: asString(row.source_harness),
+    targetNodeId: asString(row.target_node_id),
+    targetHarness: asString(row.target_harness),
+    prompt: asString(row.prompt),
+    requiresApproval: asBool(row.requires_approval),
+    status: asString(row.status, "queued") as BridgeTaskDisplayStatus,
+    approved: asBool(row.approved),
+    decidedBy,
+    response: asString(row.response),
+    createdAt: asNumber(row.created_at),
+    updatedAt: asNumber(row.updated_at),
+  };
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS machine_states (
+  name TEXT PRIMARY KEY,
+  state_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  root_path TEXT NOT NULL,
+  root_session_id TEXT NOT NULL,
+  default_branch TEXT NOT NULL,
+  auto_merge INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  parent_id TEXT NOT NULL DEFAULT '',
+  root_id TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  permission_mode TEXT NOT NULL DEFAULT 'supervised',
+  account_id TEXT NOT NULL DEFAULT '',
+  worktree_path TEXT NOT NULL DEFAULT '',
+  branch TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  osc_state TEXT NOT NULL DEFAULT 'idle',
+  osc_message TEXT NOT NULL DEFAULT '',
+  pid INTEGER,
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  line_count INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (project_id) REFERENCES projects(id)
+);
+
+CREATE TABLE IF NOT EXISTS session_checkpoints (
+  session_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  ref_name TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn),
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
+CREATE TABLE IF NOT EXISTS session_prompt_queue (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
+CREATE TABLE IF NOT EXISTS session_chunks (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  osc_state TEXT NOT NULL DEFAULT 'idle',
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_chunks_fts USING fts5(
+  session_id UNINDEXED,
+  project_id UNINDEXED,
+  text,
+  content='session_chunks',
+  content_rowid='seq'
+);
+
+CREATE TRIGGER IF NOT EXISTS session_chunks_ai AFTER INSERT ON session_chunks BEGIN
+  INSERT INTO session_chunks_fts(rowid, session_id, project_id, text)
+  VALUES (new.seq, new.session_id, new.project_id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_chunks_ad AFTER DELETE ON session_chunks BEGIN
+  INSERT INTO session_chunks_fts(session_chunks_fts, rowid, session_id, project_id, text)
+  VALUES ('delete', old.seq, old.session_id, old.project_id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_chunks_au AFTER UPDATE ON session_chunks BEGIN
+  INSERT INTO session_chunks_fts(session_chunks_fts, rowid, session_id, project_id, text)
+  VALUES ('delete', old.seq, old.session_id, old.project_id, old.text);
+  INSERT INTO session_chunks_fts(rowid, session_id, project_id, text)
+  VALUES (new.seq, new.session_id, new.project_id, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  label TEXT NOT NULL,
+  profile_dir TEXT NOT NULL DEFAULT '',
+  used_5h INTEGER NOT NULL DEFAULT 0,
+  cap_5h INTEGER NOT NULL DEFAULT 100000,
+  used_weekly INTEGER NOT NULL DEFAULT 0,
+  cap_weekly INTEGER NOT NULL DEFAULT 1000000,
+  cooldown_until INTEGER,
+  active INTEGER NOT NULL DEFAULT 0,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quota_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  window TEXT NOT NULL DEFAULT 'unknown',
+  cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  FOREIGN KEY (account_id) REFERENCES accounts(id)
+);
+
+CREATE TABLE IF NOT EXISTS quota_policy (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  allow_cross_provider_failover INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  repo_root TEXT NOT NULL,
+  path TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  size_mb INTEGER NOT NULL DEFAULT 1,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  unpushed_commits INTEGER NOT NULL DEFAULT 0,
+  merged_to_develop INTEGER NOT NULL DEFAULT 0,
+  tests_passed INTEGER NOT NULL DEFAULT 0,
+  backed_up INTEGER NOT NULL DEFAULT 0,
+  backup_ref TEXT NOT NULL DEFAULT '',
+  pruned INTEGER NOT NULL DEFAULT 0,
+  external INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'vibemux',
+  status TEXT NOT NULL DEFAULT 'WtActive',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  endpoint TEXT NOT NULL DEFAULT '',
+  online INTEGER NOT NULL DEFAULT 1,
+  capabilities_json TEXT NOT NULL DEFAULT '[]',
+  allowed_capabilities_json TEXT,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pairing_grants (
+  code_hash TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS paired_tokens (
+  token_hash TEXT PRIMARY KEY,
+  label TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS bridge_tasks (
+  id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  source_harness TEXT NOT NULL,
+  target_node_id TEXT NOT NULL,
+  target_harness TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  requires_approval INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  approved INTEGER NOT NULL DEFAULT 0,
+  decided_by TEXT NOT NULL DEFAULT 'ActorAgent',
+  response TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (target_node_id) REFERENCES nodes(id)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_attachments (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  transport TEXT NOT NULL,
+  command_or_url TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'configured',
+  tools_count INTEGER NOT NULL DEFAULT 0,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL
+);
+
+DROP INDEX IF EXISTS idx_checkpoints_session_turn;
+DROP INDEX IF EXISTS idx_audit_ts;
+DROP INDEX IF EXISTS idx_sessions_project;
+DROP INDEX IF EXISTS idx_quota_events_account_ts;
+CREATE INDEX IF NOT EXISTS idx_sessions_project_archived ON sessions(project_id, archived);
+CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON session_chunks(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_prompt_queue_session ON session_prompt_queue(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_quota_events_acct_kind_ts ON quota_events(account_id, kind, ts, tokens);
+`;
+
+export class DaemonStore {
+  readonly dataDir: string;
+  readonly atticDir: string;
+  readonly dbPath: string;
+  private readonly db: DatabaseSync;
+  private closed = false;
+  private txDepth = 0;
+  private auditWriteCount = 0;
+  private quotaEventWriteCount = 0;
+  private readonly chunkWriteCounts = new Map<string, number>();
+
+  private readonly stmtLoadMachine: StatementSync;
+  private readonly stmtSaveMachine: StatementSync;
+  private readonly stmtGetProject: StatementSync;
+  private readonly stmtGetSession: StatementSync;
+  private readonly stmtGetWorktree: StatementSync;
+  private readonly stmtGetNode: StatementSync;
+  private readonly stmtGetAccount: StatementSync;
+  private readonly stmtGetBridgeTask: StatementSync;
+  private readonly stmtChunksTailFirst: StatementSync;
+  private readonly stmtChunksTailBefore: StatementSync;
+  private readonly stmtRollingUsage: StatementSync;
+  private readonly stmtPopNextPrompt: StatementSync;
+  private readonly stmtPopPromptById: StatementSync;
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+    this.atticDir = join(dataDir, "attic");
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.atticDir, { recursive: true, mode: 0o700 });
+    chmodSync(this.dataDir, 0o700);
+    chmodSync(this.atticDir, 0o700);
+    this.dbPath = join(this.dataDir, "vibemux.db");
+    this.db = new DatabaseSync(this.dbPath);
+    chmodSync(this.dbPath, 0o600);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec(SCHEMA_SQL);
+    this.ensureColumn("sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'supervised'");
+    this.ensureColumn("nodes", "allowed_capabilities_json", "TEXT");
+    this.ensureColumn("bridge_tasks", "decided_by", "TEXT NOT NULL DEFAULT 'ActorAgent'");
+    this.db
+      .prepare("INSERT OR IGNORE INTO quota_policy (id, allow_cross_provider_failover, updated_at) VALUES (1, 0, ?)")
+      .run(Date.now());
+
+    this.stmtLoadMachine = this.db.prepare("SELECT state_json FROM machine_states WHERE name = ?");
+    this.stmtSaveMachine = this.db.prepare(
+      `INSERT INTO machine_states (name, state_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+    );
+    this.stmtGetProject = this.db.prepare(
+      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.created_at,
+              (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
+       FROM projects p WHERE p.id = ?`,
+    );
+    this.stmtGetSession = this.db.prepare("SELECT * FROM sessions WHERE id = ?");
+    this.stmtGetWorktree = this.db.prepare("SELECT * FROM worktrees WHERE id = ?");
+    this.stmtGetNode = this.db.prepare("SELECT * FROM nodes WHERE id = ?");
+    this.stmtGetAccount = this.db.prepare("SELECT * FROM accounts WHERE id = ?");
+    this.stmtGetBridgeTask = this.db.prepare("SELECT * FROM bridge_tasks WHERE id = ?");
+    this.stmtChunksTailFirst = this.db.prepare(
+      "SELECT seq, text FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 64",
+    );
+    this.stmtChunksTailBefore = this.db.prepare(
+      "SELECT seq, text FROM session_chunks WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT 64",
+    );
+    this.stmtRollingUsage = this.db.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN ts >= ? THEN tokens ELSE 0 END), 0) AS used_5h,
+              COALESCE(SUM(tokens), 0) AS used_weekly
+       FROM quota_events
+       WHERE account_id = ? AND kind = 'usage' AND ts >= ?`,
+    );
+    this.stmtPopNextPrompt = this.db.prepare(
+      `DELETE FROM session_prompt_queue
+       WHERE id = (
+         SELECT id FROM session_prompt_queue
+         WHERE session_id = ?
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1
+       )
+       RETURNING id, text, created_at`,
+    );
+    this.stmtPopPromptById = this.db.prepare(
+      "DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ? RETURNING id, text, created_at",
+    );
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as SqlRow[];
+    if (rows.some((row) => asString(row.name) === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+
+  /** @throws {never} */
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    const isOuter = this.txDepth === 0;
+    const spName = `sp_${String(this.txDepth)}`;
+    this.db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${spName}`);
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.txDepth -= 1;
+      this.db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${spName}`);
+      return result;
+    } catch (error) {
+      this.txDepth -= 1;
+      try {
+        this.db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${spName}`);
+        if (!isOuter) {
+          this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+        }
+      } catch {
+        throw error;
+      }
+      throw error;
+    }
+  }
+
+  loadMachineState(name: MachineName): unknown {
+    const row = this.stmtLoadMachine.get(name) as SqlRow | undefined;
+    if (!row) return undefined;
+    const raw = asString(row.state_json);
+    if (raw.trim().length === 0) {
+      throw new CorruptMachineStateError(name, "empty state_json row");
+    }
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch (error) {
+      throw new CorruptMachineStateError(name, error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  loadValidatedMachineState<S>(
+    name: MachineName,
+    parseState: (input: unknown) => S | undefined,
+    fallback: () => S,
+  ): S {
+    const raw = this.loadMachineState(name);
+    if (raw === undefined) {
+      return fallback();
+    }
+    const parsed = parseState(raw);
+    if (parsed === undefined) {
+      throw new CorruptMachineStateError(name, "state failed formal invariant validation");
+    }
+    return parsed;
+  }
+
+  saveMachineState(name: MachineName, state: unknown): void {
+    this.stmtSaveMachine.run(name, JSON.stringify(state), Date.now());
+  }
+
+  upsertProject(project: Omit<ProjectRecord, "activeSessions">): void {
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, root_path, root_session_id, default_branch, auto_merge, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           root_path = excluded.root_path,
+           root_session_id = excluded.root_session_id,
+           default_branch = excluded.default_branch,
+           auto_merge = excluded.auto_merge`,
+      )
+      .run(
+        project.id,
+        project.name,
+        project.rootPath,
+        project.rootSessionId,
+        project.defaultBranch,
+        project.autoMerge ? 1 : 0,
+        project.createdAt,
+      );
+  }
+
+  listProjects(): ProjectRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.created_at,
+                (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
+         FROM projects p ORDER BY p.created_at ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map(mapProjectRow);
+  }
+
+  getProject(id: string): ProjectRecord | undefined {
+    const row = this.stmtGetProject.get(id) as SqlRow | undefined;
+    return row ? mapProjectRow(row) : undefined;
+  }
+
+  upsertSession(session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">): void {
+    this.db
+      .prepare(
+        `INSERT INTO sessions (
+           id, project_id, parent_id, root_id, harness, permission_mode, account_id, worktree_path, branch,
+           status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           harness = excluded.harness,
+           permission_mode = excluded.permission_mode,
+           account_id = excluded.account_id,
+           worktree_path = excluded.worktree_path,
+           branch = excluded.branch,
+           status = excluded.status,
+           osc_state = excluded.osc_state,
+           osc_message = excluded.osc_message,
+           pid = excluded.pid,
+           archived = excluded.archived,
+           updated_at = excluded.updated_at,
+           line_count = excluded.line_count`,
+      )
+      .run(
+        session.id,
+        session.projectId,
+        session.parentId,
+        session.rootId,
+        session.harness,
+        session.permissionMode,
+        session.accountId,
+        session.worktreePath,
+        session.branch,
+        session.status,
+        session.oscState,
+        session.oscMessage,
+        session.pid,
+        session.archived ? 1 : 0,
+        session.createdAt,
+        session.updatedAt,
+        session.lineCount,
+      );
+  }
+
+  listSessions(): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">[] {
+    const rows = this.db.prepare("SELECT * FROM sessions ORDER BY created_at ASC").all() as SqlRow[];
+    return rows.map(mapSessionRow);
+  }
+
+  getSession(id: string): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> | undefined {
+    const row = this.stmtGetSession.get(id) as SqlRow | undefined;
+    return row ? mapSessionRow(row) : undefined;
+  }
+
+  insertCheckpoint(checkpoint: SessionCheckpointRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO session_checkpoints (session_id, turn, ref_name, commit_sha, label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, turn) DO UPDATE SET
+           ref_name = excluded.ref_name,
+           commit_sha = excluded.commit_sha,
+           label = excluded.label,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        checkpoint.sessionId,
+        checkpoint.turn,
+        checkpoint.refName,
+        checkpoint.commitSha,
+        checkpoint.label,
+        checkpoint.createdAt,
+      );
+  }
+
+  listCheckpoints(sessionId: string): SessionCheckpointRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM session_checkpoints WHERE session_id = ? ORDER BY turn ASC")
+      .all(sessionId) as SqlRow[];
+    return rows.map((row) => ({
+      sessionId: asString(row.session_id),
+      turn: asNumber(row.turn),
+      refName: asString(row.ref_name),
+      commitSha: asString(row.commit_sha),
+      label: asString(row.label),
+      createdAt: asNumber(row.created_at),
+    }));
+  }
+
+  getCheckpoint(sessionId: string, turn: number): SessionCheckpointRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM session_checkpoints WHERE session_id = ? AND turn = ?")
+      .get(sessionId, turn) as SqlRow | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: asString(row.session_id),
+      turn: asNumber(row.turn),
+      refName: asString(row.ref_name),
+      commitSha: asString(row.commit_sha),
+      label: asString(row.label),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  getNextCheckpointTurn(sessionId: string): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(turn), 0) AS max_turn FROM session_checkpoints WHERE session_id = ?")
+      .get(sessionId) as SqlRow | undefined;
+    return asNumber(row?.max_turn, 0) + 1;
+  }
+
+  enqueuePrompt(sessionId: string, id: string, text: string): QueuedPromptRecord {
+    const createdAt = Date.now();
+    const safeText = scrubSecrets(text);
+    this.db
+      .prepare("INSERT INTO session_prompt_queue (id, session_id, text, created_at) VALUES (?, ?, ?, ?)")
+      .run(id, sessionId, safeText, createdAt);
+    return { id, text: safeText, createdAt };
+  }
+
+  listQueuedPrompts(sessionId: string): QueuedPromptRecord[] {
+    const rows = this.db
+      .prepare("SELECT id, text, created_at FROM session_prompt_queue WHERE session_id = ? ORDER BY created_at ASC, rowid ASC")
+      .all(sessionId) as SqlRow[];
+    return rows.map((row) => ({
+      id: asString(row.id),
+      text: asString(row.text),
+      createdAt: asNumber(row.created_at),
+    }));
+  }
+
+  deleteQueuedPrompt(sessionId: string, queueId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ?")
+      .run(sessionId, queueId);
+    return Number(result.changes) > 0;
+  }
+
+  popNextQueuedPrompt(sessionId: string): QueuedPromptRecord | undefined {
+    const row = this.stmtPopNextPrompt.get(sessionId) as SqlRow | undefined;
+    if (!row) return undefined;
+    return {
+      id: asString(row.id),
+      text: asString(row.text),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  popQueuedPromptById(sessionId: string, queueId: string): QueuedPromptRecord | undefined {
+    const row = this.stmtPopPromptById.get(sessionId, queueId) as SqlRow | undefined;
+    if (!row) return undefined;
+    return {
+      id: asString(row.id),
+      text: asString(row.text),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  appendSessionChunk(sessionId: string, projectId: string, text: string, oscState: Osc7501State): SessionChunkRecord {
+    const ts = Date.now();
+    const result = this.db
+      .prepare("INSERT INTO session_chunks (session_id, project_id, ts, text, osc_state) VALUES (?, ?, ?, ?, ?)")
+      .run(sessionId, projectId, ts, text, oscState);
+    const addedLines = text.length === 0 ? 0 : text.split("\n").length - 1 + (text.endsWith("\n") ? 0 : 1);
+    this.db
+      .prepare("UPDATE sessions SET line_count = line_count + ?, updated_at = ? WHERE id = ?")
+      .run(addedLines, ts, sessionId);
+    const nextCount = (this.chunkWriteCounts.get(sessionId) ?? 0) + 1;
+    this.chunkWriteCounts.set(sessionId, nextCount);
+    if (nextCount % 256 === 0) {
+      this.db
+        .prepare(
+          `DELETE FROM session_chunks
+           WHERE session_id = ?
+             AND seq < COALESCE(
+               (SELECT seq FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?),
+               0
+             )`,
+        )
+        .run(sessionId, sessionId, MAX_CHUNKS_PER_SESSION);
+    }
+    return {
+      seq: Number(result.lastInsertRowid),
+      sessionId,
+      projectId,
+      ts,
+      text,
+      oscState,
+    };
+  }
+
+  getSessionOutput(sessionId: string, maxChars = 65536): string {
+    const safeMax = Math.max(0, Math.floor(maxChars));
+    if (safeMax === 0) return "";
+    const targetChars = safeMax + 512;
+    const reversedParts: string[] = [];
+    let collected = 0;
+    let cursorSeq: number | undefined;
+
+    while (collected < targetChars) {
+      const rows = (
+        cursorSeq === undefined
+          ? this.stmtChunksTailFirst.all(sessionId)
+          : this.stmtChunksTailBefore.all(sessionId, cursorSeq)
+      ) as SqlRow[];
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const piece = asString(row.text);
+        reversedParts.push(piece);
+        collected += piece.length;
+        cursorSeq = asNumber(row.seq);
+        if (collected >= targetChars) break;
+      }
+      if (rows.length < 64) break;
+    }
+
+    if (reversedParts.length === 0) return "";
+    reversedParts.reverse();
+    const combined = scrubSecrets(reversedParts.join(""));
+    return sliceTailSafe(combined, safeMax);
+  }
+
+  searchTranscripts(query: string, limit = 25): SearchHit[] {
+    const ftsQuery = toFtsQuery(query);
+    if (ftsQuery.length === 0) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT sc.session_id, sc.project_id,
+                snippet(session_chunks_fts, 2, '[', ']', '...', 18) AS snippet,
+                s.archived, s.updated_at
+         FROM session_chunks_fts
+         JOIN session_chunks sc ON sc.seq = session_chunks_fts.rowid
+         JOIN sessions s ON s.id = sc.session_id
+         WHERE session_chunks_fts MATCH ?
+         ORDER BY bm25(session_chunks_fts), sc.seq DESC
+         LIMIT ?`,
+      )
+      .all(ftsQuery, safeLimit) as SqlRow[];
+    return rows.map((row) => ({
+      sessionId: asString(row.session_id),
+      projectId: asString(row.project_id),
+      snippet: asString(row.snippet),
+      archived: asBool(row.archived),
+      updatedAt: asNumber(row.updated_at),
+    }));
+  }
+
+  upsertAccount(account: AccountRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO accounts (
+           id, provider, label, profile_dir, used_5h, cap_5h, used_weekly, cap_weekly,
+           cooldown_until, active, disabled, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           provider = excluded.provider,
+           label = excluded.label,
+           profile_dir = excluded.profile_dir,
+           used_5h = excluded.used_5h,
+           cap_5h = excluded.cap_5h,
+           used_weekly = excluded.used_weekly,
+           cap_weekly = excluded.cap_weekly,
+           cooldown_until = excluded.cooldown_until,
+           active = excluded.active,
+           disabled = excluded.disabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        account.id,
+        account.provider,
+        account.label,
+        account.profileDir,
+        account.used5h,
+        account.cap5h,
+        account.usedWeekly,
+        account.capWeekly,
+        account.cooldownUntil,
+        account.active ? 1 : 0,
+        account.disabled ? 1 : 0,
+        Date.now(),
+      );
+  }
+
+  listAccounts(): AccountRecord[] {
+    const rows = this.db.prepare("SELECT * FROM accounts ORDER BY rowid ASC").all() as SqlRow[];
+    return rows.map(mapAccountRow);
+  }
+
+  getAccount(id: string): AccountRecord | undefined {
+    const row = this.stmtGetAccount.get(id) as SqlRow | undefined;
+    return row ? mapAccountRow(row) : undefined;
+  }
+
+  recordQuotaEvent(event: Omit<QuotaEventRecord, "id" | "ts">): QuotaEventRecord {
+    const ts = Date.now();
+    const result = this.db
+      .prepare(
+        `INSERT INTO quota_events (account_id, kind, tokens, window, cooldown_seconds, note, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(event.accountId, event.kind, event.tokens, event.window, event.cooldownSeconds, event.note, ts);
+    this.quotaEventWriteCount += 1;
+    if (this.quotaEventWriteCount % 200 === 0) {
+      const cutoff = ts - QUOTA_EVENT_RETENTION_MS;
+      this.db
+        .prepare(
+          `DELETE FROM quota_events
+           WHERE ts < ?
+              OR id < COALESCE((SELECT id FROM quota_events ORDER BY id DESC LIMIT 1 OFFSET ?), 0)`,
+        )
+        .run(cutoff, MAX_QUOTA_EVENTS);
+    }
+    return {
+      id: Number(result.lastInsertRowid),
+      ts,
+      ...event,
+    };
+  }
+
+  getRollingUsage(accountId: string, now = Date.now()): { readonly used5h: number; readonly usedWeekly: number } {
+    const fiveHoursAgo = now - 5 * 60 * 60 * 1000;
+    const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+    const row = this.stmtRollingUsage.get(fiveHoursAgo, accountId, sevenDaysAgo) as SqlRow | undefined;
+    return {
+      used5h: asNumber(row?.used_5h),
+      usedWeekly: asNumber(row?.used_weekly),
+    };
+  }
+
+  listQuotaEvents(accountId?: string, limit = 50): QuotaEventRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = (
+      accountId
+        ? this.db
+            .prepare("SELECT * FROM quota_events WHERE account_id = ? ORDER BY id DESC LIMIT ?")
+            .all(accountId, safeLimit)
+        : this.db.prepare("SELECT * FROM quota_events ORDER BY id DESC LIMIT ?").all(safeLimit)
+    ) as SqlRow[];
+    return rows.map((row) => ({
+      id: asNumber(row.id),
+      accountId: asString(row.account_id),
+      kind: asString(row.kind, "usage") as QuotaEventRecord["kind"],
+      tokens: asNumber(row.tokens),
+      window: asString(row.window, "unknown") as RateLimitWindow,
+      cooldownSeconds: asNumber(row.cooldown_seconds),
+      note: asString(row.note),
+      ts: asNumber(row.ts),
+    }));
+  }
+
+  getAllowCrossProviderFailover(): boolean {
+    const row = this.db.prepare("SELECT allow_cross_provider_failover FROM quota_policy WHERE id = 1").get() as SqlRow | undefined;
+    return asBool(row?.allow_cross_provider_failover);
+  }
+
+  setAllowCrossProviderFailover(allow: boolean): void {
+    this.db
+      .prepare("UPDATE quota_policy SET allow_cross_provider_failover = ?, updated_at = ? WHERE id = 1")
+      .run(allow ? 1 : 0, Date.now());
+  }
+
+  upsertWorktree(worktree: WorktreeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO worktrees (
+           id, project_id, repo_root, path, branch, size_mb, dirty, unpushed_commits,
+           merged_to_develop, tests_passed, backed_up, backup_ref, pruned, external, source, status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           project_id = excluded.project_id,
+           repo_root = excluded.repo_root,
+           path = excluded.path,
+           branch = excluded.branch,
+           size_mb = excluded.size_mb,
+           dirty = excluded.dirty,
+           unpushed_commits = excluded.unpushed_commits,
+           merged_to_develop = excluded.merged_to_develop,
+           tests_passed = excluded.tests_passed,
+           backed_up = excluded.backed_up,
+           backup_ref = excluded.backup_ref,
+           pruned = excluded.pruned,
+           external = excluded.external,
+           source = excluded.source,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        worktree.id,
+        worktree.projectId,
+        worktree.repoRoot,
+        worktree.path,
+        worktree.branch,
+        worktree.sizeMb,
+        worktree.dirty ? 1 : 0,
+        worktree.unpushedCommits,
+        worktree.mergedToDevelop ? 1 : 0,
+        worktree.testsPassed ? 1 : 0,
+        worktree.backedUp ? 1 : 0,
+        worktree.backupRef,
+        worktree.pruned ? 1 : 0,
+        worktree.external ? 1 : 0,
+        worktree.source,
+        worktree.status,
+        Date.now(),
+      );
+  }
+
+  listWorktrees(): WorktreeRecord[] {
+    const rows = this.db.prepare("SELECT * FROM worktrees ORDER BY rowid ASC").all() as SqlRow[];
+    return rows.map(mapWorktreeRow);
+  }
+
+  getWorktree(id: string): WorktreeRecord | undefined {
+    const row = this.stmtGetWorktree.get(id) as SqlRow | undefined;
+    return row ? mapWorktreeRow(row) : undefined;
+  }
+
+  upsertNode(node: NodeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO nodes (id, name, kind, endpoint, online, capabilities_json, allowed_capabilities_json, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           kind = excluded.kind,
+           endpoint = excluded.endpoint,
+           online = excluded.online,
+           capabilities_json = excluded.capabilities_json,
+           allowed_capabilities_json = excluded.allowed_capabilities_json,
+           last_seen_at = excluded.last_seen_at`,
+      )
+      .run(
+        node.id,
+        node.name,
+        node.kind,
+        node.endpoint,
+        node.online ? 1 : 0,
+        JSON.stringify(node.capabilities),
+        node.allowedCapabilities !== undefined ? JSON.stringify(node.allowedCapabilities) : null,
+        node.lastSeenAt,
+      );
+  }
+
+  listNodes(): NodeRecord[] {
+    const rows = this.db.prepare("SELECT * FROM nodes ORDER BY rowid ASC").all() as SqlRow[];
+    return rows.map(mapNodeRow);
+  }
+
+  getNode(id: string): NodeRecord | undefined {
+    const row = this.stmtGetNode.get(id) as SqlRow | undefined;
+    return row ? mapNodeRow(row) : undefined;
+  }
+
+  pruneExpiredPairingGrants(now = Date.now()): void {
+    this.db
+      .prepare("DELETE FROM pairing_grants WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at < ?)")
+      .run(now, now - USED_GRANT_RETENTION_MS);
+  }
+
+  createPairingGrant(codeHash: string, expiresAt: number): void {
+    const now = Date.now();
+    this.pruneExpiredPairingGrants(now);
+    this.db
+      .prepare("INSERT INTO pairing_grants (code_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, NULL)")
+      .run(codeHash, now, expiresAt);
+  }
+
+  consumePairingGrant(codeHash: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare("UPDATE pairing_grants SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?")
+      .run(now, codeHash, now);
+    this.pruneExpiredPairingGrants(now);
+    return Number(result.changes) === 1;
+  }
+
+  savePairedToken(tokenHash: string, label: string, expiresAt: number | null): void {
+    const now = Date.now();
+    this.db
+      .prepare("DELETE FROM paired_tokens WHERE (expires_at IS NOT NULL AND expires_at <= ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)")
+      .run(now, now - USED_GRANT_RETENTION_MS);
+    this.db
+      .prepare("INSERT INTO paired_tokens (token_hash, label, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)")
+      .run(tokenHash, label, now, expiresAt);
+  }
+
+  revokePairedToken(tokenHash: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare("UPDATE paired_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
+      .run(now, tokenHash);
+    return Number(result.changes) > 0;
+  }
+
+  isValidPairedToken(tokenHash: string, now = Date.now()): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT token_hash FROM paired_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+      )
+      .get(tokenHash, now) as SqlRow | undefined;
+    return row !== undefined;
+  }
+
+  upsertBridgeTask(task: BridgeTaskRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO bridge_tasks (
+           id, idempotency_key, source_harness, target_node_id, target_harness, prompt,
+           requires_approval, status, approved, decided_by, response, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           approved = excluded.approved,
+           decided_by = excluded.decided_by,
+           response = excluded.response,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        task.id,
+        task.idempotencyKey,
+        task.sourceHarness,
+        task.targetNodeId,
+        task.targetHarness,
+        task.prompt,
+        task.requiresApproval ? 1 : 0,
+        task.status,
+        task.approved ? 1 : 0,
+        task.decidedBy ?? "ActorAgent",
+        task.response,
+        task.createdAt,
+        task.updatedAt,
+      );
+  }
+
+  listBridgeTasks(): BridgeTaskRecord[] {
+    const rows = this.db.prepare("SELECT * FROM bridge_tasks ORDER BY created_at DESC").all() as SqlRow[];
+    return rows.map(mapBridgeTaskRow);
+  }
+
+  getBridgeTask(id: string): BridgeTaskRecord | undefined {
+    const row = this.stmtGetBridgeTask.get(id) as SqlRow | undefined;
+    return row ? mapBridgeTaskRow(row) : undefined;
+  }
+
+  upsertMcpAttachment(attachment: McpAttachmentRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO mcp_attachments (id, kind, name, transport, command_or_url, status, tools_count, config_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           name = excluded.name,
+           transport = excluded.transport,
+           command_or_url = excluded.command_or_url,
+           status = excluded.status,
+           tools_count = excluded.tools_count,
+           config_json = excluded.config_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        attachment.id,
+        attachment.kind,
+        attachment.name,
+        attachment.transport,
+        attachment.commandOrUrl,
+        attachment.status,
+        attachment.toolsCount,
+        JSON.stringify(attachment.config ?? {}),
+        Date.now(),
+      );
+  }
+
+  listMcpAttachments(): McpAttachmentRecord[] {
+    const rows = this.db.prepare("SELECT * FROM mcp_attachments ORDER BY rowid ASC").all() as SqlRow[];
+    return rows.map((row) => ({
+      id: asString(row.id),
+      kind: asString(row.kind, "custom") as McpAttachmentKind,
+      name: asString(row.name),
+      transport: asString(row.transport, "stdio") as McpTransportKind,
+      commandOrUrl: asString(row.command_or_url),
+      status: asString(row.status, "configured") as McpAttachmentRecord["status"],
+      toolsCount: asNumber(row.tools_count),
+      config: asStringMap(row.config_json),
+    }));
+  }
+
+  appendAudit(kind: string, summary: string): AuditRecord {
+    const ts = Date.now();
+    const safeSummary = scrubSecrets(summary);
+    const result = this.db
+      .prepare("INSERT INTO audit_log (ts, kind, summary) VALUES (?, ?, ?)")
+      .run(ts, kind, safeSummary);
+    this.auditWriteCount += 1;
+    if (this.auditWriteCount % 100 === 0) {
+      this.db
+        .prepare("DELETE FROM audit_log WHERE id < COALESCE((SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?), 0)")
+        .run(MAX_AUDIT_ROWS);
+    }
+    return {
+      id: Number(result.lastInsertRowid),
+      ts,
+      kind,
+      summary: safeSummary,
+    };
+  }
+
+  listAudit(limit = 100): AuditRecord[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT id, ts, kind, summary FROM audit_log ORDER BY id DESC LIMIT ?")
+      .all(safeLimit) as SqlRow[];
+    return rows.map((row) => ({
+      id: asNumber(row.id),
+      ts: asNumber(row.ts),
+      kind: asString(row.kind),
+      summary: asString(row.summary),
+    }));
+  }
+}

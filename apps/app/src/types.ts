@@ -1,0 +1,800 @@
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+import {
+  type PermissionMode,
+  type SendMode,
+  type Worktree,
+  decodeBase64UrlToUtf8,
+  normalizePermissionMode,
+  normalizeProviderId,
+} from "@vibemux/core";
+
+export { normalizePermissionMode, type PermissionMode, type SendMode };
+export type WorktreeStatus = Worktree.WorktreeStatus;
+export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
+
+export interface QueuedPromptRecord {
+  readonly id: string;
+  readonly text: string;
+  readonly createdAt: number;
+}
+
+export interface SessionCheckpointRecord {
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly refName: string;
+  readonly commitSha: string;
+  readonly label: string;
+  readonly createdAt: number;
+}
+
+export interface DiffFileStat {
+  readonly path: string;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface SessionDiffResult {
+  readonly sessionId: string;
+  readonly fromTurn: number | null;
+  readonly toTurn: number | null;
+  readonly files: readonly DiffFileStat[];
+  readonly patch: string;
+  readonly truncated: boolean;
+}
+
+export interface PairingNetworkInfo {
+  readonly preferredKind: PairingNetworkKind;
+  readonly baseUrl: string;
+  readonly tailscaleIp?: string;
+  readonly tailscaleIpv6?: string;
+  readonly lanIp?: string;
+  readonly loopbackUrl: string;
+}
+
+export interface PairingCreateResult {
+  readonly url: string;
+  readonly fragmentUrl: string;
+  readonly code: string;
+  readonly expiresAt: number;
+  readonly qrSvg: string;
+  readonly qrAscii: string;
+  readonly network: PairingNetworkInfo;
+}
+
+export interface PairingRedeemResult {
+  readonly token: string;
+  readonly expiresAt: number | null;
+  readonly label: string;
+}
+
+export interface ParsedPairFragment {
+  readonly url: string;
+  readonly code: string;
+}
+
+export interface HarnessStatus {
+  readonly id: string;
+  readonly available: boolean;
+  readonly path?: string;
+}
+
+export interface DaemonInfo {
+  readonly pid: number;
+  readonly port: number;
+  readonly uptimeMs: number;
+  readonly dataDir: string;
+  readonly harnesses: readonly HarnessStatus[];
+}
+
+export interface ProjectRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly rootPath: string;
+  readonly rootSessionId: string;
+  readonly createdAt: number;
+  readonly activeSessions: number;
+}
+
+export interface SessionRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly parentId: string | null;
+  readonly rootId: string;
+  readonly harness: string;
+  readonly permissionMode?: PermissionMode;
+  readonly accountId: string | null;
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly status: string;
+  readonly oscState: string;
+  readonly oscMessage: string;
+  readonly pid: number | null;
+  readonly alive: boolean;
+  readonly archived: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly lineCount: number;
+  readonly recentOutput: string;
+  readonly queuedPrompts?: readonly QueuedPromptRecord[];
+}
+
+export interface AccountRecord {
+  readonly id: string;
+  readonly provider: string;
+  readonly label: string;
+  readonly profileDir: string;
+  readonly used5h: number;
+  readonly cap5h: number;
+  readonly usedWeekly: number;
+  readonly capWeekly: number;
+  readonly cooldownUntil: number;
+  readonly active: boolean;
+  readonly disabled: boolean;
+}
+
+export interface QuotaPolicy {
+  readonly allowCrossProviderFailover: boolean;
+  readonly activeAccountId: string;
+  readonly blockedReason: string;
+}
+
+export interface WorktreeRecord {
+  readonly id: string;
+  readonly repoRoot: string;
+  readonly path: string;
+  readonly branch: string;
+  readonly sizeMb: number;
+  readonly dirty: boolean;
+  readonly unpushedCommits?: number;
+  readonly mergedToDevelop: boolean;
+  readonly testsPassed: boolean;
+  readonly backedUp: boolean;
+  readonly backupRef: string;
+  readonly pruned: boolean;
+  readonly external: boolean;
+  readonly source: string;
+  readonly status?: WorktreeStatus;
+}
+
+export interface DiskSummary {
+  readonly budgetMb: number;
+  readonly freeDiskMb: number;
+  readonly minFreeDiskMb: number;
+  readonly totalUsedMb: number;
+}
+
+export interface MeshNodeRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly endpoint: string;
+  readonly online: boolean;
+  readonly capabilities: readonly string[];
+  readonly allowedCapabilities?: readonly string[];
+  readonly lastSeenAt: number;
+}
+
+export interface BridgeTaskRecord {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly sourceHarness: string;
+  readonly targetNodeId: string;
+  readonly targetHarness: string;
+  readonly prompt: string;
+  readonly requiresApproval: boolean;
+  readonly status: string;
+  readonly approved: boolean;
+  readonly response: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface McpAttachmentRecord {
+  readonly id: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly transport: string;
+  readonly commandOrUrl: string;
+  readonly status: string;
+  readonly toolsCount: number;
+}
+
+export interface AuditEntry {
+  readonly id: string;
+  readonly ts: number;
+  readonly kind: string;
+  readonly summary: string;
+}
+
+export interface ConnectedSnapshot {
+  readonly connected: true;
+  readonly version: string;
+  readonly daemon: DaemonInfo;
+  readonly projects: readonly ProjectRecord[];
+  readonly sessions: readonly SessionRecord[];
+  readonly accounts: readonly AccountRecord[];
+  readonly quotaPolicy: QuotaPolicy;
+  readonly worktrees: readonly WorktreeRecord[];
+  readonly disk: DiskSummary;
+  readonly nodes: readonly MeshNodeRecord[];
+  readonly tasks: readonly BridgeTaskRecord[];
+  readonly mcpAttachments: readonly McpAttachmentRecord[];
+  readonly audit: readonly AuditEntry[];
+}
+
+export interface OfflineSnapshot {
+  readonly connected: false;
+  readonly reason: string;
+  readonly authRequired?: boolean;
+}
+
+export type ControlPlaneSnapshot = ConnectedSnapshot | OfflineSnapshot;
+
+export interface SearchHit {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly snippet: string;
+  readonly archived: boolean;
+  readonly updatedAt: number;
+}
+
+export interface StreamChunkEvent {
+  readonly seq: number;
+  readonly text: string;
+  readonly oscState: string;
+  readonly status: string;
+  readonly oscMessage?: string;
+}
+
+export interface ActionResult {
+  readonly ok: boolean;
+  readonly offline?: boolean;
+  readonly status?: number;
+  readonly code?: string;
+  readonly error?: string;
+  readonly data?: unknown;
+}
+
+export type PairingCreateOutcome =
+  | { readonly ok: true; readonly pairing: PairingCreateResult }
+  | { readonly ok: false; readonly error: string };
+
+export type PairingRedeemOutcome =
+  | { readonly ok: true; readonly redeemed: PairingRedeemResult }
+  | { readonly ok: false; readonly error: string };
+
+export interface ControlPlaneTransport {
+  readonly fetchSnapshot: () => Promise<ControlPlaneSnapshot>;
+  readonly postAction: (path: string, body: Record<string, unknown>) => Promise<ActionResult>;
+  readonly deleteAction?: (path: string) => Promise<ActionResult>;
+  readonly searchArchive: (query: string) => Promise<readonly SearchHit[]>;
+  readonly fetchCheckpoints?: (sessionId: string) => Promise<readonly SessionCheckpointRecord[]>;
+  readonly fetchDiff?: (sessionId: string, fromTurn?: number, toTurn?: number) => Promise<SessionDiffResult | null>;
+  readonly createPairing?: () => Promise<PairingCreateOutcome>;
+  readonly redeemPairing?: (code: string) => Promise<PairingRedeemOutcome>;
+  readonly setAuthToken?: (token: string | null) => void;
+  readonly getAuthToken?: () => string | null;
+  readonly subscribeEvents: (onEvent: () => void, onError?: (status?: number) => void) => () => void;
+  readonly subscribeSessionStream: (
+    sessionId: string,
+    onChunk: (chunk: StreamChunkEvent) => void,
+    onError?: (status?: number) => void,
+  ) => () => void;
+}
+
+export type NormalizedOscState = "working" | "idle" | "blocked" | "done" | "archived";
+
+export const DEFAULT_OFFLINE_REASON = "Daemon offline — start with: vibemux daemon start";
+export const AUTH_REQUIRED_REASON = "Authentication required — pair mobile or supply a valid Bearer token";
+
+const VALID_WORKTREE_STATUSES: ReadonlySet<WorktreeStatus> = new Set([
+  "WtActive",
+  "WtDirty",
+  "WtVerified",
+  "WtMerged",
+  "WtBackedUp",
+  "WtPruned",
+]);
+
+const ALLOWED_QR_SVG_TAGS = new Set(["svg", "rect", "path"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readString(obj: Record<string, unknown>, key: string, fallback = ""): string {
+  const value = obj[key];
+  return typeof value === "string" ? value : fallback;
+}
+
+function readIdString(obj: Record<string, unknown>, key: string): string {
+  const value = obj[key];
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function readNullableString(obj: Record<string, unknown>, key: string): string | null {
+  const value = obj[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function readNumber(obj: Record<string, unknown>, key: string, fallback = 0): number {
+  const value = obj[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function readNullableNumber(obj: Record<string, unknown>, key: string): number | null {
+  const value = obj[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function readBoolean(obj: Record<string, unknown>, key: string, fallback = false): boolean {
+  const value = obj[key];
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function readStringArray(obj: Record<string, unknown>, key: string): readonly string[] {
+  const value = obj[key];
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function readOptionalStringArray(obj: Record<string, unknown>, key: string): readonly string[] | undefined {
+  if (!Array.isArray(obj[key])) return undefined;
+  return obj[key].filter((item): item is string => typeof item === "string");
+}
+
+function parseArray<T>(value: unknown, parser: (item: Record<string, unknown>) => T): readonly T[] {
+  if (!Array.isArray(value)) return [];
+  const items: T[] = [];
+  for (const entry of value) {
+    if (isRecord(entry)) items.push(parser(entry));
+  }
+  return items;
+}
+
+function parseWorktreeStatus(raw: unknown): WorktreeStatus | undefined {
+  if (typeof raw !== "string") return undefined;
+  return VALID_WORKTREE_STATUSES.has(raw as WorktreeStatus) ? (raw as WorktreeStatus) : undefined;
+}
+
+function parseQueuedPrompt(raw: Record<string, unknown>): QueuedPromptRecord {
+  return {
+    id: readIdString(raw, "id"),
+    text: readString(raw, "text"),
+    createdAt: readNumber(raw, "createdAt"),
+  };
+}
+
+function parseHarness(raw: Record<string, unknown>): HarnessStatus {
+  const path = readString(raw, "path");
+  return {
+    id: readString(raw, "id"),
+    available: readBoolean(raw, "available"),
+    ...(path ? { path } : {}),
+  };
+}
+
+function parseDaemon(raw: unknown): DaemonInfo {
+  const obj = isRecord(raw) ? raw : {};
+  return {
+    pid: readNumber(obj, "pid"),
+    port: readNumber(obj, "port", 4290),
+    uptimeMs: readNumber(obj, "uptimeMs"),
+    dataDir: readString(obj, "dataDir"),
+    harnesses: parseArray(obj.harnesses, parseHarness),
+  };
+}
+
+function parseProject(raw: Record<string, unknown>): ProjectRecord {
+  const id = readString(raw, "id");
+  return {
+    id,
+    name: readString(raw, "name", id),
+    rootPath: readString(raw, "rootPath"),
+    rootSessionId: readString(raw, "rootSessionId", id),
+    createdAt: readNumber(raw, "createdAt"),
+    activeSessions: readNumber(raw, "activeSessions"),
+  };
+}
+
+function parseSession(raw: Record<string, unknown>): SessionRecord {
+  const id = readString(raw, "id");
+  return {
+    id,
+    projectId: readString(raw, "projectId"),
+    parentId: readNullableString(raw, "parentId"),
+    rootId: readString(raw, "rootId", id),
+    harness: readString(raw, "harness", "shell"),
+    permissionMode: normalizePermissionMode(raw.permissionMode),
+    accountId: readNullableString(raw, "accountId"),
+    worktreePath: readNullableString(raw, "worktreePath"),
+    branch: readNullableString(raw, "branch"),
+    status: readString(raw, "status", "idle"),
+    oscState: readString(raw, "oscState", "idle"),
+    oscMessage: readString(raw, "oscMessage"),
+    pid: readNullableNumber(raw, "pid"),
+    alive: readBoolean(raw, "alive"),
+    archived: readBoolean(raw, "archived"),
+    createdAt: readNumber(raw, "createdAt"),
+    updatedAt: readNumber(raw, "updatedAt"),
+    lineCount: readNumber(raw, "lineCount"),
+    recentOutput: readString(raw, "recentOutput"),
+    queuedPrompts: parseArray(raw.queuedPrompts, parseQueuedPrompt),
+  };
+}
+
+function parseAccount(raw: Record<string, unknown>): AccountRecord {
+  const id = readString(raw, "id");
+  return {
+    id,
+    provider: readString(raw, "provider", "claude"),
+    label: readString(raw, "label", id),
+    profileDir: readString(raw, "profileDir"),
+    used5h: readNumber(raw, "used5h"),
+    cap5h: Math.max(1, readNumber(raw, "cap5h", 100)),
+    usedWeekly: readNumber(raw, "usedWeekly"),
+    capWeekly: Math.max(1, readNumber(raw, "capWeekly", 500)),
+    cooldownUntil: readNumber(raw, "cooldownUntil"),
+    active: readBoolean(raw, "active"),
+    disabled: readBoolean(raw, "disabled"),
+  };
+}
+
+function parseQuotaPolicy(raw: unknown): QuotaPolicy {
+  const obj = isRecord(raw) ? raw : {};
+  return {
+    allowCrossProviderFailover: readBoolean(obj, "allowCrossProviderFailover"),
+    activeAccountId: readString(obj, "activeAccountId"),
+    blockedReason: readString(obj, "blockedReason"),
+  };
+}
+
+function parseWorktree(raw: Record<string, unknown>): WorktreeRecord {
+  const status = parseWorktreeStatus(raw.status);
+  return {
+    id: readString(raw, "id"),
+    repoRoot: readString(raw, "repoRoot"),
+    path: readString(raw, "path"),
+    branch: readString(raw, "branch"),
+    sizeMb: readNumber(raw, "sizeMb"),
+    dirty: readBoolean(raw, "dirty"),
+    unpushedCommits: readNumber(raw, "unpushedCommits"),
+    mergedToDevelop: readBoolean(raw, "mergedToDevelop"),
+    testsPassed: readBoolean(raw, "testsPassed"),
+    backedUp: readBoolean(raw, "backedUp"),
+    backupRef: readString(raw, "backupRef"),
+    pruned: readBoolean(raw, "pruned"),
+    external: readBoolean(raw, "external"),
+    source: readString(raw, "source", "managed"),
+    ...(status !== undefined ? { status } : {}),
+  };
+}
+
+function parseDisk(raw: unknown): DiskSummary {
+  const obj = isRecord(raw) ? raw : {};
+  return {
+    budgetMb: Math.max(1, readNumber(obj, "budgetMb", 10000)),
+    freeDiskMb: readNumber(obj, "freeDiskMb"),
+    minFreeDiskMb: readNumber(obj, "minFreeDiskMb", 10000),
+    totalUsedMb: readNumber(obj, "totalUsedMb"),
+  };
+}
+
+function parseNode(raw: Record<string, unknown>): MeshNodeRecord {
+  const id = readString(raw, "id");
+  const allowedCapabilities = readOptionalStringArray(raw, "allowedCapabilities");
+  return {
+    id,
+    name: readString(raw, "name", id),
+    kind: readString(raw, "kind", "Mac"),
+    endpoint: readString(raw, "endpoint"),
+    online: readBoolean(raw, "online"),
+    capabilities: readStringArray(raw, "capabilities"),
+    ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
+    lastSeenAt: readNumber(raw, "lastSeenAt"),
+  };
+}
+
+function parseTask(raw: Record<string, unknown>): BridgeTaskRecord {
+  return {
+    id: readString(raw, "id"),
+    idempotencyKey: readString(raw, "idempotencyKey"),
+    sourceHarness: readString(raw, "sourceHarness"),
+    targetNodeId: readString(raw, "targetNodeId"),
+    targetHarness: readString(raw, "targetHarness"),
+    prompt: readString(raw, "prompt"),
+    requiresApproval: readBoolean(raw, "requiresApproval"),
+    status: readString(raw, "status", "queued"),
+    approved: readBoolean(raw, "approved"),
+    response: readString(raw, "response"),
+    createdAt: readNumber(raw, "createdAt"),
+    updatedAt: readNumber(raw, "updatedAt"),
+  };
+}
+
+function parseMcpAttachment(raw: Record<string, unknown>): McpAttachmentRecord {
+  const id = readString(raw, "id");
+  return {
+    id,
+    kind: readString(raw, "kind", "custom"),
+    name: readString(raw, "name", id),
+    transport: readString(raw, "transport", "stdio"),
+    commandOrUrl: readString(raw, "commandOrUrl"),
+    status: readString(raw, "status", "attached"),
+    toolsCount: readNumber(raw, "toolsCount"),
+  };
+}
+
+function parseAuditEntry(raw: Record<string, unknown>): AuditEntry {
+  return {
+    id: readIdString(raw, "id"),
+    ts: readNumber(raw, "ts"),
+    kind: readString(raw, "kind"),
+    summary: readString(raw, "summary"),
+  };
+}
+
+export function parseSnapshot(input: unknown): ControlPlaneSnapshot {
+  if (!isRecord(input) || input.connected !== true) {
+    const reason = isRecord(input) ? readString(input, "reason", DEFAULT_OFFLINE_REASON) : DEFAULT_OFFLINE_REASON;
+    const authRequired = isRecord(input) ? readBoolean(input, "authRequired") : false;
+    return { connected: false, reason, ...(authRequired ? { authRequired: true } : {}) };
+  }
+  return {
+    connected: true,
+    version: readString(input, "version", "0.1.0"),
+    daemon: parseDaemon(input.daemon),
+    projects: parseArray(input.projects, parseProject),
+    sessions: parseArray(input.sessions, parseSession),
+    accounts: parseArray(input.accounts, parseAccount),
+    quotaPolicy: parseQuotaPolicy(input.quotaPolicy),
+    worktrees: parseArray(input.worktrees, parseWorktree),
+    disk: parseDisk(input.disk),
+    nodes: parseArray(input.nodes, parseNode),
+    tasks: parseArray(input.tasks, parseTask),
+    mcpAttachments: parseArray(input.mcpAttachments, parseMcpAttachment),
+    audit: parseArray(input.audit, parseAuditEntry),
+  };
+}
+
+export function parseSearchHits(input: unknown): readonly SearchHit[] {
+  if (!isRecord(input)) return [];
+  return parseArray(input.results, (raw) => ({
+    sessionId: readString(raw, "sessionId"),
+    projectId: readString(raw, "projectId"),
+    snippet: readString(raw, "snippet"),
+    archived: readBoolean(raw, "archived"),
+    updatedAt: readNumber(raw, "updatedAt"),
+  }));
+}
+
+export function parseCheckpoints(input: unknown): readonly SessionCheckpointRecord[] {
+  const list = isRecord(input) ? input.checkpoints : input;
+  return parseArray(list, (raw) => ({
+    sessionId: readString(raw, "sessionId"),
+    turn: readNumber(raw, "turn"),
+    refName: readString(raw, "refName"),
+    commitSha: readString(raw, "commitSha"),
+    label: readString(raw, "label", "checkpoint"),
+    createdAt: readNumber(raw, "createdAt"),
+  }));
+}
+
+export function parseSessionDiff(input: unknown): SessionDiffResult | null {
+  if (!isRecord(input) || readBoolean(input, "offline")) return null;
+  const files = parseArray(input.files, (raw) => ({
+    path: readString(raw, "path"),
+    additions: readNumber(raw, "additions"),
+    deletions: readNumber(raw, "deletions"),
+  }));
+  return {
+    sessionId: readString(input, "sessionId"),
+    fromTurn: readNullableNumber(input, "fromTurn"),
+    toTurn: readNullableNumber(input, "toTurn"),
+    files,
+    patch: readString(input, "patch"),
+    truncated: readBoolean(input, "truncated"),
+  };
+}
+
+function parseNetworkKind(raw: unknown): PairingNetworkKind {
+  if (raw === "tailscale" || raw === "lan") return raw;
+  return "loopback";
+}
+
+export function isSafeQrSvg(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("<svg") || !trimmed.endsWith("</svg>")) return false;
+  if (!/xmlns\s*=\s*["']http:\/\/www\.w3\.org\/2000\/svg["']/i.test(trimmed)) return false;
+  if (/<script\b|<foreignobject\b|javascript:|(?:xlink:)?href\s*=|\bon[a-z]+\s*=/i.test(trimmed)) return false;
+  const tagRe = /<\s*\/?\s*([a-zA-Z][\w:-]*)\b/g;
+  let sawSvg = false;
+  let match = tagRe.exec(trimmed);
+  while (match !== null) {
+    const tag = (match[1] ?? "").toLowerCase();
+    if (!ALLOWED_QR_SVG_TAGS.has(tag)) return false;
+    if (tag === "svg") sawSvg = true;
+    match = tagRe.exec(trimmed);
+  }
+  return sawSvg;
+}
+
+export function parsePairingCreate(input: unknown): PairingCreateResult | null {
+  if (!isRecord(input)) return null;
+  const qrSvg = readString(input, "qrSvg");
+  const fragmentUrl = readString(input, "fragmentUrl");
+  const code = readString(input, "code");
+  if (!qrSvg || !isSafeQrSvg(qrSvg) || !fragmentUrl || !code) return null;
+  const net = isRecord(input.network) ? input.network : {};
+  const tailscaleIp = readString(net, "tailscaleIp");
+  const tailscaleIpv6 = readString(net, "tailscaleIpv6");
+  const lanIp = readString(net, "lanIp");
+  return {
+    url: readString(input, "url", fragmentUrl),
+    fragmentUrl,
+    code,
+    expiresAt: readNumber(input, "expiresAt"),
+    qrSvg,
+    qrAscii: readString(input, "qrAscii"),
+    network: {
+      preferredKind: parseNetworkKind(net.preferredKind),
+      baseUrl: readString(net, "baseUrl"),
+      ...(tailscaleIp ? { tailscaleIp } : {}),
+      ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
+      ...(lanIp ? { lanIp } : {}),
+      loopbackUrl: readString(net, "loopbackUrl"),
+    },
+  };
+}
+
+export function parsePairingRedeem(input: unknown): PairingRedeemResult | null {
+  if (!isRecord(input)) return null;
+  const token = readString(input, "token");
+  if (!token) return null;
+  return {
+    token,
+    expiresAt: readNullableNumber(input, "expiresAt"),
+    label: readString(input, "label", "mobile-pwa"),
+  };
+}
+
+export function hasPairFragmentParam(hash: string): boolean {
+  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
+  return new URLSearchParams(clean).has("pair");
+}
+
+export function parsePairFragment(hash: string): ParsedPairFragment | null {
+  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
+  const raw = new URLSearchParams(clean).get("pair");
+  if (!raw) return null;
+  const decoded = decodeBase64UrlToUtf8(raw.trim());
+  if (!decoded) return null;
+  try {
+    const parsed = JSON.parse(decoded) as unknown;
+    if (!isRecord(parsed)) return null;
+    const code = readString(parsed, "code").trim();
+    const url = readString(parsed, "url").trim();
+    if (!code) return null;
+    return { url, code };
+  } catch {
+    return null;
+  }
+}
+
+export function parseChunkEvent(input: unknown): StreamChunkEvent | null {
+  if (!isRecord(input)) return null;
+  const hasMessage = typeof input.oscMessage === "string";
+  return {
+    seq: readNumber(input, "seq"),
+    text: readString(input, "text"),
+    oscState: readString(input, "oscState"),
+    status: readString(input, "status"),
+    ...(hasMessage ? { oscMessage: readString(input, "oscMessage") } : {}),
+  };
+}
+
+export function parseActionResult(input: unknown, httpOk: boolean, status?: number): ActionResult {
+  if (!isRecord(input)) {
+    return httpOk
+      ? { ok: true, ...(status !== undefined ? { status } : {}), data: input }
+      : { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected response" };
+  }
+  const offline = readBoolean(input, "offline");
+  const code = readString(input, "code");
+  const error = readString(input, "error") || readString(input, "message");
+  if (input.ok === false || offline) {
+    return {
+      ok: false,
+      offline,
+      ...(status !== undefined ? { status } : {}),
+      ...(code ? { code } : {}),
+      error: error || DEFAULT_OFFLINE_REASON,
+      data: input,
+    };
+  }
+  if (!httpOk) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      ...(code ? { code } : {}),
+      error: error || "Request rejected",
+      data: input,
+    };
+  }
+  return { ok: true, ...(status !== undefined ? { status } : {}), data: input };
+}
+
+export function normalizeOscState(session: Pick<SessionRecord, "archived" | "oscState" | "status">): NormalizedOscState {
+  if (session.archived) return "archived";
+  const raw = `${session.oscState} ${session.status}`.toLowerCase();
+  if (raw.includes("archive")) return "archived";
+  if (raw.includes("block") || raw.includes("error") || raw.includes("fail")) return "blocked";
+  if (raw.includes("work") || raw.includes("run") || raw.includes("busy")) return "working";
+  if (raw.includes("done") || raw.includes("complete")) return "done";
+  return "idle";
+}
+
+export function resolveWorktreeStatus(wt: WorktreeRecord): WorktreeStatus {
+  if (wt.status !== undefined) return wt.status;
+  if (wt.pruned) return "WtPruned";
+  if (wt.mergedToDevelop) return "WtMerged";
+  if (wt.backedUp && wt.backupRef.length > 0) return "WtBackedUp";
+  if (wt.dirty) return "WtDirty";
+  if (wt.testsPassed) return "WtVerified";
+  return "WtActive";
+}
+
+export function isWorktreeVerifiable(wt: WorktreeRecord): boolean {
+  return resolveWorktreeStatus(wt) === "WtActive" && !wt.dirty;
+}
+
+export function isWorktreeAutoMergeable(wt: WorktreeRecord): boolean {
+  return resolveWorktreeStatus(wt) === "WtVerified" && wt.testsPassed && !wt.dirty;
+}
+
+export function isWorktreeBackupable(wt: WorktreeRecord): boolean {
+  const status = resolveWorktreeStatus(wt);
+  return status === "WtActive" || status === "WtDirty" || status === "WtVerified";
+}
+
+export function isWorktreePruneSafe(wt: WorktreeRecord): boolean {
+  const status = resolveWorktreeStatus(wt);
+  const unpushed = wt.unpushedCommits ?? 0;
+  return (
+    status !== "WtPruned" &&
+    (status === "WtMerged" || (status === "WtBackedUp" && wt.backupRef.length > 0) || (!wt.dirty && unpushed === 0))
+  );
+}
+
+export function isTaskPendingApproval(task: BridgeTaskRecord): boolean {
+  const normalized = task.status.toLowerCase();
+  return normalized === "pending_approval" || normalized === "taskpendingapproval" || (task.requiresApproval && !task.approved && normalized === "pending");
+}
+
+export function normalizeProvider(provider: string): "claude" | "codex" | "agy" {
+  const canonical = normalizeProviderId(provider);
+  if (canonical === "openai") return "codex";
+  if (canonical === "google") return "agy";
+  return "claude";
+}
+
+export function formatUptime(uptimeMs: number): string {
+  const seconds = Math.max(0, Math.floor(uptimeMs / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secs = seconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export function formatShortTime(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "--:--";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}

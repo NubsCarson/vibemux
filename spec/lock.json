@@ -1,0 +1,287 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/app/index.md": {
+      "@document": [
+        "947577dd7a83"
+      ],
+      "## Story: Navigate Control Plane panels cleanly across desktop and mobile": [
+        "c4e9f9e1a523"
+      ],
+      "Story: Navigate Control Plane panels cleanly across desktop and mobile / Control plane navigation tracks the active view and selected project": [
+        "e3b0c44298fc",
+        "1e5ac2c2ad69"
+      ]
+    },
+    "spec/core/bridge.md": {
+      "@document": [
+        "f9535966272b"
+      ],
+      "## Story: Prompt any agent on any machine through any other agent with approval gates and audit": [
+        "635c4eb9901c"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Mesh nodes and cross-agent tasks enforce idempotency and approval state": [
+        "897706824ed3",
+        "a757f6f60cfd"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Registering and toggling mesh nodes keeps target routing explicit": [
+        "e3b0c44298fc",
+        "5555d52402b6",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Requesting a cross-agent task requires an online target node and unique idempotency key": [
+        "e3b0c44298fc",
+        "f80b2d9a6474",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Pending tasks require explicit human approval or rejection before execution": [
+        "80becb1b7e07",
+        "0a2ba351096a",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Queued tasks run and transition to terminal completion or failure": [
+        "e3b0c44298fc",
+        "dae1a1158527",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Approval-gated tasks never run or complete without explicit approval and always reference registered nodes": [
+        "e3b0c44298fc",
+        "2edde4f2ed7c",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Only a human actor may approve or reject a pending task": [
+        "40af8c582223",
+        "b22740533244",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Bridge task IDs are always unique": [
+        "00b185322372",
+        "4ef562a10206",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Audit count and task ledger are append-only across steps": [
+        "e3b0c44298fc",
+        "30428581000c",
+        "05cf56c7b8e5"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Approved completion and rejection are both reachable": [
+        "e3b0c44298fc",
+        "30a0a9bd62ce",
+        "05cf56c7b8e5"
+      ]
+    },
+    "spec/core/index.md": {
+      "@document": [
+        "d75ecdd4702e"
+      ]
+    },
+    "spec/core/quota.md": {
+      "@document": [
+        "6aeab59872ed"
+      ],
+      "## Story: Track multi-account 5-hour and weekly limits with deterministic failover": [
+        "b989a3e13fd7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Quota state tracks registered profiles, usage windows, cooldowns, and the active account": [
+        "2e8a4ff23e73",
+        "8b226d73c75a"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Registering an account requires a unique non-empty ID and positive limits": [
+        "5d6714487a25",
+        "d28961bec876",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Recording positive usage updates rolling windows and parks exhausted accounts in cooldown": [
+        "103893810233",
+        "f550023c3f13",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Rate-limited accounts enter cooldown and trigger failover or block cleanly": [
+        "9f8b18bf779b",
+        "e86554fa7f7d",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Advancing the clock expires finished cooldowns and restores ready accounts": [
+        "2d6783c627e5",
+        "1557ff751fa1",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Explicit weekly reset restores a weekly-exhausted account after cooldown expiry": [
+        "91edd287760e",
+        "65e289ef4455",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Cross-provider failover policy controls whether failover may cross providers": [
+        "402493a4b96e",
+        "ef8bb2c6f86b",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Manual or automatic failover switches only to a distinct ready account": [
+        "1cc052bed7a0",
+        "0ba287e893af",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Disabling an account removes it from active selection": [
+        "4e1d64a750b3",
+        "3882bec10192",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / An active account is always registered and ready": [
+        "e3b0c44298fc",
+        "4c494725ef6a",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Clock, failover count, usage, and limits are always well-formed": [
+        "e3b0c44298fc",
+        "4954d3034a3a",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Ready accounts are always strictly within both 5-hour and weekly limits": [
+        "42cacdc00584",
+        "4a25917e82dd",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Registered account IDs are always unique": [
+        "454fa1726b98",
+        "e0dafa1d771e",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Clock and failover count never decrease across steps": [
+        "e3b0c44298fc",
+        "b0e8b968f14b",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Active provider never changes across steps while cross-provider failover is disabled": [
+        "e3b0c44298fc",
+        "e90596c8002f",
+        "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Failover, quota exhaustion, and cooldown recovery are all reachable": [
+        "e3b0c44298fc",
+        "556c97c22c25",
+        "1d09180ac4f7"
+      ]
+    },
+    "spec/core/session.md": {
+      "@document": [
+        "835cc412e2aa"
+      ],
+      "## Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival": [
+        "25208fe8f025"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Projects own one canonical root session and zero or more child sessions": [
+        "f4339191db01",
+        "cb36e209f44d"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Registering a project creates its single root session atomically": [
+        "e3b0c44298fc",
+        "ab70518135ea",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Spawning a child session attaches it under an existing project's root session": [
+        "e3b0c44298fc",
+        "dbea2fe51a13",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / OSC 7501 status updates require a reason when blocked and never archive directly": [
+        "e3b0c44298fc",
+        "4ddc9199b5cd",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Only idle or done child sessions can be archived, and archived sessions can be reopened": [
+        "12d309d60407",
+        "649c2809a2c5",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Every project has an active root session and every child points to an existing project": [
+        "e3b0c44298fc",
+        "4ff8afbe93f0",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Child sessions never reuse a project's root session ID": [
+        "6220e169c54e",
+        "2a7983406246",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Registered projects are never lost across steps": [
+        "e3b0c44298fc",
+        "4f08cd301296",
+        "4906e16f14d3"
+      ],
+      "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Working child sessions, blocked sessions, and archived sessions are all reachable": [
+        "e3b0c44298fc",
+        "8460170184ed",
+        "4906e16f14d3"
+      ]
+    },
+    "spec/core/worktree.md": {
+      "@document": [
+        "269318f629e9"
+      ],
+      "## Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning": [
+        "5b27444f28a8"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Worktree state tracks active count, disk floor, verification, and backup SHA": [
+        "eaee7649888c",
+        "ad2d2724e3da"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Creating a worktree enforces active worktree cap and minimum free disk space": [
+        "e3b0c44298fc",
+        "db846a72314a",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Uncommitted edits or unpushed commits clear prior verification": [
+        "0b0da3f812da",
+        "3548c8da632a",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Dirty worktrees whose edits are committed or reverted return to active clean state": [
+        "e829d4a2cdc1",
+        "f7cc2aaab943",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Verification marks a clean worktree eligible for auto-merge to develop": [
+        "e3b0c44298fc",
+        "e10b18cf94b9",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Dirty or stale worktrees must record a verified backup SHA before pruning": [
+        "e3b0c44298fc",
+        "48fa12413c44",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Pruning reclaims disk space only when zero uncommitted or unpushed data can be lost": [
+        "e3b0c44298fc",
+        "6f05ed00554f",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Disk floor, active cap, merged verification, and zero-data-loss pruning always hold": [
+        "e3b0c44298fc",
+        "4581db3d7c93",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Worktree IDs are always unique": [
+        "7f8e206bf574",
+        "bb76c9c5324c",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Total reclaimed disk space never decreases across steps": [
+        "e3b0c44298fc",
+        "148469c1aace",
+        "e2e2690ca3bb"
+      ],
+      "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning / Auto-merged pruning and dirty backup-then-prune are both reachable": [
+        "e3b0c44298fc",
+        "e2cecc807f65",
+        "e2e2690ca3bb"
+      ]
+    },
+    "spec/index.md": {
+      "@document": [
+        "f9659fb18c77"
+      ]
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}

@@ -1,0 +1,46 @@
+# Hardened local / VPS / Docker Swarm deployment for vibemux.
+#
+# Quick start:
+#   export VIBEMUX_TOKEN="$(openssl rand -hex 32)"
+#   docker compose up -d --build
+#
+# Security defaults:
+#   - Binds to 127.0.0.1:4290 on the host by default (never exposed to 0.0.0.0 LAN).
+#   - Requires VIBEMUX_TOKEN because the container listens on 0.0.0.0 inside the bridge network.
+#   - Read-only root filesystem, drops all Linux capabilities, disables privilege escalation.
+#   - /app is root-owned read-only; only /data (named volume) and /tmp (tmpfs) are writable.
+#   - To reach the mobile PWA or remote mesh nodes securely from your phone, expose the
+#     loopback port over Tailscale Serve:
+#       tailscale serve --bg 4290
+#     and pair via `VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli pair`.
+
+services:
+  vibemux:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vibemux:local
+    container_name: vibemux
+    restart: unless-stopped
+    init: true
+    read_only: true
+    ports:
+      - "127.0.0.1:${VIBEMUX_PORT:-4290}:4290"
+    environment:
+      VIBEMUX_HOME: /data
+      VIBEMUX_HOST: 0.0.0.0
+      VIBEMUX_PORT: "4290"
+      VIBEMUX_TOKEN: ${VIBEMUX_TOKEN:?Set VIBEMUX_TOKEN (e.g. openssl rand -hex 32) before starting vibemux in Docker}
+    volumes:
+      - vibemux_data:/data
+      # Optional: mount project repositories for git worktree management inside the container.
+      # - ~/code:/workspaces
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+
+volumes:
+  vibemux_data:

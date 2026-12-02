@@ -1,0 +1,350 @@
+// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
+import { assert, describe, it } from "@effect/vitest"
+import {
+  Bridge,
+  Quota,
+  Session,
+  VIBEMUX_VERSION,
+  Worktree,
+  decodeBase64UrlToUtf8,
+  formatBytes,
+  isValidEntityId,
+  normalizePermissionMode,
+  normalizeProviderId,
+  normalizeSendMode,
+  oscStateToSessionStatus,
+  parseHarnessId,
+  parseOsc7501,
+  parsePermissionMode,
+  parseRateLimitOutput,
+  parseVerifyTarget,
+  scrubSecrets,
+  sha256Hex,
+} from "../src/index.vibe"
+
+describe('Quota failover and rate-limit detection (spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover")', () => {
+  it.effect("detects provider rate limits, enforces weekly exhaustion and cross-provider guards, and recovers", () => effect {
+    const claudeLimit = parseRateLimitOutput("Error 429: You've hit your 5-hour usage limit. Please try again in 1h 30m.")
+    const weeklyLimit = parseRateLimitOutput("Weekly cap reached for Codex workspace. Resets in 2 days.")
+    const retryHeader = parseRateLimitOutput("HTTP 429 Too Many Requests; Retry-After: 45")
+    const benign = parseRateLimitOutput("Completed 429 unit assertions in 5 hours of total CI time.")
+
+    try Effect.try(() => {
+      assert.strictEqual(claudeLimit.detected, true)
+      assert.strictEqual(claudeLimit.window, "5h")
+      assert.strictEqual(claudeLimit.cooldownSeconds, 5400)
+      assert.strictEqual(weeklyLimit.detected, true)
+      assert.strictEqual(weeklyLimit.window, "weekly")
+      assert.strictEqual(weeklyLimit.cooldownSeconds, 172800)
+      assert.strictEqual(retryHeader.detected, true)
+      assert.strictEqual(retryHeader.window, "unknown")
+      assert.strictEqual(retryHeader.cooldownSeconds, 45)
+      assert.strictEqual(benign.detected, false)
+      assert.strictEqual(benign.cooldownSeconds, 0)
+    })
+
+    provide Quota.machine() {
+      const m = try Quota.Machine
+      try m.send({ type: "registerAccount", accountId: "claude-a", provider: "Claude", fiveHourLimit: 100, weeklyLimit: 200 })
+      try m.send({ type: "registerAccount", accountId: "claude-b", provider: "Claude", fiveHourLimit: 100, weeklyLimit: 200 })
+      try m.send({ type: "registerAccount", accountId: "codex-a", provider: "Codex", fiveHourLimit: 100, weeklyLimit: 200 })
+
+      const crossManualRefused = m.send({ type: "failoverTo", targetAccountId: "codex-a" }) catch (error) => error._tag
+      const failedOver = try m.send({
+        type: "markRateLimited",
+        accountId: "claude-a",
+        cooldownSeconds: claudeLimit.cooldownSeconds,
+      })
+      const exhaustedFiveHour = try m.send({ type: "recordUsage", accountId: "claude-b", tokens: 100 })
+      const stillBlockedAt60 = try m.send({ type: "advanceClock", delta: 60 })
+      const recoveredFiveHour = try m.send({ type: "advanceClock", delta: 1740 })
+      const weeklyExhausted = try m.send({ type: "recordUsage", accountId: "claude-b", tokens: 100 })
+      const stillCooldownAfter86400 = try m.send({ type: "advanceClock", delta: 86400 })
+      const afterWeeklyReset = try m.send({ type: "resetWeeklyUsage", accountId: "claude-b" })
+      const claudeBDisabledFromCooldown = try m.send({ type: "markRateLimited", accountId: "claude-b", cooldownSeconds: 60 })
+      const disabledCooled = try m.send({ type: "disableAccount", accountId: "claude-b" })
+      const claudeARateLimited = try m.send({ type: "markRateLimited", accountId: "claude-a", cooldownSeconds: 60 })
+      const crossEnabled = try m.send({ type: "setCrossProviderFailover", allow: true })
+
+      try Effect.try(() => {
+        assert.strictEqual(crossManualRefused, "Rejected")
+        assert.strictEqual(failedOver.activeAccountId, "claude-b")
+        assert.strictEqual(failedOver.failoverCount, 1)
+        assert.strictEqual(exhaustedFiveHour.activeAccountId, "")
+        assert.strictEqual(exhaustedFiveHour.blockedReason, "QuotaExhausted")
+        assert.strictEqual(exhaustedFiveHour.accounts.find((a) => a.accountId === "claude-b")?.cooldownUntil, 1800)
+        assert.strictEqual(stillBlockedAt60.activeAccountId, "")
+        assert.strictEqual(recoveredFiveHour.activeAccountId, "claude-b")
+        assert.strictEqual(weeklyExhausted.accounts.find((a) => a.accountId === "claude-b")?.cooldownUntil, 1800 + 86400)
+        assert.strictEqual(stillCooldownAfter86400.accounts.find((a) => a.accountId === "claude-b")?.status, "Cooldown")
+        assert.strictEqual(stillCooldownAfter86400.activeAccountId, "claude-a")
+        assert.strictEqual(afterWeeklyReset.accounts.find((a) => a.accountId === "claude-b")?.status, "Ready")
+        assert.strictEqual(afterWeeklyReset.accounts.find((a) => a.accountId === "claude-b")?.weeklyUsed, 0)
+        assert.strictEqual(claudeBDisabledFromCooldown.accounts.find((a) => a.accountId === "claude-b")?.status, "Cooldown")
+        assert.strictEqual(disabledCooled.accounts.find((a) => a.accountId === "claude-b")?.status, "Disabled")
+        assert.strictEqual(claudeARateLimited.activeAccountId, "")
+        assert.strictEqual(claudeARateLimited.blockedReason, "QuotaExhausted")
+        assert.strictEqual(crossEnabled.allowCrossProviderFailover, true)
+        assert.strictEqual(crossEnabled.activeAccountId, "codex-a")
+        assert.strictEqual(crossEnabled.blockedReason, "")
+      })
+    }
+  })
+})
+
+describe('Session tree and OSC 7501 stream parsing (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.effect("parses BEL and ST OSC 7501 frames, unpadded base64url, domain parsers, and drives child lifecycle", () => effect {
+    const chunk =
+      "build started\n\u001b]7501;working;Compiling core\u0007tests waiting\n\u001b]7501;state=blocked;message=ApprovalRequired\u001b\\done line"
+    const parsed = parseOsc7501(chunk)
+    const doneFrame = parseOsc7501("\u001b]7501;done:All checks passed\u0007")
+    const rexWireFrame = parseOsc7501(
+      "plan:\n\u001b]7501;state=blocked:kind=permission:app=terraform:id=step1:progress=42:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/\u001b\\ok",
+    )
+    const shortUnpaddedFrame = parseOsc7501("\u001b]7501;state=done:msg=b2s\u0007")
+    const officialAliases = parseOsc7501(
+      "\u001b]7501;state=finished:msg=QWxsIGRvbmU=\u001b\\\u001b]7501;state=error:msg=crash\u001b\\\u001b]7501;state=clear\u0007\u001b]7501;?\u001b\\",
+    )
+
+    try Effect.try(() => {
+      assert.strictEqual(parsed.text, "build started\ntests waiting\ndone line")
+      assert.deepStrictEqual(parsed.events, [
+        { state: "working", message: "Compiling core" },
+        { state: "blocked", message: "ApprovalRequired" },
+      ])
+      assert.deepStrictEqual(parsed.latest, { state: "blocked", message: "ApprovalRequired" })
+      assert.deepStrictEqual(doneFrame.latest, { state: "done", message: "All checks passed" })
+      assert.strictEqual(rexWireFrame.text, "plan:\nok")
+      assert.deepStrictEqual(rexWireFrame.latest, {
+        state: "blocked",
+        kind: "permission",
+        app: "terraform",
+        id: "step1",
+        progress: 42,
+        message: "Apply 3 to add, 1 to change, 0 to destroy?",
+      })
+      assert.deepStrictEqual(shortUnpaddedFrame.latest, { state: "done", message: "ok" })
+      assert.strictEqual(decodeBase64UrlToUtf8("b2s"), "ok")
+      assert.strictEqual(decodeBase64UrlToUtf8("YQ"), "a")
+      assert.strictEqual(decodeBase64UrlToUtf8("eyJjb2RlIjoiMTIzNCJ9"), '{"code":"1234"}')
+      assert.strictEqual(decodeBase64UrlToUtf8(""), undefined)
+      assert.strictEqual(decodeBase64UrlToUtf8("!!!"), undefined)
+      assert.deepStrictEqual(officialAliases.events, [
+        { state: "done", message: "All done" },
+        { state: "blocked", kind: "error", message: "crash" },
+        { state: "idle" },
+      ])
+
+      assert.strictEqual(parseHarnessId("claude"), "claude")
+      assert.strictEqual(parseHarnessId("HarnessCodex"), "codex")
+      assert.strictEqual(parseHarnessId("antigravity"), "agy")
+      assert.strictEqual(parseHarnessId("shell"), "shell")
+      assert.strictEqual(parseHarnessId("docker"), "docker")
+      assert.strictEqual(parseHarnessId("unknown-tool"), undefined)
+      assert.strictEqual(parseHarnessId(""), undefined)
+
+      assert.strictEqual(parsePermissionMode("auto-edits"), "auto-edits")
+      assert.strictEqual(parsePermissionMode("bypass"), "full-access")
+      assert.strictEqual(parsePermissionMode("plan"), "plan")
+      assert.strictEqual(parsePermissionMode("unknown"), undefined)
+      assert.strictEqual(normalizePermissionMode("unknown"), "supervised")
+      assert.strictEqual(normalizePermissionMode("acceptEdits"), "auto-edits")
+
+      assert.strictEqual(normalizeProviderId("anthropic"), "anthropic")
+      assert.strictEqual(normalizeProviderId("claude"), "anthropic")
+      assert.strictEqual(normalizeProviderId("openai"), "openai")
+      assert.strictEqual(normalizeProviderId("codex"), "openai")
+      assert.strictEqual(normalizeProviderId("google"), "google")
+      assert.strictEqual(normalizeProviderId("agy"), "google")
+      assert.strictEqual(normalizeProviderId("gemini"), "google")
+      assert.strictEqual(normalizeProviderId("other"), undefined)
+
+      assert.strictEqual(normalizeSendMode("queue"), "queue")
+      assert.strictEqual(normalizeSendMode("steer"), "immediate")
+      assert.strictEqual(normalizeSendMode("unknown"), "auto")
+
+      assert.strictEqual(parseVerifyTarget("quick"), "quick")
+      assert.strictEqual(parseVerifyTarget("browser"), "browser")
+      assert.strictEqual(parseVerifyTarget("rm -rf /"), undefined)
+
+      assert.strictEqual(isValidEntityId("proj-1.2_3"), true)
+      assert.strictEqual(isValidEntityId("../escape"), false)
+      assert.strictEqual(isValidEntityId("-flag"), false)
+      assert.strictEqual(isValidEntityId(""), false)
+      assert.strictEqual(isValidEntityId("a".repeat(65)), false)
+    })
+
+    provide Session.machine() {
+      const m = try Session.Machine
+      try m.send({ type: "registerProject", projectId: "vibemux", repoPath: "/repos/vibemux", defaultBranch: "develop", autoMerge: true })
+      try m.send({ type: "spawnChildSession", sessionId: "child-1", projectId: "vibemux", harness: "HarnessCodex" })
+
+      const blockedEvent = parsed.latest
+      if (blockedEvent !== undefined) {
+        try m.send({
+          type: "reportOscStatus",
+          sessionId: "child-1",
+          nextStatus: oscStateToSessionStatus(blockedEvent.state),
+          blockReason: blockedEvent.message ?? "",
+        })
+      }
+
+      const rootArchiveTag = m.send({ type: "archiveSession", sessionId: "vibemux" }) catch (error) => error._tag
+      try m.send({
+        type: "reportOscStatus",
+        sessionId: "child-1",
+        nextStatus: oscStateToSessionStatus(doneFrame.latest?.state ?? "done"),
+        blockReason: "",
+      })
+      const archived = try m.send({ type: "archiveSession", sessionId: "child-1" })
+      const reopened = try m.send({ type: "reopenSession", sessionId: "child-1" })
+
+      try Effect.try(() => {
+        assert.strictEqual(rootArchiveTag, "Rejected")
+        assert.strictEqual(archived.archivedCount, 1)
+        assert.strictEqual(reopened.sessions.find((s) => s.sessionId === "child-1")?.status, "SessionIdle")
+      })
+    }
+  })
+})
+
+describe('Worktree verification, safe backup, clean recovery, and disk formatting (spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning")', () => {
+  it.effect("gates auto-merge on tests, recovers cleaned dirty worktrees, requires backup SHA for dirty prune, and formats byte budgets", () => effect {
+    const backupSha = sha256Hex("wip-diff:wt-dirty")
+
+    try Effect.try(() => {
+      assert.strictEqual(sha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+      assert.strictEqual(sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+      assert.strictEqual(sha256Hex(new Uint8Array([0x61, 0x62, 0x63])), sha256Hex("abc"))
+      assert.strictEqual(formatBytes(0), "0 B")
+      assert.strictEqual(formatBytes(512), "512 B")
+      assert.strictEqual(formatBytes(1536), "1.5 KB")
+      assert.strictEqual(formatBytes(1024 * 1024), "1 MB")
+      assert.strictEqual(formatBytes(2.5 * 1024 * 1024 * 1024), "2.5 GB")
+    })
+
+    provide Worktree.machine() {
+      const m = try Worktree.Machine
+      try m.send({ type: "createWorktree", worktreeId: "wt-clean", projectId: "vibemux", branch: "feat/clean", diskMb: 1000 })
+      try m.send({ type: "markWorktreeDirty", worktreeId: "wt-clean", extraCommits: 1 })
+      const cleanRecovered = try m.send({ type: "markWorktreeClean", worktreeId: "wt-clean" })
+      try m.send({ type: "recordVerification", worktreeId: "wt-clean", passed: true })
+      try m.send({ type: "autoMergeToDevelop", worktreeId: "wt-clean" })
+      const afterCleanPrune = try m.send({ type: "pruneWorktree", worktreeId: "wt-clean" })
+
+      try m.send({ type: "createWorktree", worktreeId: "wt-dirty", projectId: "vibemux", branch: "feat/dirty", diskMb: 1000 })
+      try m.send({ type: "markWorktreeDirty", worktreeId: "wt-dirty", extraCommits: 1 })
+      const unsafePruneTag = m.send({ type: "pruneWorktree", worktreeId: "wt-dirty" }) catch (error) => error._tag
+      try m.send({ type: "recordSafeBackup", worktreeId: "wt-dirty", backupSha })
+      try m.send({ type: "markWorktreeDirty", worktreeId: "wt-dirty", extraCommits: 1 })
+      const staleBackupPruneTag = m.send({ type: "pruneWorktree", worktreeId: "wt-dirty" }) catch (error) => error._tag
+      try m.send({ type: "recordSafeBackup", worktreeId: "wt-dirty", backupSha })
+      const afterDirtyPrune = try m.send({ type: "pruneWorktree", worktreeId: "wt-dirty" })
+
+      try Effect.try(() => {
+        const cleaned = cleanRecovered.worktrees.find((w) => w.worktreeId === "wt-clean")
+        assert.strictEqual(cleaned?.status, "WtActive")
+        assert.strictEqual(cleaned?.dirty, false)
+        assert.strictEqual(cleaned?.unpushedCommits, 0)
+        assert.strictEqual(afterCleanPrune.reclaimedMb, 1000)
+        assert.strictEqual(unsafePruneTag, "Rejected")
+        assert.strictEqual(staleBackupPruneTag, "Rejected")
+        assert.strictEqual(afterDirtyPrune.reclaimedMb, 2000)
+      })
+    }
+  })
+})
+
+describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit")', () => {
+  it.effect("enforces human-only approval/rejection and redacts leaked credentials from summaries", () => effect {
+    const rawSummary = [
+      "Deployed with sk-ant-secretkey123456789,",
+      "ghp_1234567890abcdefghij,",
+      "AIzaSyD-1234567890abcdef1234567890abcdef,",
+      "vbm_1234567890abcdef,",
+      "VIBEMUX_TOKEN=super-secret-admin-99,",
+      "Bearer eyJhbGciOiJIUzI1NiJ9.token,",
+      "Bearer dXNlcjpwYXNz==,",
+      "Bearer 1234567=,",
+      "Basic dXNlcjpwYXNz==,",
+      'password="my secret pass",',
+      "password='another secret pass',",
+      "https://user:topsecret@example.com/repo?token=querysecret99&ok=1",
+    ].join(" ")
+    const safeSummary = scrubSecrets(rawSummary)
+
+    try Effect.try(() => {
+      assert.strictEqual(VIBEMUX_VERSION, "0.1.0")
+      assert.strictEqual(safeSummary.includes("sk-ant-"), false)
+      assert.strictEqual(safeSummary.includes("ghp_"), false)
+      assert.strictEqual(safeSummary.includes("AIza"), false)
+      assert.strictEqual(safeSummary.includes("vbm_"), false)
+      assert.strictEqual(safeSummary.includes("super-secret-admin-99"), false)
+      assert.strictEqual(safeSummary.includes("eyJhbGciOiJIUzI1NiJ9"), false)
+      assert.strictEqual(safeSummary.includes("dXNlcjpwYXNz"), false)
+      assert.strictEqual(safeSummary.includes("=="), false)
+      assert.strictEqual(safeSummary.includes("1234567="), false)
+      assert.strictEqual(safeSummary.includes("my secret pass"), false)
+      assert.strictEqual(safeSummary.includes("another secret pass"), false)
+      assert.strictEqual(safeSummary.includes("topsecret"), false)
+      assert.strictEqual(safeSummary.includes("querysecret99"), false)
+      assert.strictEqual(safeSummary.includes("[REDACTED:VIBEMUX_PAIRED_TOKEN]"), true)
+      assert.strictEqual(safeSummary.includes("VIBEMUX_TOKEN=[REDACTED:VIBEMUX_ADMIN_TOKEN]"), true)
+      assert.strictEqual(safeSummary.includes("[REDACTED:BASIC_AUTH]"), true)
+      assert.strictEqual(safeSummary.includes('password="[REDACTED:SECRET_ASSIGNMENT]"'), true)
+      assert.strictEqual(safeSummary.includes("password='[REDACTED:SECRET_ASSIGNMENT]'"), true)
+      assert.strictEqual(safeSummary.includes("https://[REDACTED:URL_CREDENTIALS]@example.com/repo?token=[REDACTED:QUERY_TOKEN]&ok=1"), true)
+      assert.strictEqual(scrubSecrets("Basic configuration note"), "Basic configuration note")
+    })
+
+    provide Bridge.machine() {
+      const m = try Bridge.Machine
+      try m.send({ type: "registerNode", nodeId: "pi-home", label: "Raspberry Pi", kind: "NodeRaspberryPi" }, "ActorHuman")
+      try m.send(
+        {
+          type: "requestTask",
+          taskId: "task-1",
+          idempotencyKey: "idem-1",
+          fromAgent: "phone-chatgpt",
+          toAgent: "claude-pi",
+          targetNodeId: "pi-home",
+          requiresApproval: true,
+        },
+        "ActorAgent",
+      )
+      const unapprovedStartTag = m.send({ type: "startTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
+      const agentApproveTag = m.send({ type: "approveTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
+      const agentRejectTag = m.send({ type: "rejectTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
+      try m.send({ type: "approveTask", taskId: "task-1" }, "ActorHuman")
+      try m.send({ type: "startTask", taskId: "task-1" }, "ActorAgent")
+      const completed = try m.send({ type: "completeTask", taskId: "task-1", summary: safeSummary }, "ActorAgent")
+
+      try m.send(
+        {
+          type: "requestTask",
+          taskId: "task-2",
+          idempotencyKey: "idem-2",
+          fromAgent: "phone-chatgpt",
+          toAgent: "claude-pi",
+          targetNodeId: "pi-home",
+          requiresApproval: true,
+        },
+        "ActorAgent",
+      )
+      const rejected = try m.send({ type: "rejectTask", taskId: "task-2" }, "ActorHuman")
+
+      try Effect.try(() => {
+        assert.strictEqual(unapprovedStartTag, "Rejected")
+        assert.strictEqual(agentApproveTag, "Rejected")
+        assert.strictEqual(agentRejectTag, "Rejected")
+        assert.strictEqual(completed.auditCount, 4)
+        const task1 = completed.tasks.find((t) => t.taskId === "task-1")
+        assert.strictEqual(task1?.status, "TaskCompleted")
+        assert.strictEqual(task1?.decidedBy, "ActorHuman")
+        const task2 = rejected.tasks.find((t) => t.taskId === "task-2")
+        assert.strictEqual(task2?.status, "TaskRejected")
+        assert.strictEqual(task2?.decidedBy, "ActorHuman")
+      })
+    }
+  })
+})

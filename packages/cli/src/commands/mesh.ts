@@ -1,0 +1,545 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  VibemuxDaemon,
+  serveMcpStdio,
+  type BridgeTaskRecord,
+  type ControlPlaneSnapshot,
+  type McpAttachmentRecord,
+  type NodeRecord,
+  type PairingCreateResult,
+} from "@vibemux/daemon";
+import {
+  assertContainedPath,
+  daemonErrorResult,
+  daemonRequest,
+  defaultDataDir,
+  lstatIfPresent,
+  parseBooleanFlagValue,
+  parseCsvList,
+  resolveDaemonUrl,
+} from "../client.ts";
+import { defineCommand } from "../runner.ts";
+
+const SKILL_TARGET_DIRS: Readonly<Record<"claude" | "codex" | "agents", string>> = {
+  claude: ".claude",
+  codex: ".codex",
+  agents: ".agents",
+};
+
+type SkillTargetName = keyof typeof SKILL_TARGET_DIRS;
+
+function formatNodes(nodes: readonly NodeRecord[], tasks: readonly BridgeTaskRecord[]): readonly string[] {
+  const lines: string[] = [];
+  if (nodes.length === 0) {
+    lines.push("No mesh nodes registered.");
+  } else {
+    for (const node of nodes) {
+      lines.push(
+        `node ${node.id}  name="${node.name}"  kind=${node.kind}  online=${String(node.online)}  endpoint=${node.endpoint || "-"}`,
+      );
+    }
+  }
+  const pending = tasks.filter((task) => task.status === "pending_approval");
+  if (pending.length > 0) {
+    lines.push("Pending approvals:");
+    for (const task of pending) {
+      lines.push(`  ${task.id}  ${task.sourceHarness} -> ${task.targetHarness}@${task.targetNodeId}: ${task.prompt}`);
+    }
+  }
+  return lines;
+}
+
+function parseSkillTargets(
+  raw: string | undefined,
+): { readonly ok: true; readonly targets: readonly SkillTargetName[] } | { readonly ok: false; readonly message: string } {
+  const tokens = parseCsvList(raw);
+  if (tokens === undefined) {
+    return { ok: true, targets: ["claude", "codex", "agents"] };
+  }
+  const seen = new Set<SkillTargetName>();
+  const parsed: SkillTargetName[] = [];
+  for (const token of tokens) {
+    const lowered = token.toLowerCase();
+    if (lowered !== "claude" && lowered !== "codex" && lowered !== "agents") {
+      return {
+        ok: false,
+        message: `Invalid --targets entry "${lowered}". Expected comma-separated values from: claude, codex, agents.`,
+      };
+    }
+    if (!seen.has(lowered)) {
+      seen.add(lowered);
+      parsed.push(lowered);
+    }
+  }
+  if (parsed.length === 0) {
+    return { ok: false, message: "Flag --targets requires at least one target: claude, codex, or agents." };
+  }
+  return { ok: true, targets: parsed };
+}
+
+function assertSafeSkillInstallTarget(canonicalHome: string, target: SkillTargetName): string {
+  const segments = [SKILL_TARGET_DIRS[target], "skills", "vibemux", "SKILL.md"];
+  let cursor = canonicalHome;
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg);
+    const stat = lstatIfPresent(cursor);
+    if (stat?.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in skill setup path: ${cursor}`);
+    }
+  }
+  return assertContainedPath(cursor, canonicalHome, `skill target "${target}"`);
+}
+
+async function runMcpStdioServer(dataDir: string): Promise<void> {
+  const daemon = new VibemuxDaemon({ dataDir });
+  const stdio = serveMcpStdio(daemon, process.stdin, process.stdout);
+  await new Promise<void>((resolveDone) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      process.off("SIGINT", finish);
+      process.off("SIGTERM", finish);
+      process.stdin.off("end", finish);
+      process.stdin.off("close", finish);
+      resolveDone();
+    };
+    process.on("SIGINT", finish);
+    process.on("SIGTERM", finish);
+    process.stdin.once("end", finish);
+    process.stdin.once("close", finish);
+    if (process.stdin.readableEnded || process.stdin.destroyed) {
+      finish();
+    }
+  });
+  await stdio.whenIdle();
+  stdio.close();
+  await daemon.shutdown();
+}
+
+export const askCommand = defineCommand({
+  name: "ask",
+  summary: "Dispatch an Any-Agent-Through-Any-Agent prompt to a harness, session, or mesh node",
+  usage: "pnpm cli ask <prompt...> [--target claude|codex|agy|<node>] [--project <id>] [--session <id>] [--approval] [--json]",
+  flags: {
+    target: { kind: "string", short: "t", description: "Target harness (claude|codex|agy) or mesh node ID/name" },
+    project: { kind: "string", short: "p", description: "Route through an active session in this project" },
+    session: { kind: "string", short: "s", description: "Explicit session ID to send the prompt to" },
+    harness: { kind: "string", description: "Target harness when --target names a mesh node (default claude)" },
+    from: { kind: "string", description: "Source agent label (default cli)" },
+    approval: { kind: "boolean", description: "Require explicit human approval before dispatching bridge task" },
+    "idempotency-key": { kind: "string", description: "Idempotency key to prevent duplicate bridge execution" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }) => {
+    const prompt = positionals.join(" ").trim();
+    if (prompt.length === 0) {
+      return {
+        ok: false,
+        message: "Usage: pnpm cli ask <prompt...> [--target claude|codex|agy|<node>] [--project <id>]",
+        exitCode: 2,
+      };
+    }
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      const snapshot = await daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", { baseUrl });
+      const rawTarget = flags.target?.trim();
+      const targetLower = rawTarget?.toLowerCase();
+
+      if (flags.session) {
+        const text = rawTarget ? `@${rawTarget} ${prompt}` : prompt;
+        const sent = await daemonRequest<{
+          readonly sent: boolean;
+          readonly routedToSessionId?: string;
+          readonly dispatchedTask?: BridgeTaskRecord;
+        }>("POST", `/api/sessions/${encodeURIComponent(flags.session)}/send`, {
+          baseUrl,
+          body: { text, submit: true, fromAgent: flags.from ?? "cli" },
+        });
+        return {
+          ok: true,
+          data: { mode: "session", sessionId: sent.routedToSessionId ?? flags.session, ...sent },
+          lines: [
+            sent.dispatchedTask
+              ? `Dispatched bridge task ${sent.dispatchedTask.id} -> ${sent.dispatchedTask.targetNodeId} (${sent.dispatchedTask.status})`
+              : `Sent prompt to session ${sent.routedToSessionId ?? flags.session}`,
+          ],
+        };
+      }
+
+      const matchedNode = targetLower
+        ? snapshot.nodes.find((node) => node.id.toLowerCase() === targetLower || node.name.toLowerCase() === targetLower)
+        : undefined;
+
+      if (matchedNode || flags.approval || !flags.project) {
+        const localNodeId = snapshot.nodes.find((n) => n.id === "local")?.id ?? snapshot.nodes[0]?.id ?? "local";
+        const targetNodeId = matchedNode ? matchedNode.id : localNodeId;
+        const targetHarness = matchedNode ? flags.harness ?? "claude" : rawTarget ?? flags.harness ?? "claude";
+        const dispatched = await daemonRequest<{ readonly task: BridgeTaskRecord }>("POST", "/api/bridge/dispatch", {
+          baseUrl,
+          body: {
+            idempotencyKey: flags["idempotency-key"],
+            sourceHarness: flags.from ?? "cli",
+            targetNodeId,
+            targetHarness,
+            prompt,
+            requiresApproval: flags.approval,
+          },
+        });
+        const t = dispatched.task;
+        return {
+          ok: true,
+          data: { mode: "bridge", task: t },
+          lines: [
+            `Bridge task ${t.id} (${t.status}): ${t.sourceHarness} -> ${t.targetHarness}@${t.targetNodeId}${t.response ? ` | ${t.response}` : ""}`,
+          ],
+        };
+      }
+
+      const projectSession = snapshot.sessions.find((s) => !s.archived && s.projectId === flags.project);
+      if (!projectSession) {
+        return {
+          ok: false,
+          message: `No active session found for project "${flags.project}".`,
+          exitCode: 1,
+        };
+      }
+      const text = rawTarget ? `@${rawTarget} ${prompt}` : prompt;
+      const sent = await daemonRequest<{
+        readonly sent: boolean;
+        readonly routedToSessionId?: string;
+        readonly dispatchedTask?: BridgeTaskRecord;
+      }>("POST", `/api/sessions/${encodeURIComponent(projectSession.id)}/send`, {
+        baseUrl,
+        body: { text, submit: true, fromAgent: flags.from ?? "cli" },
+      });
+      return {
+        ok: true,
+        data: { mode: "session", sessionId: sent.routedToSessionId ?? projectSession.id, ...sent },
+        lines: [
+          sent.dispatchedTask
+            ? `Dispatched bridge task ${sent.dispatchedTask.id} -> ${sent.dispatchedTask.targetNodeId} (${sent.dispatchedTask.status})`
+            : `Routed prompt to session ${sent.routedToSessionId ?? projectSession.id}`,
+        ],
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const nodeCommand = defineCommand({
+  name: "node",
+  summary: "Manage mesh nodes, capability policies, and approve or reject gated cross-machine tasks",
+  usage: "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | approve <taskId> | reject <taskId>> [--json]",
+  flags: {
+    id: { kind: "string", description: "Unique mesh node ID" },
+    name: { kind: "string", description: "Human-readable node label" },
+    kind: { kind: "string", description: "Node kind (Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm)" },
+    endpoint: { kind: "string", description: "Node control plane URL (e.g. Tailscale URL)" },
+    capabilities: { kind: "string", description: "Comma-separated allowed capabilities (e.g. claude,codex)" },
+    online: { kind: "string", description: "Set node online status in policy subcommand (true|false)" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }) => {
+    const subcommand = positionals[0] ?? "ls";
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      if (subcommand === "ls") {
+        const snapshot = await daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", { baseUrl });
+        return {
+          ok: true,
+          data: { nodes: snapshot.nodes, tasks: snapshot.tasks },
+          lines: formatNodes(snapshot.nodes, snapshot.tasks),
+        };
+      }
+      if (subcommand === "add") {
+        const id = flags.id?.trim() ?? "";
+        const name = flags.name?.trim() ?? "";
+        if (id.length === 0 || name.length === 0) {
+          return {
+            ok: false,
+            message:
+              "Usage: pnpm cli node add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>]",
+            exitCode: 2,
+          };
+        }
+        const capabilities = parseCsvList(flags.capabilities);
+        const response = await daemonRequest<{ readonly node: NodeRecord }>("POST", "/api/nodes", {
+          baseUrl,
+          body: {
+            id,
+            name,
+            kind: flags.kind,
+            endpoint: flags.endpoint,
+            capabilities,
+            ...(capabilities !== undefined ? { allowedCapabilities: capabilities } : {}),
+          },
+        });
+        const n = response.node;
+        const capsNote = n.allowedCapabilities ? ` allowed=[${n.allowedCapabilities.join(",")}]` : "";
+        return {
+          ok: true,
+          data: response,
+          lines: [`Registered node ${n.id} (${n.name}, ${n.kind}) endpoint=${n.endpoint || "-"}${capsNote}`],
+        };
+      }
+      if (subcommand === "policy") {
+        const nodeId = positionals[1]?.trim() ?? "";
+        if (nodeId.length === 0) {
+          return {
+            ok: false,
+            message: "Usage: pnpm cli node policy <nodeId> [--online true|false] [--capabilities <csv>]",
+            exitCode: 2,
+          };
+        }
+        let online: boolean | undefined;
+        if (flags.online !== undefined) {
+          const parsedOnline = parseBooleanFlagValue(flags.online, "online");
+          if (!parsedOnline.ok) return { ok: false, message: parsedOnline.message, exitCode: 2 };
+          online = parsedOnline.value;
+        }
+        const resetUnrestricted = flags.capabilities?.trim() === "*";
+        const allowedCapabilities = resetUnrestricted ? null : parseCsvList(flags.capabilities);
+        const response = await daemonRequest<{ readonly node: NodeRecord }>(
+          "POST",
+          `/api/nodes/${encodeURIComponent(nodeId)}/policy`,
+          {
+            baseUrl,
+            body: {
+              ...(online !== undefined ? { online } : {}),
+              ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
+            },
+          },
+        );
+        const n = response.node;
+        return {
+          ok: true,
+          data: response,
+          lines: [
+            `Updated node ${n.id}: online=${String(n.online)} allowed=[${(n.allowedCapabilities ?? ["*"]).join(",")}]`,
+          ],
+        };
+      }
+      if (subcommand === "approve" || subcommand === "reject") {
+        const taskId = positionals[1]?.trim() ?? "";
+        if (taskId.length === 0) {
+          return { ok: false, message: `Usage: pnpm cli node ${subcommand} <taskId>`, exitCode: 2 };
+        }
+        const response = await daemonRequest<{ readonly task: BridgeTaskRecord }>(
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(taskId)}/${subcommand}`,
+          { baseUrl, body: {} },
+        );
+        const t = response.task;
+        return {
+          ok: true,
+          data: response,
+          lines: [`Task ${t.id} ${t.status}${t.response ? `: ${t.response}` : ""}`],
+        };
+      }
+      return {
+        ok: false,
+        message: `Unknown node subcommand "${subcommand}". Expected add, policy, ls, approve, or reject.`,
+        exitCode: 2,
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const pairCommand = defineCommand({
+  name: "pair",
+  summary: "Generate a single-use Tailscale/LAN mobile QR pairing code and fragment URL",
+  usage: "pnpm cli pair [--base-url <url>] [--url <daemonUrl>] [--json]",
+  flags: {
+    "base-url": { kind: "string", description: "Explicit public or Tailscale base URL to embed in the pairing link" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags }) => {
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      const pairing = await daemonRequest<PairingCreateResult>("POST", "/api/pair/create", {
+        baseUrl,
+        body: flags["base-url"] ? { baseUrl: flags["base-url"] } : {},
+      });
+      const expiresIso = new Date(pairing.expiresAt).toISOString();
+      const lines = [
+        pairing.qrAscii,
+        "",
+        `network:  ${pairing.network.preferredKind} (${pairing.network.baseUrl})`,
+        `pair url: ${pairing.fragmentUrl}`,
+        `expires:  ${expiresIso} (single-use; secret stays in URL fragment)`,
+      ];
+      return { ok: true, data: pairing, lines };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const mcpCommand = defineCommand({
+  name: "mcp",
+  summary: "Serve vibemux over MCP stdio or attach external nubstack/smthrs/custom MCP servers",
+  usage: "pnpm cli mcp <serve [--data-dir ~/.vibemux] | attach --kind nubstack|smthrs|custom --name <name> --transport stdio|http --target <cmdOrUrl> | ls> [--json]",
+  flags: {
+    "data-dir": { kind: "string", description: "Data directory for local MCP stdio server (default ~/.vibemux)" },
+    kind: { kind: "string", description: "Attachment kind (nubstack|smthrs|custom)" },
+    name: { kind: "string", description: "Attachment display name" },
+    transport: { kind: "string", description: "MCP transport (stdio|http)" },
+    target: { kind: "string", description: "Command (for stdio) or URL (for http)" },
+    id: { kind: "string", description: "Explicit attachment ID override" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }, ctx) => {
+    const subcommand = positionals[0] ?? "ls";
+    if (subcommand === "serve") {
+      const dataDir = flags["data-dir"] ? path.resolve(ctx.cwd, flags["data-dir"]) : defaultDataDir();
+      await runMcpStdioServer(dataDir);
+      return { ok: true, data: { stopped: true, dataDir } };
+    }
+
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      if (subcommand === "ls") {
+        const snapshot = await daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", { baseUrl });
+        const lines =
+          snapshot.mcpAttachments.length === 0
+            ? ["No MCP servers attached."]
+            : snapshot.mcpAttachments.map(
+                (item) => `${item.id}  kind=${item.kind}  transport=${item.transport}  status=${item.status}  ${item.commandOrUrl}`,
+              );
+        return { ok: true, data: { mcpAttachments: snapshot.mcpAttachments }, lines };
+      }
+      if (subcommand === "attach") {
+        const name = flags.name?.trim() ?? "";
+        const target = flags.target?.trim() ?? "";
+        const kind = flags.kind?.trim() ?? "custom";
+        const transport = flags.transport?.trim() ?? "stdio";
+        if (name.length === 0 || target.length === 0) {
+          return {
+            ok: false,
+            message:
+              "Usage: pnpm cli mcp attach --kind nubstack|smthrs|custom --name <name> --transport stdio|http --target <cmdOrUrl>",
+            exitCode: 2,
+          };
+        }
+        if (kind !== "nubstack" && kind !== "smthrs" && kind !== "custom") {
+          return { ok: false, message: `Invalid --kind "${kind}". Expected nubstack, smthrs, or custom.`, exitCode: 2 };
+        }
+        if (transport !== "stdio" && transport !== "http") {
+          return { ok: false, message: `Invalid --transport "${transport}". Expected stdio or http.`, exitCode: 2 };
+        }
+        const response = await daemonRequest<{ readonly attachment: McpAttachmentRecord }>(
+          "POST",
+          "/api/mcp/attachments",
+          {
+            baseUrl,
+            body: {
+              id: flags.id,
+              kind,
+              name,
+              transport,
+              commandOrUrl: target,
+            },
+          },
+        );
+        const a = response.attachment;
+        return {
+          ok: true,
+          data: response,
+          lines: [`Attached ${a.kind} MCP server ${a.name} (${a.transport}, status=${a.status}): ${a.commandOrUrl}`],
+        };
+      }
+      return {
+        ok: false,
+        message: `Unknown mcp subcommand "${subcommand}". Expected serve, attach, or ls.`,
+        exitCode: 2,
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const skillCommand = defineCommand({
+  name: "skill",
+  summary: "Locate, print, or install the vibemux agent SKILL.md into Claude, Codex, and Agents directories",
+  usage: "pnpm cli skill <path | print | setup [--dry-run] [--targets claude,codex,agents] [--home <dir>]> [--json]",
+  flags: {
+    "dry-run": { kind: "boolean", description: "Preview skill installation targets without writing files" },
+    targets: { kind: "string", description: "Comma-separated install targets (claude,codex,agents)" },
+    home: { kind: "string", description: "Base home directory for skill setup (defaults to user home directory)" },
+  },
+  run: ({ flags, positionals }, ctx) => {
+    const subcommand = positionals[0] ?? "path";
+    const skillPath = path.join(ctx.rootDir, "skills", "vibemux", "SKILL.md");
+    if (!fs.existsSync(skillPath)) {
+      return { ok: false, message: `Skill file not found at ${skillPath}.`, exitCode: 1 };
+    }
+    if (subcommand === "path") {
+      return { ok: true, data: { path: skillPath }, lines: [skillPath] };
+    }
+    if (subcommand === "print") {
+      const content = fs.readFileSync(skillPath, "utf8");
+      const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
+      return { ok: true, data: { path: skillPath, content }, lines };
+    }
+    if (subcommand === "setup") {
+      const parsedTargets = parseSkillTargets(flags.targets);
+      if (!parsedTargets.ok) {
+        return { ok: false, message: parsedTargets.message, exitCode: 2 };
+      }
+      const homeDir = flags.home ? path.resolve(ctx.cwd, flags.home) : os.homedir();
+      const homeStat = lstatIfPresent(homeDir);
+      if (homeStat?.isSymbolicLink()) {
+        return { ok: false, message: `Refusing symlink home directory: ${homeDir}`, exitCode: 1 };
+      }
+      if (!homeStat) {
+        if (!flags["dry-run"]) {
+          fs.mkdirSync(homeDir, { recursive: true });
+        } else {
+          return { ok: false, message: `Home directory does not exist: ${homeDir}`, exitCode: 1 };
+        }
+      }
+      const canonicalHome = fs.realpathSync(homeDir);
+      const dryRun = flags["dry-run"];
+      const destinations: { readonly target: SkillTargetName; readonly dest: string }[] = [];
+      try {
+        for (const target of parsedTargets.targets) {
+          destinations.push({ target, dest: assertSafeSkillInstallTarget(canonicalHome, target) });
+        }
+      } catch (error: unknown) {
+        return daemonErrorResult(error);
+      }
+
+      const installed = destinations.map(({ target, dest }) => {
+        if (!dryRun) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          const destStat = lstatIfPresent(dest);
+          if (destStat?.isSymbolicLink()) {
+            throw new Error(`Refusing symlink skill destination: ${dest}`);
+          }
+          fs.copyFileSync(skillPath, dest);
+        }
+        return { target, path: dest, written: !dryRun };
+      });
+      const lines = installed.map(
+        (entry) => `${entry.written ? "installed" : "dry-run"} [${entry.target}] ${entry.path}`,
+      );
+      return {
+        ok: true,
+        data: { source: skillPath, home: canonicalHome, dryRun, targets: installed },
+        lines,
+      };
+    }
+    return {
+      ok: false,
+      message: `Unknown skill subcommand "${subcommand}". Expected path, print, or setup.`,
+      exitCode: 2,
+    };
+  },
+});
