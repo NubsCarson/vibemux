@@ -253,7 +253,7 @@ public struct DiffInspectorView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 6)
         }
-        .frame(maxHeight: 148)
+        .frame(height: min(CGFloat(files.count) * 32 + 16, 148))
     }
 
     private func unifiedPatchView(_ diff: SessionDiffResult) -> some View {

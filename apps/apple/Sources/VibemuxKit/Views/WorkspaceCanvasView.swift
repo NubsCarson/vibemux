@@ -132,7 +132,7 @@ public struct WorkspaceCanvasView: View {
 
                 Text(displayMessage)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.92))
+                    .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
@@ -160,11 +160,19 @@ public struct WorkspaceCanvasView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .vibemuxGlassCapsule(
-                interactive: isBlocked,
-                tint: isBlocked ? VibemuxTheme.amber.opacity(0.18) : nil
+            .background(
+                Capsule()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color(red: 0.09, green: 0.105, blue: 0.145).opacity(0.84)
+                            : Color.white.opacity(0.84)
+                    )
             )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 12, y: 4)
+            .overlay(
+                Capsule()
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 14, y: 5)
         }
         .frame(maxWidth: 560)
     }

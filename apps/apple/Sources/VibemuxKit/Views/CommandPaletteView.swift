@@ -109,8 +109,20 @@ public struct CommandPaletteView: View {
                 .frame(maxHeight: 380)
             }
             .frame(maxWidth: 560)
-            .vibemuxGlassSurface(cornerRadius: 18, interactive: false)
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.16), radius: 32, y: 14)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        colorScheme == .dark
+                            ? Color(red: 0.09, green: 0.10, blue: 0.135).opacity(0.92)
+                            : Color.white.opacity(0.92)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.52 : 0.18), radius: 34, y: 16)
             .padding(24)
         }
         .onAppear {
