@@ -4,13 +4,13 @@ import react from "@vitejs/plugin-react";
 import vibelang from "vibelang-vite";
 import { defineConfig, type Connect, type Plugin } from "vite";
 
-const OFFLINE_REASON = "Daemon offline — start with: vibemux daemon start";
+const OFFLINE_REASON = "Daemon offline on :4390 — start with: vibemux daemon start";
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 
 function resolveDaemonPort(): number {
-  const raw = Number(process.env.VIBEMUX_PORT ?? "4290");
-  return Number.isInteger(raw) && raw > 0 && raw < 65536 ? raw : 4290;
+  const raw = Number(process.env.VIBEMUX_PORT ?? "4390");
+  return Number.isInteger(raw) && raw > 0 && raw < 65536 ? raw : 4390;
 }
 
 function isLoopbackOrigin(rawOrigin: string): boolean {

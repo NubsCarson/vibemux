@@ -5,13 +5,13 @@
 #   docker compose up -d --build
 #
 # Security defaults:
-#   - Binds to 127.0.0.1:4290 on the host by default (never exposed to 0.0.0.0 LAN).
+#   - Binds to 127.0.0.1:4390 on the host by default (never exposed to 0.0.0.0 LAN; coexists cleanly with bluebox on :4290).
 #   - Requires VIBEMUX_TOKEN because the container listens on 0.0.0.0 inside the bridge network.
 #   - Read-only root filesystem, drops all Linux capabilities, disables privilege escalation.
 #   - /app is root-owned read-only; only /data (named volume) and /tmp (tmpfs) are writable.
 #   - To reach the mobile PWA or remote mesh nodes securely from your phone, expose the
 #     loopback port over Tailscale Serve:
-#       tailscale serve --bg 4290
+#       tailscale serve --bg 4390
 #     and pair via `VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli pair`.
 
 services:
@@ -25,11 +25,11 @@ services:
     init: true
     read_only: true
     ports:
-      - "127.0.0.1:${VIBEMUX_PORT:-4290}:4290"
+      - "127.0.0.1:${VIBEMUX_PORT:-4390}:4390"
     environment:
       VIBEMUX_HOME: /data
       VIBEMUX_HOST: 0.0.0.0
-      VIBEMUX_PORT: "4290"
+      VIBEMUX_PORT: "4390"
       VIBEMUX_TOKEN: ${VIBEMUX_TOKEN:?Set VIBEMUX_TOKEN (e.g. openssl rand -hex 32) before starting vibemux in Docker}
     volumes:
       - vibemux_data:/data

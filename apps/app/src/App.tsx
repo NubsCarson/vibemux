@@ -91,7 +91,7 @@ function MobileTopBar({
   onOpenPairMobile,
 }: MobileTopBarProps) {
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/80 px-3">
+    <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 bg-card/65 px-3 backdrop-blur-xl">
       <div className="flex min-w-0 items-center gap-2">
         {connected ? (
           <Button
@@ -99,7 +99,7 @@ function MobileTopBar({
             variant="ghost"
             size="sm"
             aria-label="Open projects drawer"
-            className="min-h-11 max-w-44 justify-start gap-1.5 px-2 font-mono text-xs"
+            className="min-h-11 max-w-44 justify-start gap-1.5 rounded-lg px-2 font-mono text-xs hover:bg-foreground/8"
             onClick={onOpenProjects}
           >
             <StatusDot tone="ok" label="Daemon Live" pulse={refreshing} />
@@ -128,7 +128,7 @@ function MobileTopBar({
           </div>
         )}
         {paired ? (
-          <span className="shrink-0 rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok">
+          <span className="shrink-0 rounded-full bg-ok/15 px-2 py-0.5 font-mono text-xs text-ok">
             Paired
           </span>
         ) : null}
@@ -140,7 +140,7 @@ function MobileTopBar({
           variant="ghost"
           size="sm"
           aria-label="Open command palette"
-          className="min-h-11 px-2.5 font-mono text-xs text-muted-foreground"
+          className="min-h-11 rounded-lg px-2.5 font-mono text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground"
           onClick={onOpenPalette}
         >
           ⌘K
@@ -150,7 +150,7 @@ function MobileTopBar({
           variant="ghost"
           size="sm"
           aria-label="Pair Mobile"
-          className="min-h-11 px-2.5 text-xs"
+          className="min-h-11 rounded-lg px-2.5 text-xs hover:bg-foreground/8"
           onClick={onOpenPairMobile}
         >
           Pair
@@ -178,7 +178,7 @@ function MobileBottomNav({
   return (
     <nav
       aria-label="Control Plane panels"
-      className="grid shrink-0 grid-cols-4 gap-1 border-t border-border bg-card/95 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="grid shrink-0 grid-cols-4 gap-1 border-t border-foreground/8 bg-card/75 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-xl"
     >
       {MOBILE_PANELS.map((panel) => {
         const active = activePanel === panel.id;
@@ -192,16 +192,16 @@ function MobileBottomNav({
             disabled={!canSelectPanel(panel.id)}
             onClick={() => onSelectPanel(panel.id)}
             className={cn(
-              "flex min-h-11 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors",
+              "flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors",
               active
-                ? "bg-accent text-accent-foreground"
-                : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                ? "bg-foreground/8 text-foreground"
+                : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
             )}
           >
             <span aria-hidden>{panel.label}</span>
             {showDirtyDot ? <span aria-hidden className="size-1.5 rounded-full bg-warn" /> : null}
             {showApprovalCount ? (
-              <span aria-hidden className="rounded-sm bg-warn/15 px-1 font-mono text-xs text-warn">
+              <span aria-hidden className="rounded-full bg-warn/15 px-1.5 font-mono text-xs text-warn">
                 {pendingApprovals}
               </span>
             ) : null}
@@ -237,14 +237,14 @@ function MobileProjectsDrawer({
 }: MobileProjectsDrawerProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-sm gap-3 p-4">
+      <DialogContent className="max-w-sm gap-3 rounded-xl border-foreground/10 bg-popover/85 p-4 shadow-lg backdrop-blur-xl">
         <div className="flex items-center justify-between pr-8">
           <DialogTitle>Projects</DialogTitle>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="min-h-11 sm:h-7 sm:min-h-0"
+            className="min-h-11 rounded-full border-foreground/15 bg-card/50 sm:h-7 sm:min-h-0"
             onClick={() => {
               onOpenChange(false);
               onOpenAddProject();
@@ -450,7 +450,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     <div
       ref={shortcutRef}
       className={cn(
-        "flex h-dvh overflow-hidden bg-background text-foreground",
+        "flex h-dvh overflow-hidden bg-background bg-linear-to-br from-primary/5 via-background to-info/5 text-foreground",
         isDesktop ? "flex-row" : "flex-col",
       )}
     >
@@ -490,14 +490,14 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {cpState.feedback ? (
-          <div className="shrink-0 border-b border-border bg-card/60 px-4 py-2">
+          <div className="shrink-0 border-b border-foreground/8 bg-card/60 px-4 py-2 backdrop-blur-md">
             <Alert variant={cpState.feedback.variant} className="flex items-center justify-between gap-3 py-2">
               <span className="min-w-0 text-xs">{cpState.feedback.message}</span>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="min-h-11 shrink-0 sm:h-7 sm:min-h-0"
+                className="min-h-11 shrink-0 rounded-full hover:bg-foreground/8 sm:h-7 sm:min-h-0"
                 onClick={() => store.clearFeedback()}
               >
                 Dismiss

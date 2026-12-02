@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct QuotasSheetView: View {
     @Bindable var store: VibemuxStore
+    public let isPopover: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -14,8 +15,9 @@ public struct QuotasSheetView: View {
     @State private var capWeeklyText = "5000"
     @State private var isSubmitting = false
 
-    public init(store: VibemuxStore) {
+    public init(store: VibemuxStore, isPopover: Bool = false) {
         self.store = store
+        self.isPopover = isPopover
     }
 
     public var body: some View {
@@ -24,17 +26,17 @@ public struct QuotasSheetView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
                 } label: {
-                    Label(showAddForm ? "Close Form" : "Add Account", systemImage: showAddForm ? "xmark" : "plus")
-                        .font(.system(size: 12, weight: .medium))
+                    Label(showAddForm ? "Close" : "Add", systemImage: showAddForm ? "xmark" : "plus")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            Divider().opacity(0.35)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     if let policy = store.snapshot?.quotaPolicy {
                         policyCard(policy)
                     }
@@ -53,11 +55,11 @@ public struct QuotasSheetView: View {
                         }
                     }
                 }
-                .padding(16)
+                .padding(14)
             }
         }
         #if os(macOS)
-        .frame(width: 540, height: 480)
+        .frame(width: isPopover ? 440 : 540, height: isPopover ? 420 : 480)
         #endif
     }
 

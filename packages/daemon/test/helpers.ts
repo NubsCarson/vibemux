@@ -1,7 +1,8 @@
 // spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -290,4 +291,38 @@ export function concatBuffersToUtf8(chunks: readonly Buffer[]): string {
 /** @throws {never} */
 export function bufferToUtf8(buf: Buffer | undefined): string | undefined {
   return buf?.toString("utf8");
+}
+
+export async function startMockHealthServer(
+  routes: Readonly<Record<string, { readonly status: number; readonly body: unknown }>>,
+): Promise<{ readonly url: string; readonly port: number; readonly close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const hit = routes[pathname];
+    if (!hit) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "not found" }));
+      return;
+    }
+    res.writeHead(hit.status, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(hit.body));
+  });
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${String(port)}`,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
 }

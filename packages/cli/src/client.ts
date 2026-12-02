@@ -5,6 +5,7 @@ import { scheduler } from "node:timers/promises";
 import type { CommandResult } from "./runner.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_DAEMON_PORT = 4390;
 
 export class DaemonHttpError extends Error {
   readonly status: number;
@@ -119,7 +120,7 @@ export function resolveDaemonUrl(overrides?: {
     return checked.url;
   }
   const host = overrides?.host?.trim() || process.env.VIBEMUX_HOST?.trim() || "127.0.0.1";
-  const rawPort = String(overrides?.port ?? process.env.VIBEMUX_PORT?.trim() ?? "4290").trim();
+  const rawPort = String(overrides?.port ?? process.env.VIBEMUX_PORT?.trim() ?? String(DEFAULT_DAEMON_PORT)).trim();
   if (!/^\d+$/.test(rawPort)) {
     throw new DaemonHttpError(0, "INVALID_DAEMON_URL", `Invalid daemon port "${rawPort}".`);
   }

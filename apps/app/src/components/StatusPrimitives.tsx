@@ -1,12 +1,12 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { Button, EmptyState, Spinner, cn, focusRing } from "@repo/ui";
 import { type ComponentProps } from "react";
-import { type NormalizedOscState } from "../types.ts";
+import { type McpAttachmentKind, type NormalizedOscState } from "../types.ts";
 
 export type SelectProps = ComponentProps<"select">;
 
 const SELECT_BASE_CLASS =
-  "min-h-11 sm:min-h-9 h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground disabled:cursor-not-allowed disabled:opacity-50";
+  "min-h-11 sm:min-h-9 h-9 w-full rounded-lg border border-input/80 bg-background/70 px-3 text-sm text-foreground backdrop-blur-sm disabled:cursor-not-allowed disabled:opacity-50";
 
 export function Select({ className, ...props }: SelectProps) {
   return <select className={cn(focusRing, SELECT_BASE_CLASS, className)} {...props} />;
@@ -86,8 +86,32 @@ export interface HarnessTagProps {
 
 export function HarnessTag({ harness }: HarnessTagProps) {
   return (
-    <span className="inline-flex items-center rounded-sm bg-secondary/80 px-1.5 py-0.5 font-mono text-xs text-secondary-foreground">
+    <span className="inline-flex items-center rounded-md border border-foreground/8 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
       {harness}
+    </span>
+  );
+}
+
+export interface McpKindBadgeProps {
+  readonly kind: McpAttachmentKind;
+}
+
+const MCP_KIND_TONES: Readonly<Record<McpAttachmentKind, string>> = {
+  bluebox: "border-info/25 bg-info/12 text-info",
+  nubstack: "border-primary/25 bg-primary/12 text-primary",
+  smthrs: "border-ok/25 bg-ok/12 text-ok",
+  custom: "border-foreground/10 bg-foreground/6 text-muted-foreground",
+};
+
+export function McpKindBadge({ kind }: McpKindBadgeProps) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+        MCP_KIND_TONES[kind],
+      )}
+    >
+      {kind}
     </span>
   );
 }
@@ -122,7 +146,7 @@ export function OfflinePanelState({
       <div className="w-full max-w-md">
         <EmptyState
           title={reason}
-          className="rounded-xl border border-border bg-card/60 shadow-sm"
+          className="rounded-xl border border-foreground/10 bg-card/60 shadow-md backdrop-blur-xl"
           icon={
             <svg
               width="28"
@@ -139,14 +163,14 @@ export function OfflinePanelState({
           }
         >
           {!authRequired ? (
-            <code className="rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-foreground">
+            <code className="rounded-lg border border-foreground/10 bg-foreground/5 px-3 py-1.5 font-mono text-xs text-foreground">
               vibemux daemon start
             </code>
           ) : null}
           <Button
             type="button"
             variant="primary"
-            className="min-h-11 sm:min-h-9"
+            className="min-h-11 rounded-full px-5 sm:min-h-9"
             loading={refreshing}
             onClick={onRetry}
           >

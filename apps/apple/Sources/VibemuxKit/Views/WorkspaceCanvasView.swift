@@ -1,15 +1,46 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 public struct WorkspaceCanvasView: View {
+    private enum ComposerRoute: Hashable {
+        case direct
+        case harness(HarnessId)
+        case node(String)
+
+        func label(defaultHarness: HarnessId) -> String {
+            switch self {
+            case .direct:
+                defaultHarness.displayName
+            case .harness(let h):
+                h.displayName
+            case .node(let id):
+                "@\(id)"
+            }
+        }
+
+        var mentionPrefix: String? {
+            switch self {
+            case .direct: nil
+            case .harness(let h): h.mentionTag
+            case .node(let id): "@\(id)"
+            }
+        }
+    }
+
     @Bindable var store: VibemuxStore
+    public let showInlineHeader: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var draft = ""
+    @State private var selectedRoute: ComposerRoute = .direct
     @State private var autoFollow = true
     @FocusState private var composerFocused: Bool
 
-    public init(store: VibemuxStore) {
+    public init(store: VibemuxStore, showInlineHeader: Bool = false) {
         self.store = store
+        self.showInlineHeader = showInlineHeader
     }
 
     public var body: some View {
@@ -33,6 +64,12 @@ public struct WorkspaceCanvasView: View {
                 emptyWorkspace
             }
         }
+        .onChange(of: store.selectedSessionId) { _, _ in
+            selectedRoute = .direct
+            #if os(macOS)
+            composerFocused = true
+            #endif
+        }
     }
 
     // MARK: - Active Session Canvas
@@ -43,275 +80,137 @@ public struct WorkspaceCanvasView: View {
         let oscState = store.effectiveOscState(for: session)
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
+        let composerClearance: CGFloat = session.queuedPrompts.isEmpty ? 96 : 144
 
-        return VStack(spacing: 0) {
-            topHeader(session: session, project: project, status: status)
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            if status == .blocked || oscState == .blocked {
-                blockedBanner(message: oscMessage)
-            }
-
-            terminalCanvas(session: session, rawText: rawText)
-                .overlay(alignment: .bottom) {
-                    composerBar(session: session, status: status)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
-                }
-        }
-    }
-
-    // MARK: - Minimal 42pt Header
-
-    private func topHeader(
-        session: SessionRecord,
-        project: ProjectRecord?,
-        status: SessionDisplayStatus
-    ) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Text(project?.name ?? session.projectId)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text("/")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
-
-                Text(session.isRoot ? "root" : session.id)
-                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Text("·")
-                    .foregroundStyle(.tertiary)
-
-                Text(session.harness.rawValue)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-
-                if !session.branch.isEmpty {
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text(session.branch)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                // Subtle inline OSC 7501 status pill
-                HStack(spacing: 5) {
-                    StatusDotView(status: status, size: 5.5)
-                    Text(status.label.lowercased())
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.statusColor(for: status))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(
-                    VibemuxTheme.statusColor(for: status).opacity(0.12),
-                    in: Capsule()
-                )
-            }
-
-            Spacer(minLength: 8)
-
-            // Right side: ONLY 3 quiet buttons (Diff, + Sub-Agent, ••• menu)
-            HStack(spacing: 6) {
-                Button {
-                    store.toggleDiffInspector()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 11))
-                        Text("Diff")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(store.showDiffInspector ? Color.accentColor : .secondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(
-                        store.showDiffInspector
-                            ? Color.accentColor.opacity(0.14)
-                            : VibemuxTheme.subtleFill(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return ZStack {
+            outputStreamView(
+                session: session,
+                rawText: rawText,
+                composerClearance: composerClearance
+            )
+            .overlay(alignment: .top) {
+                if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
+                    floatingOscStatusCapsule(
+                        status: status,
+                        oscState: oscState,
+                        message: oscMessage
                     )
+                    .padding(.top, 12)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .buttonStyle(.plain)
-                .help("Toggle Diff Inspector (⌘D)")
+            }
+            .overlay(alignment: .bottom) {
+                floatingLiquidGlassComposer(
+                    session: session,
+                    projectName: project?.name ?? session.projectId,
+                    status: status
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: oscState)
+    }
 
-                Button {
-                    store.activeSheet = .spawnSubAgent(projectId: project?.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("Sub-Agent")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("Spawn Sub-Agent (⌘T)")
+    // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
 
-                Menu {
-                    Button {
-                        Task { await store.sendKey(.ctrlC) }
-                    } label: {
-                        Label("Send C-c", systemImage: "stop.circle")
-                    }
-                    Button {
-                        Task { await store.sendKey(.escape) }
-                    } label: {
-                        Label("Send Escape", systemImage: "escape")
-                    }
-                    Button {
+    private func floatingOscStatusCapsule(
+        status: SessionDisplayStatus,
+        oscState: Osc7501State,
+        message: String
+    ) -> some View {
+        let isBlocked = (status == .blocked || oscState == .blocked)
+        let displayMessage = message.isEmpty
+            ? (isBlocked ? "Awaiting confirmation" : "Working…")
+            : message
+
+        return LiquidGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                StatusDotView(status: isBlocked ? .blocked : .working, size: 5.5)
+
+                Text(displayMessage)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if isBlocked {
+                    Divider()
+                        .frame(height: 12)
+                        .opacity(0.35)
+
+                    Button("Enter") {
+                        PlatformHaptics.lightImpact()
                         Task { await store.sendKey(.enter) }
-                    } label: {
-                        Label("Send Enter", systemImage: "return")
                     }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.emerald)
+                    .buttonStyle(.plain)
 
-                    Divider()
-
-                    Button {
-                        Task { await store.stopSession(session.id) }
-                    } label: {
-                        Label("Stop Session", systemImage: "power")
+                    Button("C-c") {
+                        PlatformHaptics.lightImpact()
+                        Task { await store.sendKey(.ctrlC) }
                     }
-
-                    if !session.isRoot {
-                        if session.archived {
-                            Button {
-                                Task { await store.reopenSession(session.id) }
-                            } label: {
-                                Label("Reopen Session", systemImage: "arrow.uturn.backward")
-                            }
-                        } else {
-                            Button {
-                                Task { await store.archiveSession(session.id) }
-                            } label: {
-                                Label("Archive Session", systemImage: "archivebox")
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button {
-                        PlatformClipboard.copy(session.id)
-                        store.showBanner(.info, "Copied session ID")
-                    } label: {
-                        Label("Copy Session ID", systemImage: "doc.on.doc")
-                    }
-
-                    Button {
-                        store.activeSheet = .pair
-                    } label: {
-                        Label("Pair Mobile", systemImage: "qrcode")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.rose)
+                    .buttonStyle(.plain)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Session Actions")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .vibemuxGlassCapsule(
+                interactive: isBlocked,
+                tint: isBlocked ? VibemuxTheme.amber.opacity(0.18) : nil
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 12, y: 4)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 42)
+        .frame(maxWidth: 560)
     }
 
-    // MARK: - OSC 7501 Blocked Notice
+    // MARK: - Clean vs Raw Stream View
 
-    private func blockedBanner(message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5))
-                .foregroundStyle(VibemuxTheme.amber)
-
-            Text(message.isEmpty ? "Agent paused and awaiting input" : message)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.92))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 8)
-
-            Button("Enter") {
-                Task { await store.sendKey(.enter) }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-
-            Button("C-c") {
-                Task { await store.sendKey(.ctrlC) }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.14 : 0.18))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(VibemuxTheme.amber.opacity(0.32)).frame(height: 0.5)
-        }
-    }
-
-    // MARK: - Deep Calm Obsidian Monospace Terminal
-
-    private func terminalCanvas(session: SessionRecord, rawText: String) -> some View {
+    private func outputStreamView(
+        session: SessionRecord,
+        rawText: String,
+        composerClearance: CGFloat
+    ) -> some View {
         let palette = AnsiTerminalPalette.palette(for: colorScheme)
-        let lines = AnsiParser.parseLines(rawText, palette: palette, fontSize: 12.5)
-        let composerClearance: CGFloat = session.queuedPrompts.isEmpty ? 120 : 168
+        let isFloatingBadgeVisible = {
+            let st = store.effectiveStatus(for: session)
+            let osc = store.effectiveOscState(for: session)
+            return st == .blocked || osc == .blocked || st == .working || osc == .working
+        }()
+        let topClearance: CGFloat = isFloatingBadgeVisible ? 54 : 18
 
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        if lines.isEmpty {
-                            Text("Session ready · waiting for terminal output…")
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .padding(.top, 24)
-                                .padding(.horizontal, 20)
-                        } else {
-                            ForEach(lines) { line in
-                                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                    Text("\(line.lineNumber)")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary.opacity(0.35))
-                                        .frame(width: 34, alignment: .trailing)
-                                        .accessibilityHidden(true)
-
-                                    Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
-                                        .lineSpacing(4.5)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                }
-                                .padding(.horizontal, 14)
-                                .id(line.id)
-                            }
+                    Group {
+                        switch store.terminalMode {
+                        case .clean:
+                            cleanBlocksCanvas(
+                                session: session,
+                                rawText: rawText,
+                                palette: palette,
+                                topClearance: topClearance,
+                                composerClearance: composerClearance
+                            )
+                        case .raw:
+                            rawLinesCanvas(
+                                rawText: rawText,
+                                palette: palette,
+                                topClearance: topClearance,
+                                composerClearance: composerClearance
+                            )
                         }
-
-                        Color.clear
-                            .frame(height: composerClearance)
-                            .id("__terminal_bottom__")
                     }
-                    .padding(.top, 14)
                 }
                 .background(VibemuxTheme.terminalSurface(for: colorScheme))
                 .onChange(of: rawText.count) { _, _ in
                     if autoFollow {
-                        withAnimation(.easeOut(duration: 0.12)) {
+                        withAnimation(.easeOut(duration: 0.14)) {
                             proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                         }
                     }
@@ -320,187 +219,407 @@ public struct WorkspaceCanvasView: View {
                     autoFollow = true
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
+                .onChange(of: store.terminalMode) { _, _ in
+                    proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
+                }
                 .onAppear {
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
 
-                if !lines.isEmpty {
+                if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
+                        PlatformHaptics.lightImpact()
                         autoFollow = true
                         withAnimation(.easeOut(duration: 0.18)) {
                             proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                         }
                     } label: {
-                        Image(systemName: autoFollow ? "arrow.down.to.line" : "arrow.down")
+                        Image(systemName: "arrow.down")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .overlay(Circle().stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1))
+                            .frame(width: 30, height: 30)
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, 18)
-                    .padding(.bottom, composerClearance + 4)
+                    .vibemuxGlassCircle(interactive: true)
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                    .padding(.trailing, 20)
+                    .padding(.bottom, composerClearance + 2)
                     .help("Scroll to latest output")
                 }
             }
         }
     }
 
-    // MARK: - Floating Conductor Composer Bar
+    // MARK: - Clean Mode (T3 Code / Conductor Scannable Blocks)
 
-    private func composerBar(session: SessionRecord, status: SessionDisplayStatus) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // Stacked 1-line queued prompt pills
-            if !session.queuedPrompts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(session.queuedPrompts) { queued in
-                        HStack(spacing: 8) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 10))
-                                .foregroundStyle(VibemuxTheme.workingBlue)
+    private func cleanBlocksCanvas(
+        session: SessionRecord,
+        rawText: String,
+        palette: AnsiTerminalPalette,
+        topClearance: CGFloat,
+        composerClearance: CGFloat
+    ) -> some View {
+        let blocks = AnsiParser.parseCleanBlocks(rawText, palette: palette, fontSize: 13)
 
-                            Text(queued.text)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(.primary.opacity(0.9))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            Spacer(minLength: 6)
-
-                            Button("Steer") {
-                                Task { await store.steerQueuedPrompt(queued.id) }
-                            }
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.workingBlue)
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Task { await store.cancelQueuedPrompt(queued.id) }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Cancel queued prompt")
+        return LazyVStack(alignment: .leading, spacing: 14) {
+            if blocks.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(session.harness.displayName) session ready")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("Send a prompt below or @mention a harness or remote node.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.tertiary)
+                    if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Inspect raw shell output") {
+                            store.terminalMode = .raw
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                        )
+                        .font(.system(size: 12, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.top, 2)
                     }
+                }
+                .padding(.top, 28)
+            } else {
+                ForEach(blocks) { block in
+                    cleanBlockRow(block)
+                        .id("clean-\(block.id)")
                 }
             }
 
-            // Floating composer card
-            VStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    ForEach(mentionTargets, id: \.self) { tag in
-                        Button {
-                            insertMention(tag)
-                        } label: {
-                            Text(tag)
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+            Color.clear
+                .frame(height: composerClearance)
+                .id("__terminal_bottom__")
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, topClearance)
+        .frame(maxWidth: 920, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    @ViewBuilder
+    private func cleanBlockRow(_ block: AnsiCleanBlock) -> some View {
+        switch block.kind {
+        case .command:
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.accentColor.opacity(0.85))
+                if let line = block.lines.first {
+                    Text(line.attributed)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                VibemuxTheme.subtleFill(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+
+        case .statusSuccess, .statusWarning, .statusError:
+            let accent: Color = switch block.kind {
+            case .statusSuccess: VibemuxTheme.emerald
+            case .statusWarning: VibemuxTheme.amber
+            case .statusError: VibemuxTheme.rose
+            default: .secondary
+            }
+            HStack(alignment: .top, spacing: 10) {
+                Capsule()
+                    .fill(accent)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(block.lines) { line in
+                        Text(line.attributed)
+                            .lineSpacing(4.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
                     }
-                    Spacer()
-                    if session.archived {
-                        Text("Archived")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.vertical, 2)
+
+        case .output:
+            VStack(alignment: .leading, spacing: 3.5) {
+                ForEach(block.lines) { line in
+                    Text(line.attributed)
+                        .lineSpacing(4.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    // MARK: - Raw Mode (Full Faithful Line-Numbered ANSI Stream)
+
+    private func rawLinesCanvas(
+        rawText: String,
+        palette: AnsiTerminalPalette,
+        topClearance: CGFloat,
+        composerClearance: CGFloat
+    ) -> some View {
+        let lines = AnsiParser.parseLines(rawText, palette: palette, fontSize: 12)
+
+        return LazyVStack(alignment: .leading, spacing: 3) {
+            if lines.isEmpty {
+                Text("Waiting for raw PTY stream…")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 24)
+                    .padding(.horizontal, 20)
+            } else {
+                ForEach(lines) { line in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text("\(line.lineNumber)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary.opacity(0.35))
+                            .frame(width: 36, alignment: .trailing)
+                            .accessibilityHidden(true)
+
+                        Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 16)
+                    .id("raw-\(line.id)")
+                }
+            }
+
+            Color.clear
+                .frame(height: composerClearance)
+                .id("__terminal_bottom__")
+        }
+        .padding(.top, topClearance)
+    }
+
+    // MARK: - Floating Liquid Glass Composer Capsule
+
+    private func floatingLiquidGlassComposer(
+        session: SessionRecord,
+        projectName: String,
+        status: SessionDisplayStatus
+    ) -> some View {
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !trimmedDraft.isEmpty && !session.archived
+
+        return LiquidGlassGroup(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Stacked whisper-thin translucent queued prompt pill(s) ONLY when queue is non-empty
+                if !session.queuedPrompts.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(session.queuedPrompts.prefix(3)) { queued in
+                            HStack(spacing: 8) {
+                                Text("Queued")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.workingBlue)
+
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+
+                                Text(queued.text)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.primary.opacity(0.86))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 6)
+
+                                Button("Steer") {
+                                    PlatformHaptics.lightImpact()
+                                    Task { await store.steerQueuedPrompt(queued.id) }
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.workingBlue)
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    Task { await store.cancelQueuedPrompt(queued.id) }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18, height: 18)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Cancel queued prompt")
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6.5)
+                            .vibemuxGlassCapsule(interactive: false)
+                        }
                     }
                 }
 
-                HStack(spacing: 8) {
+                // Main floating Liquid Glass capsule (ZERO 4-chip soup!)
+                HStack(alignment: .bottom, spacing: 8) {
+                    routeMenuPill(defaultHarness: session.harness)
+                        .padding(.bottom, 2)
+
                     TextField(
-                        "Prompt \(session.harness.displayName) or @mention…",
-                        text: $draft
+                        session.archived ? "Session archived" : "Message \(projectName)…",
+                        text: $draft,
+                        axis: .vertical
                     )
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.system(size: 13.5))
+                    .lineLimit(1 ... 5)
                     .focused($composerFocused)
                     .disabled(session.archived)
+                    .padding(.vertical, 5)
                     .onSubmit {
                         submitDraft(mode: .auto)
                     }
 
-                    if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && status == .working {
-                        Button("Steer Now") {
+                    if canSend && status == .working {
+                        Button("Steer") {
+                            PlatformHaptics.lightImpact()
                             submitDraft(mode: .immediate)
                         }
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.amber)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(VibemuxTheme.amber.opacity(0.14), in: Capsule())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(VibemuxTheme.amber.opacity(0.15), in: Capsule())
                         .buttonStyle(.plain)
+                        .padding(.bottom, 2)
                         .help("Send immediately without queuing")
                     }
 
                     Button {
+                        triggerVoiceDictation()
+                    } label: {
+                        Image(systemName: hasBlueboxAttached ? "waveform" : "mic")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(hasBlueboxAttached ? VibemuxTheme.cyan : .secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.archived)
+                    .padding(.bottom, 1)
+                    .help(hasBlueboxAttached ? "Bluebox Voice / Dictation" : "Dictate Prompt")
+
+                    Button {
+                        PlatformHaptics.lightImpact()
                         submitDraft(mode: .auto)
                     } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 21))
-                            .foregroundStyle(
-                                draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.archived
-                                    ? Color.secondary.opacity(0.35)
-                                    : Color.accentColor
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.55))
+                            .frame(width: 28, height: 28)
+                            .background(
+                                canSend ? Color.accentColor : Color.primary.opacity(0.08),
+                                in: Circle()
                             )
                     }
                     .buttonStyle(.plain)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.archived)
+                    .disabled(!canSend)
+                    .padding(.bottom, 1)
                     .help("Send Prompt (Return)")
                 }
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 7)
+                .vibemuxGlassSurface(cornerRadius: 22, interactive: false)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.09), radius: 18, y: 6)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+        }
+        .frame(maxWidth: 780)
+    }
+
+    private func routeMenuPill(defaultHarness: HarnessId) -> some View {
+        Menu {
+            Button {
+                selectedRoute = .direct
+            } label: {
+                Label("\(defaultHarness.displayName) (Session)", systemImage: selectedRoute == .direct ? "checkmark" : "terminal")
+            }
+
+            Divider()
+
+            ForEach([HarnessId.claude, .codex, .agy, .shell], id: \.self) { h in
+                Button {
+                    selectedRoute = .harness(h)
+                } label: {
+                    Label("\(h.displayName) (\(h.mentionTag))", systemImage: selectedRoute == .harness(h) ? "checkmark" : "sparkles")
+                }
+            }
+
+            if !store.nodes.isEmpty {
+                Divider()
+                ForEach(store.nodes) { node in
+                    Button {
+                        selectedRoute = .node(node.id)
+                    } label: {
+                        Label("@\(node.id) · \(node.name)", systemImage: node.kind.sfSymbol)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(selectedRoute.label(defaultHarness: defaultHarness))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(selectedRoute == .direct ? .secondary : Color.accentColor)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                selectedRoute == .direct
+                    ? Color.primary.opacity(0.065)
+                    : Color.accentColor.opacity(0.14),
+                in: Capsule()
             )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.08), radius: 14, y: 4)
         }
-        .frame(maxWidth: 880)
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #endif
+        .fixedSize()
+        .help("Select target harness or mesh node")
     }
 
-    private var mentionTargets: [String] {
-        var tags = ["@claude", "@codex", "@agy"]
-        if let firstNode = store.nodes.first {
-            tags.append("@\(firstNode.id)")
-        } else {
-            tags.append("@node")
-        }
-        return tags
+    private var hasBlueboxAttached: Bool {
+        store.mcpAttachments.contains(where: { $0.kind == .bluebox })
     }
 
-    private func insertMention(_ tag: String) {
-        if draft.isEmpty {
-            draft = "\(tag) "
-        } else if draft.hasSuffix(" ") {
-            draft += "\(tag) "
-        } else {
-            draft += " \(tag) "
-        }
+    private func triggerVoiceDictation() {
         composerFocused = true
+        #if os(macOS)
+        let started = NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
+        if !started {
+            store.showBanner(.info, "Press Fn twice for macOS Dictation or attach Bluebox Voice MCP")
+        }
+        #else
+        PlatformHaptics.lightImpact()
+        store.showBanner(.info, "Tap the keyboard microphone to dictate")
+        #endif
     }
 
     private func submitDraft(mode: SendMode) {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let raw = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+
+        let finalText: String
+        if let prefix = selectedRoute.mentionPrefix, !raw.hasPrefix("@") {
+            finalText = "\(prefix) \(raw)"
+        } else {
+            finalText = raw
+        }
+
         draft = ""
         Task {
-            await store.sendPrompt(text: text, mode: mode)
+            await store.sendPrompt(text: finalText, mode: mode)
         }
     }
 
@@ -527,15 +646,14 @@ public struct WorkspaceCanvasView: View {
                 } label: {
                     Label("New Project", systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .vibemuxGlassButtonStyle(prominent: true)
 
                 Button {
                     store.showCommandPalette = true
                 } label: {
                     Text("⌘K Palette")
                 }
-                .buttonStyle(.bordered)
+                .vibemuxGlassButtonStyle(prominent: false)
             }
             .padding(.top, 4)
         }
@@ -548,7 +666,6 @@ public struct WorkspaceCanvasView: View {
 public struct OfflineEmptyStateView: View {
     @Bindable var store: VibemuxStore
     public let reason: String
-    @Environment(\.colorScheme) private var colorScheme
     @State private var copiedCommand = false
 
     private let launchCommand = "pnpm cli daemon start"
@@ -560,14 +677,11 @@ public struct OfflineEmptyStateView: View {
 
     public var body: some View {
         VStack(spacing: 18) {
-            ZStack {
-                Circle()
-                    .fill(VibemuxTheme.subtleFill(for: colorScheme))
-                    .frame(width: 56, height: 56)
-                Image(systemName: "bolt.horizontal.circle")
-                    .font(.system(size: 24, weight: .regular))
-                    .foregroundStyle(.secondary)
-            }
+            Image(systemName: "bolt.horizontal.circle")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.secondary)
+                .frame(width: 60, height: 60)
+                .vibemuxGlassCircle(interactive: false)
 
             VStack(spacing: 6) {
                 Text("Vibemux Daemon Offline")
@@ -585,7 +699,6 @@ public struct OfflineEmptyStateView: View {
                     .frame(maxWidth: 420)
             }
 
-            // Copyable launch command
             HStack(spacing: 10) {
                 Text(launchCommand)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
@@ -593,6 +706,7 @@ public struct OfflineEmptyStateView: View {
 
                 Button {
                     PlatformClipboard.copy(launchCommand)
+                    PlatformHaptics.lightImpact()
                     copiedCommand = true
                     Task {
                         try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -606,35 +720,33 @@ public struct OfflineEmptyStateView: View {
                 .buttonStyle(.plain)
                 .help("Copy command")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .vibemuxGlassCapsule(interactive: false)
 
-            HStack(spacing: 10) {
-                Button {
-                    store.retryConnection()
-                } label: {
-                    Label("Retry", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.borderedProminent)
+            LiquidGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        store.retryConnection()
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                    }
+                    .vibemuxGlassButtonStyle(prominent: true)
 
-                Button {
-                    store.activeSheet = .pair
-                } label: {
-                    Label("Pair / Connect", systemImage: "qrcode")
-                }
-                .buttonStyle(.bordered)
+                    Button {
+                        store.activeSheet = .pair
+                    } label: {
+                        Label("Pair / Connect", systemImage: "qrcode")
+                    }
+                    .vibemuxGlassButtonStyle(prominent: false)
 
-                Button {
-                    store.activeSheet = .settings
-                } label: {
-                    Text("Settings")
+                    Button {
+                        store.activeSheet = .settings
+                    } label: {
+                        Text("Settings")
+                    }
+                    .vibemuxGlassButtonStyle(prominent: false)
                 }
-                .buttonStyle(.bordered)
             }
         }
         .padding(32)

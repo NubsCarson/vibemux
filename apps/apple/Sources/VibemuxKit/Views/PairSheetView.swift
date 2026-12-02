@@ -18,6 +18,9 @@ public struct PairSheetView: View {
     @State private var redeemError: String?
     @State private var isRedeeming = false
     @State private var copiedLink = false
+    #if os(iOS)
+    @State private var showQRScanner = false
+    #endif
 
     public init(store: VibemuxStore, initialMode: Mode? = nil) {
         self.store = store
@@ -32,11 +35,12 @@ public struct PairSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Pair Device")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Secure one-time code exchanged for a scoped vbm_ Bearer token")
+                    Text("One-time code exchanged for a scoped vbm_ Bearer token")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
@@ -53,7 +57,8 @@ public struct PairSheetView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            Divider().opacity(0.35)
+            #endif
 
             VStack(spacing: 14) {
                 Picker("Mode", selection: $mode) {
@@ -78,6 +83,22 @@ public struct PairSheetView: View {
         }
         #if os(macOS)
         .frame(width: 460, height: 500)
+        #else
+        .navigationTitle("Pair Device")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
+        .sheet(isPresented: $showQRScanner) {
+            IOSQRScannerView { scanned in
+                rawPairInput = scanned
+                if (try? PairingFragmentPayload.decode(from: scanned)) != nil {
+                    Task { await redeemCurrentInput() }
+                }
+            }
+        }
         #endif
         .task {
             if mode == .share, store.activePairing == nil, store.connectionState.isOnline {
@@ -119,6 +140,7 @@ public struct PairSheetView: View {
 
                     Button {
                         PlatformClipboard.copy(pairing.fragmentUrl)
+                        PlatformHaptics.lightImpact()
                         copiedLink = true
                         Task {
                             try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -128,7 +150,7 @@ public struct PairSheetView: View {
                         Label(copiedLink ? "Copied" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 12, weight: .medium))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .vibemuxGlassButtonStyle(prominent: true)
                     .controlSize(.small)
 
                     Button {
@@ -136,14 +158,14 @@ public struct PairSheetView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
+                    .vibemuxGlassButtonStyle(prominent: false)
                     .controlSize(.small)
                     .help("Generate new pairing code")
                 }
 
-                DisclosureGroup("Override Host URL (Tailscale / Custom)") {
+                DisclosureGroup("Override Host URL (Tailscale / LAN)") {
                     HStack(spacing: 8) {
-                        TextField("http://100.x.y.z:4290", text: $overrideBaseURL)
+                        TextField("http://100.x.y.z:4390", text: $overrideBaseURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
                         Button("Regenerate") {
@@ -166,7 +188,7 @@ public struct PairSheetView: View {
                     Button("Generate QR Code") {
                         Task { await store.generatePairingCode(overrideBaseURL: overrideBaseURL) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .vibemuxGlassButtonStyle(prominent: true)
                 }
                 .padding(.vertical, 36)
             }
@@ -175,19 +197,48 @@ public struct PairSheetView: View {
         .padding(.bottom, 16)
     }
 
-    // MARK: - Redeem #pair= Fragment
+    // MARK: - Redeem #pair= Fragment or vibemux://pair
 
     private var connectPairView: some View {
         let parsed = try? PairingFragmentPayload.decode(from: rawPairInput)
 
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Paste Pairing Link")
-                .font(.system(size: 12.5, weight: .semibold))
+        return VStack(alignment: .leading, spacing: 14) {
+            #if os(iOS)
+            HStack(spacing: 10) {
+                Button {
+                    PlatformHaptics.lightImpact()
+                    showQRScanner = true
+                } label: {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .vibemuxGlassButtonStyle(prominent: true)
 
-            TextField("http://100.x.y.z:4290/#pair=eyJ...", text: $rawPairInput, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-                .lineLimit(2 ... 4)
+                Button {
+                    if let clip = PlatformClipboard.read(), !clip.isEmpty {
+                        PlatformHaptics.lightImpact()
+                        rawPairInput = clip
+                    }
+                } label: {
+                    Label("Paste", systemImage: "doc.on.clipboard")
+                }
+                .vibemuxGlassButtonStyle(prominent: false)
+            }
+            #endif
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Pairing Link (#pair= or vibemux://pair)")
+                    .font(.system(size: 12.5, weight: .semibold))
+
+                TextField("http://10.0.0.243:4390/#pair=eyJ...", text: $rawPairInput, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(2 ... 4)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+            }
 
             if let parsed {
                 VStack(alignment: .leading, spacing: 4) {
@@ -206,7 +257,7 @@ public struct PairSheetView: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -227,28 +278,31 @@ public struct PairSheetView: View {
             HStack {
                 Spacer()
                 Button(isRedeeming ? "Pairing…" : "Redeem & Connect") {
-                    Task {
-                        isRedeeming = true
-                        redeemError = nil
-                        let result = await store.redeemPairingLink(
-                            rawPairInput,
-                            deviceLabel: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? "vibemux-apple"
-                                : deviceLabel
-                        )
-                        isRedeeming = false
-                        switch result {
-                        case .success:
-                            dismiss()
-                        case .failure(let error):
-                            redeemError = error.localizedDescription
-                        }
-                    }
+                    Task { await redeemCurrentInput() }
                 }
-                .buttonStyle(.borderedProminent)
+                .vibemuxGlassButtonStyle(prominent: true)
                 .disabled(parsed == nil || isRedeeming)
             }
         }
         .padding(16)
+    }
+
+    private func redeemCurrentInput() async {
+        isRedeeming = true
+        redeemError = nil
+        let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = await store.redeemPairingLink(
+            rawPairInput,
+            deviceLabel: label.isEmpty ? "vibemux-apple" : label
+        )
+        isRedeeming = false
+        switch result {
+        case .success:
+            PlatformHaptics.success()
+            dismiss()
+        case .failure(let error):
+            PlatformHaptics.warning()
+            redeemError = error.localizedDescription
+        }
     }
 }

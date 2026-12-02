@@ -22,7 +22,7 @@ Requires **Xcode / Swift 6+** on macOS:
 # Build & ad-hoc sign the native macOS app bundle
 ./apps/apple/scripts/build-app.sh release
 
-# Launch Vibemux.app natively on macOS (connects live to 127.0.0.1:4290)
+# Launch Vibemux.app natively on macOS (connects live to 127.0.0.1:4390)
 open apps/apple/build/Vibemux.app
 
 # Run Swift unit tests and verify iOS Simulator target
@@ -56,10 +56,10 @@ pnpm gen
 pnpm build
 
 # Start the persistent control plane daemon (API + Streamable HTTP MCP + Mobile PWA UI)
-pnpm cli daemon start --port 4290
+pnpm cli daemon start --port 4390
 ```
 
-Open `http://127.0.0.1:4290` for the live Control Plane PWA, or drive everything from your terminal or any coding agent.
+Open `http://127.0.0.1:4390` for the live Control Plane PWA (`vibemux` defaults to `:4390` so it coexists cleanly with `bluebox` on `:4290`), or drive everything from your terminal or any coding agent.
 
 ### Development, Verification & Proofs
 
@@ -98,7 +98,7 @@ Every subcommand works in human mode or machine-parseable `--json` mode (reads `
 
 ```bash
 # Daemon lifecycle
-pnpm cli daemon start --port 4290 --data-dir ~/.vibemux --json
+pnpm cli daemon start --port 4390 --data-dir ~/.vibemux --json
 pnpm cli daemon status --json
 pnpm cli daemon health --json
 pnpm cli daemon stop --json
@@ -136,7 +136,7 @@ pnpm cli worktree backup <worktreeId> --json
 pnpm cli worktree prune <worktreeId> --json
 
 # Any-Agent-Through-Any-Agent mesh, capability policies, approvals & QR pairing
-pnpm cli node add --id win-gpu --name "Windows GPU" --kind WindowsGpu --endpoint https://win-gpu.tailnet.ts.net:4290 --capabilities claude,codex --json
+pnpm cli node add --id win-gpu --name "Windows GPU" --kind WindowsGpu --endpoint https://win-gpu.tailnet.ts.net:4390 --capabilities claude,codex --json
 pnpm cli node policy win-gpu --online true --capabilities claude,codex --json
 pnpm cli ask "Run CUDA eval suite" --target win-gpu --approval --json
 pnpm cli node approve <taskId> --json
@@ -171,7 +171,7 @@ pnpm cli skill print
 
 ### Streamable HTTP MCP (Live Daemon / AlphaPhone / Remote Agents)
 
-Point any Streamable HTTP MCP client at `POST http://127.0.0.1:4290/mcp` (or `https://<your-host>.tailnet.ts.net/mcp` with `Authorization: Bearer $VIBEMUX_TOKEN`).
+Point any Streamable HTTP MCP client at `POST http://127.0.0.1:4390/mcp` (or `https://<your-host>.tailnet.ts.net/mcp` with `Authorization: Bearer $VIBEMUX_TOKEN`).
 
 ---
 
@@ -196,24 +196,38 @@ pnpm cli mcp attach --kind smthrs --name smithers --transport stdio \
   --target "smthrs mcp serve" --json
 ```
 
+### Attaching `bluebox` (Local Voice OS & Agent Phone)
+
+`vibemux` defaults to port **`:4390`** so it coexists cleanly with your running `bluebox` daemon on **`:4290`**:
+
+```bash
+# Attach live Bluebox daemon over Streamable HTTP (probes http://127.0.0.1:4290/health)
+pnpm cli mcp attach --kind bluebox --name bluebox --transport http \
+  --target "http://127.0.0.1:4290/mcp" --json
+
+# Or attach Bluebox over local stdio MCP
+pnpm cli mcp attach --kind bluebox --name bluebox-stdio --transport stdio \
+  --target "bluebox mcp --stdio --data-dir ~/.bluebox" --json
+```
+
 ### AlphaPhone, Tailscale QR Pairing & Mobile PWA
 
 1. Start `vibemux` with a strong admin `VIBEMUX_TOKEN` — on `0.0.0.0` (so local `127.0.0.1` + LAN/Tailscale both connect), directly on your Tailscale IP, or inside Docker (`docker compose up -d`):
    ```bash
    export VIBEMUX_TOKEN="$(openssl rand -hex 32)"
-   pnpm cli daemon start --host 0.0.0.0 --port 4290
+   pnpm cli daemon start --host 0.0.0.0 --port 4390
    # Or bind exclusively to your Tailscale interface:
-   # pnpm cli daemon start --host "$(tailscale ip -4)" --port 4290
+   # pnpm cli daemon start --host "$(tailscale ip -4)" --port 4390
    ```
    *(Static PWA assets serve cleanly on `GET /` so mobile browsers can load and redeem `#pair=`; every `/api/*` and `/mcp` endpoint enforces `Authorization: Bearer $VIBEMUX_TOKEN` or a paired `vbm_*` bearer token on non-loopback listeners, while direct loopback `127.0.0.1` rejects proxy headers by design.)*
 2. Pair your phone in one scan with a single-use, 5-minute QR pairing grant (secret stays inside the `#pair=` URL fragment, never sent to proxies or logs):
    ```bash
    VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli pair
    # If bound exclusively to your Tailscale IP:
-   # VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli pair --url "http://$(tailscale ip -4):4290"
+   # VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli pair --url "http://$(tailscale ip -4):4390"
    ```
    Or click **Pair Mobile** in the desktop Control Plane top bar. The mobile PWA redeems `#pair=` into a `vbm_*` bearer token, strips the fragment via `history.replaceState`, streams live ANSI panes + git diffs, and includes zero-dep **Web Speech API voice dictation** directly inside the `@mention` composer.
-3. Optionally expose the Dockerized loopback port with Tailscale Serve (`tailscale serve --bg 4290`) or connect **AlphaPhone** to `https://<host>.tailnet.ts.net/mcp` with `Authorization: Bearer $VIBEMUX_TOKEN`.
+3. Optionally expose the Dockerized loopback port with Tailscale Serve (`tailscale serve --bg 4390`) or connect **AlphaPhone** to `https://<host>.tailnet.ts.net/mcp` with `Authorization: Bearer $VIBEMUX_TOKEN`.
 4. For local Wi-Fi testing during development, `pnpm cli device` serves the Vite dev server with a scannable QR code.
 
 ---
@@ -231,7 +245,7 @@ VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli daemon health --json
 VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli ls --json
 ```
 
-[`docker-compose.yml`](docker-compose.yml) binds `127.0.0.1:4290:4290` by default with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `init: true`, `tmpfs: [/tmp]`, and a named volume `vibemux_data:/data`.
+[`docker-compose.yml`](docker-compose.yml) binds `127.0.0.1:4390:4390` by default with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `init: true`, `tmpfs: [/tmp]`, and a named volume `vibemux_data:/data`.
 
 ---
 

@@ -76,7 +76,7 @@ function AddAccountDialog({ open, onOpenChange, busy, onSubmit }: AddAccountDial
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>Add Account Profile</DialogTitle>
         <form
           onSubmit={(event) => {
@@ -186,7 +186,7 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
   const statusLabel = account.disabled ? "Disabled" : inCooldown ? "Cooldown" : isActive ? "Active" : "Ready";
 
   return (
-    <li className={cn("flex flex-col gap-2.5 px-4 py-3.5", isActive && "bg-accent/25")}>
+    <li className={cn("flex flex-col gap-2.5 px-4 py-3.5", isActive && "bg-foreground/5")}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <StatusDot tone={statusTone} label={`Account ${account.label} ${statusLabel}`} />
@@ -194,12 +194,12 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
           <span className="font-mono text-xs text-muted-foreground">{account.id}</span>
           <span
             className={cn(
-              "rounded-sm px-1.5 py-0.5 font-mono text-xs",
+              "rounded-full px-2 py-0.5 font-mono text-xs",
               isActive
                 ? "bg-primary/15 text-primary"
                 : inCooldown
                   ? "bg-warn/15 text-warn"
-                  : "bg-secondary text-muted-foreground",
+                  : "bg-foreground/6 text-muted-foreground",
             )}
           >
             {statusLabel}
@@ -215,7 +215,7 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:h-7 sm:min-h-0"
           disabled={account.disabled || inCooldown}
           loading={busy}
           onClick={() => onSimulateRateLimit("5h")}
@@ -245,7 +245,7 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
             aria-label={`${account.label} 5-hour quota usage`}
             value={account.used5h}
             max={account.cap5h}
-            className="h-1.5"
+            className="h-1"
           />
         </div>
 
@@ -260,7 +260,7 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
             aria-label={`${account.label} weekly quota usage`}
             value={account.usedWeekly}
             max={account.capWeekly}
-            className="h-1.5"
+            className="h-1"
           />
         </div>
       </div>
@@ -295,8 +295,8 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-5 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 pb-4">
           <div className="flex min-w-0 flex-col gap-1">
             <h1 className="text-base font-semibold tracking-tight text-foreground">Quotas</h1>
             <p className="font-mono text-xs text-muted-foreground">
@@ -308,7 +308,7 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
             type="button"
             variant="primary"
             size="sm"
-            className="min-h-11 sm:min-h-8"
+            className="min-h-11 rounded-full px-4 sm:min-h-8"
             onClick={() => setAddOpen(true)}
           >
             + Add Profile
@@ -319,7 +319,7 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
           <Alert variant="destructive">Quota router blocked: {snapshot.quotaPolicy.blockedReason}</Alert>
         ) : null}
 
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card/40 px-4 py-2.5">
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-foreground/10 bg-card/60 px-4 py-3 shadow-sm backdrop-blur-md">
           <div className="flex items-center gap-2.5">
             <Checkbox
               id="cross-provider-failover"
@@ -346,13 +346,13 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
         </div>
 
         {snapshot.accounts.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card/40 p-6">
+          <div className="rounded-xl border border-foreground/10 bg-card/60 p-6 shadow-sm backdrop-blur-md">
             <EmptyState title="No subscription accounts registered yet">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-h-11 sm:min-h-8"
+                className="min-h-11 rounded-full border-foreground/15 bg-card/50 sm:min-h-8"
                 onClick={() => setAddOpen(true)}
               >
                 + Add Profile
@@ -368,9 +368,9 @@ export function PanelQuotas({ state, store }: PanelQuotasProps) {
                 <section key={group.id} className="flex flex-col gap-2">
                   <div className="flex items-center justify-between gap-2 px-1">
                     <h2 className="text-xs font-medium text-muted-foreground">{group.title}</h2>
-                    <span className="font-mono text-xs text-muted-foreground">{group.envVar}</span>
+                    <span className="font-mono text-xs text-muted-foreground/80">{group.envVar}</span>
                   </div>
-                  <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+                  <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
                     {members.map((account) => (
                       <AccountRow
                         key={account.id}

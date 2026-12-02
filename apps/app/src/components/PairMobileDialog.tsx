@@ -43,7 +43,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>Pair Mobile Device</DialogTitle>
 
         {state.pairingLoading ? (
@@ -58,7 +58,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-h-11 sm:min-h-8"
+                className="min-h-11 rounded-full border-foreground/15 bg-card/50 sm:min-h-8"
                 onClick={() => {
                   void store.requestPairing();
                 }}
@@ -66,7 +66,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                 Retry
               </Button>
               <DialogClose asChild>
-                <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                <Button type="button" variant="ghost" size="sm" className="min-h-11 rounded-full sm:min-h-8">
                   Close
                 </Button>
               </DialogClose>
@@ -77,7 +77,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span
                 className={cn(
-                  "inline-flex items-center rounded-sm px-2 py-0.5 font-mono font-medium uppercase",
+                  "inline-flex items-center rounded-full px-2.5 py-0.5 font-mono font-medium uppercase",
                   NETWORK_TONES[pairing.network.preferredKind],
                 )}
               >
@@ -88,15 +88,17 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
               </span>
             </div>
 
-            <img
-              src={qrDataUri}
-              alt="Mobile pairing QR code"
-              width={208}
-              height={208}
-              className="mx-auto size-52 rounded-md"
-            />
+            <div className="mx-auto rounded-xl border border-foreground/10 bg-card/80 p-3 shadow-sm">
+              <img
+                src={qrDataUri}
+                alt="Mobile pairing QR code"
+                width={208}
+                height={208}
+                className="size-52 rounded-md"
+              />
+            </div>
 
-            <code className="max-h-20 overflow-auto break-all rounded-md bg-muted px-2.5 py-2 font-mono text-xs text-foreground">
+            <code className="max-h-20 overflow-auto break-all rounded-lg border border-foreground/10 bg-foreground/5 px-3 py-2 font-mono text-xs text-foreground">
               {pairing.fragmentUrl}
             </code>
 
@@ -105,7 +107,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-h-11 sm:min-h-8"
+                className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:min-h-8"
                 onClick={() => {
                   setCopied(false);
                   void store.requestPairing();
@@ -118,7 +120,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                   type="button"
                   variant="primary"
                   size="sm"
-                  className="min-h-11 sm:min-h-8"
+                  className="min-h-11 rounded-full px-4 sm:min-h-8"
                   onClick={() => {
                     void handleCopy();
                   }}
@@ -126,7 +128,7 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                   {copied ? "Copied" : "Copy Link"}
                 </Button>
                 <DialogClose asChild>
-                  <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">
+                  <Button type="button" variant="ghost" size="sm" className="min-h-11 rounded-full sm:min-h-8">
                     Done
                   </Button>
                 </DialogClose>

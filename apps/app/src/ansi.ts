@@ -252,3 +252,61 @@ export function parseAnsiLines(rawInput: string): readonly AnsiLine[] {
 
   return lines;
 }
+
+const SHELL_NOISE_PATTERNS: readonly RegExp[] = [
+  /^Last login:\s/i,
+  /^Restored session:\s/i,
+  /^The default interactive shell is now\s/i,
+  /^To update your account to use zsh/i,
+  /^For more details, please visit https:\/\/support\.apple\.com/i,
+  /^(?:export|unset)\s+(?:PATH|CLAUDE_CONFIG_DIR|CODEX_HOME|AGY_ACCOUNT|VIBEMUX_[A-Z0-9_]+|TERM|COLORTERM|LANG|LC_ALL|PS1|PROMPT_COMMAND)=?/i,
+  /^(?:source|\.)\s+\S*(?:zshrc|bashrc|bash_profile|profile|zprofile)/i,
+  /^stty\s+/i,
+  /^\[Process completed\]$/i,
+];
+
+function linePlainText(line: AnsiLine): string {
+  let out = "";
+  for (const segment of line.segments) {
+    out += segment.text;
+  }
+  return out;
+}
+
+function isNoisyShellLine(plain: string): boolean {
+  const trimmed = plain.trim();
+  if (!trimmed) return false;
+  if (/^[%$#>❯➜λ]+$/.test(trimmed)) return true;
+  return SHELL_NOISE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+export function filterCleanAnsiLines(lines: readonly AnsiLine[]): readonly AnsiLine[] {
+  if (lines.length === 0) return lines;
+  const filtered: AnsiLine[] = [];
+  let prevBlank = true;
+
+  for (const line of lines) {
+    const plain = linePlainText(line);
+    const trimmed = plain.trim();
+    if (trimmed.length === 0) {
+      if (!prevBlank) {
+        filtered.push(line);
+        prevBlank = true;
+      }
+      continue;
+    }
+    if (isNoisyShellLine(plain)) continue;
+    filtered.push(line);
+    prevBlank = false;
+  }
+
+  while (filtered.length > 0) {
+    const tail = filtered[filtered.length - 1];
+    if (!tail || linePlainText(tail).trim().length > 0) break;
+    filtered.pop();
+  }
+
+  if (filtered.length > 0) return filtered;
+  const nonEmpty = lines.filter((line) => linePlainText(line).trim().length > 0);
+  return nonEmpty.length > 0 ? nonEmpty : lines;
+}

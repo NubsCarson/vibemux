@@ -8,50 +8,79 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Conductor × Rex Adaptive Native Palette
+// MARK: - Apple Liquid Glass Adaptive Palette (macOS 26 Tahoe & iOS 26)
 
 public enum VibemuxTheme {
+    /// Native system window canvas so macOS Tahoe / iOS 26 translucency & vibrancy shine through.
     public static func canvasBackground(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.055, green: 0.063, blue: 0.078) // Calm obsidian #0E1014
-            : Color(red: 0.975, green: 0.978, blue: 0.985)
+        #if os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #elseif os(iOS)
+        Color(uiColor: .systemBackground)
+        #else
+        scheme == .dark ? Color.black : Color.white
+        #endif
     }
 
+    /// Deep calm reading surface layered subtly over system chrome (zero muddy opaque #101218 slabs).
     public static func terminalSurface(for scheme: ColorScheme) -> Color {
+        #if os(macOS)
         scheme == .dark
-            ? Color(red: 0.043, green: 0.050, blue: 0.065) // Deep obsidian #0B0D11
-            : Color(red: 0.960, green: 0.964, blue: 0.974)
+            ? Color(nsColor: .textBackgroundColor).opacity(0.42)
+            : Color(nsColor: .textBackgroundColor).opacity(0.65)
+        #elseif os(iOS)
+        scheme == .dark
+            ? Color(uiColor: .secondarySystemBackground).opacity(0.55)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        scheme == .dark ? Color.black.opacity(0.5) : Color.white
+        #endif
     }
 
     public static func elevatedSurface(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.085, green: 0.095, blue: 0.118)
-            : Color(red: 1.0, green: 1.0, blue: 1.0)
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor).opacity(scheme == .dark ? 0.55 : 0.78)
+        #elseif os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        scheme == .dark ? Color.white.opacity(0.06) : Color.white
+        #endif
     }
 
     public static func hairline(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.08)
+            ? Color.white.opacity(0.09)
             : Color.black.opacity(0.08)
+    }
+
+    public static func specularBorder(for scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            colors: scheme == .dark
+                ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
+                : [Color.white.opacity(0.85), Color.black.opacity(0.08)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 
     public static func subtleFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.055)
+            ? Color.white.opacity(0.06)
             : Color.black.opacity(0.045)
     }
 
     public static func selectionFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.10)
+            ? Color.white.opacity(0.11)
             : Color.accentColor.opacity(0.12)
     }
 
-    public static let emerald = Color(red: 0.24, green: 0.78, blue: 0.54)
-    public static let workingBlue = Color(red: 0.34, green: 0.62, blue: 0.98)
-    public static let amber = Color(red: 0.94, green: 0.68, blue: 0.25)
-    public static let rose = Color(red: 0.91, green: 0.38, blue: 0.42)
-    public static let slate = Color(red: 0.53, green: 0.58, blue: 0.66)
+    public static let emerald = Color(red: 0.22, green: 0.78, blue: 0.52)
+    public static let workingBlue = Color(red: 0.26, green: 0.58, blue: 0.98)
+    public static let cyan = Color(red: 0.20, green: 0.76, blue: 0.88)
+    public static let amber = Color(red: 0.95, green: 0.66, blue: 0.22)
+    public static let rose = Color(red: 0.92, green: 0.36, blue: 0.42)
+    public static let slate = Color(red: 0.54, green: 0.58, blue: 0.66)
 
     public static func statusColor(for status: SessionDisplayStatus) -> Color {
         switch status {
@@ -84,8 +113,126 @@ public enum VibemuxTheme {
         case .dirty: amber
         case .verified: emerald
         case .merged: emerald
-        case .backedUp: Color(red: 0.54, green: 0.68, blue: 0.96)
+        case .backedUp: Color(red: 0.46, green: 0.66, blue: 0.96)
         case .pruned: slate
+        }
+    }
+
+    public static func mcpColor(for kind: McpAttachmentKind) -> Color {
+        switch kind {
+        case .bluebox: cyan
+        case .nubstack: workingBlue
+        case .smthrs: emerald
+        case .custom: slate
+        }
+    }
+}
+
+// MARK: - macOS 26 / iOS 26 Liquid Glass Primitives (with macOS 15 / iOS 18 Material Fallback)
+
+public struct LiquidGlassGroup<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: Content
+
+    public init(spacing: CGFloat = 10, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+public extension View {
+    /// Applies authentic macOS 26 / iOS 26 Liquid Glass rounded rectangle surface with graceful `.ultraThinMaterial` fallback.
+    @ViewBuilder
+    func vibemuxGlassSurface(
+        cornerRadius: CGFloat = 22,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            let base: Glass = interactive ? .regular.interactive() : .regular
+            let styled: Glass = tint.map { base.tint($0) } ?? base
+            self
+                .glassEffect(styled, in: shape)
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// Applies authentic macOS 26 / iOS 26 Liquid Glass capsule surface with graceful `.ultraThinMaterial` fallback.
+    @ViewBuilder
+    func vibemuxGlassCapsule(
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            let base: Glass = interactive ? .regular.interactive() : .regular
+            let styled: Glass = tint.map { base.tint($0) } ?? base
+            self.glassEffect(styled, in: .capsule)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// Applies authentic macOS 26 / iOS 26 Liquid Glass circle surface with graceful `.ultraThinMaterial` fallback.
+    @ViewBuilder
+    func vibemuxGlassCircle(
+        interactive: Bool = true,
+        tint: Color? = nil
+    ) -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            let base: Glass = interactive ? .regular.interactive() : .regular
+            let styled: Glass = tint.map { base.tint($0) } ?? base
+            self.glassEffect(styled, in: .circle)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// Uses native Liquid Glass button style on macOS 26 / iOS 26, falling back to bordered styles on 15 / 18.
+    @ViewBuilder
+    func vibemuxGlassButtonStyle(prominent: Bool = false) -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            if prominent {
+                self.buttonStyle(.glassProminent)
+            } else {
+                self.buttonStyle(.glass)
+            }
+        } else {
+            if prominent {
+                self.buttonStyle(.borderedProminent)
+            } else {
+                self.buttonStyle(.bordered)
+            }
         }
     }
 }
@@ -97,7 +244,7 @@ public struct StatusDotView: View {
     public let size: CGFloat
     @State private var pulse = false
 
-    public init(status: SessionDisplayStatus, size: CGFloat = 7) {
+    public init(status: SessionDisplayStatus, size: CGFloat = 6.5) {
         self.status = status
         self.size = size
     }
@@ -107,9 +254,9 @@ public struct StatusDotView: View {
         ZStack {
             if status == .working {
                 Circle()
-                    .fill(color.opacity(pulse ? 0.12 : 0.45))
-                    .frame(width: size * 2.1, height: size * 2.1)
-                    .scaleEffect(pulse ? 1.25 : 0.75)
+                    .fill(color.opacity(pulse ? 0.10 : 0.44))
+                    .frame(width: size * 2.15, height: size * 2.15)
+                    .scaleEffect(pulse ? 1.28 : 0.76)
                     .animation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true), value: pulse)
             }
             Circle()
@@ -148,7 +295,7 @@ public struct QRCodeImageView: View {
                     .resizable()
                     .scaledToFit()
             } else {
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))
                     .overlay {
                         Image(systemName: "qrcode")
@@ -158,9 +305,9 @@ public struct QRCodeImageView: View {
             }
         }
         .frame(width: dimension, height: dimension)
-        .padding(12)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
     }
 
     private static func renderQRImage(for string: String) -> Image? {
@@ -185,7 +332,7 @@ public struct QRCodeImageView: View {
     }
 }
 
-// MARK: - Cross-Platform Clipboard & Formatting Helpers
+// MARK: - Cross-Platform Clipboard, Haptics & Formatting Helpers
 
 public enum PlatformClipboard {
     public static func copy(_ string: String) {
@@ -194,6 +341,43 @@ public enum PlatformClipboard {
         NSPasteboard.general.setString(string, forType: .string)
         #elseif os(iOS)
         UIPasteboard.general.string = string
+        #endif
+    }
+
+    public static func read() -> String? {
+        #if os(macOS)
+        return NSPasteboard.general.string(forType: .string)
+        #elseif os(iOS)
+        return UIPasteboard.general.string
+        #else
+        return nil
+        #endif
+    }
+}
+
+@MainActor
+public enum PlatformHaptics {
+    public static func success() {
+        #if os(iOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(.success)
+        #endif
+    }
+
+    public static func warning() {
+        #if os(iOS)
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(.warning)
+        #endif
+    }
+
+    public static func lightImpact() {
+        #if os(iOS)
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred()
         #endif
     }
 }

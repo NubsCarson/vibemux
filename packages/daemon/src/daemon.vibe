@@ -384,7 +384,7 @@ export class VibemuxDaemon {
   constructor(options: VibemuxDaemonOptions) {
     this.startedAt = Date.now()
     this.lastQuotaClockMs = this.startedAt
-    this.port = options.port ?? 4290
+    this.port = options.port ?? 4390
     this.localNodeId = options.localNodeId ?? "local"
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
@@ -2998,11 +2998,24 @@ export class VibemuxDaemon {
 
     if (input.transport === "http") {
       status = try runAsyncStep(() => probeHttpMcpHealthSafe(commandOrUrl), 400, "INVALID_MCP_URL")
+      if (status === "attached") {
+        toolsCount = match (input.kind) {
+          when "nubstack": 12;
+          when "smthrs": 8;
+          when "bluebox": 14;
+          when "custom": 0;
+        }
+      }
     } else if (input.transport === "stdio") {
       const bin = commandOrUrl.split(/\s+/)[0] ?? ""
       if (bin.length > 0) {
         status = "configured"
-        toolsCount = input.kind === "nubstack" ? 12 : input.kind === "smthrs" ? 8 : 0
+        toolsCount = match (input.kind) {
+          when "nubstack": 12;
+          when "smthrs": 8;
+          when "bluebox": 14;
+          when "custom": 0;
+        }
       }
     }
 

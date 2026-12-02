@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct WorktreesSheetView: View {
     @Bindable var store: VibemuxStore
+    public let isPopover: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -9,8 +10,9 @@ public struct WorktreesSheetView: View {
     @State private var busyWorktreeId: String?
     @State private var actionAlert: String?
 
-    public init(store: VibemuxStore) {
+    public init(store: VibemuxStore, isPopover: Bool = false) {
         self.store = store
+        self.isPopover = isPopover
     }
 
     public var body: some View {
@@ -97,7 +99,7 @@ public struct WorktreesSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: 600, height: 500)
+        .frame(width: isPopover ? 480 : 600, height: isPopover ? 440 : 500)
         #endif
     }
 

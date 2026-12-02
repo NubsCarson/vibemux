@@ -28,7 +28,7 @@ export function AddProjectDialog({ open, onOpenChange, busy, onSubmit }: AddProj
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>New Project</DialogTitle>
         <form
           onSubmit={(event) => {

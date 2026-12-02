@@ -190,15 +190,58 @@ public enum BridgeActor: String, Codable, Sendable, Hashable {
     case agent = "ActorAgent"
 }
 
-public enum McpAttachmentKind: String, Codable, Sendable, CaseIterable, Hashable {
-    case nubstack
-    case smthrs
-    case custom
+public enum TerminalRenderMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case clean = "Clean"
+    case raw = "Raw"
+
+    public var id: String { rawValue }
 }
 
-public enum McpTransportKind: String, Codable, Sendable, CaseIterable, Hashable {
+public enum McpAttachmentKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case nubstack
+    case smthrs
+    case bluebox
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .nubstack: "Nubstack"
+        case .smthrs: "Smthrs"
+        case .bluebox: "Bluebox"
+        case .custom: "Custom"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .nubstack: "cube.transparent"
+        case .smthrs: "cpu"
+        case .bluebox: "waveform"
+        case .custom: "puzzlepiece.extension"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).lowercased()
+        self = McpAttachmentKind(rawValue: raw) ?? .custom
+    }
+}
+
+public enum McpTransportKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
     case stdio
     case http
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .stdio: "stdio"
+        case .http: "HTTP"
+        }
+    }
 }
 
 public enum McpAttachmentStatus: String, Codable, Sendable, Hashable {
@@ -954,10 +997,35 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
         self.code = code
     }
 
-    /// Decodes a `#pair=<base64url>` link (full URL, fragment, or raw base64url token).
+    /// Decodes a `#pair=<base64url>` link, `vibemux://pair?...` deep link, fragment, or raw base64url token.
     public static func decode(from rawInput: String) throws -> PairingFragmentPayload {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            throw PairingFragmentError.missingFragment
+        }
+
+        // Support native custom scheme deep links:
+        //   vibemux://pair?url=http://10.0.0.243:4390&code=VBM-...
+        //   vibemux://pair?payload=<base64url>
+        //   vibemux://pair?pair=<base64url>
+        //   vibemux://pair#pair=<base64url>
+        if trimmed.lowercased().hasPrefix("vibemux://"),
+           let components = URLComponents(string: trimmed)
+        {
+            let items = components.queryItems ?? []
+            if let directURL = items.first(where: { $0.name == "url" })?.value,
+               let directCode = items.first(where: { $0.name == "code" })?.value
+            {
+                return try validate(url: directURL, code: directCode)
+            }
+            if let b64Query = items.first(where: { $0.name == "pair" || $0.name == "payload" })?.value,
+               !b64Query.isEmpty
+            {
+                return try decodeBase64URLPayload(b64Query)
+            }
+            if let fragment = components.fragment, !fragment.isEmpty {
+                return try decode(from: "#\(fragment)")
+            }
             throw PairingFragmentError.missingFragment
         }
 
@@ -978,6 +1046,10 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
             throw PairingFragmentError.missingFragment
         }
 
+        return try decodeBase64URLPayload(encoded)
+    }
+
+    private static func decodeBase64URLPayload(_ encoded: String) throws -> PairingFragmentPayload {
         var base64 = encoded
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -997,16 +1069,20 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
             throw PairingFragmentError.invalidPayloadJSON
         }
 
-        let cleanURL = decoded.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try validate(url: decoded.url, code: decoded.code)
+    }
+
+    private static func validate(url rawURL: String, code rawCode: String) throws -> PairingFragmentPayload {
+        let cleanURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = URL(string: cleanURL),
               let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               parsed.host != nil
         else {
-            throw PairingFragmentError.invalidDaemonURL(decoded.url)
+            throw PairingFragmentError.invalidDaemonURL(rawURL)
         }
 
-        let cleanCode = decoded.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanCode.isEmpty else {
             throw PairingFragmentError.emptyCode
         }
@@ -1125,6 +1201,10 @@ public struct NodeWrapperResponse: Codable, Sendable {
 
 public struct TaskWrapperResponse: Codable, Sendable {
     public let task: BridgeTaskRecord
+}
+
+public struct McpAttachmentWrapperResponse: Codable, Sendable {
+    public let attachment: McpAttachmentRecord
 }
 
 public struct DaemonErrorEnvelope: Codable, Sendable {

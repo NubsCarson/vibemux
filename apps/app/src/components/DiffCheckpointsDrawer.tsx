@@ -75,18 +75,18 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   return (
     <aside
       aria-label="Session diff and checkpoints"
-      className="fixed inset-y-0 right-0 z-30 flex min-h-0 w-full max-w-md flex-col border-l border-border bg-card shadow-lg lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:max-w-none lg:shrink-0 lg:bg-card/30 lg:shadow-none"
+      className="fixed inset-y-0 right-0 z-30 flex min-h-0 w-full max-w-md flex-col border-l border-foreground/10 bg-card/85 shadow-lg backdrop-blur-xl lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:max-w-none lg:shrink-0 lg:border-foreground/8 lg:bg-card/45 lg:shadow-none"
     >
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
-        <div className="inline-flex items-center gap-0.5 rounded-md bg-muted/80 p-0.5">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 px-3">
+        <div className="inline-flex items-center gap-0.5 rounded-lg border border-foreground/10 bg-foreground/5 p-0.5">
           <button
             type="button"
             aria-pressed={tab === "changes"}
             onClick={() => setTab("changes")}
             className={cn(
-              "min-h-9 rounded-sm px-2.5 text-xs font-medium transition-colors lg:min-h-7",
+              "min-h-9 rounded-md px-2.5 text-xs font-medium transition-colors lg:min-h-7",
               tab === "changes"
-                ? "bg-card text-foreground shadow-sm"
+                ? "bg-card/90 text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -97,9 +97,9 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             aria-pressed={tab === "checkpoints"}
             onClick={() => setTab("checkpoints")}
             className={cn(
-              "min-h-9 rounded-sm px-2.5 text-xs font-medium transition-colors lg:min-h-7",
+              "min-h-9 rounded-md px-2.5 text-xs font-medium transition-colors lg:min-h-7",
               tab === "checkpoints"
-                ? "bg-card text-foreground shadow-sm"
+                ? "bg-card/90 text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -114,7 +114,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             variant="ghost"
             size="sm"
             aria-label="Refresh Diff"
-            className="min-h-11 px-2 text-xs text-muted-foreground hover:text-foreground lg:h-7 lg:min-h-0"
+            className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground lg:h-7 lg:min-h-0"
             onClick={() => onRefresh(parseOptionalTurn(fromTurn), parseOptionalTurn(toTurn))}
           >
             Refresh
@@ -124,7 +124,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             variant="ghost"
             size="sm"
             aria-label="Close diff inspector"
-            className="min-h-11 px-2 text-muted-foreground hover:text-foreground lg:size-7 lg:min-h-0 lg:p-0"
+            className="min-h-11 rounded-md px-2 text-muted-foreground hover:bg-foreground/8 hover:text-foreground lg:size-7 lg:min-h-0 lg:p-0"
             onClick={onClose}
           >
             ×
@@ -142,7 +142,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
 
       {tab === "changes" ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 border-b border-foreground/8 px-3 py-2">
             <div className="flex items-center gap-1.5">
               <Label htmlFor="diff-from-turn" className="text-xs text-muted-foreground">
                 From
@@ -193,7 +193,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
           </div>
 
           {diff && diff.files.length > 0 ? (
-            <ul className="max-h-36 shrink-0 divide-y divide-border/50 overflow-y-auto border-b border-border/60 px-3 py-1">
+            <ul className="max-h-36 shrink-0 divide-y divide-foreground/8 overflow-y-auto border-b border-foreground/8 px-3 py-1">
               {diff.files.map((file) => (
                 <li
                   key={file.path}
@@ -212,7 +212,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
           <div
             role="region"
             aria-label="Unified diff patch"
-            className="min-h-0 flex-1 overflow-auto bg-background/60 p-3 font-mono text-xs leading-relaxed"
+            className="min-h-0 flex-1 overflow-auto bg-background/40 p-3 font-mono text-xs leading-relaxed"
           >
             {patchLines.length === 0 ? (
               <p className="text-muted-foreground">No uncommitted or turn-to-turn diff for this range.</p>
@@ -232,7 +232,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
           {checkpoints.length === 0 ? (
             <EmptyState title="No git checkpoints captured yet" className="p-6" />
           ) : (
-            <ul className="flex flex-col divide-y divide-border">
+            <ul className="flex flex-col divide-y divide-foreground/8">
               {checkpoints.map((cp) => (
                 <li
                   key={`${cp.sessionId}:${cp.turn}:${cp.commitSha}`}
@@ -252,7 +252,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="min-h-11 w-full text-xs lg:h-7 lg:min-h-0"
+                    className="min-h-11 w-full rounded-lg border-foreground/15 bg-card/50 text-xs hover:bg-foreground/8 lg:h-7 lg:min-h-0"
                     loading={busyAction === `rollback:${sessionId}:${cp.turn}`}
                     onClick={() => onRollback(cp.turn)}
                   >

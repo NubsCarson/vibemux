@@ -724,7 +724,8 @@ async function routeControlSubsystems(
   if (method === "POST" && path === "/api/mcp/attachments") {
     const body = await readJsonBody(req);
     const rawKind = asOptionalString(body, "kind") ?? "custom";
-    const kind: McpAttachmentKind = rawKind === "nubstack" || rawKind === "smthrs" ? rawKind : "custom";
+    const kind: McpAttachmentKind =
+      rawKind === "nubstack" || rawKind === "smthrs" || rawKind === "bluebox" ? rawKind : "custom";
     const rawTransport = asOptionalString(body, "transport") ?? "stdio";
     const transport: McpTransportKind = rawTransport === "http" ? "http" : "stdio";
     const attachment = await daemon.attachMcpServer({
@@ -761,7 +762,7 @@ export interface RunningDaemonServer {
 
 export async function startDaemonServer(options: StartDaemonServerOptions): Promise<RunningDaemonServer> {
   const host = options.host ?? "127.0.0.1";
-  const requestedPort = options.port ?? 4290;
+  const requestedPort = options.port ?? 4390;
   const loopbackOnly = isLoopbackBindHost(host);
   const authToken = options.token ?? process.env.VIBEMUX_TOKEN ?? "";
   if (!loopbackOnly && authToken.length === 0) {

@@ -8,20 +8,22 @@ public struct DiffInspectorView: View {
     }
 
     @Bindable var store: VibemuxStore
+    public let embeddedInInspector: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: Tab = .changes
     @State private var selectedFilePath: String?
     @State private var pendingRollbackTurn: Int?
 
-    public init(store: VibemuxStore) {
+    public init(store: VibemuxStore, embeddedInInspector: Bool = false) {
         self.store = store
+        self.embeddedInInspector = embeddedInInspector
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             inspectorHeader
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            Divider().opacity(0.35)
 
             if let error = store.diffError {
                 errorBanner(error)
@@ -41,12 +43,7 @@ public struct DiffInspectorView: View {
                 }
             }
         }
-        .background(VibemuxTheme.elevatedSurface(for: colorScheme))
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(VibemuxTheme.hairline(for: colorScheme))
-                .frame(width: 1)
-        }
+        .background(embeddedInInspector ? Color.clear : VibemuxTheme.canvasBackground(for: colorScheme))
         .alert(
             "Rollback to Turn \(pendingRollbackTurn ?? 0)?",
             isPresented: Binding(

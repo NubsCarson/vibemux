@@ -4,6 +4,7 @@ import path from "node:path";
 import { VIBEMUX_VERSION } from "@vibemux/core";
 import { startDaemonServer, type ControlPlaneSnapshot } from "@vibemux/daemon";
 import {
+  DEFAULT_DAEMON_PORT,
   assertContainedPath,
   daemonErrorResult,
   daemonRequest,
@@ -146,11 +147,11 @@ async function runDaemonStart(
   rootDir: string,
   cwd: string,
 ): Promise<CommandResult> {
-  const defaultPort = Number.parseInt(process.env.VIBEMUX_PORT ?? "4290", 10);
+  const defaultPort = Number.parseInt(process.env.VIBEMUX_PORT ?? String(DEFAULT_DAEMON_PORT), 10);
   const parsedPort = parseIntegerFlag(
     flags.port,
     "port",
-    Number.isSafeInteger(defaultPort) && defaultPort >= 0 && defaultPort <= 65535 ? defaultPort : 4290,
+    Number.isSafeInteger(defaultPort) && defaultPort >= 0 && defaultPort <= 65535 ? defaultPort : DEFAULT_DAEMON_PORT,
     0,
     65535,
   );
@@ -375,9 +376,9 @@ async function runDaemonStatus(
 export const daemonCommand = defineCommand({
   name: "daemon",
   summary: "Start, stop, or inspect the persistent vibemux control plane daemon",
-  usage: "pnpm cli daemon <start|stop|status|health> [--port 4290] [--host 127.0.0.1] [--data-dir ~/.vibemux] [--ui-dir apps/app/dist] [--json]",
+  usage: "pnpm cli daemon <start|stop|status|health> [--port 4390] [--host 127.0.0.1] [--data-dir ~/.vibemux] [--ui-dir apps/app/dist] [--json]",
   flags: {
-    port: { kind: "string", short: "p", description: "Daemon TCP port (default VIBEMUX_PORT or 4290)" },
+    port: { kind: "string", short: "p", description: "Daemon TCP port (default VIBEMUX_PORT or 4390)" },
     host: { kind: "string", description: "Bind or target host (default 127.0.0.1)" },
     "data-dir": { kind: "string", description: "Data directory for SQLite, attic, and daemon.pid (default ~/.vibemux)" },
     "ui-dir": { kind: "string", description: "Built PWA static directory to serve alongside /api and /mcp" },

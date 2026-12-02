@@ -383,11 +383,11 @@ export const pairCommand = defineCommand({
 
 export const mcpCommand = defineCommand({
   name: "mcp",
-  summary: "Serve vibemux over MCP stdio or attach external nubstack/smthrs/custom MCP servers",
-  usage: "pnpm cli mcp <serve [--data-dir ~/.vibemux] | attach --kind nubstack|smthrs|custom --name <name> --transport stdio|http --target <cmdOrUrl> | ls> [--json]",
+  summary: "Serve vibemux over MCP stdio or attach external nubstack/smthrs/bluebox/custom MCP servers",
+  usage: "pnpm cli mcp <serve [--data-dir ~/.vibemux] | attach --kind nubstack|smthrs|bluebox|custom --name <name> --transport stdio|http --target <cmdOrUrl> | ls> [--json]",
   flags: {
     "data-dir": { kind: "string", description: "Data directory for local MCP stdio server (default ~/.vibemux)" },
-    kind: { kind: "string", description: "Attachment kind (nubstack|smthrs|custom)" },
+    kind: { kind: "string", description: "Attachment kind (nubstack|smthrs|bluebox|custom)" },
     name: { kind: "string", description: "Attachment display name" },
     transport: { kind: "string", description: "MCP transport (stdio|http)" },
     target: { kind: "string", description: "Command (for stdio) or URL (for http)" },
@@ -423,12 +423,16 @@ export const mcpCommand = defineCommand({
           return {
             ok: false,
             message:
-              "Usage: pnpm cli mcp attach --kind nubstack|smthrs|custom --name <name> --transport stdio|http --target <cmdOrUrl>",
+              "Usage: pnpm cli mcp attach --kind nubstack|smthrs|bluebox|custom --name <name> --transport stdio|http --target <cmdOrUrl>",
             exitCode: 2,
           };
         }
-        if (kind !== "nubstack" && kind !== "smthrs" && kind !== "custom") {
-          return { ok: false, message: `Invalid --kind "${kind}". Expected nubstack, smthrs, or custom.`, exitCode: 2 };
+        if (kind !== "nubstack" && kind !== "smthrs" && kind !== "bluebox" && kind !== "custom") {
+          return {
+            ok: false,
+            message: `Invalid --kind "${kind}". Expected nubstack, smthrs, bluebox, or custom.`,
+            exitCode: 2,
+          };
         }
         if (transport !== "stdio" && transport !== "http") {
           return { ok: false, message: `Invalid --transport "${transport}". Expected stdio or http.`, exitCode: 2 };

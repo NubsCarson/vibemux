@@ -8,13 +8,14 @@ struct VibemuxMacApp: App {
     var body: some Scene {
         WindowGroup {
             MacWorkspaceRootView(store: store)
-                .frame(minWidth: 940, minHeight: 620)
+                .frame(minWidth: 960, minHeight: 620)
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1320, height: 840)
+        .windowStyle(.automatic)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1360, height: 860)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Project…") {
@@ -46,6 +47,13 @@ struct VibemuxMacApp: App {
                 }
                 .keyboardShortcut("d", modifiers: .command)
 
+                Button("Toggle Clean / Raw Output") {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.terminalMode = store.terminalMode == .clean ? .raw : .clean
+                    }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+
                 Button("Refresh Snapshot") {
                     Task { await store.refreshSnapshot() }
                 }
@@ -59,7 +67,7 @@ struct VibemuxMacApp: App {
                 Button("Worktrees & Disk…") {
                     store.activeSheet = .worktrees
                 }
-                Button("Mesh & Approvals…") {
+                Button("Mesh, Approvals & MCP…") {
                     store.activeSheet = .mesh
                 }
                 Button("Pair Mobile QR…") {
@@ -92,7 +100,7 @@ struct VibemuxMacApp: App {
 
     private func handleIncomingURL(_ url: URL) {
         let raw = url.absoluteString
-        guard raw.contains("#pair=") else { return }
+        guard raw.contains("#pair=") || url.scheme?.lowercased() == "vibemux" else { return }
         Task {
             _ = await store.redeemPairingLink(raw, deviceLabel: "vibemux-mac")
         }

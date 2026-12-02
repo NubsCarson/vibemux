@@ -2,6 +2,8 @@
 import { execFileSync, spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -507,7 +509,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         "--kind",
         "WindowsGpu",
         "--endpoint",
-        "https://win-gpu.tailnet.ts.net:4290",
+        "https://win-gpu.tailnet.ts.net:4390",
         "--url",
         running.url,
       ]);
@@ -611,6 +613,88 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       ]);
       expect(attachedSmthrs.code).toBe(0);
       expect(attachedSmthrs.payload.data?.attachment.kind).toBe("smthrs");
+
+      const mockBluebox = http.createServer((req, res) => {
+        if (req.url === "/health") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, service: "bluebox", version: "0.1.0", daemonStatus: "DaemonReady" }));
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false }));
+      });
+      await new Promise<void>((resolveReady) => {
+        mockBluebox.listen(0, "127.0.0.1", () => resolveReady());
+      });
+      try {
+        const blueboxPort = (mockBluebox.address() as AddressInfo).port;
+        const attachedBluebox = await runJson<{
+          readonly attachment: { readonly kind: string; readonly name: string; readonly status: string; readonly toolsCount: number };
+        }>([
+          "mcp",
+          "attach",
+          "--kind",
+          "bluebox",
+          "--name",
+          "bluebox",
+          "--transport",
+          "http",
+          "--target",
+          `http://127.0.0.1:${String(blueboxPort)}/mcp`,
+          "--url",
+          running.url,
+        ]);
+        expect(attachedBluebox.code).toBe(0);
+        expect(attachedBluebox.payload.data?.attachment.kind).toBe("bluebox");
+        expect(attachedBluebox.payload.data?.attachment.status).toBe("attached");
+        expect(attachedBluebox.payload.data?.attachment.toolsCount).toBe(14);
+      } finally {
+        await new Promise<void>((resolveClose) => {
+          mockBluebox.close(() => resolveClose());
+          mockBluebox.closeAllConnections();
+        });
+      }
+
+      const badKind = await runJson([
+        "mcp",
+        "attach",
+        "--kind",
+        "bogus",
+        "--name",
+        "bad",
+        "--transport",
+        "stdio",
+        "--target",
+        "echo hi",
+        "--url",
+        running.url,
+      ]);
+      expect(badKind.code).toBe(2);
+      expect(badKind.payload.error).toContain("bluebox");
+
+      const daemonHelp = await runJson<{ readonly usage: string; readonly flags: { readonly port: { readonly description: string } } }>([
+        "daemon",
+        "--help",
+      ]);
+      expect(daemonHelp.code).toBe(0);
+      expect(daemonHelp.payload.data?.usage).toContain("4390");
+      expect(daemonHelp.payload.data?.flags.port.description).toContain("4390");
+
+      const prevPort = process.env.VIBEMUX_PORT;
+      const prevUrl = process.env.VIBEMUX_URL;
+      try {
+        delete process.env.VIBEMUX_URL;
+        process.env.VIBEMUX_PORT = String(running.port);
+        const envOverrideHealth = await runJson<{ readonly ok: boolean; readonly url: string }>(["daemon", "health"]);
+        expect(envOverrideHealth.code).toBe(0);
+        expect(envOverrideHealth.payload.data?.ok).toBe(true);
+        expect(envOverrideHealth.payload.data?.url).toBe(`http://127.0.0.1:${String(running.port)}`);
+      } finally {
+        if (prevPort === undefined) delete process.env.VIBEMUX_PORT;
+        else process.env.VIBEMUX_PORT = prevPort;
+        if (prevUrl === undefined) delete process.env.VIBEMUX_URL;
+        else process.env.VIBEMUX_URL = prevUrl;
+      }
 
       const skillPath = await runJson<{ readonly path: string }>(["skill", "path"]);
       expect(skillPath.code).toBe(0);
@@ -1041,7 +1125,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
     const embeddedCreds = await runJson<{ readonly code: string }>([
       "ls",
       "--url",
-      "http://admin:secret@127.0.0.1:4290",
+      "http://admin:secret@127.0.0.1:4390",
     ]);
     expect(embeddedCreds.code).toBe(2);
     expect(embeddedCreds.payload.ok).toBe(false);

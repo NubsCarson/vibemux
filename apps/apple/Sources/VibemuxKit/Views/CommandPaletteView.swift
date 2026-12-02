@@ -109,12 +109,8 @@ public struct CommandPaletteView: View {
                 .frame(maxHeight: 380)
             }
             .frame(maxWidth: 560)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+            .vibemuxGlassSurface(cornerRadius: 18, interactive: false)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.16), radius: 32, y: 14)
             .padding(24)
         }
         .onAppear {

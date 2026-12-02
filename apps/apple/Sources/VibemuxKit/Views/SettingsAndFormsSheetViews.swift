@@ -49,7 +49,7 @@ public struct SettingsSheetView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Daemon URL")
                             .font(.system(size: 12, weight: .medium))
-                        TextField("http://127.0.0.1:4290", text: $baseURL)
+                        TextField("http://127.0.0.1:4390", text: $baseURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
 

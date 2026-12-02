@@ -114,6 +114,28 @@ public struct AnsiTerminalLine: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct AnsiCleanBlock: Identifiable, Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case command
+        case statusSuccess
+        case statusWarning
+        case statusError
+        case output
+    }
+
+    public let id: Int
+    public let kind: Kind
+    public let startLine: Int
+    public let lines: [AnsiTerminalLine]
+
+    public init(id: Int, kind: Kind, startLine: Int, lines: [AnsiTerminalLine]) {
+        self.id = id
+        self.kind = kind
+        self.startLine = startLine
+        self.lines = lines
+    }
+}
+
 // MARK: - Fast ANSI SGR + OSC 7501 Parser
 
 public enum AnsiParser {
@@ -247,6 +269,155 @@ public enum AnsiParser {
             )
         }
         return result
+    }
+
+    /// Filters noisy shell prompt echoes & blank control lines into crisp, scannable output blocks for Clean mode.
+    public static func parseCleanBlocks(
+        _ raw: String,
+        palette: AnsiTerminalPalette = .dark,
+        fontSize: CGFloat = 13,
+        maxLines: Int = 2000
+    ) -> [AnsiCleanBlock] {
+        let allLines = parseLines(raw, palette: palette, fontSize: fontSize, maxLines: maxLines)
+        guard !allLines.isEmpty else { return [] }
+
+        var blocks: [AnsiCleanBlock] = []
+        var buffer: [AnsiTerminalLine] = []
+        var blockId = 0
+
+        func flushBuffer() {
+            guard !buffer.isEmpty else { return }
+            let kind = classifyBlock(buffer)
+            blocks.append(
+                AnsiCleanBlock(
+                    id: blockId,
+                    kind: kind,
+                    startLine: buffer[0].lineNumber,
+                    lines: buffer
+                )
+            )
+            blockId += 1
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        for line in allLines {
+            let trimmed = line.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Blank line separates output blocks cleanly
+            if trimmed.isEmpty {
+                flushBuffer()
+                continue
+            }
+
+            // Skip noisy shell login/init/bare prompt echoes
+            if isShellNoiseLine(trimmed) {
+                flushBuffer()
+                continue
+            }
+
+            // Command invocation starts a distinct crisp command block
+            if isCommandPromptLine(trimmed) {
+                flushBuffer()
+                blocks.append(
+                    AnsiCleanBlock(
+                        id: blockId,
+                        kind: .command,
+                        startLine: line.lineNumber,
+                        lines: [line]
+                    )
+                )
+                blockId += 1
+                continue
+            }
+
+            // Keep single-line highlighted status markers crisp
+            if let singleStatus = singleLineStatusKind(trimmed), buffer.isEmpty {
+                blocks.append(
+                    AnsiCleanBlock(
+                        id: blockId,
+                        kind: singleStatus,
+                        startLine: line.lineNumber,
+                        lines: [line]
+                    )
+                )
+                blockId += 1
+                continue
+            }
+
+            buffer.append(line)
+        }
+        flushBuffer()
+        return blocks
+    }
+
+    private static func isShellNoiseLine(_ trimmed: String) -> Bool {
+        // Bare prompt indicators & zsh partial-line '%' markers
+        if trimmed == "%" || trimmed == "$" || trimmed == "#" || trimmed == ">" || trimmed == "❯" || trimmed == "➜" {
+            return true
+        }
+        if trimmed.hasPrefix("Last login:") || trimmed.hasPrefix("Restored session:") {
+            return true
+        }
+        if trimmed.hasPrefix("The default interactive shell is now zsh")
+            || trimmed.hasPrefix("To update your account to use zsh")
+            || trimmed.hasPrefix("For more details, please visit https://support.apple.com/")
+        {
+            return true
+        }
+        if trimmed.hasPrefix("export PS1=") || trimmed.hasPrefix("PROMPT_COMMAND=") || trimmed.hasPrefix("unset PROMPT_COMMAND") {
+            return true
+        }
+        // Bare interactive shell prompt with no command following it (e.g., "nubs@mac vibemux %", "➜  vibemux git:(develop)")
+        if (trimmed.hasSuffix(" %") || trimmed.hasSuffix(" $") || trimmed.hasSuffix(" ❯"))
+            && trimmed.count <= 96
+            && (trimmed.contains("@") || trimmed.hasPrefix("~") || trimmed.hasPrefix("➜") || trimmed.hasPrefix("["))
+        {
+            return true
+        }
+        // Pure separator noise of repeated box or control chars only
+        if trimmed.allSatisfy({ $0 == "─" || $0 == "━" || $0 == "═" || $0 == "-" }) && trimmed.count >= 16 {
+            return true
+        }
+        return false
+    }
+
+    private static func isCommandPromptLine(_ trimmed: String) -> Bool {
+        if (trimmed.hasPrefix("$ ") || trimmed.hasPrefix("❯ ") || trimmed.hasPrefix("› ")) && trimmed.count > 2 {
+            return true
+        }
+        // Prompt with command after `% ` e.g. "nubs@mac repo % pnpm test"
+        if let pctRange = trimmed.range(of: " % "),
+           trimmed[..<pctRange.lowerBound].contains("@") || trimmed.hasPrefix("~")
+        {
+            let after = trimmed[pctRange.upperBound...].trimmingCharacters(in: .whitespaces)
+            return !after.isEmpty
+        }
+        return false
+    }
+
+    private static func singleLineStatusKind(_ trimmed: String) -> AnsiCleanBlock.Kind? {
+        guard trimmed.count <= 140 else { return nil }
+        let lower = trimmed.lowercased()
+        if trimmed.hasPrefix("✓") || trimmed.hasPrefix("✔") || trimmed.hasPrefix("PASS ") || lower.hasPrefix("ok:") {
+            return .statusSuccess
+        }
+        if trimmed.hasPrefix("⚠") || lower.hasPrefix("warn:") || lower.hasPrefix("warning:") {
+            return .statusWarning
+        }
+        if trimmed.hasPrefix("✗") || trimmed.hasPrefix("✖") || trimmed.hasPrefix("FAIL ") || lower.hasPrefix("error:") {
+            return .statusError
+        }
+        return nil
+    }
+
+    private static func classifyBlock(_ lines: [AnsiTerminalLine]) -> AnsiCleanBlock.Kind {
+        if lines.count == 1, let first = lines.first {
+            let trimmed = first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let status = singleLineStatusKind(trimmed) {
+                return status
+            }
+        }
+        return .output
     }
 
     // MARK: - Internal Engine

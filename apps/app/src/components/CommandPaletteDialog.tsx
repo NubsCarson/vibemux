@@ -123,7 +123,7 @@ function ArchiveResultsSection({ state, onSelectHit }: ArchiveResultsSectionProp
   }
   if (state.searchResults.length > 0) {
     return (
-      <section className="flex flex-col gap-0.5 border-t border-border pt-2">
+      <section className="flex flex-col gap-0.5 border-t border-foreground/8 pt-2">
         <span className="px-2 py-1 text-xs font-medium text-muted-foreground">
           Archive Matches ({state.searchResults.length})
         </span>
@@ -132,7 +132,7 @@ function ArchiveResultsSection({ state, onSelectHit }: ArchiveResultsSectionProp
             key={`${hit.sessionId}:${hit.updatedAt}`}
             type="button"
             onClick={() => onSelectHit(hit.projectId, hit.sessionId)}
-            className="flex min-h-11 flex-col gap-1 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground sm:min-h-0"
+            className="flex min-h-11 flex-col gap-1 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-foreground/8 hover:text-foreground sm:min-h-0"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-mono font-medium text-foreground">{hit.sessionId}</span>
@@ -148,7 +148,7 @@ function ArchiveResultsSection({ state, onSelectHit }: ArchiveResultsSectionProp
   }
   if (state.searchQuery) {
     return (
-      <p className="border-t border-border px-2.5 pt-2.5 text-xs text-muted-foreground">
+      <p className="border-t border-foreground/8 px-2.5 pt-2.5 text-xs text-muted-foreground">
         No archive transcript matches for &ldquo;{state.searchQuery}&rdquo;.
       </p>
     );
@@ -226,11 +226,11 @@ export function CommandPaletteDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg gap-0 overflow-hidden p-0">
+      <DialogContent className="max-w-lg gap-0 overflow-hidden rounded-xl border-foreground/10 bg-popover/85 p-0 shadow-lg backdrop-blur-xl">
         <DialogTitle className="sr-only">Command Palette</DialogTitle>
         <form
           onSubmit={handleSearchSubmit}
-          className="flex items-center gap-2 border-b border-border px-3 py-2.5 pr-10"
+          className="flex items-center gap-2 border-b border-foreground/8 px-3 py-2.5 pr-10"
         >
           <Input
             aria-label="Command palette and FTS5 archive search"
@@ -244,7 +244,7 @@ export function CommandPaletteDialog({
               type="submit"
               variant="secondary"
               size="sm"
-              className="min-h-11 shrink-0 sm:h-7 sm:min-h-0"
+              className="min-h-11 shrink-0 rounded-full sm:h-7 sm:min-h-0"
               loading={state.searchLoading}
             >
               Search Archive
@@ -268,7 +268,7 @@ export function CommandPaletteDialog({
                         onSelectProjectSession(project.id, project.rootSessionId || project.id),
                       )
                     }
-                    className="flex min-h-11 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground sm:min-h-0"
+                    className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-foreground/8 hover:text-foreground sm:min-h-0"
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       {root ? <OscStatusBadge state={normalizeOscState(root)} dotOnly /> : null}
@@ -297,7 +297,7 @@ export function CommandPaletteDialog({
                   onClick={() =>
                     closeAndRun(() => onSelectProjectSession(session.projectId, session.id))
                   }
-                  className="flex min-h-11 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground sm:min-h-0"
+                  className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-foreground/8 hover:text-foreground sm:min-h-0"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <OscStatusBadge state={normalizeOscState(session)} dotOnly />
@@ -320,7 +320,7 @@ export function CommandPaletteDialog({
                   key={action.id}
                   type="button"
                   onClick={() => closeAndRun(action.run)}
-                  className="flex min-h-11 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground sm:min-h-0"
+                  className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-foreground/8 hover:text-foreground sm:min-h-0"
                 >
                   <span className="text-foreground">{action.label}</span>
                   <span className="font-mono text-xs text-muted-foreground">{action.hint}</span>

@@ -189,9 +189,11 @@ export interface BridgeTaskRecord {
   readonly updatedAt: number;
 }
 
+export type McpAttachmentKind = "nubstack" | "smthrs" | "bluebox" | "custom";
+
 export interface McpAttachmentRecord {
   readonly id: string;
-  readonly kind: string;
+  readonly kind: McpAttachmentKind;
   readonly name: string;
   readonly transport: string;
   readonly commandOrUrl: string;
@@ -284,7 +286,7 @@ export interface ControlPlaneTransport {
 
 export type NormalizedOscState = "working" | "idle" | "blocked" | "done" | "archived";
 
-export const DEFAULT_OFFLINE_REASON = "Daemon offline — start with: vibemux daemon start";
+export const DEFAULT_OFFLINE_REASON = "Daemon offline on :4390 — start with: vibemux daemon start";
 export const AUTH_REQUIRED_REASON = "Authentication required — pair mobile or supply a valid Bearer token";
 
 const VALID_WORKTREE_STATUSES: ReadonlySet<WorktreeStatus> = new Set([
@@ -380,7 +382,7 @@ function parseDaemon(raw: unknown): DaemonInfo {
   const obj = isRecord(raw) ? raw : {};
   return {
     pid: readNumber(obj, "pid"),
-    port: readNumber(obj, "port", 4290),
+    port: readNumber(obj, "port", 4390),
     uptimeMs: readNumber(obj, "uptimeMs"),
     dataDir: readString(obj, "dataDir"),
     harnesses: parseArray(obj.harnesses, parseHarness),
@@ -514,11 +516,18 @@ function parseTask(raw: Record<string, unknown>): BridgeTaskRecord {
   };
 }
 
+export function normalizeMcpAttachmentKind(raw: unknown): McpAttachmentKind {
+  if (raw === "nubstack" || raw === "smthrs" || raw === "bluebox" || raw === "custom") {
+    return raw;
+  }
+  return "custom";
+}
+
 function parseMcpAttachment(raw: Record<string, unknown>): McpAttachmentRecord {
   const id = readString(raw, "id");
   return {
     id,
-    kind: readString(raw, "kind", "custom"),
+    kind: normalizeMcpAttachmentKind(raw.kind),
     name: readString(raw, "name", id),
     transport: readString(raw, "transport", "stdio"),
     commandOrUrl: readString(raw, "commandOrUrl"),

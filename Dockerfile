@@ -61,14 +61,14 @@ ENV NODE_ENV=production \
     HOME=/data \
     VIBEMUX_HOME=/data \
     VIBEMUX_HOST=0.0.0.0 \
-    VIBEMUX_PORT=4290
+    VIBEMUX_PORT=4390
 
 VOLUME ["/data"]
 
-EXPOSE 4290
+EXPOSE 4390
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e 'const headers = process.env.VIBEMUX_TOKEN ? { authorization: "Bearer " + process.env.VIBEMUX_TOKEN } : {}; fetch("http://127.0.0.1:" + (process.env.VIBEMUX_PORT || "4290") + "/api/health", { headers, signal: AbortSignal.timeout(4000) }).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));'
+  CMD node -e 'const headers = process.env.VIBEMUX_TOKEN ? { authorization: "Bearer " + process.env.VIBEMUX_TOKEN } : {}; fetch("http://127.0.0.1:" + (process.env.VIBEMUX_PORT || "4390") + "/api/health", { headers, signal: AbortSignal.timeout(4000) }).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));'
 
 ENTRYPOINT ["node", "/app/packages/cli/src/main.ts"]
 CMD ["daemon", "start", "--data-dir", "/data", "--ui-dir", "/app/apps/app/dist"]

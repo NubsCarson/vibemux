@@ -68,7 +68,7 @@ private let sampleSnapshotJSON = #"""
   "version": "0.1.0",
   "daemon": {
     "pid": 8412,
-    "port": 4290,
+    "port": 4390,
     "uptimeMs": 124500,
     "dataDir": "/Users/nubs/.vibemux",
     "harnesses": [
@@ -191,7 +191,7 @@ private let sampleSnapshotJSON = #"""
       "id": "gpu-box",
       "name": "RTX 5090 Node",
       "kind": "WindowsGpu",
-      "endpoint": "http://100.64.0.9:4290",
+      "endpoint": "http://100.64.0.9:4390",
       "online": true,
       "capabilities": ["codex", "cuda"],
       "allowedCapabilities": ["codex"],
@@ -224,6 +224,15 @@ private let sampleSnapshotJSON = #"""
       "commandOrUrl": "nubstack mcp",
       "status": "attached",
       "toolsCount": 14
+    },
+    {
+      "id": "mcp-bluebox",
+      "kind": "bluebox",
+      "name": "Bluebox Voice",
+      "transport": "http",
+      "commandOrUrl": "http://127.0.0.1:4290/mcp",
+      "status": "attached",
+      "toolsCount": 8
     }
   ],
   "audit": [
@@ -250,7 +259,7 @@ struct VibemuxKitTests {
         #expect(snapshot.connected == true)
         #expect(snapshot.version == "0.1.0")
         #expect(snapshot.daemon.pid == 8412)
-        #expect(snapshot.daemon.port == 4290)
+        #expect(snapshot.daemon.port == 4390)
         #expect(snapshot.daemon.harnesses.count == 4)
 
         #expect(snapshot.projects.count == 1)
@@ -276,8 +285,43 @@ struct VibemuxKitTests {
         #expect(snapshot.nodes[0].kind == .windowsGpu)
         #expect(snapshot.tasks[0].status == .pendingApproval)
         #expect(snapshot.tasks[0].decidedBy == .human)
+        #expect(snapshot.mcpAttachments.count == 2)
         #expect(snapshot.mcpAttachments[0].kind == .nubstack)
+        #expect(snapshot.mcpAttachments[1].kind == .bluebox)
+        #expect(snapshot.mcpAttachments[1].kind.sfSymbol == "waveform")
         #expect(snapshot.audit.count == 1)
+    }
+
+    @Test("Defaults loopback daemon port to 4390 to coexist with Bluebox on 4290")
+    func defaultPort4390() {
+        #expect(DaemonConnectionConfig.defaultLoopbackURL == "http://127.0.0.1:4390")
+        let cfg = DaemonConnectionConfig.loadDefault(environment: [:], defaults: UserDefaults(suiteName: "dev.vibemux.test.empty.\(UUID().uuidString)")!)
+        #expect(cfg.baseURL == "http://127.0.0.1:4390")
+    }
+
+    @Test("Clean mode filters shell prompt noise and groups scannable output blocks")
+    func cleanModeBlockParsing() {
+        let noisyPTY = """
+        Last login: Tue Dec  2 00:00:00 on ttys001
+        The default interactive shell is now zsh.
+        nubs@mac vibemux %
+        %
+        $ pnpm test
+        \u{1B}[32m✓ All 42 tests passed\u{1B}[0m
+
+        Output summary line 1
+        Output summary line 2
+        nubs@mac vibemux %
+        """
+
+        let blocks = AnsiParser.parseCleanBlocks(noisyPTY, palette: .dark)
+        #expect(blocks.count == 3)
+        #expect(blocks[0].kind == .command)
+        #expect(blocks[0].lines[0].plainText == "$ pnpm test")
+        #expect(blocks[1].kind == .statusSuccess)
+        #expect(blocks[1].lines[0].plainText == "✓ All 42 tests passed")
+        #expect(blocks[2].kind == .output)
+        #expect(blocks[2].lines.count == 2)
     }
 
     @Test("Strips Rex OSC 7501 and terminal control sequences while rendering ANSI SGR colors")
@@ -321,23 +365,30 @@ struct VibemuxKitTests {
         #expect(lightRuns.first?.foregroundColor == AnsiTerminalPalette.light.standard[1])
     }
 
-    @Test("Decodes #pair= base64url fragments and rejects invalid inputs")
+    @Test("Decodes #pair= base64url fragments and vibemux://pair deep links")
     func pairingFragmentDecoding() throws {
-        let json = #"{"url":"http://100.64.18.4:4290/","code":"VBM-9942-ABCD"}"#
+        let json = #"{"url":"http://100.64.18.4:4390/","code":"VBM-9942-ABCD"}"#
         let base64url = Data(json.utf8)
             .base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
 
-        let fullURL = "http://100.64.18.4:4290/#pair=\(base64url)"
+        let fullURL = "http://100.64.18.4:4390/#pair=\(base64url)"
         let decoded = try PairingFragmentPayload.decode(from: fullURL)
-        #expect(decoded.url == "http://100.64.18.4:4290")
+        #expect(decoded.url == "http://100.64.18.4:4390")
         #expect(decoded.code == "VBM-9942-ABCD")
 
         // Also supports fragment-only input
         let fromFragment = try PairingFragmentPayload.decode(from: "#pair=\(base64url)")
         #expect(fromFragment == decoded)
+
+        // Supports vibemux://pair?url=...&code=... and vibemux://pair?payload=<base64url>
+        let deepLinkQuery = "vibemux://pair?url=http://100.64.18.4:4390/&code=VBM-9942-ABCD"
+        #expect(try PairingFragmentPayload.decode(from: deepLinkQuery) == decoded)
+
+        let deepLinkPayload = "vibemux://pair?payload=\(base64url)"
+        #expect(try PairingFragmentPayload.decode(from: deepLinkPayload) == decoded)
 
         // Rejects non-http(s) URL scheme
         let badSchemeJson = #"{"url":"javascript:alert(1)","code":"1234"}"#
@@ -348,7 +399,7 @@ struct VibemuxKitTests {
 
         // Rejects missing fragment
         #expect(throws: PairingFragmentError.missingFragment) {
-            try PairingFragmentPayload.decode(from: "http://127.0.0.1:4290/no-pair-here")
+            try PairingFragmentPayload.decode(from: "http://127.0.0.1:4390/no-pair-here")
         }
     }
 
@@ -377,7 +428,7 @@ struct VibemuxKitTests {
 
         let client = DaemonClient(
             config: DaemonConnectionConfig(
-                baseURL: "http://127.0.0.1:4290",
+                baseURL: "http://127.0.0.1:4390",
                 bearerToken: "vbm_test_paired_token_123456"
             ),
             sessionConfiguration: sessionConfig
@@ -457,7 +508,7 @@ struct VibemuxKitTests {
         // 4. Pairing redeem hits target URL without sending old Bearer token
         MockURLProtocol.setHandler { request in
             #expect(request.httpMethod == "POST")
-            #expect(request.url?.absoluteString == "http://100.64.9.9:4290/api/pair/redeem")
+            #expect(request.url?.absoluteString == "http://100.64.9.9:4390/api/pair/redeem")
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
             let resp = HTTPURLResponse(
                 url: request.url!,
@@ -469,7 +520,7 @@ struct VibemuxKitTests {
         }
 
         let redeemed = try await client.redeemPairing(
-            targetBaseURL: "http://100.64.9.9:4290",
+            targetBaseURL: "http://100.64.9.9:4390",
             code: "PAIR-123",
             label: "vibemux-ios"
         )

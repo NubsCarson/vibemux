@@ -1,37 +1,156 @@
+#if os(macOS)
 import SwiftUI
 
 public struct MacWorkspaceRootView: View {
     @Bindable var store: VibemuxStore
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     public init(store: VibemuxStore) {
         self.store = store
     }
 
-    public var body: some View {
-        ZStack {
-            HStack(spacing: 0) {
-                SidebarView(store: store)
-                    .frame(width: 256)
-
-                Rectangle()
-                    .fill(VibemuxTheme.hairline(for: colorScheme))
-                    .frame(width: 1)
-
-                WorkspaceCanvasView(store: store)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if store.showDiffInspector && store.selectedSession != nil {
-                    DiffInspectorView(store: store)
-                        .frame(width: 390)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+    private var inspectorBinding: Binding<Bool> {
+        Binding(
+            get: { store.showDiffInspector && store.selectedSession != nil },
+            set: { next in
+                if next != store.showDiffInspector {
+                    store.toggleDiffInspector()
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: store.showDiffInspector)
+        )
+    }
+
+    public var body: some View {
+        ZStack {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
+                SidebarView(store: store)
+                    .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
+            } detail: {
+                WorkspaceCanvasView(store: store, showInlineHeader: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .navigationTitle(detailTitle)
+                    .navigationSubtitle(detailSubtitle)
+                    .toolbar {
+                        if store.selectedSession != nil {
+                            ToolbarItem(placement: .principal) {
+                                Picker("Output Mode", selection: $store.terminalMode) {
+                                    ForEach(TerminalRenderMode.allCases) { mode in
+                                        Text(mode.rawValue).tag(mode)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 126)
+                                .help("Switch between Clean scannable view and Raw terminal stream (⌥⌘R)")
+                            }
+                        }
+
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            if store.selectedSession != nil {
+                                Button {
+                                    store.toggleDiffInspector()
+                                } label: {
+                                    Label("Diff", systemImage: "doc.text.magnifyingglass")
+                                }
+                                .tint(store.showDiffInspector ? .accentColor : nil)
+                                .help("Toggle Diff & Checkpoints Inspector (⌘D)")
+                            }
+
+                            Button {
+                                store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
+                            } label: {
+                                Label("Sub-Agent", systemImage: "plus")
+                            }
+                            .disabled(store.projects.isEmpty)
+                            .help("Spawn Sub-Agent (⌘T)")
+
+                            Button {
+                                store.showCommandPalette.toggle()
+                            } label: {
+                                Label("Command Palette", systemImage: "magnifyingglass")
+                            }
+                            .help("Command Palette (⌘K)")
+
+                            Button {
+                                store.activeSheet = .pair
+                            } label: {
+                                Label("Pair", systemImage: "qrcode")
+                            }
+                            .help("Pair iPhone or Remote Device")
+
+                            if let session = store.selectedSession {
+                                Menu {
+                                    Button {
+                                        Task { await store.sendKey(.ctrlC) }
+                                    } label: {
+                                        Label("Send Ctrl-C", systemImage: "stop.circle")
+                                    }
+                                    Button {
+                                        Task { await store.sendKey(.escape) }
+                                    } label: {
+                                        Label("Send Escape", systemImage: "escape")
+                                    }
+                                    Button {
+                                        Task { await store.sendKey(.enter) }
+                                    } label: {
+                                        Label("Send Enter", systemImage: "return")
+                                    }
+
+                                    Divider()
+
+                                    Button {
+                                        Task { await store.stopSession(session.id) }
+                                    } label: {
+                                        Label("Stop Session", systemImage: "power")
+                                    }
+
+                                    if !session.isRoot {
+                                        if session.archived {
+                                            Button {
+                                                Task { await store.reopenSession(session.id) }
+                                            } label: {
+                                                Label("Reopen Session", systemImage: "arrow.uturn.backward")
+                                            }
+                                        } else {
+                                            Button {
+                                                Task { await store.archiveSession(session.id) }
+                                            } label: {
+                                                Label("Archive Session", systemImage: "archivebox")
+                                            }
+                                        }
+                                    }
+
+                                    Divider()
+
+                                    Button {
+                                        PlatformClipboard.copy(session.id)
+                                        store.showBanner(.info, "Copied session ID")
+                                    } label: {
+                                        Label("Copy Session ID", systemImage: "doc.on.doc")
+                                    }
+
+                                    Button {
+                                        store.activeSheet = .settings
+                                    } label: {
+                                        Label("Connection Settings…", systemImage: "gearshape")
+                                    }
+                                } label: {
+                                    Label("Session Actions", systemImage: "ellipsis.circle")
+                                }
+                                .help("Session Actions")
+                            }
+                        }
+                    }
+                    .inspector(isPresented: inspectorBinding) {
+                        DiffInspectorView(store: store, embeddedInInspector: true)
+                            .inspectorColumnWidth(min: 340, ideal: 400, max: 520)
+                    }
+            }
+            .navigationSplitViewStyle(.balanced)
 
             if store.showCommandPalette {
                 CommandPaletteView(store: store)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
                     .zIndex(20)
             }
 
@@ -40,7 +159,7 @@ public struct MacWorkspaceRootView: View {
                     HStack {
                         Spacer()
                         bannerToast(banner)
-                            .padding(.top, 50)
+                            .padding(.top, 14)
                             .padding(.trailing, 18)
                     }
                     Spacer()
@@ -49,6 +168,7 @@ public struct MacWorkspaceRootView: View {
                 .zIndex(30)
             }
         }
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.showCommandPalette)
         .sheet(item: $store.activeSheet) { sheet in
             switch sheet {
             case .quotas:
@@ -72,6 +192,30 @@ public struct MacWorkspaceRootView: View {
         }
     }
 
+    private var detailTitle: String {
+        if let project = store.selectedProject {
+            return project.name
+        }
+        if let session = store.selectedSession {
+            return session.projectId
+        }
+        return "Vibemux"
+    }
+
+    private var detailSubtitle: String {
+        guard let session = store.selectedSession else {
+            return store.connectionState.isOnline ? "Ready" : "Daemon Offline"
+        }
+        var parts: [String] = [
+            session.isRoot ? "root" : session.id,
+            session.harness.displayName,
+        ]
+        if !session.branch.isEmpty {
+            parts.append(session.branch)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func bannerToast(_ banner: VibemuxBanner) -> some View {
         let accent: Color = switch banner.kind {
         case .info: VibemuxTheme.workingBlue
@@ -88,7 +232,7 @@ public struct MacWorkspaceRootView: View {
 
         return HStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 12))
+                .font(.system(size: 12.5))
                 .foregroundStyle(accent)
             Text(banner.message)
                 .font(.system(size: 12, weight: .medium))
@@ -103,14 +247,11 @@ public struct MacWorkspaceRootView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(accent.opacity(0.35), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .vibemuxGlassCapsule(interactive: false)
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
         .frame(maxWidth: 420)
     }
 }
+#endif

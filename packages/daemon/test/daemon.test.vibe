@@ -35,6 +35,7 @@ import {
   readTestFile,
   removeTestPath,
   runGitCommand,
+  startMockHealthServer,
   waitForCondition,
   withEnvVar,
   writeLargeTestFile,
@@ -58,7 +59,9 @@ describe('SQLite WAL + FTS5 persistence across daemon restart and fail-closed hy
         const dataMode = try Effect.try(() => fileMode(dataDir))
         const atticMode = try Effect.try(() => fileMode(joinPath(dataDir, "attic")))
         const dbMode = try Effect.try(() => fileMode(joinPath(dataDir, "vibemux.db")))
+        const defaultSnap = try daemon1.getSnapshotEffect()
         try Effect.try(() => {
+          assert.strictEqual(defaultSnap.daemon.port, 4390)
           assert.strictEqual(dataMode, 0o700)
           assert.strictEqual(atticMode, 0o700)
           assert.strictEqual(dbMode, 0o600)
@@ -633,7 +636,7 @@ describe('Loopback-guarded HTTP + SSE server, human-only Bridge approval, SSRF d
         const ssrfCreds = try Effect.tryPromise(() =>
           fetchHttp(`${running.url}/api/mcp/attachments`, {
             method: "POST",
-            body: { kind: "custom", name: "Creds", transport: "http", commandOrUrl: "http://user:pass@127.0.0.1:4290/mcp" },
+            body: { kind: "custom", name: "Creds", transport: "http", commandOrUrl: "http://user:pass@127.0.0.1:4390/mcp" },
           }),
         )
         const ssrfLan = try Effect.tryPromise(() =>
@@ -651,7 +654,7 @@ describe('Loopback-guarded HTTP + SSE server, human-only Bridge approval, SSRF d
         const nodeRes = try Effect.tryPromise(() =>
           fetchHttp(`${running.url}/api/nodes`, {
             method: "POST",
-            body: { id: "pi-home", name: "Raspberry Pi", kind: "RaspberryPi", endpoint: "http://100.64.0.9:4290" },
+            body: { id: "pi-home", name: "Raspberry Pi", kind: "RaspberryPi", endpoint: "http://100.64.0.9:4390" },
           }),
         )
         const attachRes = try Effect.tryPromise(() =>
@@ -664,6 +667,81 @@ describe('Loopback-guarded HTTP + SSE server, human-only Bridge approval, SSRF d
               commandOrUrl: "nubstack mcp --data-dir ~/.nubstack --actor vibemux",
             },
           }),
+        )
+        const mockBluebox = try Effect.tryPromise(() =>
+          startMockHealthServer({
+            "/health": {
+              status: 200,
+              body: { ok: true, service: "bluebox", version: "0.1.0", daemonStatus: "DaemonReady", posture: "Supervised" },
+            },
+            "/degraded/health": {
+              status: 200,
+              body: { ok: false, service: "bluebox", version: "0.1.0" },
+            },
+          }),
+        )
+        try Effect.ensuring(
+          effect {
+            const blueboxHttpRes = try Effect.tryPromise(() =>
+              fetchHttp(`${running.url}/api/mcp/attachments`, {
+                method: "POST",
+                body: {
+                  kind: "bluebox",
+                  name: "Bluebox Voice",
+                  transport: "http",
+                  commandOrUrl: `${mockBluebox.url}/mcp`,
+                },
+              }),
+            )
+            const blueboxDegradedRes = try Effect.tryPromise(() =>
+              fetchHttp(`${running.url}/api/mcp/attachments`, {
+                method: "POST",
+                body: {
+                  kind: "bluebox",
+                  name: "Bluebox Degraded",
+                  transport: "http",
+                  commandOrUrl: `${mockBluebox.url}/degraded/mcp`,
+                },
+              }),
+            )
+            const blueboxStdioRes = try Effect.tryPromise(() =>
+              fetchHttp(`${running.url}/api/mcp/attachments`, {
+                method: "POST",
+                body: {
+                  kind: "bluebox",
+                  name: "Bluebox Stdio",
+                  transport: "stdio",
+                  commandOrUrl: "bluebox mcp --stdio --data-dir ~/.bluebox",
+                },
+              }),
+            )
+            const blueboxHttp = blueboxHttpRes.json as {
+              readonly attachment: { readonly kind: string; readonly status: string; readonly toolsCount: number }
+            }
+            const blueboxDegraded = blueboxDegradedRes.json as {
+              readonly attachment: { readonly kind: string; readonly status: string; readonly toolsCount: number }
+            }
+            const blueboxStdio = blueboxStdioRes.json as {
+              readonly attachment: { readonly kind: string; readonly status: string; readonly toolsCount: number }
+            }
+            try Effect.try(() => {
+              assert.strictEqual(blueboxHttpRes.status, 201)
+              assert.strictEqual(blueboxHttp.attachment.kind, "bluebox")
+              assert.strictEqual(blueboxHttp.attachment.status, "attached")
+              assert.strictEqual(blueboxHttp.attachment.toolsCount, 14)
+              assert.strictEqual(blueboxDegradedRes.status, 201)
+              assert.strictEqual(blueboxDegraded.attachment.kind, "bluebox")
+              assert.strictEqual(blueboxDegraded.attachment.status, "configured")
+              assert.strictEqual(blueboxDegraded.attachment.toolsCount, 0)
+              assert.strictEqual(blueboxStdioRes.status, 201)
+              assert.strictEqual(blueboxStdio.attachment.kind, "bluebox")
+              assert.strictEqual(blueboxStdio.attachment.status, "configured")
+              assert.strictEqual(blueboxStdio.attachment.toolsCount, 14)
+            })
+          },
+          effect {
+            Effect.tryPromise(() => mockBluebox.close()) catch () => undefined
+          },
         )
         try Effect.try(() => {
           assert.strictEqual(nodeRes.status, 201)
@@ -865,8 +943,8 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
       assert.deepStrictEqual(buildPermissionModeArgs("codex", "auto-edits"), ["-a", "on-request", "-s", "workspace-write"])
       assert.deepStrictEqual(buildPermissionModeArgs("codex", "full-access"), ["-a", "never", "-s", "danger-full-access"])
       assert.deepStrictEqual(buildPermissionModeArgs("codex", "plan"), ["-a", "untrusted", "-s", "read-only"])
-      assert.strictEqual(validatePairingBaseUrl("http://127.0.0.1:4290/extra?a=1#frag"), "http://127.0.0.1:4290")
-      assert.throws(() => validatePairingBaseUrl("http://user:pass@127.0.0.1:4290"))
+      assert.strictEqual(validatePairingBaseUrl("http://127.0.0.1:4390/extra?a=1#frag"), "http://127.0.0.1:4390")
+      assert.throws(() => validatePairingBaseUrl("http://user:pass@127.0.0.1:4390"))
     })
 
     const root = try Effect.try(() => makeTempDir("vibemux-cp-queue-"))
@@ -992,7 +1070,7 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
               id: "gpu-box",
               name: "Windows GPU",
               kind: "WindowsGpu",
-              endpoint: "http://100.64.0.20:4290",
+              endpoint: "http://100.64.0.20:4390",
               allowedCapabilities: ["codex"],
             },
           }),
@@ -1076,7 +1154,7 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
           fetchHttp(`${baseUrl}/api/pair/create`, {
             method: "POST",
             headers: { authorization: "Bearer super-secret-admin-token" },
-            body: { baseUrl: "http://user:pass@127.0.0.1:4290" },
+            body: { baseUrl: "http://user:pass@127.0.0.1:4390" },
           }),
         )
         const adminPairCreate = try Effect.tryPromise(() =>

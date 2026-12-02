@@ -1,5 +1,5 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Button, Spinner, cn } from "@repo/ui";
+import { Button, Spinner, cn, focusRing } from "@repo/ui";
 import { type PanelView } from "../../gen/app.effect.vibe";
 import { type ControlPlaneState } from "../controlPlaneStore.ts";
 import {
@@ -39,7 +39,7 @@ export function ProjectTreeList({
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 sm:h-7 sm:min-h-0"
           onClick={onOpenAddProject}
         >
           New Project
@@ -49,7 +49,7 @@ export function ProjectTreeList({
   }
 
   return (
-    <ul className="flex flex-col gap-1">
+    <ul className="flex flex-col gap-0.5">
       {snapshot.projects.map((project) => {
         const rootSession = snapshot.sessions.find((s) => s.id === project.rootSessionId);
         const children = snapshot.sessions.filter(
@@ -70,10 +70,11 @@ export function ProjectTreeList({
               disabled={isDisabled}
               onClick={() => onSelectProjectSession(project.id, targetRootId)}
               className={cn(
-                "group flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors md:min-h-8",
+                focusRing,
+                "group flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors md:min-h-8",
                 isActiveRoot || isSelectedProject
-                  ? "bg-accent text-accent-foreground"
-                  : "text-foreground hover:bg-accent/60",
+                  ? "bg-foreground/8 font-medium text-foreground"
+                  : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
                 isDisabled && "cursor-default",
               )}
             >
@@ -83,17 +84,17 @@ export function ProjectTreeList({
                 ) : (
                   <StatusDot tone="muted" label="No active session" />
                 )}
-                <span className="truncate text-sm font-medium">{projectLabel}</span>
+                <span className="truncate text-sm">{projectLabel}</span>
               </span>
               {rootSession?.branch ? (
-                <span className="max-w-20 shrink-0 truncate font-mono text-xs text-muted-foreground">
+                <span className="max-w-20 shrink-0 truncate font-mono text-xs text-muted-foreground/80">
                   {rootSession.branch}
                 </span>
               ) : null}
             </button>
 
             {children.length > 0 ? (
-              <div className="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-border/70 pl-2">
+              <div className="mt-0.5 ml-3.5 flex flex-col gap-0.5 border-l border-foreground/10 pl-2">
                 {children.map((child) => {
                   const childActive = activePanel === "PanelWorkspace" && activeSessionId === child.id;
                   const childLabel = child.branch ? `${child.harness} · ${child.branch}` : `${child.harness} · ${child.id}`;
@@ -104,10 +105,11 @@ export function ProjectTreeList({
                       title={child.worktreePath ?? child.id}
                       onClick={() => onSelectProjectSession(project.id, child.id)}
                       className={cn(
-                        "flex min-h-11 w-full items-center justify-between gap-1.5 rounded-sm px-2 py-1 text-left text-xs transition-colors md:min-h-7",
+                        focusRing,
+                        "flex min-h-11 w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors md:min-h-7",
                         childActive
-                          ? "bg-primary/10 font-medium text-foreground"
-                          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                          ? "bg-foreground/8 font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
                       )}
                     >
                       <span className="min-w-0 truncate font-mono">↳ {childLabel}</span>
@@ -181,7 +183,7 @@ function SidebarUtilityRail({
   onRefresh,
 }: SidebarUtilityRailProps) {
   return (
-    <div className="flex shrink-0 flex-col gap-1 border-t border-border/60 p-2">
+    <div className="flex shrink-0 flex-col gap-1 border-t border-foreground/8 px-2 py-2">
       <nav aria-label="Control Plane panels" className="flex flex-col gap-0.5">
         <button
           type="button"
@@ -189,15 +191,16 @@ function SidebarUtilityRail({
           disabled={!canSelectPanel("PanelWorkspace")}
           onClick={() => onSelectPanel("PanelWorkspace")}
           className={cn(
-            "flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs transition-colors",
+            focusRing,
+            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
             activePanel === "PanelWorkspace"
-              ? "bg-accent font-medium text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              ? "bg-foreground/8 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
           <span aria-hidden>Workspace</span>
           {connected ? (
-            <span aria-hidden className="font-mono tabular-nums text-muted-foreground">
+            <span aria-hidden className="font-mono tabular-nums text-muted-foreground/80">
               {projectCount}
             </span>
           ) : null}
@@ -209,19 +212,20 @@ function SidebarUtilityRail({
           disabled={!canSelectPanel("PanelQuotas")}
           onClick={() => onSelectPanel("PanelQuotas")}
           className={cn(
-            "flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs transition-colors",
+            focusRing,
+            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
             activePanel === "PanelQuotas"
-              ? "bg-accent font-medium text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              ? "bg-foreground/8 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
           <span aria-hidden>Quotas</span>
           {activeAccount ? (
-            <span aria-hidden className="flex min-w-0 items-center gap-1.5">
-              <span className="max-w-20 truncate font-mono text-muted-foreground">
+            <span aria-hidden className="flex min-w-0 items-center gap-2">
+              <span className="max-w-20 truncate font-mono text-muted-foreground/80">
                 {activeAccount.id}
               </span>
-              <span className="h-[3px] w-10 shrink-0 overflow-hidden rounded-full bg-secondary">
+              <span className="h-0.5 w-10 shrink-0 overflow-hidden rounded-full bg-foreground/10">
                 <span
                   className={cn(
                     "block h-full rounded-full",
@@ -240,15 +244,16 @@ function SidebarUtilityRail({
           disabled={!canSelectPanel("PanelWorktrees")}
           onClick={() => onSelectPanel("PanelWorktrees")}
           className={cn(
-            "flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs transition-colors",
+            focusRing,
+            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
             activePanel === "PanelWorktrees"
-              ? "bg-accent font-medium text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              ? "bg-foreground/8 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
           <span aria-hidden>Worktrees</span>
           {connected ? (
-            <span aria-hidden className="flex items-center gap-1.5 font-mono tabular-nums text-muted-foreground">
+            <span aria-hidden className="flex items-center gap-1.5 font-mono tabular-nums text-muted-foreground/80">
               {hasDirtyWorktrees ? <span className="size-1.5 rounded-full bg-warn" /> : null}
               <span>{activeWorktreesCount}</span>
             </span>
@@ -261,32 +266,33 @@ function SidebarUtilityRail({
           disabled={!canSelectPanel("PanelMesh")}
           onClick={() => onSelectPanel("PanelMesh")}
           className={cn(
-            "flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs transition-colors",
+            focusRing,
+            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
             activePanel === "PanelMesh"
-              ? "bg-accent font-medium text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              ? "bg-foreground/8 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
           <span aria-hidden>Mesh</span>
           {connected ? (
             <span aria-hidden className="flex items-center gap-1.5 font-mono tabular-nums">
               {pendingApprovals > 0 ? (
-                <span className="rounded-sm bg-warn/15 px-1.5 py-0.5 text-warn">
+                <span className="rounded-full bg-warn/15 px-1.5 py-0.5 text-warn">
                   {pendingApprovals}
                 </span>
               ) : null}
-              <span className="text-muted-foreground">{nodeCount}</span>
+              <span className="text-muted-foreground/80">{nodeCount}</span>
             </span>
           ) : null}
         </button>
       </nav>
 
-      <div className="mt-1 flex items-center justify-between gap-1 border-t border-border/50 pt-1.5">
+      <div className="mt-1 flex items-center justify-between gap-1 border-t border-foreground/8 pt-1.5">
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="h-7 flex-1 justify-start px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-7 flex-1 justify-start rounded-lg px-2.5 text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
           onClick={onOpenPairMobile}
         >
           Pair Mobile
@@ -296,7 +302,7 @@ function SidebarUtilityRail({
           variant="ghost"
           size="sm"
           aria-label="Refresh"
-          className="size-7 p-0 text-muted-foreground hover:text-foreground"
+          className="size-7 rounded-lg p-0 text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
           disabled={refreshing}
           onClick={onRefresh}
         >
@@ -356,8 +362,8 @@ export function StudioSidebar({
     : 0;
 
   return (
-    <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-border bg-card/40">
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+    <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-foreground/8 bg-card/55 backdrop-blur-xl">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 px-3">
         <div className="flex min-w-0 items-center gap-2">
           <svg
             aria-hidden
@@ -382,7 +388,7 @@ export function StudioSidebar({
             pulse={state.refreshing}
           />
           {connected ? (
-            <span className="truncate font-mono text-xs text-muted-foreground">
+            <span className="truncate font-mono text-xs text-muted-foreground/80">
               Live :{state.snapshot.daemon.port}
             </span>
           ) : null}
@@ -394,7 +400,7 @@ export function StudioSidebar({
             variant="ghost"
             size="sm"
             aria-label="Open command palette"
-            className="h-7 px-1.5 font-mono text-xs text-muted-foreground hover:text-foreground"
+            className="h-7 rounded-lg px-1.5 font-mono text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             onClick={onOpenPalette}
           >
             ⌘K
@@ -404,7 +410,7 @@ export function StudioSidebar({
             variant="ghost"
             size="sm"
             aria-label="New project"
-            className="size-7 p-0 text-muted-foreground hover:text-foreground"
+            className="size-7 rounded-lg p-0 text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             disabled={!connected}
             onClick={onOpenAddProject}
           >
@@ -426,17 +432,17 @@ export function StudioSidebar({
       </div>
 
       {state.paired ? (
-        <div className="flex shrink-0 items-center justify-between border-b border-border/50 bg-ok/5 px-3 py-1 text-xs">
+        <div className="flex shrink-0 items-center justify-between border-b border-foreground/8 bg-ok/5 px-3 py-1 text-xs">
           <span className="font-mono font-medium text-ok">Paired</span>
           <span className="font-mono text-muted-foreground">Bearer session</span>
         </div>
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-        <div className="mb-1.5 flex items-center justify-between px-2">
-          <span className="text-xs font-medium text-muted-foreground">Projects</span>
+        <div className="mb-1.5 flex items-center justify-between px-2.5">
+          <span className="text-xs font-medium text-muted-foreground/80">Projects</span>
           {connected ? (
-            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+            <span className="font-mono text-xs tabular-nums text-muted-foreground/70">
               {projectCount}
             </span>
           ) : null}
@@ -452,7 +458,7 @@ export function StudioSidebar({
             onOpenAddProject={onOpenAddProject}
           />
         ) : (
-          <p className="px-2 py-2 text-xs text-muted-foreground">Daemon offline</p>
+          <p className="px-2.5 py-2 text-xs text-muted-foreground/80">Daemon offline</p>
         )}
       </div>
 

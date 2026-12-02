@@ -38,7 +38,7 @@ function makeLiveSnapshot(): ConnectedSnapshot {
     version: "0.1.0",
     daemon: {
       pid: 4242,
-      port: 4290,
+      port: 4390,
       uptimeMs: 125000,
       dataDir: "/Users/dev/.vibemux",
       harnesses: [
@@ -84,8 +84,8 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         archived: false,
         createdAt: 1700000000000,
         updatedAt: 1700000005000,
-        lineCount: 2,
-        recentOutput: "\u001b]7501;working\u0007\u001b[32mREADY\u001b[0m vibemux root session\n",
+        lineCount: 4,
+        recentOutput: "Last login: Mon Dec 1 on ttys001\nexport PATH=/usr/local/bin:$PATH\n\n\u001b]7501;working\u0007\u001b[32mREADY\u001b[0m vibemux root session\n",
         queuedPrompts: [
           { id: "q-1", text: "Run lint after check completes", createdAt: 1700000005500 },
         ],
@@ -245,7 +245,7 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         id: "mac-local",
         name: "MacBook Studio",
         kind: "Mac",
-        endpoint: "http://127.0.0.1:4290",
+        endpoint: "http://127.0.0.1:4390",
         online: true,
         capabilities: ["claude", "codex", "agy"],
         allowedCapabilities: ["claude", "codex"],
@@ -255,7 +255,7 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         id: "pi-home",
         name: "Raspberry Pi Home",
         kind: "RaspberryPi",
-        endpoint: "http://100.64.0.12:4290",
+        endpoint: "http://100.64.0.12:4390",
         online: true,
         capabilities: ["shell"],
         lastSeenAt: 1700000006000,
@@ -264,7 +264,7 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         id: "locked-vps",
         name: "Locked VPS",
         kind: "LinuxVps",
-        endpoint: "http://100.64.0.19:4290",
+        endpoint: "http://100.64.0.19:4390",
         online: true,
         capabilities: [],
         allowedCapabilities: [],
@@ -305,6 +305,15 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         commandOrUrl: "http://127.0.0.1:4310/mcp",
         status: "connected",
         toolsCount: 9,
+      },
+      {
+        id: "mcp-bluebox",
+        kind: "bluebox",
+        name: "bluebox-voice",
+        transport: "http",
+        commandOrUrl: "http://127.0.0.1:4290/mcp",
+        status: "connected",
+        toolsCount: 7,
       },
     ],
     audit: [
@@ -441,17 +450,17 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
       return Promise.resolve({
         ok: true,
         pairing: {
-          url: "http://100.64.0.9:4290",
-          fragmentUrl: "http://100.64.0.9:4290/#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuOTo0MjkwIiwiY29kZSI6ImFiYzEyMyJ9",
+          url: "http://100.64.0.9:4390",
+          fragmentUrl: "http://100.64.0.9:4390/#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuOTo0MzkwIiwiY29kZSI6ImFiYzEyMyJ9",
           code: "abc123",
           expiresAt: 1700000300000,
           qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>',
           qrAscii: "##",
           network: {
             preferredKind: "tailscale",
-            baseUrl: "http://100.64.0.9:4290",
+            baseUrl: "http://100.64.0.9:4390",
             tailscaleIp: "100.64.0.9",
-            loopbackUrl: "http://127.0.0.1:4290",
+            loopbackUrl: "http://127.0.0.1:4390",
           },
         },
       });
@@ -476,11 +485,17 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
 
   await openWith(liveTransport);
 
-  await expect.element(page.getByText("Live :4290")).toBeVisible();
+  await expect.element(page.getByText("Live :4390")).toBeVisible();
   await expect.element(page.getByText("mode:auto-edits")).toBeVisible();
   const terminalLog = page.getByRole("log", { name: "Session terminal output" });
   await expect.element(terminalLog.getByText("READY")).toBeVisible();
   await expect.element(terminalLog.getByText(/vibemux root session/)).toBeVisible();
+  await expect.element(terminalLog.getByText(/Last login:/)).not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: "Raw", exact: true }));
+  await expect.element(terminalLog.getByText(/Last login:/)).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
+  await expect.element(terminalLog.getByText(/Last login:/)).not.toBeInTheDocument();
 
   await userEvent.click(page.getByRole("button", { name: "vibemux" }));
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("vibemux");
@@ -515,11 +530,19 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await expect.element(page.getByText("Sub-agent finished verification")).toBeVisible();
   await userEvent.keyboard("{Escape}");
 
-  await userEvent.click(page.getByRole("button", { name: "@codex" }));
+  await userEvent.selectOptions(page.getByLabelText("Mention target"), "@codex");
   await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "verify build");
-  await userEvent.click(page.getByRole("button", { name: "Steer" }));
+  const steerToggle = page.getByRole("button", { name: "Steer", exact: true });
+  await userEvent.click(steerToggle);
+  await expect.element(steerToggle).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(page.getByRole("button", { name: "Send", exact: true }));
   expect(
-    posted.some((call) => call.path === "/api/sessions/vibemux/send" && call.body.mode === "immediate"),
+    posted.some(
+      (call) =>
+        call.path === "/api/sessions/vibemux/send" &&
+        call.body.mode === "immediate" &&
+        call.body.text === "@codex verify build",
+    ),
   ).toBe(true);
 
   await userEvent.click(page.getByRole("button", { name: "Pair Mobile" }));
@@ -580,6 +603,8 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByText("MacBook Studio")).toBeVisible();
   await expect.element(page.getByText("nubstack-kb")).toBeVisible();
+  await expect.element(page.getByText("bluebox-voice")).toBeVisible();
+  await expect.element(page.getByText("bluebox", { exact: true })).toBeVisible();
   await expect.element(page.getByText("allow:").first()).toBeVisible();
   await expect.element(page.getByText("allow: * (unrestricted)")).toBeVisible();
   await expect.element(page.getByText("allow: none (deny-by-default)")).toBeVisible();
@@ -590,10 +615,23 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
         call.path === "/api/nodes/mac-local/policy" && call.body.allowedCapabilities === null,
     ),
   ).toBe(true);
+  await userEvent.click(page.getByRole("button", { name: "+ Attach MCP" }));
+  await userEvent.selectOptions(page.getByLabelText("Preset"), "bluebox");
+  await userEvent.type(page.getByLabelText("Server Name"), "bluebox-phone");
+  await userEvent.type(page.getByLabelText("Command or URL"), "http://127.0.0.1:4290/mcp");
+  await userEvent.click(page.getByRole("button", { name: "Attach", exact: true }));
+  expect(
+    posted.some(
+      (call) =>
+        call.path === "/api/mcp/attachments" &&
+        call.body.kind === "bluebox" &&
+        call.body.name === "bluebox-phone",
+    ),
+  ).toBe(true);
   await userEvent.click(page.getByRole("button", { name: "+ Register Node" }));
   await userEvent.type(page.getByLabelText("Node ID"), "gpu-win");
   await userEvent.type(page.getByLabelText("Name"), "Windows GPU");
-  await userEvent.type(page.getByLabelText("Endpoint"), "http://100.64.0.22:4290");
+  await userEvent.type(page.getByLabelText("Endpoint"), "http://100.64.0.22:4390");
   await userEvent.type(page.getByLabelText("Allowed capabilities"), "claude, shell");
   await userEvent.click(page.getByRole("button", { name: "Save Node" }));
   expect(
@@ -612,7 +650,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
 });
 
 it("redeems #pair= hash fragment automatically, strips the URL hash, and stores the bearer token", async () => {
-  const payload = btoa(JSON.stringify({ url: "http://100.64.0.9:4290", code: "one-time-code" }))
+  const payload = btoa(JSON.stringify({ url: "http://100.64.0.9:4390", code: "one-time-code" }))
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replaceAll("=", "");

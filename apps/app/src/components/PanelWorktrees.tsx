@@ -70,7 +70,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           </span>
           <span className="font-mono text-xs text-muted-foreground">{statusText}</span>
           {wt.external ? (
-            <span className="rounded-sm bg-warn/15 px-1.5 py-0.5 font-mono text-xs text-warn">
+            <span className="rounded-full bg-warn/15 px-2 py-0.5 font-mono text-xs text-warn">
               external · {wt.source}
             </span>
           ) : (
@@ -102,7 +102,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:h-7 sm:min-h-0"
           disabled={!canVerify}
           loading={busyAction === `wt-verify:${wt.id}`}
           onClick={() => onAction("verify")}
@@ -114,7 +114,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           variant="secondary"
           size="sm"
           aria-label="Merge to develop"
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className="min-h-11 rounded-full sm:h-7 sm:min-h-0"
           disabled={!canMerge}
           loading={busyAction === `wt-merge:${wt.id}`}
           onClick={() => onAction("merge")}
@@ -125,7 +125,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           type="button"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:h-7 sm:min-h-0"
           disabled={!canBackup}
           loading={busyAction === `wt-backup:${wt.id}`}
           onClick={() => onAction("backup")}
@@ -141,7 +141,10 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
               ? "Prune worktree"
               : "Locked: back up or merge dirty/unpushed worktree before pruning"
           }
-          className="min-h-11 sm:h-7 sm:min-h-0"
+          className={cn(
+            "min-h-11 rounded-full sm:h-7 sm:min-h-0",
+            !pruneSafe && "border-foreground/15 bg-card/50",
+          )}
           disabled={!pruneSafe}
           loading={busyAction === `wt-prune:${wt.id}`}
           onClick={() => onAction("prune")}
@@ -178,8 +181,8 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-5 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 pb-4">
           <div className="flex min-w-0 flex-col gap-1">
             <h1 className="text-base font-semibold tracking-tight text-foreground">Worktrees</h1>
             <p className="font-mono text-xs text-muted-foreground">
@@ -191,7 +194,7 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
             type="button"
             variant="outline"
             size="sm"
-            className="min-h-11 sm:min-h-8"
+            className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:min-h-8"
             loading={state.busyAction === "wt-scan"}
             onClick={() => {
               void store.runAction("wt-scan", "/api/worktrees/scan", {}, "Scanned global worktrees");
@@ -211,7 +214,7 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
           </Alert>
         ) : null}
 
-        <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-card/40 px-4 py-3">
+        <div className="flex flex-col gap-1.5 rounded-xl border border-foreground/10 bg-card/60 px-4 py-3 shadow-sm backdrop-blur-md">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-foreground">Disk budget</span>
             <span className="font-mono tabular-nums text-muted-foreground">
@@ -222,16 +225,16 @@ export function PanelWorktrees({ state, store }: PanelWorktreesProps) {
             aria-label="Worktree disk budget usage"
             value={disk.totalUsedMb}
             max={disk.budgetMb}
-            className="h-1.5"
+            className="h-1"
           />
         </div>
 
         {worktrees.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card/40 p-6">
+          <div className="rounded-xl border border-foreground/10 bg-card/60 p-6 shadow-sm backdrop-blur-md">
             <EmptyState title="No git worktrees discovered yet" />
           </div>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+          <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
             {worktrees.map((wt) => (
               <WorktreeRow
                 key={wt.id}

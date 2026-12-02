@@ -1,6 +1,6 @@
 ---
 name: vibemux
-description: Operate the vibemux Agent Multiplexer & Swarm Control Plane via its scriptable JSON CLI (`--json`) or MCP server (`vibemux mcp serve` / `POST /mcp`) to manage 1-root-chat-per-project sessions, persistent child sub-agents, OSC 7501 status signals, cross-agent/cross-machine `@mention` dispatch, official CLI quota failover, safe zero-data-loss git worktrees, and attached `nubstack`/`smthrs` MCP servers.
+description: Operate the vibemux Agent Multiplexer & Swarm Control Plane via its scriptable JSON CLI (`--json`) or MCP server (`vibemux mcp serve` / `POST /mcp`) to manage 1-root-chat-per-project sessions, persistent child sub-agents, OSC 7501 status signals, cross-agent/cross-machine `@mention` dispatch, official CLI quota failover, safe zero-data-loss git worktrees, and attached `nubstack`/`smthrs`/`bluebox` MCP servers.
 ---
 
 # vibemux Agent Skill
@@ -14,7 +14,7 @@ description: Operate the vibemux Agent Multiplexer & Swarm Control Plane via its
 Run via `vibemux <command> --json` (or `pnpm cli <command> --json` inside the repository). Every command outputs structured `{ "ok": true, "command": "...", "data": ... }` on stdout, or `{ "ok": false, "command": "...", "error": "...", "data": ... }` with a non-zero exit code.
 
 Environment variables recognized by every daemon-talking command (and automatically injected into every spawned PTY session alongside `$VIBEMUX_SESSION` and `$VIBEMUX_PROJECT`):
-- `VIBEMUX_PORT` — daemon port (default `4290`)
+- `VIBEMUX_PORT` — daemon port (default `4390`, coexists cleanly with `bluebox` on `:4290`)
 - `VIBEMUX_HOST` — daemon host (default `127.0.0.1`)
 - `VIBEMUX_URL` — full base URL override (also injected into every PTY so child scripts and agents know how to reach the control plane)
 - `VIBEMUX_SESSION` / `VIBEMUX_PROJECT` — current session and project IDs injected into every spawned PTY
@@ -29,7 +29,7 @@ vibemux skill setup --targets claude,codex,agents --json
 
 Start or verify the daemon:
 ```bash
-vibemux daemon start --port 4290 --data-dir ~/.vibemux --json
+vibemux daemon start --port 4390 --data-dir ~/.vibemux --json
 vibemux daemon status --json
 vibemux daemon health --json
 vibemux daemon stop --data-dir ~/.vibemux --json
@@ -39,7 +39,7 @@ vibemux daemon stop --data-dir ~/.vibemux --json
 
 Attach `vibemux` directly to Antigravity, Claude Code, Codex, or AlphaPhone:
 - **Local stdio:** `vibemux mcp serve --data-dir ~/.vibemux` (or `pnpm cli mcp serve`)
-- **Streamable HTTP:** `POST http://127.0.0.1:4290/mcp` (stateless JSON-RPC 2.0; returns `405` for non-POST)
+- **Streamable HTTP:** `POST http://127.0.0.1:4390/mcp` (stateless JSON-RPC 2.0; returns `405` for non-POST)
 
 All 13 MCP tools mirror the control plane:
 `vibemux_status`, `vibemux_ls`, `vibemux_spawn`, `vibemux_send`, `vibemux_capture`, `vibemux_ask`, `vibemux_search`, `vibemux_quota`, `vibemux_worktrees`, `vibemux_bridge_dispatch`, `vibemux_bridge_approve`, `vibemux_diff`, `vibemux_rollback`.
@@ -121,7 +121,7 @@ Route tasks between local harnesses (`@claude`, `@codex`, `@agy`) or across remo
 
 ```bash
 # Register a remote node on your Tailnet or LAN with explicit capability allowlist (deny-by-default 403 CAPABILITY_DENIED)
-vibemux node add --id win-gpu --name "Windows 4090" --kind WindowsGpu --endpoint https://win-gpu.tailnet.ts.net:4290 --capabilities claude,codex --json
+vibemux node add --id win-gpu --name "Windows 4090" --kind WindowsGpu --endpoint https://win-gpu.tailnet.ts.net:4390 --capabilities claude,codex --json
 vibemux node policy win-gpu --online true --capabilities claude,codex --json
 
 # Generate a single-use Tailscale/LAN mobile QR pairing code (secret stays in #pair= URL fragment)
@@ -178,9 +178,9 @@ vibemux worktree prune <worktreeId> --json
 
 **Rule for agents:** If `vibemux worktree prune <id>` fails with HTTP `409`, **never** delete the directory with `rm -rf`. Run `vibemux worktree backup <id>` (which scans staged diffs for leaked secrets and verifies an attic git bundle + SHA-256) and then retry `vibemux worktree prune <id>`.
 
-## 7. Attaching External MCP Servers (`nubstack` & `smthrs`)
+## 7. Attaching External MCP Servers (`nubstack`, `smthrs` & `bluebox`)
 
-Attach external vaults and durable workflow engines cleanly over MCP without vendoring them:
+Attach external vaults, durable workflow engines, and your local `bluebox` Voice OS / Agent Phone cleanly over MCP without vendoring them (`vibemux` defaults to `:4390` so it coexists cleanly with `bluebox` on `:4290`):
 
 ```bash
 # Local nubstack vault over stdio (zero OAuth dance)
@@ -191,6 +191,12 @@ vibemux mcp attach --kind nubstack --name team-vault --transport http --target "
 
 # Smithers (smthrs) durable workflow engine over stdio MCP
 vibemux mcp attach --kind smthrs --name smithers --transport stdio --target "smthrs mcp serve" --json
+
+# Local Bluebox Voice OS & Agent Phone over Streamable HTTP (probes /health on :4290)
+vibemux mcp attach --kind bluebox --name bluebox --transport http --target "http://127.0.0.1:4290/mcp" --json
+
+# Local Bluebox Voice OS over stdio MCP
+vibemux mcp attach --kind bluebox --name bluebox-stdio --transport stdio --target "bluebox mcp --stdio --data-dir ~/.bluebox" --json
 
 vibemux mcp ls --json
 ```

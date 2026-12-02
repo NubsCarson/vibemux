@@ -1,7 +1,7 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { assert, it } from "@effect/vitest"
 import { Machine, machine } from "../gen/app.effect.vibe"
-import { parseAnsiLines } from "../src/ansi.ts"
+import { filterCleanAnsiLines, parseAnsiLines } from "../src/ansi.ts"
 import { App } from "../src/App.tsx"
 import { createControlPlaneStore } from "../src/controlPlaneStore.ts"
 import {
@@ -13,6 +13,7 @@ import {
   isWorktreeBackupable,
   isWorktreePruneSafe,
   isWorktreeVerifiable,
+  normalizeMcpAttachmentKind,
   normalizePermissionMode,
   normalizeProvider,
   parseCheckpoints,
@@ -26,7 +27,7 @@ import {
 const sampleConnectedSnapshot: ConnectedSnapshot = {
   connected: true,
   version: "0.1.0",
-  daemon: { pid: 100, port: 4290, uptimeMs: 5000, dataDir: "/tmp/vibemux", harnesses: [] },
+  daemon: { pid: 100, port: 4390, uptimeMs: 5000, dataDir: "/tmp/vibemux", harnesses: [] },
   projects: [
     { id: "p1", name: "p1", rootPath: "/repos/p1", rootSessionId: "s1", createdAt: 1, activeSessions: 1 },
   ],
@@ -167,8 +168,10 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
 
     try Effect.try(() => {
       const ansiLines = parseAnsiLines("\u001b]7501;working\u0007\u001b[32mPASS\u001b[0m build \u001b[31mERR\u001b[0m")
+      const noisyAnsi = parseAnsiLines("\nLast login: Mon Dec 1\nexport PATH=/usr/local/bin:$PATH\n\n\n\u001b[32mREADY\u001b[0m\n\n\nDone\n\n")
+      const cleanAnsi = filterCleanAnsiLines(noisyAnsi)
       const offlineParsed = parseSnapshot("<!doctype html><html></html>")
-      const pairPayload = btoa(JSON.stringify({ url: "http://100.64.0.9:4290", code: "abc123xyz" }))
+      const pairPayload = btoa(JSON.stringify({ url: "http://100.64.0.9:4390", code: "abc123xyz" }))
         .replaceAll("+", "-")
         .replaceAll("/", "_")
         .replaceAll("=", "")
@@ -190,22 +193,22 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       })
       const safeSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/><path d="M0 0h2v2H0z"/></svg>'
       const parsedPairing = parsePairingCreate({
-        url: "http://100.64.0.9:4290",
-        fragmentUrl: `http://100.64.0.9:4290/#pair=${pairPayload}`,
+        url: "http://100.64.0.9:4390",
+        fragmentUrl: `http://100.64.0.9:4390/#pair=${pairPayload}`,
         code: "abc123xyz",
         expiresAt: 1700000300000,
         qrSvg: safeSvg,
         qrAscii: "##",
-        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4290", tailscaleIp: "100.64.0.9", loopbackUrl: "http://127.0.0.1:4290" },
+        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4390", tailscaleIp: "100.64.0.9", loopbackUrl: "http://127.0.0.1:4390" },
       })
       const maliciousPairing = parsePairingCreate({
-        url: "http://100.64.0.9:4290",
-        fragmentUrl: `http://100.64.0.9:4290/#pair=${pairPayload}`,
+        url: "http://100.64.0.9:4390",
+        fragmentUrl: `http://100.64.0.9:4390/#pair=${pairPayload}`,
         code: "abc123xyz",
         expiresAt: 1700000300000,
         qrSvg: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
         qrAscii: "##",
-        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4290", loopbackUrl: "http://127.0.0.1:4290" },
+        network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4390", loopbackUrl: "http://127.0.0.1:4390" },
       })
       const parsedRedeem = parsePairingRedeem({ token: "vbm_test_token", expiresAt: null, label: "mobile-pwa" })
       const baseWt = {
@@ -250,6 +253,11 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(ansiLines[0]?.segments[0]?.className, "text-ok")
       assert.strictEqual(ansiLines[0]?.segments[2]?.text, "ERR")
       assert.strictEqual(ansiLines[0]?.segments[2]?.className, "text-destructive")
+      assert.strictEqual(cleanAnsi.length, 3)
+      assert.strictEqual(cleanAnsi[0]?.segments[0]?.text, "READY")
+      assert.strictEqual(cleanAnsi[2]?.segments[0]?.text, "Done")
+      assert.strictEqual(normalizeMcpAttachmentKind("bluebox"), "bluebox")
+      assert.strictEqual(normalizeMcpAttachmentKind("unknown"), "custom")
       assert.strictEqual(isSafeQrSvg(safeSvg), true)
       assert.strictEqual(isSafeQrSvg('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject/></svg>'), false)
       assert.strictEqual(isSafeQrSvg('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>'), false)
@@ -270,7 +278,7 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(normalizeProvider("google"), "agy")
       assert.strictEqual(normalizeProvider("openai"), "codex")
       assert.strictEqual(parsedPair?.code, "abc123xyz")
-      assert.strictEqual(parsedPair?.url, "http://100.64.0.9:4290")
+      assert.strictEqual(parsedPair?.url, "http://100.64.0.9:4390")
       assert.strictEqual(malformedHasPair, true)
       assert.strictEqual(malformedParsedPair, null)
       assert.strictEqual(parsedCheckpoints.length, 1)

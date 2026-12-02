@@ -16,12 +16,14 @@ import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneS
 import {
   type AuditEntry,
   type BridgeTaskRecord,
+  type McpAttachmentKind,
   type McpAttachmentRecord,
   type MeshNodeRecord,
   formatShortTime,
   isTaskPendingApproval,
+  normalizeMcpAttachmentKind,
 } from "../types.ts";
-import { HarnessTag, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
+import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
 
 export interface PanelMeshProps {
   readonly state: ControlPlaneState;
@@ -71,7 +73,7 @@ function RegisterNodeDialog({ open, onOpenChange, busy, onSubmit }: RegisterNode
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>Register Mesh Node</DialogTitle>
         <form
           onSubmit={(event) => {
@@ -119,7 +121,7 @@ function RegisterNodeDialog({ open, onOpenChange, busy, onSubmit }: RegisterNode
               id="node-endpoint"
               value={endpoint}
               onChange={(event) => setEndpoint(event.target.value)}
-              placeholder="http://100.64.0.12:4290"
+              placeholder="http://100.64.0.12:4390"
               required
             />
           </div>
@@ -191,7 +193,7 @@ function DispatchTaskDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-w-lg rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>Dispatch Cross-Agent Task</DialogTitle>
         <form
           onSubmit={(event) => {
@@ -297,11 +299,22 @@ interface AttachMcpDialogProps {
   readonly onAttach: (payload: Record<string, unknown>) => Promise<boolean>;
 }
 
+const MCP_PLACEHOLDERS: Readonly<
+  Record<McpAttachmentKind, { readonly name: string; readonly cmd: string }>
+> = {
+  nubstack: { name: "nubstack-knowledge", cmd: "nubstack mcp --data-dir ~/.nubstack" },
+  smthrs: { name: "smthrs-mesh", cmd: "http://127.0.0.1:4310/mcp" },
+  bluebox: { name: "bluebox-voice", cmd: "http://127.0.0.1:4290/mcp" },
+  custom: { name: "custom-mcp", cmd: "npx @org/mcp-server" },
+};
+
 function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialogProps) {
-  const [kind, setKind] = useState("nubstack");
+  const [kind, setKind] = useState<McpAttachmentKind>("nubstack");
   const [name, setName] = useState("");
   const [transport, setTransport] = useState("stdio");
   const [commandOrUrl, setCommandOrUrl] = useState("");
+
+  const hint = MCP_PLACEHOLDERS[kind];
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -321,7 +334,7 @@ function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialog
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md rounded-xl border-foreground/10 bg-popover/85 shadow-lg backdrop-blur-xl">
         <DialogTitle>Attach MCP Server</DialogTitle>
         <form
           onSubmit={(event) => {
@@ -332,9 +345,14 @@ function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialog
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="mcp-kind">Preset</Label>
-              <Select id="mcp-kind" value={kind} onChange={(event) => setKind(event.target.value)}>
+              <Select
+                id="mcp-kind"
+                value={kind}
+                onChange={(event) => setKind(normalizeMcpAttachmentKind(event.target.value))}
+              >
                 <option value="nubstack">nubstack</option>
                 <option value="smthrs">smthrs</option>
+                <option value="bluebox">bluebox</option>
                 <option value="custom">custom</option>
               </Select>
             </div>
@@ -357,7 +375,7 @@ function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialog
               id="mcp-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="nubstack-knowledge"
+              placeholder={hint.name}
               required
             />
           </div>
@@ -368,7 +386,7 @@ function AttachMcpDialog({ open, onOpenChange, busy, onAttach }: AttachMcpDialog
               id="mcp-cmd"
               value={commandOrUrl}
               onChange={(event) => setCommandOrUrl(event.target.value)}
-              placeholder="nubstack mcp --data-dir ~/.nubstack"
+              placeholder={hint.cmd}
               required
             />
           </div>
@@ -425,7 +443,7 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
       <p className="text-sm text-foreground">{task.prompt}</p>
 
       {task.response ? (
-        <p className="rounded-md bg-muted/60 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+        <p className="rounded-lg border border-foreground/8 bg-foreground/5 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
           {task.response}
         </p>
       ) : null}
@@ -551,18 +569,18 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
             type="button"
             variant="ghost"
             size="sm"
-            className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
+            className="min-h-11 rounded-full px-2.5 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
             onClick={onOpenAttachMcp}
           >
             + Attach MCP
           </Button>
         </div>
         {attachments.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card/40 p-4">
+          <div className="rounded-xl border border-foreground/10 bg-card/60 p-4 shadow-sm backdrop-blur-md">
             <EmptyState title="No external MCP servers attached" className="p-4" />
           </div>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+          <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
             {attachments.map((mcp) => (
               <li
                 key={mcp.id}
@@ -571,7 +589,7 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="flex items-center gap-2">
                     <span className="font-medium text-foreground">{mcp.name}</span>
-                    <HarnessTag harness={mcp.kind} />
+                    <McpKindBadge kind={mcp.kind} />
                     <span className="font-mono text-muted-foreground">{mcp.transport}</span>
                   </div>
                   <span className="truncate font-mono text-muted-foreground">
@@ -590,11 +608,11 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
       <section className="flex min-w-0 flex-col gap-2">
         <h2 className="px-1 text-xs font-medium text-muted-foreground">Audit Log</h2>
         {audit.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card/40 p-4">
+          <div className="rounded-xl border border-foreground/10 bg-card/60 p-4 shadow-sm backdrop-blur-md">
             <EmptyState title="No audit events recorded yet" className="p-4" />
           </div>
         ) : (
-          <ul className="max-h-72 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-card/40">
+          <ul className="max-h-72 divide-y divide-foreground/8 overflow-y-auto rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
             {audit.map((entry) => (
               <li
                 key={entry.id}
@@ -671,8 +689,8 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-5 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 pb-4">
           <div className="flex min-w-0 flex-col gap-1">
             <h1 className="text-base font-semibold tracking-tight text-foreground">
               Mesh &amp; Approvals
@@ -686,7 +704,7 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
               type="button"
               variant="outline"
               size="sm"
-              className="min-h-11 sm:min-h-8"
+              className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:min-h-8"
               onClick={() => setRegisterNodeOpen(true)}
             >
               + Register Node
@@ -695,7 +713,7 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
               type="button"
               variant="primary"
               size="sm"
-              className="min-h-11 sm:min-h-8"
+              className="min-h-11 rounded-full px-4 sm:min-h-8"
               onClick={() => setDispatchOpen(true)}
             >
               Dispatch Task
@@ -710,7 +728,7 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
                 Pending Human Approvals ({pendingTasks.length})
               </h2>
             </div>
-            <ul className="divide-y divide-warn/20 rounded-lg border border-warn/40 bg-warn/5">
+            <ul className="divide-y divide-warn/20 overflow-hidden rounded-xl border border-warn/30 bg-warn/5 shadow-sm backdrop-blur-md">
               {pendingTasks.map(renderTaskRow)}
             </ul>
           </section>
@@ -719,11 +737,11 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
         <section className="flex flex-col gap-2">
           <h2 className="px-1 text-xs font-medium text-muted-foreground">Mesh Nodes</h2>
           {nodes.length === 0 ? (
-            <div className="rounded-lg border border-border bg-card/40 p-6">
+            <div className="rounded-xl border border-foreground/10 bg-card/60 p-6 shadow-sm backdrop-blur-md">
               <EmptyState title="No mesh nodes registered yet" className="p-4" />
             </div>
           ) : (
-            <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+            <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
               {nodes.map((node) => (
                 <NodeRow
                   key={node.id}
@@ -746,7 +764,7 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
         {otherTasks.length > 0 ? (
           <section className="flex flex-col gap-2">
             <h2 className="px-1 text-xs font-medium text-muted-foreground">Recent Bridge Tasks</h2>
-            <ul className="divide-y divide-border rounded-lg border border-border bg-card/40">
+            <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
               {otherTasks.map(renderTaskRow)}
             </ul>
           </section>

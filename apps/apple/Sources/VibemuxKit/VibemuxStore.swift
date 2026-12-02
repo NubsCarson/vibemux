@@ -71,6 +71,7 @@ public final class VibemuxStore {
 
     // Selection & UI Chrome
     public var selectedSessionId: String?
+    public var terminalMode: TerminalRenderMode = .clean
     public var showArchivedSessions = false
     public var showDiffInspector = false
     public var showCommandPalette = false
@@ -189,6 +190,10 @@ public final class VibemuxStore {
 
     public var tasks: [BridgeTaskRecord] {
         snapshot?.tasks ?? []
+    }
+
+    public var mcpAttachments: [McpAttachmentRecord] {
+        snapshot?.mcpAttachments ?? []
     }
 
     public var selectedSession: SessionRecord? {
@@ -796,6 +801,28 @@ public final class VibemuxStore {
             await refreshSnapshot()
         } catch {
             showBanner(.error, error.localizedDescription)
+        }
+    }
+
+    public func attachMcpServer(
+        kind: McpAttachmentKind,
+        name: String,
+        transport: McpTransportKind,
+        commandOrUrl: String
+    ) async -> Bool {
+        do {
+            let attachment = try await client.attachMcpServer(
+                kind: kind,
+                name: name,
+                transport: transport,
+                commandOrUrl: commandOrUrl
+            )
+            await refreshSnapshot()
+            showBanner(.success, "Attached MCP server \(attachment.name)")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
         }
     }
 

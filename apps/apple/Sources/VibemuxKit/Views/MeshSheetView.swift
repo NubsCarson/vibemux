@@ -2,11 +2,13 @@ import SwiftUI
 
 public struct MeshSheetView: View {
     @Bindable var store: VibemuxStore
+    public let isPopover: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showRegisterNode = false
     @State private var showDispatchForm = false
+    @State private var showAttachMcp = false
 
     // Register Node fields
     @State private var nodeId = ""
@@ -21,67 +23,93 @@ public struct MeshSheetView: View {
     @State private var dispatchPrompt = ""
     @State private var requiresApproval = true
 
-    public init(store: VibemuxStore) {
+    // Attach MCP fields
+    @State private var mcpKind: McpAttachmentKind = .bluebox
+    @State private var mcpName = "Bluebox Voice"
+    @State private var mcpTransport: McpTransportKind = .http
+    @State private var mcpCommandOrUrl = "http://127.0.0.1:4290/mcp"
+
+    public init(store: VibemuxStore, isPopover: Bool = false) {
         self.store = store
+        self.isPopover = isPopover
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Mesh & Approvals")
+                    Text("Mesh, Approvals & MCP")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Cross-machine agent nodes & human-gated bridge tasks")
+                    Text("Cross-machine nodes, human approvals & attached MCP servers")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showDispatchForm.toggle()
-                        if showDispatchForm {
-                            showRegisterNode = false
-                            if targetNodeId.isEmpty { targetNodeId = store.nodes.first?.id ?? "" }
+                Menu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showDispatchForm.toggle()
+                            if showDispatchForm {
+                                showRegisterNode = false
+                                showAttachMcp = false
+                                if targetNodeId.isEmpty { targetNodeId = store.nodes.first?.id ?? "" }
+                            }
                         }
+                    } label: {
+                        Label("Dispatch Remote Prompt", systemImage: "paperplane")
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showRegisterNode.toggle()
+                            if showRegisterNode {
+                                showDispatchForm = false
+                                showAttachMcp = false
+                            }
+                        }
+                    } label: {
+                        Label("Add Mesh Node", systemImage: "plus.circle")
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showAttachMcp.toggle()
+                            if showAttachMcp {
+                                showRegisterNode = false
+                                showDispatchForm = false
+                            }
+                        }
+                    } label: {
+                        Label("Attach MCP Server", systemImage: "waveform")
                     }
                 } label: {
-                    Label("Dispatch", systemImage: "paperplane")
+                    Label("Add", systemImage: "plus")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showRegisterNode.toggle()
-                        if showRegisterNode { showDispatchForm = false }
+                if !isPopover {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
                     }
-                } label: {
-                    Label("Add Node", systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            Divider().opacity(0.35)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if showRegisterNode { registerNodeCard }
                     if showDispatchForm { dispatchCard }
+                    if showAttachMcp { attachMcpCard }
 
                     // Pending Human Approvals (always surfaced first!)
                     if !store.pendingApprovals.isEmpty {
@@ -110,10 +138,29 @@ public struct MeshSheetView: View {
                             Text("No remote nodes registered yet.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.tertiary)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 6)
                         } else {
                             ForEach(store.nodes) { node in
                                 nodeRow(node)
+                            }
+                        }
+                    }
+
+                    // Attached MCP Servers (Bluebox, Nubstack, Smthrs, Custom)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("MCP SERVERS (\(store.mcpAttachments.count))")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.5)
+                            .foregroundStyle(.secondary)
+
+                        if store.mcpAttachments.isEmpty {
+                            Text("No MCP servers attached. Attach Bluebox (:4290), Nubstack, or Smthrs.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(store.mcpAttachments) { mcp in
+                                mcpRow(mcp)
                             }
                         }
                     }
@@ -137,7 +184,7 @@ public struct MeshSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: 600, height: 520)
+        .frame(width: isPopover ? 480 : 620, height: isPopover ? 460 : 540)
         #endif
     }
 
@@ -181,11 +228,53 @@ public struct MeshSheetView: View {
             .controlSize(.small)
         }
         .padding(10)
-        .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-        )
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func mcpRow(_ mcp: McpAttachmentRecord) -> some View {
+        let tint = VibemuxTheme.mcpColor(for: mcp.kind)
+
+        return HStack(spacing: 10) {
+            Image(systemName: mcp.kind.sfSymbol)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(mcp.name.isEmpty ? mcp.kind.displayName : mcp.name)
+                        .font(.system(size: 12.5, weight: .semibold))
+
+                    Text(mcp.kind.rawValue)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(tint.opacity(0.14), in: Capsule())
+
+                    Text(mcp.transport.displayName)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Text(mcp.commandOrUrl)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer()
+
+            if mcp.toolsCount > 0 {
+                Text("\(mcp.toolsCount) tools")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func taskRow(_ task: BridgeTaskRecord, highlightApproval: Bool) -> some View {
@@ -217,6 +306,7 @@ public struct MeshSheetView: View {
             if highlightApproval {
                 HStack(spacing: 8) {
                     Button("Approve") {
+                        PlatformHaptics.success()
                         Task { await store.approveBridgeTask(task.id) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -224,6 +314,7 @@ public struct MeshSheetView: View {
                     .controlSize(.small)
 
                     Button("Reject") {
+                        PlatformHaptics.warning()
                         Task { await store.rejectBridgeTask(task.id) }
                     }
                     .buttonStyle(.bordered)
@@ -242,13 +333,13 @@ public struct MeshSheetView: View {
         .background(
             highlightApproval
                 ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.12 : 0.14)
-                : VibemuxTheme.elevatedSurface(for: colorScheme),
+                : VibemuxTheme.subtleFill(for: colorScheme),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(
-                    highlightApproval ? VibemuxTheme.amber.opacity(0.35) : VibemuxTheme.hairline(for: colorScheme),
+                    highlightApproval ? VibemuxTheme.amber.opacity(0.35) : .clear,
                     lineWidth: 1
                 )
         )
@@ -285,7 +376,7 @@ public struct MeshSheetView: View {
                 }
                 GridRow {
                     Text("Endpoint").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("Optional http://100.x.y.z:4290", text: $nodeEndpoint).textFieldStyle(.roundedBorder)
+                    TextField("Optional http://100.x.y.z:4390", text: $nodeEndpoint).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Capabilities").font(.system(size: 12)).foregroundStyle(.secondary)
@@ -373,6 +464,85 @@ public struct MeshSheetView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(targetNodeId.isEmpty || dispatchPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(12)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var attachMcpCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Attach MCP Server")
+                .font(.system(size: 12.5, weight: .semibold))
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    Text("Kind").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Picker("Kind", selection: $mcpKind) {
+                        ForEach(McpAttachmentKind.allCases) { k in
+                            Label(k.displayName, systemImage: k.sfSymbol).tag(k)
+                        }
+                    }
+                    .labelsHidden()
+                    .onChange(of: mcpKind) { _, next in
+                        switch next {
+                        case .bluebox:
+                            mcpName = "Bluebox Voice"
+                            mcpTransport = .http
+                            mcpCommandOrUrl = "http://127.0.0.1:4290/mcp"
+                        case .nubstack:
+                            mcpName = "Nubstack"
+                            mcpTransport = .stdio
+                            mcpCommandOrUrl = "nubstack mcp"
+                        case .smthrs:
+                            mcpName = "Smthrs"
+                            mcpTransport = .stdio
+                            mcpCommandOrUrl = "smthrs mcp serve"
+                        case .custom:
+                            mcpName = ""
+                            mcpCommandOrUrl = ""
+                        }
+                    }
+                }
+                GridRow {
+                    Text("Name").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("e.g. Bluebox Voice", text: $mcpName).textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("Transport").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Picker("Transport", selection: $mcpTransport) {
+                        ForEach(McpTransportKind.allCases) { t in Text(t.displayName).tag(t) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+                GridRow {
+                    Text(mcpTransport == .http ? "Endpoint" : "Command").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField(
+                        mcpTransport == .http ? "http://127.0.0.1:4290/mcp" : "nubstack mcp",
+                        text: $mcpCommandOrUrl
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { showAttachMcp = false }.buttonStyle(.bordered).controlSize(.small)
+                Button("Attach") {
+                    Task {
+                        if await store.attachMcpServer(
+                            kind: mcpKind,
+                            name: mcpName,
+                            transport: mcpTransport,
+                            commandOrUrl: mcpCommandOrUrl
+                        ) {
+                            showAttachMcp = false
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(mcpName.trimmingCharacters(in: .whitespaces).isEmpty || mcpCommandOrUrl.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(12)

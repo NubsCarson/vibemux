@@ -184,7 +184,21 @@ export async function probeHttpMcpHealthSafe(rawUrl: string): Promise<"attached"
       redirect: "error",
       signal: AbortSignal.timeout(1500),
     });
-    return res.ok ? "attached" : "configured";
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return "configured";
+    }
+    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json")) {
+      const body: unknown = await res.json().catch(() => undefined);
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        const record = body as Record<string, unknown>;
+        if (record.ok === false) return "configured";
+      }
+    } else {
+      await res.body?.cancel().catch(() => undefined);
+    }
+    return "attached";
   } catch {
     return "configured";
   }

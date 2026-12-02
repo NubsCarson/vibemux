@@ -7,7 +7,7 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
     public var baseURL: String
     public var bearerToken: String
 
-    public static let defaultLoopbackURL = "http://127.0.0.1:4290"
+    public static let defaultLoopbackURL = "http://127.0.0.1:4390"
 
     public init(baseURL: String = DaemonConnectionConfig.defaultLoopbackURL, bearerToken: String = "") {
         self.baseURL = Self.normalizeBaseURL(baseURL)
@@ -637,6 +637,38 @@ public actor DaemonClient {
             body: EmptyBody()
         )
         return response.task
+    }
+
+    public func attachMcpServer(
+        id: String? = nil,
+        kind: McpAttachmentKind,
+        name: String,
+        transport: McpTransportKind = .stdio,
+        commandOrUrl: String,
+        config: [String: String]? = nil
+    ) async throws -> McpAttachmentRecord {
+        struct Body: Encodable {
+            let id: String?
+            let kind: String
+            let name: String
+            let transport: String
+            let commandOrUrl: String
+            let config: [String: String]?
+        }
+        let body = Body(
+            id: id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            kind: kind.rawValue,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            transport: transport.rawValue,
+            commandOrUrl: commandOrUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            config: config
+        )
+        let response: McpAttachmentWrapperResponse = try await send(
+            method: "POST",
+            path: "/api/mcp/attachments",
+            body: body
+        )
+        return response.attachment
     }
 
     // MARK: - Mobile / Remote Pairing

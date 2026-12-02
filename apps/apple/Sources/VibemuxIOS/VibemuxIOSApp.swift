@@ -1,5 +1,4 @@
-// Ready-to-drop iOS Companion App entry point.
-// Import `VibemuxKit` in an Xcode iOS App target (iOS 18+) and include this file.
+// Native iOS 26 Liquid Glass Companion App entry point.
 #if os(iOS)
 import SwiftUI
 import VibemuxKit
@@ -15,7 +14,7 @@ public struct VibemuxIOSApp: App {
             IOSRootView(store: store)
                 .onOpenURL { url in
                     let raw = url.absoluteString
-                    guard raw.contains("#pair=") else { return }
+                    guard raw.contains("#pair=") || url.scheme?.lowercased() == "vibemux" else { return }
                     Task {
                         _ = await store.redeemPairingLink(raw, deviceLabel: "vibemux-ios")
                     }

@@ -44,7 +44,7 @@ export error DaemonError {
 export type SessionDisplayStatus = "idle" | "working" | "blocked" | "done" | "archived"
 export type NodeDisplayKind = "Mac" | "WindowsGpu" | "LinuxVps" | "RaspberryPi" | "DockerSwarm"
 export type BridgeTaskDisplayStatus = "pending_approval" | "queued" | "running" | "completed" | "failed" | "rejected"
-export type McpAttachmentKind = "nubstack" | "smthrs" | "custom"
+export type McpAttachmentKind = "nubstack" | "smthrs" | "bluebox" | "custom"
 export type McpTransportKind = "stdio" | "http"
 
 export interface QueuedPromptRecord {
