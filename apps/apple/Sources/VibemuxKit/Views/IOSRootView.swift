@@ -166,12 +166,11 @@ public struct IOSRootView: View {
                             .fill(store.connectionState.isOnline ? VibemuxTheme.emerald : VibemuxTheme.amber)
                             .frame(width: 7.5, height: 7.5)
                         Text(store.connectionState.isOnline ? "Live" : "Offline")
-                            .font(.caption.weight(.medium).monospaced())
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .vibemuxGlassCapsule(interactive: false)
+                    .fixedSize()
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {

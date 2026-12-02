@@ -736,7 +736,8 @@ public struct OfflineEmptyStateView: View {
                     Button {
                         store.activeSheet = .pair
                     } label: {
-                        Label("Pair / Connect", systemImage: "qrcode")
+                        Label("Pair", systemImage: "qrcode")
+                            .lineLimit(1)
                     }
                     .vibemuxGlassButtonStyle(prominent: false)
 

@@ -22,12 +22,36 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         return trimmed.isEmpty ? defaultLoopbackURL : trimmed
     }
 
+    public static func isLoopbackURL(_ raw: String) -> Bool {
+        guard let host = URL(string: normalizeBaseURL(raw))?.host?.lowercased() else {
+            return false
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    private static func readLocalMacAdminToken() -> String? {
+        #if os(macOS)
+        let path = (NSHomeDirectory() as NSString).appendingPathComponent(".vibemux/admin.token")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+        #else
+        return nil
+        #endif
+    }
+
     public static func loadDefault(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        readKeychain: Bool = true
     ) -> DaemonConnectionConfig {
         let envURL = environment["VIBEMUX_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let envPort = environment["VIBEMUX_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasEnvToken = environment["VIBEMUX_TOKEN"] != nil
         let envToken = environment["VIBEMUX_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let resolvedURL: String
@@ -42,10 +66,14 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         }
 
         let resolvedToken: String
-        if let envToken, !envToken.isEmpty {
-            resolvedToken = envToken
+        if hasEnvToken {
+            resolvedToken = envToken ?? ""
+        } else if readKeychain, let keychainToken = KeychainTokenStore.readToken(), !keychainToken.isEmpty {
+            resolvedToken = keychainToken
+        } else if isLoopbackURL(resolvedURL), let localToken = readLocalMacAdminToken() {
+            resolvedToken = localToken
         } else {
-            resolvedToken = KeychainTokenStore.readToken() ?? ""
+            resolvedToken = ""
         }
 
         return DaemonConnectionConfig(baseURL: resolvedURL, bearerToken: resolvedToken)
