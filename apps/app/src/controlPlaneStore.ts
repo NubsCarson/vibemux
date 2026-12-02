@@ -79,7 +79,7 @@ export interface ControlPlaneStore {
     toTurn?: number,
   ) => Promise<void>;
   readonly rollbackSession: (sessionId: string, turn: number) => Promise<ActionResult>;
-  readonly requestPairing: () => Promise<void>;
+  readonly requestPairing: (baseUrl?: string) => Promise<void>;
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
   readonly clearFeedback: () => void;
@@ -336,7 +336,8 @@ export function createHttpTransport(): ControlPlaneTransport {
       }
     },
 
-    async createPairing(): Promise<PairingCreateOutcome> {
+    async createPairing(baseUrl?: string): Promise<PairingCreateOutcome> {
+      const trimmedBaseUrl = baseUrl?.trim();
       try {
         const response = await fetch("/api/pair/create", {
           method: "POST",
@@ -344,7 +345,7 @@ export function createHttpTransport(): ControlPlaneTransport {
             "content-type": "application/json",
             accept: "application/json",
           }),
-          body: "{}",
+          body: JSON.stringify(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
         });
         const parsed = await readJsonSafely(response);
         if (!parsed.isJson) {
@@ -671,6 +672,7 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
   let refreshSeq = 0;
   let searchSeq = 0;
   let diffSeq = 0;
+  let pairSeq = 0;
   let refreshInFlight: Promise<void> | null = null;
   let refreshQueued = false;
   let state: ControlPlaneState = createInitialState(Boolean(transport.getAuthToken?.()));
@@ -846,15 +848,17 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     return result;
   }
 
-  async function requestPairing(): Promise<void> {
+  async function requestPairing(baseUrl?: string): Promise<void> {
     const token = generation;
+    const seq = ++pairSeq;
     emit({ ...state, pairingLoading: true, pairingError: null });
     if (!transport.createPairing) {
       emit({ ...state, pairingLoading: false, pairingError: DEFAULT_OFFLINE_REASON });
       return;
     }
-    const outcome = await transport.createPairing();
-    if (generation !== token) return;
+    const trimmedBaseUrl = baseUrl?.trim();
+    const outcome = await transport.createPairing(trimmedBaseUrl || undefined);
+    if (generation !== token || seq !== pairSeq) return;
     emit(
       outcome.ok
         ? { ...state, pairingLoading: false, pairing: outcome.pairing, pairingError: null }
@@ -863,8 +867,9 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
   }
 
   function clearPairing(): void {
-    if (state.pairing === null && state.pairingError === null) return;
-    emit({ ...state, pairing: null, pairingError: null });
+    pairSeq += 1;
+    if (state.pairing === null && state.pairingError === null && !state.pairingLoading) return;
+    emit({ ...state, pairingLoading: false, pairing: null, pairingError: null });
   }
 
   async function search(query: string): Promise<void> {

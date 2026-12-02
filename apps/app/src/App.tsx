@@ -192,7 +192,7 @@ function MobileBottomNav({
             disabled={!canSelectPanel(panel.id)}
             onClick={() => onSelectPanel(panel.id)}
             className={cn(
-              "flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors",
+              "flex min-h-11 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-xs font-medium transition-colors",
               active
                 ? "bg-foreground/8 text-foreground"
                 : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",

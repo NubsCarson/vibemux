@@ -2,6 +2,7 @@ import type { RegisteredCommand } from "../runner.ts";
 import { daemonCommand } from "./daemon.ts";
 import { deployCommand } from "./deploy.ts";
 import { deviceCommand } from "./device.ts";
+import { doctorCommand } from "./doctor.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
 import {
@@ -46,4 +47,5 @@ export const commands: readonly RegisteredCommand[] = [
   pairCommand,
   mcpCommand,
   skillCommand,
+  doctorCommand,
 ];

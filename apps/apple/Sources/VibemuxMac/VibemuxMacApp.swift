@@ -29,6 +29,13 @@ struct VibemuxMacApp: App {
                 .keyboardShortcut("t", modifiers: .command)
             }
 
+            CommandGroup(replacing: .printItem) {
+                Button("Pair Mobile QR…") {
+                    store.activeSheet = .pair
+                }
+                .keyboardShortcut("p", modifiers: .command)
+            }
+
             CommandGroup(replacing: .appSettings) {
                 Button("Connection Settings…") {
                     store.activeSheet = .settings
@@ -94,8 +101,31 @@ struct VibemuxMacApp: App {
                     }
                 }
                 .disabled(store.selectedSession == nil)
+
+                Divider()
+
+                ForEach(1 ... 9, id: \.self) { slot in
+                    let target = store.orderedVisibleSessions.indices.contains(slot - 1)
+                        ? store.orderedVisibleSessions[slot - 1]
+                        : nil
+                    Button(sessionShortcutLabel(slot: slot, session: target)) {
+                        store.selectSessionByIndex(slot)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(slot)")), modifiers: .command)
+                    .disabled(target == nil)
+                }
             }
         }
+    }
+
+    private func sessionShortcutLabel(slot: Int, session: SessionRecord?) -> String {
+        guard let session else { return "Session \(slot)" }
+        let projectName = store.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
+        if session.isRoot {
+            return "\(slot). \(projectName) (root)"
+        }
+        let branchLabel = session.branch.isEmpty ? session.id : session.branch
+        return "\(slot). \(projectName) · \(branchLabel)"
     }
 
     private func handleIncomingURL(_ url: URL) {

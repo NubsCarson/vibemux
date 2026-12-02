@@ -66,23 +66,17 @@ function PromptQueueStrip({
             {item.text}
           </span>
           <div className="flex shrink-0 items-center gap-1">
-            <span aria-hidden className="hidden text-muted-foreground/40 sm:inline">
-              ·
-            </span>
             <Button
               type="button"
               variant="ghost"
               size="sm"
               aria-label={`Steer queued prompt ${index + 1}`}
-              className="min-h-11 rounded-full px-2 text-xs text-primary hover:bg-foreground/8 hover:text-primary sm:h-6 sm:min-h-0"
+              className="min-h-11 whitespace-nowrap rounded-full px-2 text-xs text-primary hover:bg-foreground/8 hover:text-primary sm:h-6 sm:min-h-0"
               loading={busyAction === `steer:${sessionId}:${item.id}`}
               onClick={() => onSteer(item.id)}
             >
               Steer
             </Button>
-            <span aria-hidden className="hidden text-muted-foreground/40 sm:inline">
-              ·
-            </span>
             <Button
               type="button"
               variant="ghost"
@@ -174,7 +168,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
         event.preventDefault();
         void dispatch();
       }}
-      className="flex flex-col gap-2 rounded-xl border border-foreground/10 bg-card/75 px-3 pt-2.5 pb-2 shadow-lg backdrop-blur-xl transition-colors focus-within:border-foreground/20"
+      className="flex flex-col gap-2 rounded-xl border border-foreground/10 bg-card/75 px-3 pt-2.5 pb-2 shadow-lg backdrop-blur-xl transition-all focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-ring/25"
     >
       {speechError ? (
         <Alert variant="warn" className="py-1.5 text-xs">
@@ -202,14 +196,14 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
       />
 
       <div className="flex items-center justify-between gap-2 border-t border-foreground/8 pt-2">
-        <div className="relative inline-flex min-w-0 items-center">
+        <div className="relative inline-flex min-w-0 shrink items-center">
           <select
             aria-label="Mention target"
             value={resolvedTarget}
             onChange={(event) => setTarget(event.target.value)}
             className={cn(
               focusRing,
-              "min-h-11 max-w-36 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-1 pr-6 pl-2.5 font-mono text-xs text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:min-h-0",
+              "h-11 max-w-28 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-7 pl-3 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:max-w-44",
             )}
           >
             <option value="">Session</option>
@@ -229,7 +223,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
             strokeWidth="1.6"
             strokeLinecap="round"
             strokeLinejoin="round"
-            className="pointer-events-none absolute right-2 size-3 text-muted-foreground"
+            className="pointer-events-none absolute right-2.5 size-3 text-muted-foreground"
           >
             <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
           </svg>
@@ -242,8 +236,9 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
               variant={listening ? "destructive" : "ghost"}
               size="sm"
               aria-label={listening ? "Stop voice dictation" : "Dictate"}
+              title={listening ? "Stop voice dictation" : "Dictate"}
               className={cn(
-                "min-h-11 rounded-full px-2.5 text-xs sm:h-7 sm:min-h-0",
+                "h-11 min-w-11 shrink-0 whitespace-nowrap rounded-full px-2.5 text-xs sm:h-7 sm:min-w-0",
                 !listening && "text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
               )}
               onClick={handleToggleDictation}
@@ -258,12 +253,14 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
                 strokeWidth="1.6"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                className="size-3.5"
+                className="size-3.5 shrink-0"
               >
                 <rect x="6" y="2" width="4" height="7" rx="2" />
                 <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5" />
               </svg>
-              <span>{listening ? "Stop" : "Dictate"}</span>
+              <span className={cn(!listening && "hidden sm:inline")}>
+                {listening ? "Stop" : "Dictate"}
+              </span>
             </Button>
           ) : null}
 
@@ -273,7 +270,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
             onClick={() => setSteerMode((prev) => !prev)}
             className={cn(
               focusRing,
-              "inline-flex min-h-11 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-h-0",
+              "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
               steerMode
                 ? "border-primary/30 bg-primary/15 text-primary"
                 : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
@@ -282,7 +279,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
             <span
               aria-hidden
               className={cn(
-                "size-1.5 rounded-full transition-colors",
+                "size-1.5 shrink-0 rounded-full transition-colors",
                 steerMode ? "bg-primary" : "bg-muted-foreground/45",
               )}
             />
@@ -293,7 +290,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
             type="submit"
             variant="primary"
             size="sm"
-            className="min-h-11 rounded-full px-3.5 text-xs shadow-sm sm:h-7 sm:min-h-0"
+            className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7 sm:px-3.5"
             disabled={!prompt.trim()}
             loading={busy}
           >
@@ -308,7 +305,7 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="size-3"
+              className="size-3 shrink-0"
             >
               <path d="M8 12.5V3.5M4 7.5 8 3.5l4 4" />
             </svg>
@@ -392,7 +389,7 @@ function WorkspaceHeader({
             onClick={() => onChangeViewMode("clean")}
             className={cn(
               focusRing,
-              "min-h-9 rounded-md px-2 text-xs font-medium transition-colors sm:h-6 sm:min-h-0",
+              "min-h-9 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:h-6 sm:min-h-0",
               viewMode === "clean"
                 ? "bg-card/90 text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
@@ -406,7 +403,7 @@ function WorkspaceHeader({
             onClick={() => onChangeViewMode("raw")}
             className={cn(
               focusRing,
-              "min-h-9 rounded-md px-2 text-xs font-medium transition-colors sm:h-6 sm:min-h-0",
+              "min-h-9 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:h-6 sm:min-h-0",
               viewMode === "raw"
                 ? "bg-card/90 text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
@@ -423,7 +420,7 @@ function WorkspaceHeader({
           aria-pressed={showDiff}
           title="Toggle Diff & Checkpoints (⌘D)"
           className={cn(
-            "min-h-11 rounded-md px-2.5 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0",
+            "min-h-11 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5",
             showDiff && "bg-foreground/10 text-foreground",
           )}
           onClick={onToggleDiff}
@@ -434,7 +431,7 @@ function WorkspaceHeader({
           type="button"
           variant="ghost"
           size="sm"
-          className="min-h-11 rounded-md px-2.5 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
+          className="min-h-11 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5"
           onClick={onOpenSpawn}
         >
           + Sub-Agent
@@ -443,7 +440,7 @@ function WorkspaceHeader({
           type="button"
           variant="ghost"
           size="sm"
-          className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-7 sm:min-h-0"
+          className="min-h-11 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-7 sm:min-h-0"
           disabled={!alive}
           loading={stopLoading}
           onClick={onStop}
@@ -454,7 +451,7 @@ function WorkspaceHeader({
           type="button"
           variant="ghost"
           size="sm"
-          className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
+          className="min-h-11 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
           disabled={isRootSession || archived}
           loading={archiveLoading}
           onClick={onArchive}
@@ -590,6 +587,7 @@ export function PanelWorkspace({
             lineCount={activeSession.lineCount}
             alive={activeSession.alive}
             viewMode={viewMode}
+            onChangeViewMode={setViewMode}
           />
 
           <div className="shrink-0 px-4 pt-1 pb-4 sm:px-6 sm:pb-5">

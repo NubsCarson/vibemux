@@ -63,6 +63,21 @@ public enum VibemuxTheme {
         )
     }
 
+    /// Subtle smoked dark glass backing so translucent Tahoe / iOS 26 chrome stays high-contrast over bright windows.
+    public static func smokedGlassFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.09, green: 0.10, blue: 0.135).opacity(0.86)
+            : Color.white.opacity(0.88)
+    }
+
+    public static func diffAdditionForeground(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? emerald : Color(red: 0.08, green: 0.48, blue: 0.26)
+    }
+
+    public static func diffDeletionForeground(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? rose : Color(red: 0.76, green: 0.16, blue: 0.22)
+    }
+
     public static func subtleFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color.white.opacity(0.06)
@@ -173,6 +188,64 @@ public extension View {
                 .background(.ultraThinMaterial, in: shape)
                 .overlay(
                     shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// Applies smoked dark/light backing layered cleanly with Liquid Glass and specular border (prevents background text bleed).
+    @ViewBuilder
+    func vibemuxSmokedGlassSurface(
+        cornerRadius: CGFloat = 22,
+        colorScheme: ColorScheme,
+        interactive: Bool = false
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fill = VibemuxTheme.smokedGlassFill(for: colorScheme)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            let base: Glass = interactive ? .regular.interactive() : .regular
+            self
+                .background(shape.fill(fill))
+                .glassEffect(base, in: shape)
+                .overlay(
+                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .background(shape.fill(fill))
+                .overlay(
+                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// Applies smoked dark/light capsule backing layered cleanly with Liquid Glass and specular border.
+    @ViewBuilder
+    func vibemuxSmokedGlassCapsule(
+        colorScheme: ColorScheme,
+        interactive: Bool = false
+    ) -> some View {
+        let fill = VibemuxTheme.smokedGlassFill(for: colorScheme)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            let base: Glass = interactive ? .regular.interactive() : .regular
+            self
+                .background(Capsule().fill(fill))
+                .glassEffect(base, in: .capsule)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            self
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Capsule().fill(fill))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 )
         }

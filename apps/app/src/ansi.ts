@@ -22,6 +22,7 @@ interface SgrStyle {
 
 const CHAR_ESC = 27;
 const CHAR_BEL = 7;
+const CHAR_BS = 8;
 
 function emptyStyle(): SgrStyle {
   return { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false };
@@ -150,28 +151,48 @@ function applySgrCodes(style: SgrStyle, rawParams: string): void {
   }
 }
 
-function stripOscSequences(input: string): string {
+function isStringIntroducer(ch: string | undefined): boolean {
+  return ch === "P" || ch === "_" || ch === "^" || ch === "X";
+}
+
+function stripControlStringSequences(input: string): string {
   const chunks: string[] = [];
   let chunkStart = 0;
   let i = 0;
   while (i < input.length) {
-    if (input.charCodeAt(i) === CHAR_ESC && input[i + 1] === "]") {
-      if (i > chunkStart) chunks.push(input.slice(chunkStart, i));
-      i += 2;
-      while (i < input.length) {
-        const code = input.charCodeAt(i);
-        if (code === CHAR_BEL) {
+    if (input.charCodeAt(i) === CHAR_ESC) {
+      const intro = input[i + 1];
+      if (intro === "]") {
+        if (i > chunkStart) chunks.push(input.slice(chunkStart, i));
+        i += 2;
+        while (i < input.length) {
+          const code = input.charCodeAt(i);
+          if (code === CHAR_BEL) {
+            i += 1;
+            break;
+          }
+          if (code === CHAR_ESC && input[i + 1] === "\\") {
+            i += 2;
+            break;
+          }
           i += 1;
-          break;
         }
-        if (code === CHAR_ESC && input[i + 1] === "\\") {
-          i += 2;
-          break;
-        }
-        i += 1;
+        chunkStart = i;
+        continue;
       }
-      chunkStart = i;
-      continue;
+      if (isStringIntroducer(intro)) {
+        if (i > chunkStart) chunks.push(input.slice(chunkStart, i));
+        i += 2;
+        while (i < input.length) {
+          if (input.charCodeAt(i) === CHAR_ESC && input[i + 1] === "\\") {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        chunkStart = i;
+        continue;
+      }
     }
     i += 1;
   }
@@ -191,16 +212,24 @@ function normalizeCarriageReturns(input: string): string {
     .join("\n");
 }
 
-function isAsciiLetter(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+function isCsiParamByte(code: number): boolean {
+  return code >= 0x30 && code <= 0x3f;
 }
 
-function isCsiParamChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || code === 59 || code === 63;
+function isCsiIntermediateByte(code: number): boolean {
+  return code >= 0x20 && code <= 0x2f;
+}
+
+function isCsiFinalByte(code: number): boolean {
+  return code >= 0x40 && code <= 0x7e;
+}
+
+function isCharsetIntroducer(ch: string | undefined): boolean {
+  return ch === "(" || ch === ")" || ch === "*" || ch === "+";
 }
 
 export function parseAnsiLines(rawInput: string): readonly AnsiLine[] {
-  const normalized = normalizeCarriageReturns(stripOscSequences(rawInput));
+  const normalized = normalizeCarriageReturns(stripControlStringSequences(rawInput));
   const cleaned = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
   if (cleaned.length === 0) return [];
   const rawLines = cleaned.split("\n");
@@ -215,26 +244,53 @@ export function parseAnsiLines(rawInput: string): readonly AnsiLine[] {
     let i = 0;
 
     while (i < line.length) {
-      if (line.charCodeAt(i) === CHAR_ESC && line[i + 1] === "[") {
-        let j = i + 2;
-        while (j < line.length && isCsiParamChar(line.charCodeAt(j))) {
-          j += 1;
+      const charCode = line.charCodeAt(i);
+      if (charCode === CHAR_BEL || charCode === CHAR_BS) {
+        if (i > chunkStart) {
+          segments.push({
+            id: `${lineNumber}:${chunkStart}`,
+            text: line.slice(chunkStart, i),
+            className: styleClassName(style),
+          });
         }
-        if (j < line.length && isAsciiLetter(line.charCodeAt(j))) {
-          if (i > chunkStart) {
-            segments.push({
-              id: `${lineNumber}:${chunkStart}`,
-              text: line.slice(chunkStart, i),
-              className: styleClassName(style),
-            });
-          }
-          if (line[j] === "m") {
-            applySgrCodes(style, line.slice(i + 2, j));
-          }
-          i = j + 1;
-          chunkStart = i;
-          continue;
+        i += 1;
+        chunkStart = i;
+        continue;
+      }
+      if (charCode === CHAR_ESC) {
+        if (i > chunkStart) {
+          segments.push({
+            id: `${lineNumber}:${chunkStart}`,
+            text: line.slice(chunkStart, i),
+            className: styleClassName(style),
+          });
         }
+        const nextChar = line[i + 1];
+        if (nextChar === "[") {
+          let j = i + 2;
+          const paramStart = j;
+          while (j < line.length && isCsiParamByte(line.charCodeAt(j))) {
+            j += 1;
+          }
+          const paramEnd = j;
+          while (j < line.length && isCsiIntermediateByte(line.charCodeAt(j))) {
+            j += 1;
+          }
+          if (j < line.length && isCsiFinalByte(line.charCodeAt(j))) {
+            if (line[j] === "m" && paramEnd === j) {
+              applySgrCodes(style, line.slice(paramStart, paramEnd));
+            }
+            i = j + 1;
+          } else {
+            i = line.length;
+          }
+        } else if (isCharsetIntroducer(nextChar)) {
+          i = Math.min(i + 3, line.length);
+        } else {
+          i = Math.min(i + 2, line.length);
+        }
+        chunkStart = i;
+        continue;
       }
       i += 1;
     }
@@ -259,11 +315,23 @@ const SHELL_NOISE_PATTERNS: readonly RegExp[] = [
   /^The default interactive shell is now\s/i,
   /^To update your account to use zsh/i,
   /^For more details, please visit https:\/\/support\.apple\.com/i,
-  /^(?:export|unset)\s+(?:PATH|CLAUDE_CONFIG_DIR|CODEX_HOME|AGY_ACCOUNT|VIBEMUX_[A-Z0-9_]+|TERM|COLORTERM|LANG|LC_ALL|PS1|PROMPT_COMMAND)=?/i,
+  /^\[oh-my-zsh\]\s/i,
+  /^(?:Updating Oh My Zsh|You can do that by running [`'"]?omz update[`'"]?)/i,
+  /^zsh compinit:/i,
+  /^(?:export|unset)\s+(?:PATH|CLAUDE_CONFIG_DIR|CODEX_HOME|AGY_ACCOUNT|VIBEMUX_[A-Z0-9_]+|TERM|COLORTERM|LANG|LC_ALL|PS1|PS2|PROMPT|RPROMPT|PROMPT_COMMAND)=?/i,
   /^(?:source|\.)\s+\S*(?:zshrc|bashrc|bash_profile|profile|zprofile)/i,
   /^stty\s+/i,
+  /^(?:bindkey|setopt)\s+/i,
   /^\[Process completed\]$/i,
+  /^(?:clear\s*[;&|]+\s*)?(?:stty\s+-?echo\s*[;&|]+\s*)+/i,
+  /^(?:printf|echo)\s+.*(?:\\033|\\x1b|\\e|\\u001b|\^\[\]|7501;)/i,
+  /^(?:(?:\^\[)?\[\??\d+(?:;\d+)*[a-zA-Z~])+(?:\s*(?:\^\[)?\[\??\d+(?:;\d+)*[a-zA-Z~])*$/,
+  /^(?:(?:\^\[)?\]7501;|\\033\]7501;|\\x1b\]7501;|\\e\]7501;)/i,
+  /^[─━═-]{16,}$/,
 ];
+
+const LEADING_SHELL_PROMPT_RE = /^[\w.-]+@[\w.-]+[^%$#❯➜]*[%$#❯➜]\s+/;
+const POWERLINE_BARE_PROMPT_RE = /^[\w.-]+@[\w.-]+\s+.*[\uE0A0-\uE0D4][^A-Za-z0-9]*$/;
 
 function linePlainText(line: AnsiLine): string {
   let out = "";
@@ -273,11 +341,36 @@ function linePlainText(line: AnsiLine): string {
   return out;
 }
 
+function isBareShellPrompt(trimmed: string): boolean {
+  if (/^[%$#>❯➜λ]+$/.test(trimmed)) return true;
+  if (
+    trimmed.length <= 120 &&
+    (trimmed.endsWith(" %") ||
+      trimmed.endsWith(" $") ||
+      trimmed.endsWith(" #") ||
+      trimmed.endsWith(" ❯") ||
+      trimmed.endsWith(" ➜") ||
+      trimmed.endsWith(" λ")) &&
+    (trimmed.includes("@") || trimmed.startsWith("~") || trimmed.startsWith("➜") || trimmed.startsWith("["))
+  ) {
+    return true;
+  }
+  if (trimmed.length <= 180 && POWERLINE_BARE_PROMPT_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 function isNoisyShellLine(plain: string): boolean {
   const trimmed = plain.trim();
   if (!trimmed) return false;
-  if (/^[%$#>❯➜λ]+$/.test(trimmed)) return true;
-  return SHELL_NOISE_PATTERNS.some((pattern) => pattern.test(trimmed));
+  if (isBareShellPrompt(trimmed)) return true;
+  if (SHELL_NOISE_PATTERNS.some((pattern) => pattern.test(trimmed))) return true;
+  const withoutPrompt = trimmed.replace(LEADING_SHELL_PROMPT_RE, "");
+  if (withoutPrompt !== trimmed && SHELL_NOISE_PATTERNS.some((pattern) => pattern.test(withoutPrompt))) {
+    return true;
+  }
+  return false;
 }
 
 export function filterCleanAnsiLines(lines: readonly AnsiLine[]): readonly AnsiLine[] {
@@ -306,7 +399,5 @@ export function filterCleanAnsiLines(lines: readonly AnsiLine[]): readonly AnsiL
     filtered.pop();
   }
 
-  if (filtered.length > 0) return filtered;
-  const nonEmpty = lines.filter((line) => linePlainText(line).trim().length > 0);
-  return nonEmpty.length > 0 ? nonEmpty : lines;
+  return filtered;
 }

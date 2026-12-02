@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct IOSRootView: View {
     @Bindable var store: VibemuxStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab = 0
     @State private var busyWorktreeId: String?
 
@@ -227,20 +228,24 @@ public struct IOSRootView: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.subheadline.weight(isChild ? .medium : .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(session.harness.rawValue)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(Color.primary.opacity(0.06), in: Capsule())
+                        .fixedSize()
                 }
                 Text(subtitle)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if !session.queuedPrompts.isEmpty {
                 Text("\(session.queuedPrompts.count)")
@@ -249,11 +254,14 @@ public struct IOSRootView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(VibemuxTheme.workingBlue.opacity(0.14), in: Capsule())
+                    .fixedSize()
             }
 
             Text(status.label)
                 .font(.caption2.weight(.medium).monospaced())
                 .foregroundStyle(VibemuxTheme.statusColor(for: status))
+                .lineLimit(1)
+                .fixedSize()
         }
         .padding(.vertical, 2)
     }
@@ -276,14 +284,18 @@ public struct IOSRootView: View {
                                     Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
                                         .font(.caption.weight(.semibold).monospaced())
                                         .foregroundStyle(.secondary)
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 6)
                                     Text(VibemuxFormat.relativeTime(fromEpochMs: task.createdAt))
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
+                                        .fixedSize()
                                 }
 
                                 Text(task.prompt)
                                     .font(.body)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 HStack(spacing: 10) {
                                     Button {
@@ -291,6 +303,7 @@ public struct IOSRootView: View {
                                         Task { await store.approveBridgeTask(task.id) }
                                     } label: {
                                         Label("Approve", systemImage: "checkmark")
+                                            .lineLimit(1)
                                             .frame(maxWidth: .infinity)
                                     }
                                     .vibemuxGlassButtonStyle(prominent: true)
@@ -301,6 +314,7 @@ public struct IOSRootView: View {
                                         Task { await store.rejectBridgeTask(task.id) }
                                     } label: {
                                         Label("Reject", systemImage: "xmark")
+                                            .lineLimit(1)
                                             .frame(maxWidth: .infinity)
                                     }
                                     .vibemuxGlassButtonStyle(prominent: false)
@@ -324,9 +338,13 @@ public struct IOSRootView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(node.name)
                                         .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Text(node.capabilities.joined(separator: " · "))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
                                 Spacer()
                                 Toggle(
@@ -357,17 +375,21 @@ public struct IOSRootView: View {
                                     HStack(spacing: 6) {
                                         Text(mcp.name.isEmpty ? mcp.kind.displayName : mcp.name)
                                             .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
                                         Text(mcp.kind.rawValue)
                                             .font(.caption2.weight(.semibold).monospaced())
                                             .foregroundStyle(tint)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
                                             .background(tint.opacity(0.14), in: Capsule())
+                                            .fixedSize()
                                     }
                                     Text(mcp.commandOrUrl)
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 Spacer()
                             }
@@ -427,24 +449,31 @@ public struct IOSRootView: View {
                     } else {
                         ForEach(store.accounts) { acc in
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack {
+                                HStack(spacing: 6) {
                                     Text(acc.label.isEmpty ? acc.id : acc.label)
                                         .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Text(acc.provider.cliLabel)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.primary.opacity(0.06), in: Capsule())
-                                    Spacer()
+                                        .fixedSize()
+                                    Spacer(minLength: 4)
                                     if acc.isInCooldown() {
                                         Text("Cooldown \(acc.remainingCooldownSeconds())s")
                                             .font(.caption.weight(.medium).monospaced())
                                             .foregroundStyle(VibemuxTheme.amber)
+                                            .lineLimit(1)
+                                            .fixedSize()
                                     } else {
                                         Text("\(acc.fiveHourPercent)% 5h")
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .fixedSize()
                                     }
                                 }
 
@@ -455,12 +484,15 @@ public struct IOSRootView: View {
                                     Text("Weekly: \(acc.weeklyPercent)%")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.tertiary)
+                                        .fixedSize()
                                     Spacer()
                                     if !acc.isInCooldown() {
                                         Button("Rate-Limit 60s") {
                                             PlatformHaptics.warning()
                                             Task { await store.markAccountRateLimited(acc.id, cooldownSeconds: 60) }
                                         }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                         .font(.caption.weight(.medium))
                                     }
                                 }
@@ -485,28 +517,33 @@ public struct IOSRootView: View {
                     } else {
                         ForEach(store.worktrees) { wt in
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack {
+                                HStack(spacing: 6) {
                                     Text(wt.branch)
                                         .font(.subheadline.weight(.semibold).monospaced())
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
                                     Text(wt.status.displayName)
                                         .font(.caption2.weight(.semibold).monospaced())
                                         .foregroundStyle(VibemuxTheme.worktreeColor(for: wt.status))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(VibemuxTheme.worktreeColor(for: wt.status).opacity(0.14), in: Capsule())
+                                        .fixedSize()
                                 }
 
                                 HStack(spacing: 8) {
                                     Text(VibemuxFormat.megabytes(wt.sizeMb))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .fixedSize()
                                     if wt.unpushedCommits > 0 {
                                         Text("\(wt.unpushedCommits) unpushed")
                                             .font(.caption.monospaced())
                                             .foregroundStyle(VibemuxTheme.amber)
+                                            .fixedSize()
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 4)
                                     if !wt.pruned {
                                         Button("Verify") {
                                             PlatformHaptics.lightImpact()
@@ -516,6 +553,8 @@ public struct IOSRootView: View {
                                                 busyWorktreeId = nil
                                             }
                                         }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                         .font(.caption.weight(.medium))
                                         .disabled(busyWorktreeId == wt.id)
 
@@ -527,6 +566,8 @@ public struct IOSRootView: View {
                                                 busyWorktreeId = nil
                                             }
                                         }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                         .font(.caption.weight(.medium))
                                         .disabled(busyWorktreeId == wt.id)
                                     }
@@ -598,8 +639,8 @@ public struct IOSRootView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .vibemuxGlassCapsule(interactive: false)
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.14), radius: 14, y: 5)
     }
 }
 
@@ -612,6 +653,7 @@ private struct IOSSessionDetailView: View {
 
     var body: some View {
         WorkspaceCanvasView(store: store, showInlineHeader: false)
+            .toolbar(.hidden, for: .tabBar)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -620,11 +662,14 @@ private struct IOSSessionDetailView: View {
                         Text(title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(subtitle)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
+                    .frame(maxWidth: 168)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -636,6 +681,8 @@ private struct IOSSessionDetailView: View {
                     } label: {
                         Text(store.terminalMode.rawValue)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                     }
 
                     Button {

@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct MacWorkspaceRootView: View {
     @Bindable var store: VibemuxStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     public init(store: VibemuxStore) {
@@ -76,7 +77,7 @@ public struct MacWorkspaceRootView: View {
                             } label: {
                                 Label("Pair", systemImage: "qrcode")
                             }
-                            .help("Pair iPhone or Remote Device")
+                            .help("Pair iPhone or Remote Device (⌘P)")
 
                             if let session = store.selectedSession {
                                 Menu {
@@ -249,8 +250,8 @@ public struct MacWorkspaceRootView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .vibemuxGlassCapsule(interactive: false)
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
+        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.12), radius: 14, y: 5)
         .frame(maxWidth: 420)
     }
 }

@@ -137,9 +137,127 @@ export function resolveDaemonUrl(overrides?: {
   return checked.url;
 }
 
-export function buildAuthHeaders(tokenOverride?: string): Record<string, string> {
-  const token = tokenOverride?.trim() || process.env.VIBEMUX_TOKEN?.trim();
-  return token && token.length > 0 ? { authorization: `Bearer ${token}` } : {};
+export type AuthTokenSource = "flag" | "env" | "admin-token" | "none";
+
+const MAX_LOCAL_CONTROL_FILE_BYTES = 4096;
+
+export function isLoopbackDaemonUrl(baseUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username.length > 0 || parsed.password.length > 0) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+function readRegularContainedText(
+  filePath: string,
+  rootDir: string,
+  label: string,
+  maxBytes = MAX_LOCAL_CONTROL_FILE_BYTES,
+): string | undefined {
+  let rootStat: fs.Stats | undefined;
+  let fileStat: fs.Stats | undefined;
+  try {
+    rootStat = lstatIfPresent(rootDir);
+    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return undefined;
+    fileStat = lstatIfPresent(filePath);
+    if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) return undefined;
+    const canonicalFile = assertContainedPath(filePath, rootDir, label);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(canonicalFile, flags);
+    try {
+      const fdStat = fs.fstatSync(fd);
+      if (!fdStat.isFile() || fdStat.size > maxBytes) return undefined;
+      return fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function readPidPortFromDataDir(dataDir: string): number | undefined {
+  const raw = readRegularContainedText(resolvePidFile(dataDir), dataDir, "daemon PID file");
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw.trim());
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const port = (parsed as Record<string, unknown>).port;
+    if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return port;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readLoopbackAdminToken(baseUrl: string, dataDir?: string): string | undefined {
+  if (!isLoopbackDaemonUrl(baseUrl)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl.trim());
+  } catch {
+    return undefined;
+  }
+  const targetPort = parsed.port.length > 0 ? Number.parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) return undefined;
+
+  const trimmedDataDir = dataDir?.trim();
+  const resolvedDir = path.resolve(trimmedDataDir && trimmedDataDir.length > 0 ? trimmedDataDir : defaultDataDir());
+  const scopedDir = Boolean((trimmedDataDir && trimmedDataDir.length > 0) || process.env.VIBEMUX_HOME?.trim());
+  const pidPort = readPidPortFromDataDir(resolvedDir);
+  if (pidPort !== undefined) {
+    if (pidPort !== targetPort) return undefined;
+  } else if (!scopedDir && targetPort !== DEFAULT_DAEMON_PORT) {
+    return undefined;
+  }
+
+  const raw = readRegularContainedText(path.join(resolvedDir, "admin.token"), resolvedDir, "admin token file");
+  if (!raw) return undefined;
+  const token = raw.trim();
+  if (token.length === 0 || /[\r\n\0]/.test(token)) return undefined;
+  return token;
+}
+
+export function resolveDaemonAuth(options?: {
+  readonly token?: string;
+  readonly baseUrl?: string;
+  readonly dataDir?: string;
+}): { readonly token?: string; readonly source: AuthTokenSource } {
+  const fromFlag = options?.token?.trim();
+  if (fromFlag && fromFlag.length > 0) {
+    return { token: fromFlag, source: "flag" };
+  }
+  const fromEnv = process.env.VIBEMUX_TOKEN?.trim();
+  if (fromEnv && fromEnv.length > 0) {
+    return { token: fromEnv, source: "env" };
+  }
+  if (options?.baseUrl) {
+    const autoToken = readLoopbackAdminToken(options.baseUrl, options.dataDir);
+    if (autoToken) {
+      return { token: autoToken, source: "admin-token" };
+    }
+  }
+  return { source: "none" };
+}
+
+export function buildAuthHeaders(
+  tokenOverride?: string,
+  options?: { readonly baseUrl?: string; readonly dataDir?: string },
+): Record<string, string> {
+  const auth = resolveDaemonAuth({
+    token: tokenOverride,
+    baseUrl: options?.baseUrl,
+    dataDir: options?.dataDir,
+  });
+  return auth.token ? { authorization: `Bearer ${auth.token}` } : {};
 }
 
 export function parseCsvList(raw: string | undefined): readonly string[] | undefined {
@@ -157,6 +275,7 @@ export async function daemonRequest<T>(
     readonly body?: unknown;
     readonly baseUrl?: string;
     readonly token?: string;
+    readonly dataDir?: string;
     readonly signal?: AbortSignal;
   },
 ): Promise<T> {
@@ -164,7 +283,7 @@ export async function daemonRequest<T>(
   const url = `${baseUrl}${apiPath}`;
   const headers: Record<string, string> = {
     accept: "application/json",
-    ...buildAuthHeaders(options?.token),
+    ...buildAuthHeaders(options?.token, { baseUrl, dataDir: options?.dataDir }),
   };
   let bodyText: string | undefined;
   if (options?.body !== undefined) {

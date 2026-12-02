@@ -22,18 +22,22 @@ public struct QuotasSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             sheetHeader(title: "Quotas & Failover", subtitle: "Official CLI profile pools & 5h / weekly caps") {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
                 } label: {
                     Label(showAddForm ? "Close" : "Add", systemImage: showAddForm ? "xmark" : "plus")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
             }
 
             Divider().opacity(0.35)
+            #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -59,7 +63,20 @@ public struct QuotasSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: isPopover ? 440 : 540, height: isPopover ? 420 : 480)
+        .frame(width: isPopover ? 464 : 540, height: isPopover ? 430 : 480)
+        #else
+        .navigationTitle("Quotas & Failover")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button(showAddForm ? "Close" : "Add") {
+                    withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
     }
 
@@ -124,6 +141,8 @@ public struct QuotasSheetView: View {
 
                 Text(account.label.isEmpty ? account.id : account.label)
                     .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Text(account.provider.cliLabel)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -131,6 +150,7 @@ public struct QuotasSheetView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                    .fixedSize()
 
                 if account.active {
                     Text("ACTIVE")
@@ -139,33 +159,36 @@ public struct QuotasSheetView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(VibemuxTheme.emerald.opacity(0.14), in: Capsule())
+                        .fixedSize()
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
 
                 if inCooldown {
                     Text("Cooldown \(remainingSec)s")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.amber)
+                        .fixedSize()
                 } else {
-                    Button("Rate-Limit (60s)") {
+                    Button("Rate-Limit 60s") {
                         Task { await store.markAccountRateLimited(account.id, cooldownSeconds: 60, window: .fiveHour) }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .fixedSize()
                 }
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 quotaBar(
                     title: "5h Window",
                     fraction: account.fiveHourFraction,
-                    detail: "\(Int(account.used5h)) / \(Int(account.cap5h)) (\(account.fiveHourPercent)%)"
+                    detail: "\(Int(account.used5h))/\(Int(account.cap5h)) (\(account.fiveHourPercent)%)"
                 )
                 quotaBar(
                     title: "Weekly",
                     fraction: account.weeklyFraction,
-                    detail: "\(Int(account.usedWeekly)) / \(Int(account.capWeekly)) (\(account.weeklyPercent)%)"
+                    detail: "\(Int(account.usedWeekly))/\(Int(account.capWeekly)) (\(account.weeklyPercent)%)"
                 )
             }
         }
@@ -179,14 +202,17 @@ public struct QuotasSheetView: View {
 
     private func quotaBar(title: String, fraction: Double, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 Text(detail)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -300,14 +326,16 @@ public struct QuotasSheetView: View {
             }
             Spacer()
             trailing()
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.secondary)
+            if !isPopover {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

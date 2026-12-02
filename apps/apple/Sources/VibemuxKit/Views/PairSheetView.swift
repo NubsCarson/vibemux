@@ -82,7 +82,7 @@ public struct PairSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: 460, height: 500)
+        .frame(width: 460, height: 530)
         #else
         .navigationTitle("Pair Device")
         .navigationBarTitleDisplayMode(.inline)
@@ -102,7 +102,12 @@ public struct PairSheetView: View {
         #endif
         .task {
             if mode == .share, store.activePairing == nil, store.connectionState.isOnline {
-                await store.generatePairingCode()
+                await store.generatePairingCode(overrideBaseURL: nil)
+            }
+        }
+        .onChange(of: mode) { _, next in
+            if next == .share, store.activePairing == nil, store.connectionState.isOnline {
+                Task { await store.generatePairingCode(overrideBaseURL: nil) }
             }
         }
     }
@@ -110,85 +115,194 @@ public struct PairSheetView: View {
     // MARK: - Share QR (Host)
 
     private var shareQRView: some View {
-        VStack(spacing: 14) {
-            if store.isLoadingPairing {
-                ProgressView("Generating pairing grant…")
+        let trimmedOverride = overrideBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOverride: String? = trimmedOverride.isEmpty ? nil : trimmedOverride
+
+        return VStack(spacing: 14) {
+            if !store.connectionState.isOnline && store.activePairing == nil {
+                VStack(spacing: 10) {
+                    Image(systemName: "bolt.horizontal.circle")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("Daemon offline")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Start the Vibemux daemon on this Mac to mint a single-use Tailscale or LAN pairing QR code.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.vertical, 36)
+            } else if store.isLoadingPairing {
+                ProgressView("Auto-detecting Tailscale / LAN & minting QR…")
+                    .font(.system(size: 12))
                     .padding(.vertical, 48)
             } else if let pairing = store.activePairing {
+                let isLoopback = pairing.network.preferredKind == .loopback
+                    || DaemonConnectionConfig.isLoopbackURL(pairing.network.baseUrl)
+                let badgeColor: Color = isLoopback ? VibemuxTheme.amber : VibemuxTheme.emerald
+
                 QRCodeImageView(payload: pairing.fragmentUrl, dimension: 196)
 
                 HStack(spacing: 8) {
                     Text(pairing.network.preferredKind.displayName)
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.emerald)
-                        .padding(.horizontal, 7)
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 7.5)
                         .padding(.vertical, 2.5)
-                        .background(VibemuxTheme.emerald.opacity(0.14), in: Capsule())
+                        .background(badgeColor.opacity(0.14), in: Capsule())
+                        .fixedSize()
 
                     Text(pairing.network.baseUrl)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 8)
+
+                if isLoopback {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.amber)
+                            .padding(.top, 1)
+                        Text("Loopback address isn't reachable from iPhone. Connect Wi-Fi or Tailscale, or enter your Mac's LAN/Tailscale URL below.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(VibemuxTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 8)
                 }
 
-                HStack(spacing: 8) {
+                // Quick Tailscale / LAN switcher when multiple reachable addresses exist
+                if let port = store.snapshot?.daemon.port,
+                   let tsIp = pairing.network.tailscaleIp,
+                   let lanIp = pairing.network.lanIp
+                {
+                    let tsURL = "http://\(tsIp):\(port)"
+                    let lanURL = "http://\(lanIp):\(port)"
+                    HStack(spacing: 6) {
+                        Button("Tailscale") {
+                            overrideBaseURL = tsURL
+                            Task { await store.generatePairingCode(overrideBaseURL: tsURL) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(pairing.network.baseUrl == tsURL ? VibemuxTheme.emerald : nil)
+
+                        Button("Wi-Fi LAN") {
+                            overrideBaseURL = lanURL
+                            Task { await store.generatePairingCode(overrideBaseURL: lanURL) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(pairing.network.baseUrl == lanURL ? VibemuxTheme.emerald : nil)
+                    }
+                }
+
+                VStack(spacing: 8) {
                     Text(pairing.code)
-                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .textSelection(.enabled)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 6))
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                    Button {
-                        PlatformClipboard.copy(pairing.fragmentUrl)
-                        PlatformHaptics.lightImpact()
-                        copiedLink = true
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_800_000_000)
-                            copiedLink = false
+                    HStack(spacing: 8) {
+                        Button {
+                            PlatformClipboard.copy(pairing.fragmentUrl)
+                            PlatformHaptics.lightImpact()
+                            copiedLink = true
+                            Task {
+                                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                copiedLink = false
+                            }
+                        } label: {
+                            Label(copiedLink ? "Copied Link" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
                         }
-                    } label: {
-                        Label(copiedLink ? "Copied" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .vibemuxGlassButtonStyle(prominent: true)
-                    .controlSize(.small)
+                        #if os(macOS)
+                        .buttonStyle(.borderedProminent)
+                        #else
+                        .vibemuxGlassButtonStyle(prominent: true)
+                        #endif
+                        .controlSize(.small)
 
-                    Button {
-                        Task { await store.generatePairingCode(overrideBaseURL: overrideBaseURL) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Button {
+                            Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        #if os(macOS)
+                        .buttonStyle(.bordered)
+                        #else
+                        .vibemuxGlassButtonStyle(prominent: false)
+                        #endif
+                        .controlSize(.small)
+                        .help("Generate new single-use pairing code")
                     }
-                    .vibemuxGlassButtonStyle(prominent: false)
-                    .controlSize(.small)
-                    .help("Generate new pairing code")
                 }
 
-                DisclosureGroup("Override Host URL (Tailscale / LAN)") {
-                    HStack(spacing: 8) {
-                        TextField("http://100.x.y.z:4390", text: $overrideBaseURL)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
-                        Button("Regenerate") {
-                            Task { await store.generatePairingCode(overrideBaseURL: overrideBaseURL) }
+                DisclosureGroup("Custom Host URL (optional)") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            TextField("Auto-detect Tailscale / LAN URL", text: $overrideBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                #endif
+                            Button("Apply") {
+                                Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        if !trimmedOverride.isEmpty {
+                            Button("Use Daemon Auto-Detect") {
+                                overrideBaseURL = ""
+                                Task { await store.generatePairingCode(overrideBaseURL: nil) }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                        } else {
+                            Text("Leave blank to let the daemon auto-detect your Tailscale or Wi-Fi LAN address for 1-scan iPhone pairing.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.top, 6)
                 }
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
             } else {
                 VStack(spacing: 10) {
-                    Text("Generate a one-time pairing QR code for iPhone, iPad, or another Mac.")
+                    Text("Generate a one-time pairing QR code for iPhone, iPad, or another Mac. The daemon automatically detects your Tailscale or Wi-Fi LAN address.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button("Generate QR Code") {
-                        Task { await store.generatePairingCode(overrideBaseURL: overrideBaseURL) }
+                        Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
                     }
+                    #if os(macOS)
+                    .buttonStyle(.borderedProminent)
+                    #else
                     .vibemuxGlassButtonStyle(prominent: true)
+                    #endif
                 }
                 .padding(.vertical, 36)
             }
@@ -230,7 +344,7 @@ public struct PairSheetView: View {
                 Text("Pairing Link (#pair= or vibemux://pair)")
                     .font(.system(size: 12.5, weight: .semibold))
 
-                TextField("http://10.0.0.243:4390/#pair=eyJ...", text: $rawPairInput, axis: .vertical)
+                TextField("Paste #pair= or vibemux://pair link…", text: $rawPairInput, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
                     .lineLimit(2 ... 4)
@@ -280,7 +394,11 @@ public struct PairSheetView: View {
                 Button(isRedeeming ? "Pairing…" : "Redeem & Connect") {
                     Task { await redeemCurrentInput() }
                 }
+                #if os(macOS)
+                .buttonStyle(.borderedProminent)
+                #else
                 .vibemuxGlassButtonStyle(prominent: true)
+                #endif
                 .disabled(parsed == nil || isRedeeming)
             }
         }

@@ -121,13 +121,14 @@ function probeHostForRecord(host: string): string {
   return host;
 }
 
-async function verifyLiveDaemonRecord(record: DaemonPidRecord, token?: string): Promise<boolean> {
+async function verifyLiveDaemonRecord(record: DaemonPidRecord, token?: string, dataDir?: string): Promise<boolean> {
   if (!isProcessAlive(record.pid)) return false;
   try {
     const baseUrl = resolveDaemonUrl({ host: probeHostForRecord(record.host), port: record.port });
     const health = await daemonRequest<DaemonHealthResponse>("GET", "/api/health", {
       baseUrl,
       token,
+      dataDir,
       signal: AbortSignal.timeout(3000),
     });
     return health.ok && health.service === "vibemux-daemon" && health.pid === record.pid;
@@ -170,7 +171,7 @@ async function runDaemonStart(
     return daemonErrorResult(error);
   }
   if (existingRecord !== undefined && existingRecord.pid !== process.pid) {
-    if (await verifyLiveDaemonRecord(existingRecord, flags.token)) {
+    if (await verifyLiveDaemonRecord(existingRecord, flags.token, dataDir)) {
       return {
         ok: false,
         message: `vibemux daemon is already running (PID ${String(existingRecord.pid)}, pid file ${pidFile}). Run "vibemux daemon stop" first.`,
@@ -266,7 +267,7 @@ async function runDaemonStop(
     };
   }
 
-  const verified = await verifyLiveDaemonRecord(record, flags.token);
+  const verified = await verifyLiveDaemonRecord(record, flags.token, dataDir);
   if (!verified) {
     fs.rmSync(pidFile, { force: true });
     return {
@@ -334,6 +335,7 @@ async function runDaemonStatus(
     const health = await daemonRequest<DaemonHealthResponse>("GET", "/api/health", {
       baseUrl,
       token: flags.token,
+      dataDir,
       signal: AbortSignal.timeout(5000),
     });
     if (subcommand === "health") {
@@ -348,6 +350,7 @@ async function runDaemonStatus(
     const snapshot = await daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", {
       baseUrl,
       token: flags.token,
+      dataDir,
       signal: AbortSignal.timeout(5000),
     });
     const data = {

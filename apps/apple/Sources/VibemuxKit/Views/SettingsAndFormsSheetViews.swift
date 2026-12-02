@@ -23,6 +23,7 @@ public struct SettingsSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Connection & Daemon")
@@ -30,6 +31,7 @@ public struct SettingsSheetView: View {
                     Text("Configure local loopback or paired Tailscale daemon endpoint")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -43,6 +45,7 @@ public struct SettingsSheetView: View {
             .padding(.vertical, 12)
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -52,13 +55,23 @@ public struct SettingsSheetView: View {
                         TextField("http://127.0.0.1:4390", text: $baseURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            #endif
 
                         Text("Bearer Token (optional on loopback; vbm_* for paired devices)")
                             .font(.system(size: 12, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 4)
                         SecureField("Optional Bearer token", text: $bearerToken)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
 
                         HStack(spacing: 8) {
                             Button("Reset Localhost") {
@@ -67,8 +80,9 @@ public struct SettingsSheetView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .lineLimit(1)
 
-                            Spacer()
+                            Spacer(minLength: 8)
 
                             Button(isTesting ? "Connecting…" : "Save & Connect") {
                                 Task {
@@ -85,6 +99,7 @@ public struct SettingsSheetView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .lineLimit(1)
                             .disabled(isTesting)
                         }
                         .padding(.top, 4)
@@ -93,6 +108,7 @@ public struct SettingsSheetView: View {
                             Text(testStatus)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(VibemuxTheme.amber)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
@@ -105,27 +121,33 @@ public struct SettingsSheetView: View {
                                 .tracking(0.5)
                                 .foregroundStyle(.secondary)
 
-                            HStack(spacing: 14) {
-                                Label("PID \(daemon.pid)", systemImage: "cpu")
-                                Label("Port \(daemon.port)", systemImage: "network")
-                                Label(VibemuxFormat.uptime(daemon.uptimeMs), systemImage: "clock")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 14) {
+                                    Label("PID \(daemon.pid)", systemImage: "cpu").fixedSize()
+                                    Label("Port \(daemon.port)", systemImage: "network").fixedSize()
+                                    Label(VibemuxFormat.uptime(daemon.uptimeMs), systemImage: "clock").fixedSize()
+                                }
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
                             }
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
 
                             if !daemon.harnesses.isEmpty {
-                                HStack(spacing: 6) {
-                                    ForEach(daemon.harnesses) { h in
-                                        HStack(spacing: 4) {
-                                            Circle()
-                                                .fill(h.available ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.5))
-                                                .frame(width: 6, height: 6)
-                                            Text(h.id.rawValue)
-                                                .font(.system(size: 11, design: .monospaced))
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(daemon.harnesses) { h in
+                                            HStack(spacing: 4) {
+                                                Circle()
+                                                    .fill(h.available ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.5))
+                                                    .frame(width: 6, height: 6)
+                                                Text(h.id.rawValue)
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                            .fixedSize()
                                         }
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
                                     }
                                 }
                             }
@@ -137,6 +159,14 @@ public struct SettingsSheetView: View {
         }
         #if os(macOS)
         .frame(width: 460, height: 390)
+        #else
+        .navigationTitle("Connection & Daemon")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
     }
 }
@@ -161,6 +191,7 @@ public struct NewProjectSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("New Project")
@@ -168,6 +199,7 @@ public struct NewProjectSheetView: View {
                     Text("Register a repository and launch its canonical root session")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -181,80 +213,104 @@ public struct NewProjectSheetView: View {
             .padding(.vertical, 12)
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            #endif
 
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Repository Path").font(.system(size: 12, weight: .medium))
-                    HStack(spacing: 8) {
-                        TextField("/Users/you/code/my-project", text: $rootPath)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12.5, design: .monospaced))
-                        #if os(macOS)
-                        Button("Browse…") {
-                            chooseFolder()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
-                        #endif
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Project Name").font(.system(size: 12, weight: .medium))
-                    TextField("e.g. vibemux", text: $name)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack(spacing: 12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Root Harness").font(.system(size: 12, weight: .medium))
-                        Picker("Harness", selection: $harness) {
-                            ForEach(HarnessId.allCases) { h in
-                                Text(h.displayName).tag(h)
+                        Text("Repository Path").font(.system(size: 12, weight: .medium))
+                        HStack(spacing: 8) {
+                            TextField("/Users/you/code/my-project", text: $rootPath)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                            #if os(macOS)
+                            Button("Browse…") {
+                                chooseFolder()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                            #endif
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Project Name").font(.system(size: 12, weight: .medium))
+                        TextField("e.g. vibemux", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                    }
+
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Root Harness").font(.system(size: 12, weight: .medium))
+                            Picker("Harness", selection: $harness) {
+                                ForEach(HarnessId.allCases) { h in
+                                    Text(h.displayName).tag(h)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Default Branch").font(.system(size: 12, weight: .medium))
+                            TextField("develop", text: $defaultBranch)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                        }
+                    }
+
+                    Toggle("Auto-merge verified worktrees into default branch", isOn: $autoMerge)
+                        .font(.system(size: 12))
+
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { dismiss() }
+                            .buttonStyle(.bordered)
+                            .lineLimit(1)
+                        Button(isSubmitting ? "Creating…" : "Create Project") {
+                            Task {
+                                isSubmitting = true
+                                let ok = await store.registerProject(
+                                    name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    rootPath: rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    harness: harness,
+                                    defaultBranch: defaultBranch,
+                                    autoMerge: autoMerge
+                                )
+                                isSubmitting = false
+                                if ok { dismiss() }
                             }
                         }
-                        .labelsHidden()
+                        .buttonStyle(.borderedProminent)
+                        .lineLimit(1)
+                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || rootPath.trimmingCharacters(in: .whitespaces).isEmpty || isSubmitting)
                     }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Default Branch").font(.system(size: 12, weight: .medium))
-                        TextField("develop", text: $defaultBranch)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12.5, design: .monospaced))
-                    }
+                    .padding(.top, 8)
                 }
-
-                Toggle("Auto-merge verified worktrees into default branch", isOn: $autoMerge)
-                    .font(.system(size: 12))
-
-                Spacer(minLength: 4)
-
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                        .buttonStyle(.bordered)
-                    Button(isSubmitting ? "Creating…" : "Create Project") {
-                        Task {
-                            isSubmitting = true
-                            let ok = await store.registerProject(
-                                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                rootPath: rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
-                                harness: harness,
-                                defaultBranch: defaultBranch,
-                                autoMerge: autoMerge
-                            )
-                            isSubmitting = false
-                            if ok { dismiss() }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || rootPath.trimmingCharacters(in: .whitespaces).isEmpty || isSubmitting)
-                }
+                .padding(16)
             }
-            .padding(16)
         }
         #if os(macOS)
-        .frame(width: 460, height: 340)
+        .frame(width: 460, height: 348)
+        #else
+        .navigationTitle("New Project")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
     }
 
@@ -299,6 +355,7 @@ public struct SpawnSubAgentSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Spawn Sub-Agent")
@@ -306,6 +363,7 @@ public struct SpawnSubAgentSheetView: View {
                     Text("Launch a persistent child agent under a project root")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -319,88 +377,104 @@ public struct SpawnSubAgentSheetView: View {
             .padding(.vertical, 12)
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            #endif
 
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Project").font(.system(size: 12, weight: .medium))
-                    Picker("Project", selection: $selectedProjectId) {
-                        ForEach(store.projects) { project in
-                            Text(project.name).tag(project.id)
-                        }
-                    }
-                    .labelsHidden()
-                }
-
-                HStack(spacing: 12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Harness").font(.system(size: 12, weight: .medium))
-                        Picker("Harness", selection: $harness) {
-                            ForEach(HarnessId.allCases) { h in
-                                Text(h.displayName).tag(h)
+                        Text("Project").font(.system(size: 12, weight: .medium))
+                        Picker("Project", selection: $selectedProjectId) {
+                            ForEach(store.projects) { project in
+                                Text(project.name).tag(project.id)
                             }
                         }
                         .labelsHidden()
                     }
 
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Harness").font(.system(size: 12, weight: .medium))
+                            Picker("Harness", selection: $harness) {
+                                ForEach(HarnessId.allCases) { h in
+                                    Text(h.displayName).tag(h)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Permissions").font(.system(size: 12, weight: .medium))
+                            Picker("Permissions", selection: $permissionMode) {
+                                ForEach(PermissionMode.allCases) { m in
+                                    Text(m.displayName).tag(m)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Permissions").font(.system(size: 12, weight: .medium))
-                        Picker("Permissions", selection: $permissionMode) {
-                            ForEach(PermissionMode.allCases) { m in
-                                Text(m.displayName).tag(m)
+                        Text("Feature Branch (optional)").font(.system(size: 12, weight: .medium))
+                        TextField("e.g. feat/quota-failover", text: $branch)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                    }
+
+                    if !store.accounts.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Account Profile").font(.system(size: 12, weight: .medium))
+                            Picker("Account", selection: $selectedAccountId) {
+                                Text("Auto (Active Policy)").tag("")
+                                ForEach(store.accounts) { acc in
+                                    Text("\(acc.label.isEmpty ? acc.id : acc.label) (\(acc.provider.cliLabel))").tag(acc.id)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { dismiss() }
+                            .buttonStyle(.bordered)
+                            .lineLimit(1)
+                        Button(isSubmitting ? "Spawning…" : "Spawn Sub-Agent") {
+                            Task {
+                                isSubmitting = true
+                                let ok = await store.spawnSubAgent(
+                                    projectId: selectedProjectId,
+                                    harness: harness,
+                                    permissionMode: permissionMode,
+                                    branch: branch,
+                                    accountId: selectedAccountId.isEmpty ? nil : selectedAccountId
+                                )
+                                isSubmitting = false
+                                if ok { dismiss() }
                             }
                         }
-                        .labelsHidden()
+                        .buttonStyle(.borderedProminent)
+                        .lineLimit(1)
+                        .disabled(selectedProjectId.isEmpty || isSubmitting)
                     }
+                    .padding(.top, 8)
                 }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Feature Branch (optional)").font(.system(size: 12, weight: .medium))
-                    TextField("e.g. feat/quota-failover", text: $branch)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
-                }
-
-                if !store.accounts.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Account Profile").font(.system(size: 12, weight: .medium))
-                        Picker("Account", selection: $selectedAccountId) {
-                            Text("Auto (Active Policy)").tag("")
-                            ForEach(store.accounts) { acc in
-                                Text("\(acc.label.isEmpty ? acc.id : acc.label) (\(acc.provider.cliLabel))").tag(acc.id)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                        .buttonStyle(.bordered)
-                    Button(isSubmitting ? "Spawning…" : "Spawn Sub-Agent") {
-                        Task {
-                            isSubmitting = true
-                            let ok = await store.spawnSubAgent(
-                                projectId: selectedProjectId,
-                                harness: harness,
-                                permissionMode: permissionMode,
-                                branch: branch,
-                                accountId: selectedAccountId.isEmpty ? nil : selectedAccountId
-                            )
-                            isSubmitting = false
-                            if ok { dismiss() }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selectedProjectId.isEmpty || isSubmitting)
-                }
+                .padding(16)
             }
-            .padding(16)
         }
         #if os(macOS)
-        .frame(width: 440, height: 340)
+        .frame(width: 440, height: 348)
+        #else
+        .navigationTitle("Spawn Sub-Agent")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
     }
 }

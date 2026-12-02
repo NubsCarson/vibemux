@@ -84,8 +84,9 @@ function makeLiveSnapshot(): ConnectedSnapshot {
         archived: false,
         createdAt: 1700000000000,
         updatedAt: 1700000005000,
-        lineCount: 4,
-        recentOutput: "Last login: Mon Dec 1 on ttys001\nexport PATH=/usr/local/bin:$PATH\n\n\u001b]7501;working\u0007\u001b[32mREADY\u001b[0m vibemux root session\n",
+        lineCount: 7,
+        recentOutput:
+          "Last login: Mon Dec 1 on ttys001\n[oh-my-zsh] It's time to update! You can do that by running `omz update`\nstty -echo\nprintf '\\033]7501;working\\007'\nexport PATH=/usr/local/bin:$PATH\n\n\u001b]7501;working\u0007\u001b[32mREADY\u001b[0m vibemux root session\n",
         queuedPrompts: [
           { id: "q-1", text: "Run lint after check completes", createdAt: 1700000005500 },
         ],
@@ -381,7 +382,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   const deleted: string[] = [];
   const streamHooks: { pushChunk: ((chunk: StreamChunkEvent) => void) | null } = { pushChunk: null };
   let storedToken: string | null = null;
-  let createPairingCalls = 0;
+  const pairingBaseUrlCalls: (string | undefined)[] = [];
 
   const liveTransport: ControlPlaneTransport = {
     fetchSnapshot: () => Promise.resolve(current),
@@ -445,20 +446,21 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
         patch: "--- a/src/App.tsx\n+++ b/src/App.tsx\n@@ -1,2 +1,3 @@\n+export const ok = true;\n-export const old = false;\n",
         truncated: false,
       }),
-    createPairing: () => {
-      createPairingCalls += 1;
+    createPairing: (baseUrl) => {
+      pairingBaseUrlCalls.push(baseUrl);
+      const resolvedBaseUrl = baseUrl ?? "http://100.64.0.9:4390";
       return Promise.resolve({
         ok: true,
         pairing: {
-          url: "http://100.64.0.9:4390",
-          fragmentUrl: "http://100.64.0.9:4390/#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuOTo0MzkwIiwiY29kZSI6ImFiYzEyMyJ9",
+          url: resolvedBaseUrl,
+          fragmentUrl: `${resolvedBaseUrl}/#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuOTo0MzkwIiwiY29kZSI6ImFiYzEyMyJ9`,
           code: "abc123",
           expiresAt: 1700000300000,
           qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>',
           qrAscii: "##",
           network: {
             preferredKind: "tailscale",
-            baseUrl: "http://100.64.0.9:4390",
+            baseUrl: resolvedBaseUrl,
             tailscaleIp: "100.64.0.9",
             loopbackUrl: "http://127.0.0.1:4390",
           },
@@ -485,17 +487,28 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
 
   await openWith(liveTransport);
 
-  await expect.element(page.getByText("Live :4390")).toBeVisible();
+  const daemonStatusDot = page.getByRole("img", { name: "Daemon Live :4390" });
+  await expect.element(daemonStatusDot).toBeInTheDocument();
+  await expect.element(daemonStatusDot).toHaveAttribute("title", expect.stringContaining("http://127.0.0.1:4390"));
+  const quotasNavButton = page.getByRole("button", { name: "Quotas" });
+  await expect.element(quotasNavButton.getByText("42%")).toBeVisible();
+  await expect.element(quotasNavButton.getByText(/claude-a/)).not.toBeInTheDocument();
+  await expect.element(quotasNavButton).toHaveAttribute("title", expect.stringContaining("Claude Max Personal"));
   await expect.element(page.getByText("mode:auto-edits")).toBeVisible();
   const terminalLog = page.getByRole("log", { name: "Session terminal output" });
   await expect.element(terminalLog.getByText("READY")).toBeVisible();
   await expect.element(terminalLog.getByText(/vibemux root session/)).toBeVisible();
   await expect.element(terminalLog.getByText(/Last login:/)).not.toBeInTheDocument();
+  await expect.element(terminalLog.getByText(/oh-my-zsh/)).not.toBeInTheDocument();
+  await expect.element(terminalLog.getByText(/stty -echo/)).not.toBeInTheDocument();
 
   await userEvent.click(page.getByRole("button", { name: "Raw", exact: true }));
   await expect.element(terminalLog.getByText(/Last login:/)).toBeVisible();
+  await expect.element(terminalLog.getByText(/oh-my-zsh/)).toBeVisible();
+  await expect.element(terminalLog.getByText(/stty -echo/)).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
   await expect.element(terminalLog.getByText(/Last login:/)).not.toBeInTheDocument();
+  await expect.element(terminalLog.getByText(/oh-my-zsh/)).not.toBeInTheDocument();
 
   await userEvent.click(page.getByRole("button", { name: "vibemux" }));
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("vibemux");
@@ -551,11 +564,20 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
     expect.stringContaining("data:image/svg+xml;charset=utf-8,"),
   );
   await expect.element(page.getByText("tailscale")).toBeVisible();
-  expect(createPairingCalls).toBe(1);
+  const baseUrlInput = page.getByLabelText("Base URL override (optional)");
+  await expect.element(baseUrlInput).toHaveAttribute("placeholder", "Auto-detect Tailscale / LAN URL");
+  await expect.element(baseUrlInput).toHaveValue("");
+  expect(pairingBaseUrlCalls).toEqual([undefined]);
+  await userEvent.click(page.getByRole("button", { name: "Generate QR" }));
+  expect(pairingBaseUrlCalls).toEqual([undefined, undefined]);
+  await userEvent.type(baseUrlInput, "http://100.64.0.88:4390");
+  await userEvent.click(page.getByRole("button", { name: "Generate QR" }));
+  expect(pairingBaseUrlCalls).toEqual([undefined, undefined, "http://100.64.0.88:4390"]);
+  await expect.element(page.getByText("http://100.64.0.88:4390").first()).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "Done" }));
   await userEvent.click(page.getByRole("button", { name: "Pair Mobile" }));
   await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toBeVisible();
-  expect(createPairingCalls).toBe(2);
+  expect(pairingBaseUrlCalls).toEqual([undefined, undefined, "http://100.64.0.88:4390", undefined]);
   await userEvent.click(page.getByRole("button", { name: "Done" }));
 
   await userEvent.click(page.getByRole("button", { name: "Quotas" }));
@@ -702,9 +724,9 @@ it("strips malformed #pair= hash fragment and shows a visible destructive alert"
   expect(window.location.hash).toBe("");
 });
 
-it("renders clean mobile studio chrome with projects drawer and bottom navigation at 390x844", async () => {
-  await page.viewport(390, 844);
-  const mobileTransport: ControlPlaneTransport = {
+it("keeps sidebar brand untruncated and aligns composer controls across 1440px desktop and 390px mobile", async () => {
+  await page.viewport(1440, 900);
+  const layoutTransport: ControlPlaneTransport = {
     fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
     postAction: () => Promise.resolve({ ok: true }),
     searchArchive: () => Promise.resolve([]),
@@ -712,14 +734,53 @@ it("renders clean mobile studio chrome with projects drawer and bottom navigatio
     subscribeSessionStream: () => () => {},
   };
 
-  await openWith(mobileTransport);
+  await openWith(layoutTransport);
 
+  const daemonDot = page.getByRole("img", { name: "Daemon Live :4390" });
+  await expect.element(daemonDot).toBeInTheDocument();
+  await expect.element(daemonDot).toHaveAttribute("title", expect.stringContaining("http://127.0.0.1:4390"));
+  const brandEl = Array.from(document.querySelectorAll("aside span")).find(
+    (node) => node.textContent.trim() === "vibemux",
+  );
+  expect(brandEl).toBeTruthy();
+  if (brandEl instanceof HTMLElement) {
+    expect(brandEl.className).toContain("whitespace-nowrap");
+    expect(brandEl.className).not.toContain("truncate");
+    expect(brandEl.scrollWidth).toBeLessThanOrEqual(brandEl.clientWidth + 1);
+  }
+
+  const desktopSelect = document.querySelector<HTMLElement>('select[aria-label="Mention target"]');
+  const desktopSend = Array.from(document.querySelectorAll<HTMLButtonElement>("form button")).find(
+    (btn) => btn.textContent.trim() === "Send",
+  );
+  expect(desktopSelect).toBeTruthy();
+  expect(desktopSend).toBeTruthy();
+  if (desktopSelect && desktopSend) {
+    expect(desktopSelect.className).toContain("sm:h-7");
+    expect(desktopSend.className).toContain("sm:h-7");
+    expect(desktopSend.className).toContain("whitespace-nowrap");
+  }
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+
+  await page.viewport(390, 844);
   await expect.element(page.getByRole("button", { name: "Open projects drawer" })).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Workspace" })).toBeDisabled();
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  const mobileSelect = document.querySelector<HTMLElement>('select[aria-label="Mention target"]');
+  const mobileSend = Array.from(document.querySelectorAll<HTMLButtonElement>("form button")).find(
+    (btn) => btn.textContent.trim() === "Send",
+  );
+  if (mobileSelect && mobileSend) {
+    expect(mobileSelect.className).toContain("h-11");
+    expect(mobileSend.className).toContain("h-11");
+    expect(mobileSend.getBoundingClientRect().right).toBeLessThanOrEqual(390);
+  }
+
   await userEvent.click(page.getByRole("button", { name: "Open projects drawer" }));
   await expect.element(page.getByRole("button", { name: "alpha" })).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "alpha" }));
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("alpha");
   await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
 });

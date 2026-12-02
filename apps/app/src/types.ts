@@ -272,7 +272,7 @@ export interface ControlPlaneTransport {
   readonly searchArchive: (query: string) => Promise<readonly SearchHit[]>;
   readonly fetchCheckpoints?: (sessionId: string) => Promise<readonly SessionCheckpointRecord[]>;
   readonly fetchDiff?: (sessionId: string, fromTurn?: number, toTurn?: number) => Promise<SessionDiffResult | null>;
-  readonly createPairing?: () => Promise<PairingCreateOutcome>;
+  readonly createPairing?: (baseUrl?: string) => Promise<PairingCreateOutcome>;
   readonly redeemPairing?: (code: string) => Promise<PairingRedeemOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;

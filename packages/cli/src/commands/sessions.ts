@@ -259,7 +259,7 @@ async function openDaemonEventsSse(
   const signal = AbortSignal.any([controller.signal, timeoutSignal]);
   try {
     const sseResponse = await fetch(`${baseUrl}/api/events`, {
-      headers: { accept: "text/event-stream", ...buildAuthHeaders() },
+      headers: { accept: "text/event-stream", ...buildAuthHeaders(undefined, { baseUrl }) },
       signal,
     });
     if (!sseResponse.ok || !sseResponse.body) {

@@ -1,6 +1,6 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
@@ -9,13 +9,20 @@ import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { IpRateLimiter } from "./pairing.ts";
-import { parseRateLimitWindow, type McpAttachmentKind, type McpTransportKind } from "./types.vibe";
+import { resolveSmartPairingNetwork } from "./platform.ts";
+import {
+  parseRateLimitWindow,
+  type McpAttachmentKind,
+  type McpTransportKind,
+  type PairingNetworkInfo,
+} from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_CONCURRENT_SSE_CLIENTS = 64;
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+const SKILL_DISCOVERY_PATHS = new Set(["/SKILL.md", "/.well-known/agent-skills/vibemux/SKILL.md"]);
 const PROXY_HEADERS = [
   "x-forwarded-for",
   "x-forwarded-host",
@@ -743,11 +750,57 @@ async function routeControlSubsystems(
   return false;
 }
 
+function resolveBundledSkillPath(explicitPath?: string): string | undefined {
+  const candidates = explicitPath
+    ? [resolve(explicitPath)]
+    : [
+        resolve(import.meta.dirname, "../../../skills/vibemux/SKILL.md"),
+        resolve(import.meta.dirname, "../../../../skills/vibemux/SKILL.md"),
+      ];
+  for (const candidate of candidates) {
+    try {
+      const stat = lstatSync(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      return realpathSync(candidate);
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function serveAgentSkillDocument(skillPath: string | undefined, res: ServerResponse, headOnly: boolean): void {
+  if (!skillPath) {
+    sendJson(res, 404, { error: "Agent skill document unavailable", code: "SKILL_NOT_FOUND" });
+    return;
+  }
+  let content: Buffer;
+  try {
+    const stat = lstatSync(skillPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      sendJson(res, 404, { error: "Agent skill document unavailable", code: "SKILL_NOT_FOUND" });
+      return;
+    }
+    content = readFileSync(skillPath);
+  } catch {
+    sendJson(res, 404, { error: "Agent skill document unavailable", code: "SKILL_NOT_FOUND" });
+    return;
+  }
+  res.writeHead(200, {
+    ...buildSecurityHeaders(false),
+    "content-type": "text/markdown; charset=utf-8",
+    "content-length": String(content.length),
+    "cache-control": "no-cache",
+  });
+  res.end(headOnly ? undefined : content);
+}
+
 export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly host?: string;
   readonly port?: number;
   readonly token?: string;
   readonly staticDir?: string;
+  readonly skillFilePath?: string;
   readonly daemon?: VibemuxDaemon;
 }
 
@@ -763,6 +816,7 @@ export interface RunningDaemonServer {
 export async function startDaemonServer(options: StartDaemonServerOptions): Promise<RunningDaemonServer> {
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 4390;
+  let boundPort = requestedPort;
   const loopbackOnly = isLoopbackBindHost(host);
   const authToken = options.token ?? process.env.VIBEMUX_TOKEN ?? "";
   if (!loopbackOnly && authToken.length === 0) {
@@ -777,6 +831,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
   const pairRateLimiter = new IpRateLimiter(10, 60_000, 4096);
   const sseTracker: SseTracker = { active: 0 };
+  const bundledSkillPath = resolveBundledSkillPath(options.skillFilePath);
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -798,6 +853,11 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
         }
 
         const method = req.method ?? "GET";
+        if ((method === "GET" || method === "HEAD") && SKILL_DISCOVERY_PATHS.has(url.pathname)) {
+          serveAgentSkillDocument(bundledSkillPath, res, method === "HEAD");
+          return;
+        }
+
         const isPairCreate = method === "POST" && url.pathname === "/api/pair/create";
         const isPairRedeem = method === "POST" && url.pathname === "/api/pair/redeem";
         const isSsePath = url.pathname === "/api/events" || /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname);
@@ -834,8 +894,19 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
             return;
           }
           const body = await readJsonBody(req);
-          const created = await daemon.createPairingGrant(asOptionalString(body, "baseUrl", "url"));
-          sendJson(res, 201, created);
+          const explicitBaseUrl = asOptionalString(body, "baseUrl", "url");
+          let smartNetwork: PairingNetworkInfo;
+          try {
+            smartNetwork = resolveSmartPairingNetwork({
+              port: boundPort,
+              ...(explicitBaseUrl !== undefined ? { overrideBaseUrl: explicitBaseUrl } : {}),
+            });
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            throw new DaemonError({ status: 400, code: "INVALID_PAIR_URL", message });
+          }
+          const created = await daemon.createPairingGrant(smartNetwork.baseUrl);
+          sendJson(res, 201, { ...created, network: smartNetwork });
           return;
         }
 
@@ -892,6 +963,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
 
   const address = server.address() as AddressInfo | null;
   const actualPort = address ? address.port : requestedPort;
+  boundPort = actualPort;
   daemon.setPort(actualPort);
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
 

@@ -10,6 +10,7 @@ import type { Readable } from "node:stream";
 import { scheduler } from "node:timers/promises";
 import { startDaemonServer } from "@vibemux/daemon";
 import { describe, expect, test } from "vitest";
+import { buildAuthHeaders, isLoopbackDaemonUrl, readLoopbackAdminToken } from "../src/client.ts";
 import { commands, runCli, type CliIo } from "../src/index.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
@@ -1234,6 +1235,277 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(pidDir, { recursive: true, force: true });
       fs.rmSync(homeDir, { recursive: true, force: true });
       fs.rmSync(mcpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("loopback admin.token auto-discovery, non-loopback/symlink refusal, and doctor --json diagnostics work end to end", async () => {
+    const adminSecret = "loopback-auto-secret-token-9876543210";
+    const dataDir = makeTempDir("vibemux-cli-autotoken-");
+    const symlinkDataDir = makeTempDir("vibemux-cli-symlink-token-");
+    const outsideDir = makeTempDir("vibemux-cli-outside-");
+    const fakeHome = makeTempDir("vibemux-cli-doctor-home-");
+    const emptyHome = makeTempDir("vibemux-cli-doctor-empty-");
+
+    const tokenPath = path.join(dataDir, "admin.token");
+    fs.writeFileSync(tokenPath, `${adminSecret}\n`, { mode: 0o600 });
+    fs.chmodSync(tokenPath, 0o600);
+
+    const outsideSecret = "outside-symlink-secret-never-read";
+    const outsideFile = path.join(outsideDir, "secret.token");
+    fs.writeFileSync(outsideFile, `${outsideSecret}\n`, { mode: 0o600 });
+    fs.symlinkSync(outsideFile, path.join(symlinkDataDir, "admin.token"));
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "0.0.0.0",
+      port: 0,
+      token: adminSecret,
+    });
+    const loopbackUrl = `http://127.0.0.1:${String(running.port)}`;
+    const localhostUrl = `http://localhost:${String(running.port)}`;
+    const nonLoopbackZeroUrl = `http://0.0.0.0:${String(running.port)}`;
+
+    const mockBluebox = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, service: "bluebox" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolveReady) => {
+      mockBluebox.listen(0, "127.0.0.1", () => resolveReady());
+    });
+    const blueboxPort = (mockBluebox.address() as AddressInfo).port;
+    const blueboxUrl = `http://127.0.0.1:${String(blueboxPort)}/health`;
+
+    const closedProbe = http.createServer();
+    await new Promise<void>((resolveReady) => {
+      closedProbe.listen(0, "127.0.0.1", () => resolveReady());
+    });
+    const offlinePort = (closedProbe.address() as AddressInfo).port;
+    await new Promise<void>((resolveClosed) => {
+      closedProbe.close(() => resolveClosed());
+    });
+
+    const prevToken = process.env.VIBEMUX_TOKEN;
+    const prevHome = process.env.VIBEMUX_HOME;
+    delete process.env.VIBEMUX_TOKEN;
+    process.env.VIBEMUX_HOME = dataDir;
+
+    try {
+      expect(isLoopbackDaemonUrl(loopbackUrl)).toBe(true);
+      expect(isLoopbackDaemonUrl(localhostUrl)).toBe(true);
+      expect(isLoopbackDaemonUrl(`http://[::1]:${String(running.port)}`)).toBe(true);
+      expect(isLoopbackDaemonUrl("http://10.0.0.243:4390")).toBe(false);
+      expect(isLoopbackDaemonUrl("http://100.64.0.10:4390")).toBe(false);
+      expect(isLoopbackDaemonUrl("https://mac.tail123.ts.net:4390")).toBe(false);
+      expect(isLoopbackDaemonUrl(nonLoopbackZeroUrl)).toBe(false);
+      expect(isLoopbackDaemonUrl("http://127.0.0.1.evil.test:4390")).toBe(false);
+      expect(isLoopbackDaemonUrl("http://localhost.evil.test:4390")).toBe(false);
+
+      expect(buildAuthHeaders(undefined, { baseUrl: loopbackUrl, dataDir })).toEqual({
+        authorization: `Bearer ${adminSecret}`,
+      });
+      expect(buildAuthHeaders(undefined, { baseUrl: localhostUrl, dataDir })).toEqual({
+        authorization: `Bearer ${adminSecret}`,
+      });
+      expect(buildAuthHeaders(undefined, { baseUrl: `http://[::1]:${String(running.port)}`, dataDir })).toEqual({
+        authorization: `Bearer ${adminSecret}`,
+      });
+      expect(buildAuthHeaders(undefined, { baseUrl: "http://10.0.0.243:4390", dataDir })).toEqual({});
+      expect(buildAuthHeaders(undefined, { baseUrl: "http://100.64.0.10:4390", dataDir })).toEqual({});
+      expect(buildAuthHeaders(undefined, { baseUrl: "https://mac.tail123.ts.net:4390", dataDir })).toEqual({});
+      expect(buildAuthHeaders(undefined, { baseUrl: nonLoopbackZeroUrl, dataDir })).toEqual({});
+      expect(readLoopbackAdminToken(loopbackUrl, symlinkDataDir)).toBeUndefined();
+
+      const healthOk = await runJson<{ readonly ok: boolean; readonly service: string }>([
+        "daemon",
+        "health",
+        "--url",
+        loopbackUrl,
+      ]);
+      expect(healthOk.code).toBe(0);
+      expect(healthOk.payload.ok).toBe(true);
+      expect(healthOk.payload.data?.service).toBe("vibemux-daemon");
+
+      const lsOk = await runJson<{ readonly sessions: readonly unknown[] }>(["ls", "--url", localhostUrl]);
+      expect(lsOk.code).toBe(0);
+      expect(lsOk.payload.ok).toBe(true);
+
+      const pairOk = await runJson<{ readonly fragmentUrl: string }>(["pair", "--url", loopbackUrl]);
+      expect(pairOk.code).toBe(0);
+      expect(pairOk.payload.data?.fragmentUrl).toContain("#pair=");
+
+      const nonLoopbackDenied = await runJson<{ readonly status: number }>(["ls", "--url", nonLoopbackZeroUrl]);
+      expect(nonLoopbackDenied.code).toBe(1);
+      expect(nonLoopbackDenied.payload.ok).toBe(false);
+      expect(nonLoopbackDenied.payload.data?.status).toBe(401);
+
+      const symlinkDenied = await runJson<{ readonly status: number }>([
+        "daemon",
+        "health",
+        "--url",
+        loopbackUrl,
+        "--data-dir",
+        symlinkDataDir,
+      ]);
+      expect(symlinkDenied.code).toBe(1);
+      expect(symlinkDenied.payload.ok).toBe(false);
+      expect(symlinkDenied.payload.data?.status).toBe(401);
+
+      fs.mkdirSync(path.join(fakeHome, ".nubstack"), { recursive: true });
+      fs.writeFileSync(path.join(fakeHome, ".nubstack", "nubstack.db"), "sqlite-placeholder", "utf8");
+      for (const targetDir of [".claude", ".codex", ".agents"]) {
+        const skillDir = path.join(fakeHome, targetDir, "skills", "vibemux");
+        fs.mkdirSync(skillDir, { recursive: true });
+        fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: vibemux\n---\n", "utf8");
+      }
+      if (process.platform === "darwin") {
+        const appContents = path.join(fakeHome, "Applications", "Vibemux.app", "Contents");
+        fs.mkdirSync(appContents, { recursive: true });
+        fs.writeFileSync(path.join(appContents, "Info.plist"), "<plist/>", "utf8");
+      }
+
+      const doctorOnline = await runJson<{
+        readonly ok: boolean;
+        readonly version: string;
+        readonly summary: { readonly ok: number; readonly warn: number; readonly fail: number; readonly total: number };
+        readonly node: { readonly major: number; readonly supported: boolean };
+        readonly daemon: {
+          readonly reachable: boolean;
+          readonly authenticated: boolean;
+          readonly authSource: string;
+          readonly service?: string;
+        };
+        readonly adminToken: {
+          readonly present: boolean;
+          readonly regularFile: boolean;
+          readonly symlink: boolean;
+          readonly modeOk: boolean;
+        };
+        readonly clis: readonly { readonly name: string; readonly available: boolean }[];
+        readonly ecosystem: {
+          readonly bluebox: { readonly reachable: boolean };
+          readonly nubstack: { readonly present: boolean; readonly dbPresent: boolean };
+        };
+        readonly skills: readonly { readonly target: string; readonly installed: boolean }[];
+        readonly macosApp: { readonly applicable: boolean; readonly installed: boolean };
+        readonly checks: readonly { readonly id: string; readonly status: string }[];
+        readonly remediations: readonly string[];
+      }>([
+        "doctor",
+        "--url",
+        loopbackUrl,
+        "--data-dir",
+        dataDir,
+        "--home",
+        fakeHome,
+        "--bluebox-url",
+        blueboxUrl,
+      ]);
+      expect(doctorOnline.code).toBe(0);
+      expect(doctorOnline.payload.ok).toBe(true);
+      expect(doctorOnline.payload.command).toBe("doctor");
+      expect(JSON.stringify(doctorOnline.payload)).not.toContain(adminSecret);
+      expect(doctorOnline.payload.data?.ok).toBe(true);
+      expect(doctorOnline.payload.data?.node.supported).toBe(true);
+      expect(doctorOnline.payload.data?.node.major).toBeGreaterThanOrEqual(26);
+      expect(doctorOnline.payload.data?.daemon.reachable).toBe(true);
+      expect(doctorOnline.payload.data?.daemon.authenticated).toBe(true);
+      expect(doctorOnline.payload.data?.daemon.authSource).toBe("admin-token");
+      expect(doctorOnline.payload.data?.daemon.service).toBe("vibemux-daemon");
+      expect(doctorOnline.payload.data?.adminToken.present).toBe(true);
+      expect(doctorOnline.payload.data?.adminToken.regularFile).toBe(true);
+      expect(doctorOnline.payload.data?.adminToken.symlink).toBe(false);
+      expect(doctorOnline.payload.data?.adminToken.modeOk).toBe(true);
+      expect(doctorOnline.payload.data?.clis.map((c) => c.name)).toEqual(["claude", "codex", "git", "python3"]);
+      expect(doctorOnline.payload.data?.ecosystem.bluebox.reachable).toBe(true);
+      expect(doctorOnline.payload.data?.ecosystem.nubstack.present).toBe(true);
+      expect(doctorOnline.payload.data?.ecosystem.nubstack.dbPresent).toBe(true);
+      expect(doctorOnline.payload.data?.skills.every((s) => s.installed)).toBe(true);
+      expect(doctorOnline.payload.data?.summary.total).toBe(7);
+      expect(doctorOnline.payload.data?.summary.fail).toBe(0);
+      if (process.platform === "darwin") {
+        expect(doctorOnline.payload.data?.macosApp.installed).toBe(true);
+      }
+
+      const doctorOffline = await runJson<{
+        readonly ok: boolean;
+        readonly daemon: { readonly reachable: boolean };
+        readonly adminToken: { readonly symlink: boolean };
+        readonly ecosystem: {
+          readonly bluebox: { readonly reachable: boolean };
+          readonly nubstack: { readonly present: boolean };
+        };
+        readonly skills: readonly { readonly installed: boolean }[];
+        readonly remediations: readonly string[];
+      }>([
+        "doctor",
+        "--url",
+        `http://127.0.0.1:${String(offlinePort)}`,
+        "--data-dir",
+        symlinkDataDir,
+        "--home",
+        emptyHome,
+        "--bluebox-url",
+        `http://127.0.0.1:${String(offlinePort)}/health`,
+      ]);
+      expect(doctorOffline.code).toBe(0);
+      expect(doctorOffline.payload.ok).toBe(true);
+      expect(JSON.stringify(doctorOffline.payload)).not.toContain(outsideSecret);
+      expect(doctorOffline.payload.data?.ok).toBe(false);
+      expect(doctorOffline.payload.data?.daemon.reachable).toBe(false);
+      expect(doctorOffline.payload.data?.adminToken.symlink).toBe(true);
+      expect(doctorOffline.payload.data?.ecosystem.bluebox.reachable).toBe(false);
+      expect(doctorOffline.payload.data?.ecosystem.nubstack.present).toBe(false);
+      expect(doctorOffline.payload.data?.skills.every((s) => !s.installed)).toBe(true);
+      expect((doctorOffline.payload.data?.remediations.length ?? 0) >= 3).toBe(true);
+
+      const humanDoctor = createRecorder();
+      expect(
+        await runCli({
+          argv: [
+            "doctor",
+            "--url",
+            loopbackUrl,
+            "--data-dir",
+            dataDir,
+            "--home",
+            fakeHome,
+            "--bluebox-url",
+            blueboxUrl,
+          ],
+          commands,
+          rootDir: repoRoot,
+          cwd: repoRoot,
+          io: humanDoctor.io,
+        }),
+      ).toBe(0);
+      expect(humanDoctor.out()).toContain("vibemux doctor");
+      expect(humanDoctor.out()).toContain("[OK]");
+      expect(humanDoctor.out()).not.toContain(adminSecret);
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env.VIBEMUX_TOKEN;
+      } else {
+        process.env.VIBEMUX_TOKEN = prevToken;
+      }
+      if (prevHome === undefined) {
+        delete process.env.VIBEMUX_HOME;
+      } else {
+        process.env.VIBEMUX_HOME = prevHome;
+      }
+      await running.close();
+      await new Promise<void>((resolveClosed) => {
+        mockBluebox.close(() => resolveClosed());
+      });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(symlinkDataDir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(emptyHome, { recursive: true, force: true });
     }
   }, 30_000);
 });

@@ -144,6 +144,8 @@ public struct SidebarView: View {
             Text(project.name)
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
 
             Spacer(minLength: 4)
 
@@ -154,12 +156,14 @@ public struct SidebarView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(VibemuxTheme.workingBlue.opacity(0.14), in: Capsule())
+                    .fixedSize()
             }
 
             Text(branch)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .truncationMode(.middle)
         }
         .padding(.vertical, 1.5)
     }
@@ -178,6 +182,8 @@ public struct SidebarView: View {
             Text(session.harness.rawValue)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(session.archived ? .tertiary : .secondary)
+                .lineLimit(1)
+                .fixedSize()
 
             Text("·")
                 .font(.system(size: 11))
@@ -187,6 +193,7 @@ public struct SidebarView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(session.archived ? .tertiary : .primary)
                 .lineLimit(1)
+                .truncationMode(.middle)
 
             Spacer(minLength: 2)
 
@@ -194,6 +201,7 @@ public struct SidebarView: View {
                 Text("\(session.queuedPrompts.count)")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(VibemuxTheme.workingBlue)
+                    .fixedSize()
             }
         }
         .padding(.leading, 10)
@@ -297,6 +305,7 @@ public struct SidebarView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.88))
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     Spacer(minLength: 4)
 
@@ -305,15 +314,18 @@ public struct SidebarView: View {
                             Text("cooldown")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundStyle(VibemuxTheme.amber)
+                                .fixedSize()
                         } else {
                             Text("\(account.fiveHourPercent)%")
                                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
                     } else {
                         Text("—")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.tertiary)
+                            .fixedSize()
                     }
                 }
 
@@ -374,6 +386,8 @@ public struct SidebarView: View {
                     Text(disk.freeDiskFormatted)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(disk.isLowDisk ? VibemuxTheme.amber : .secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .padding(.horizontal, 8)
@@ -420,10 +434,12 @@ public struct SidebarView: View {
                     Text("\(pending)")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.amber)
+                        .fixedSize()
                 } else if !store.mcpAttachments.isEmpty {
                     Text("\(store.mcpAttachments.count) MCP")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
+                        .fixedSize()
                 }
             }
             .padding(.horizontal, 8)

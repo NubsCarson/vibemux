@@ -3,44 +3,58 @@ import SwiftUI
 import AppKit
 #endif
 
-public struct WorkspaceCanvasView: View {
-    private enum ComposerRoute: Hashable {
-        case direct
-        case harness(HarnessId)
-        case node(String)
+public enum ComposerRoute: Hashable, Sendable {
+    case direct
+    case harness(HarnessId)
+    case node(String)
 
-        func label(defaultHarness: HarnessId) -> String {
-            switch self {
-            case .direct:
-                defaultHarness.displayName
-            case .harness(let h):
-                h.displayName
-            case .node(let id):
-                "@\(id)"
-            }
-        }
-
-        var mentionPrefix: String? {
-            switch self {
-            case .direct: nil
-            case .harness(let h): h.mentionTag
-            case .node(let id): "@\(id)"
-            }
+    public func label(defaultHarness: HarnessId) -> String {
+        switch self {
+        case .direct:
+            defaultHarness.displayName
+        case .harness(let h):
+            h.displayName
+        case .node(let id):
+            "@\(id)"
         }
     }
 
+    public var mentionPrefix: String? {
+        switch self {
+        case .direct: nil
+        case .harness(let h): h.mentionTag
+        case .node(let id): "@\(id)"
+        }
+    }
+
+    /// Formats a draft message with the active route's `@mention` prefix (if not already addressed).
+    public func composePrompt(_ rawDraft: String) -> String? {
+        let trimmed = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let prefix = mentionPrefix, !trimmed.hasPrefix("@") {
+            return "\(prefix) \(trimmed)"
+        }
+        return trimmed
+    }
+}
+
+public struct WorkspaceCanvasView: View {
     @Bindable var store: VibemuxStore
     public let showInlineHeader: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var draft = ""
+    @State private var draft: String
     @State private var selectedRoute: ComposerRoute = .direct
+    @State private var showRoutePicker = false
+    @State private var isRoutePillHovered = false
+    @State private var hoveredPopoverRoute: ComposerRoute?
     @State private var autoFollow = true
     @FocusState private var composerFocused: Bool
 
-    public init(store: VibemuxStore, showInlineHeader: Bool = false) {
+    public init(store: VibemuxStore, showInlineHeader: Bool = false, initialDraft: String = "") {
         self.store = store
         self.showInlineHeader = showInlineHeader
+        _draft = State(initialValue: initialDraft)
     }
 
     public var body: some View {
@@ -66,6 +80,7 @@ public struct WorkspaceCanvasView: View {
         }
         .onChange(of: store.selectedSessionId) { _, _ in
             selectedRoute = .direct
+            showRoutePicker = false
             #if os(macOS)
             composerFocused = true
             #endif
@@ -80,7 +95,7 @@ public struct WorkspaceCanvasView: View {
         let oscState = store.effectiveOscState(for: session)
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
-        let composerClearance: CGFloat = session.queuedPrompts.isEmpty ? 96 : 144
+        let composerClearance: CGFloat = session.queuedPrompts.isEmpty ? 104 : 152
 
         return ZStack {
             outputStreamView(
@@ -101,13 +116,25 @@ public struct WorkspaceCanvasView: View {
                 }
             }
             .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        VibemuxTheme.canvasBackground(for: colorScheme).opacity(colorScheme == .dark ? 0.82 : 0.72),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 82)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
                 floatingLiquidGlassComposer(
                     session: session,
                     projectName: project?.name ?? session.projectId,
                     status: status
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+                .padding(.bottom, 16)
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
@@ -160,18 +187,7 @@ public struct WorkspaceCanvasView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(
-                Capsule()
-                    .fill(
-                        colorScheme == .dark
-                            ? Color(red: 0.09, green: 0.105, blue: 0.145).opacity(0.84)
-                            : Color.white.opacity(0.84)
-                    )
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
-            )
+            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
             .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 14, y: 5)
         }
         .frame(maxWidth: 560)
@@ -251,7 +267,7 @@ public struct WorkspaceCanvasView: View {
                     .vibemuxGlassCircle(interactive: true)
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     .padding(.trailing, 20)
-                    .padding(.bottom, composerClearance + 2)
+                    .padding(.bottom, session.queuedPrompts.isEmpty ? 74 : 122)
                     .help("Scroll to latest output")
                 }
             }
@@ -461,15 +477,15 @@ public struct WorkspaceCanvasView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6.5)
-                            .vibemuxGlassCapsule(interactive: false)
+                            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.08), radius: 12, y: 4)
                         }
                     }
                 }
 
-                // Main floating Liquid Glass capsule (ZERO 4-chip soup!)
+                // Main floating smoked Liquid Glass capsule (pixel-aligned 28pt centerline across all controls)
                 HStack(alignment: .bottom, spacing: 8) {
-                    routeMenuPill(defaultHarness: session.harness)
-                        .padding(.bottom, 2)
+                    routePickerPill(defaultHarness: session.harness, disabled: session.archived)
 
                     TextField(
                         session.archived ? "Session archived" : "Message \(projectName)…",
@@ -482,22 +498,27 @@ public struct WorkspaceCanvasView: View {
                     .focused($composerFocused)
                     .disabled(session.archived)
                     .padding(.vertical, 5)
+                    .frame(minHeight: 28, alignment: .center)
                     .onSubmit {
                         submitDraft(mode: .auto)
                     }
 
                     if canSend && status == .working {
-                        Button("Steer") {
+                        Button {
                             PlatformHaptics.lightImpact()
                             submitDraft(mode: .immediate)
+                        } label: {
+                            Text("Steer")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.amber)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+                                .contentShape(Capsule())
                         }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.amber)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(VibemuxTheme.amber.opacity(0.15), in: Capsule())
                         .buttonStyle(.plain)
-                        .padding(.bottom, 2)
+                        .focusEffectDisabled()
+                        .fixedSize()
                         .help("Send immediately without queuing")
                     }
 
@@ -511,8 +532,8 @@ public struct WorkspaceCanvasView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .disabled(session.archived)
-                    .padding(.bottom, 1)
                     .help(hasBlueboxAttached ? "Bluebox Voice / Dictation" : "Dictate Prompt")
 
                     Button {
@@ -527,74 +548,212 @@ public struct WorkspaceCanvasView: View {
                                 canSend ? Color.accentColor : Color.primary.opacity(0.08),
                                 in: Circle()
                             )
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .disabled(!canSend)
-                    .padding(.bottom, 1)
                     .help("Send Prompt (Return)")
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 8)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 7)
-                .vibemuxGlassSurface(cornerRadius: 22, interactive: false)
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.09), radius: 18, y: 6)
+                .vibemuxSmokedGlassSurface(cornerRadius: 21, colorScheme: colorScheme, interactive: false)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.11), radius: 22, y: 7)
             }
         }
         .frame(maxWidth: 780)
     }
 
-    private func routeMenuPill(defaultHarness: HarnessId) -> some View {
-        Menu {
-            Button {
-                selectedRoute = .direct
-            } label: {
-                Label("\(defaultHarness.displayName) (Session)", systemImage: selectedRoute == .direct ? "checkmark" : "terminal")
+    private func routePickerPill(defaultHarness: HarnessId, disabled: Bool) -> some View {
+        let isDefault = selectedRoute == .direct
+        let fillColor: Color = {
+            if !isDefault {
+                return Color.accentColor.opacity(isRoutePillHovered ? 0.22 : 0.15)
             }
+            if colorScheme == .dark {
+                return Color.white.opacity(isRoutePillHovered ? 0.13 : 0.08)
+            }
+            return Color.black.opacity(isRoutePillHovered ? 0.09 : 0.055)
+        }()
+
+        return Button {
+            PlatformHaptics.lightImpact()
+            showRoutePicker.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Text(selectedRoute.label(defaultHarness: defaultHarness))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(
+                        isDefault
+                            ? (colorScheme == .dark ? Color.white.opacity(0.86) : Color.primary.opacity(0.84))
+                            : Color.accentColor
+                    )
+                    .lineLimit(1)
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(
+                        isDefault
+                            ? Color.secondary.opacity(0.75)
+                            : Color.accentColor.opacity(0.85)
+                    )
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Capsule(style: .continuous).fill(fillColor))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isDefault
+                            ? Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09)
+                            : Color.accentColor.opacity(0.30),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+            )
+            .clipShape(Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .fixedSize()
+        #if os(macOS)
+        .onHover { hovering in
+            isRoutePillHovered = hovering
+        }
+        #endif
+        .popover(isPresented: $showRoutePicker, arrowEdge: .top) {
+            routePickerPopoverContent(defaultHarness: defaultHarness)
+                #if os(iOS)
+                .presentationCompactAdaptation(.popover)
+                #endif
+        }
+        .help("Select target harness or mesh node")
+    }
+
+    private func routePickerPopoverContent(defaultHarness: HarnessId) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            routeOptionRow(
+                route: .direct,
+                title: defaultHarness.displayName,
+                detail: "Session",
+                symbol: "terminal",
+                onlineDot: nil
+            )
 
             Divider()
+                .opacity(0.35)
+                .padding(.vertical, 3)
+
+            Text("HARNESSES")
+                .font(.system(size: 9.5, weight: .semibold))
+                .tracking(0.5)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 1)
 
             ForEach([HarnessId.claude, .codex, .agy, .shell], id: \.self) { h in
-                Button {
-                    selectedRoute = .harness(h)
-                } label: {
-                    Label("\(h.displayName) (\(h.mentionTag))", systemImage: selectedRoute == .harness(h) ? "checkmark" : "sparkles")
-                }
+                routeOptionRow(
+                    route: .harness(h),
+                    title: h.displayName,
+                    detail: h.mentionTag,
+                    symbol: h == .shell ? "apple.terminal" : "sparkles",
+                    onlineDot: nil
+                )
             }
 
             if !store.nodes.isEmpty {
                 Divider()
+                    .opacity(0.35)
+                    .padding(.vertical, 3)
+
+                Text("MESH NODES")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 1)
+
                 ForEach(store.nodes) { node in
-                    Button {
-                        selectedRoute = .node(node.id)
-                    } label: {
-                        Label("@\(node.id) · \(node.name)", systemImage: node.kind.sfSymbol)
-                    }
+                    routeOptionRow(
+                        route: .node(node.id),
+                        title: node.name,
+                        detail: "@\(node.id)",
+                        symbol: node.kind.sfSymbol,
+                        onlineDot: node.online
+                    )
                 }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Text(selectedRoute.label(defaultHarness: defaultHarness))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selectedRoute == .direct ? .secondary : Color.accentColor)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                selectedRoute == .direct
-                    ? Color.primary.opacity(0.065)
-                    : Color.accentColor.opacity(0.14),
-                in: Capsule()
-            )
         }
+        .padding(8)
+        .frame(width: 236)
+    }
+
+    private func routeOptionRow(
+        route: ComposerRoute,
+        title: String,
+        detail: String,
+        symbol: String,
+        onlineDot: Bool?
+    ) -> some View {
+        let isSelected = selectedRoute == route
+        let isHovered = hoveredPopoverRoute == route
+
+        return Button {
+            PlatformHaptics.lightImpact()
+            selectedRoute = route
+            showRoutePicker = false
+            composerFocused = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .frame(width: 16)
+
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let onlineDot {
+                    Circle()
+                        .fill(onlineDot ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.55))
+                        .frame(width: 5.5, height: 5.5)
+                }
+
+                Spacer(minLength: 6)
+
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 12)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor.opacity(0.14)
+                            : (isHovered ? Color.primary.opacity(0.07) : .clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
         #if os(macOS)
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .onHover { hovering in
+            hoveredPopoverRoute = hovering ? route : (hoveredPopoverRoute == route ? nil : hoveredPopoverRoute)
+        }
         #endif
-        .fixedSize()
-        .help("Select target harness or mesh node")
     }
 
     private var hasBlueboxAttached: Bool {
@@ -615,15 +774,7 @@ public struct WorkspaceCanvasView: View {
     }
 
     private func submitDraft(mode: SendMode) {
-        let raw = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-
-        let finalText: String
-        if let prefix = selectedRoute.mentionPrefix, !raw.hasPrefix("@") {
-            finalText = "\(prefix) \(raw)"
-        } else {
-            finalText = raw
-        }
+        guard let finalText = selectedRoute.composePrompt(draft) else { return }
 
         draft = ""
         Task {
@@ -660,6 +811,7 @@ public struct WorkspaceCanvasView: View {
                     store.showCommandPalette = true
                 } label: {
                     Text("⌘K Palette")
+                        .foregroundStyle(.primary)
                 }
                 .vibemuxGlassButtonStyle(prominent: false)
             }
@@ -738,6 +890,7 @@ public struct OfflineEmptyStateView: View {
                         store.retryConnection()
                     } label: {
                         Label("Retry", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
                     }
                     .vibemuxGlassButtonStyle(prominent: true)
 
@@ -745,6 +898,7 @@ public struct OfflineEmptyStateView: View {
                         store.activeSheet = .pair
                     } label: {
                         Label("Pair", systemImage: "qrcode")
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                     }
                     .vibemuxGlassButtonStyle(prominent: false)
@@ -753,6 +907,8 @@ public struct OfflineEmptyStateView: View {
                         store.activeSheet = .settings
                     } label: {
                         Text("Settings")
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
                     }
                     .vibemuxGlassButtonStyle(prominent: false)
                 }

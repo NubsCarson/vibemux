@@ -87,7 +87,10 @@ export function ProjectTreeList({
                 <span className="truncate text-sm">{projectLabel}</span>
               </span>
               {rootSession?.branch ? (
-                <span className="max-w-20 shrink-0 truncate font-mono text-xs text-muted-foreground/80">
+                <span
+                  title={rootSession.branch}
+                  className="max-w-20 shrink-0 truncate font-mono text-xs text-muted-foreground/80"
+                >
                   {rootSession.branch}
                 </span>
               ) : null}
@@ -182,6 +185,10 @@ function SidebarUtilityRail({
   onOpenPairMobile,
   onRefresh,
 }: SidebarUtilityRailProps) {
+  const quotaTooltip = activeAccount
+    ? `${activeAccount.label || activeAccount.id} (${activeAccount.id}) — ${quotaPct}% of 5h quota (${activeAccount.used5h}/${activeAccount.cap5h})`
+    : undefined;
+
   return (
     <div className="flex shrink-0 flex-col gap-1 border-t border-foreground/8 px-2 py-2">
       <nav aria-label="Control Plane panels" className="flex flex-col gap-0.5">
@@ -198,9 +205,9 @@ function SidebarUtilityRail({
               : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
-          <span aria-hidden>Workspace</span>
+          <span aria-hidden className="shrink-0">Workspace</span>
           {connected ? (
-            <span aria-hidden className="font-mono tabular-nums text-muted-foreground/80">
+            <span aria-hidden className="shrink-0 font-mono tabular-nums text-muted-foreground/80">
               {projectCount}
             </span>
           ) : null}
@@ -209,6 +216,7 @@ function SidebarUtilityRail({
         <button
           type="button"
           aria-label="Quotas"
+          title={quotaTooltip}
           disabled={!canSelectPanel("PanelQuotas")}
           onClick={() => onSelectPanel("PanelQuotas")}
           className={cn(
@@ -219,16 +227,16 @@ function SidebarUtilityRail({
               : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
-          <span aria-hidden>Quotas</span>
+          <span aria-hidden className="shrink-0">Quotas</span>
           {activeAccount ? (
-            <span aria-hidden className="flex min-w-0 items-center gap-2">
-              <span className="max-w-20 truncate font-mono text-muted-foreground/80">
-                {activeAccount.id}
+            <span aria-hidden className="flex shrink-0 items-center gap-2">
+              <span className="font-mono tabular-nums text-muted-foreground/80">
+                {quotaPct}%
               </span>
-              <span className="h-0.5 w-10 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+              <span className="h-1 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
                 <span
                   className={cn(
-                    "block h-full rounded-full",
+                    "block h-full rounded-full transition-all",
                     quotaPct >= 85 ? "bg-warn" : "bg-primary",
                   )}
                   style={{ width: `${quotaPct}%` }}
@@ -361,10 +369,14 @@ export function StudioSidebar({
     ? snapshot.tasks.filter((t) => isTaskPendingApproval(t)).length
     : 0;
 
+  const daemonTooltip = connected
+    ? `Daemon Live · http://127.0.0.1:${state.snapshot.daemon.port} (v${state.snapshot.version})`
+    : state.snapshot.reason;
+
   return (
     <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-foreground/8 bg-card/55 backdrop-blur-xl">
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 px-3">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-foreground/8 px-3">
+        <div title={daemonTooltip} className="flex shrink-0 items-center gap-2">
           <svg
             aria-hidden
             width="16"
@@ -379,28 +391,26 @@ export function StudioSidebar({
             <rect x="14" y="3" width="7" height="7" rx="1.5" />
             <rect x="14" y="14" width="7" height="7" rx="1.5" />
           </svg>
-          <span className="truncate font-mono text-sm font-semibold tracking-tight text-foreground">
+          <span className="shrink-0 whitespace-nowrap font-mono text-sm font-semibold tracking-tight text-foreground">
             vibemux
           </span>
           <StatusDot
             tone={connected ? "ok" : "warn"}
-            label={connected ? "Daemon Live" : "Daemon Offline"}
+            label={connected ? `Daemon Live :${state.snapshot.daemon.port}` : "Daemon Offline"}
+            title={daemonTooltip}
             pulse={state.refreshing}
+            className={connected ? "ring-2 ring-ok/25 shadow-sm" : "ring-2 ring-warn/25"}
           />
-          {connected ? (
-            <span className="truncate font-mono text-xs text-muted-foreground/80">
-              Live :{state.snapshot.daemon.port}
-            </span>
-          ) : null}
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             type="button"
             variant="ghost"
             size="sm"
             aria-label="Open command palette"
-            className="h-7 rounded-lg px-1.5 font-mono text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+            title="Command Palette (⌘K)"
+            className="h-7 rounded-lg px-2 font-mono text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             onClick={onOpenPalette}
           >
             ⌘K
@@ -410,6 +420,7 @@ export function StudioSidebar({
             variant="ghost"
             size="sm"
             aria-label="New project"
+            title="New Project"
             className="size-7 rounded-lg p-0 text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             disabled={!connected}
             onClick={onOpenAddProject}

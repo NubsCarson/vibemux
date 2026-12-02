@@ -36,6 +36,7 @@ public struct MeshSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Mesh, Approvals & MCP")
@@ -43,51 +44,14 @@ public struct MeshSheetView: View {
                     Text("Cross-machine nodes, human approvals & attached MCP servers")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 8)
 
-                Menu {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showDispatchForm.toggle()
-                            if showDispatchForm {
-                                showRegisterNode = false
-                                showAttachMcp = false
-                                if targetNodeId.isEmpty { targetNodeId = store.nodes.first?.id ?? "" }
-                            }
-                        }
-                    } label: {
-                        Label("Dispatch Remote Prompt", systemImage: "paperplane")
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showRegisterNode.toggle()
-                            if showRegisterNode {
-                                showDispatchForm = false
-                                showAttachMcp = false
-                            }
-                        }
-                    } label: {
-                        Label("Add Mesh Node", systemImage: "plus.circle")
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showAttachMcp.toggle()
-                            if showAttachMcp {
-                                showRegisterNode = false
-                                showDispatchForm = false
-                            }
-                        }
-                    } label: {
-                        Label("Attach MCP Server", systemImage: "waveform")
-                    }
-                } label: {
-                    Label("Add", systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .controlSize(.small)
+                addActionMenu
+                    .menuStyle(.button)
+                    .controlSize(.small)
+                    .fixedSize()
 
                 if !isPopover {
                     Button {
@@ -104,6 +68,7 @@ public struct MeshSheetView: View {
             .padding(.vertical, 12)
 
             Divider().opacity(0.35)
+            #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -184,8 +149,63 @@ public struct MeshSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: isPopover ? 480 : 620, height: isPopover ? 460 : 540)
+        .frame(width: isPopover ? 488 : 620, height: isPopover ? 460 : 540)
+        #else
+        .navigationTitle("Mesh & MCP")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                addActionMenu
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
+    }
+
+    private var addActionMenu: some View {
+        Menu {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showDispatchForm.toggle()
+                    if showDispatchForm {
+                        showRegisterNode = false
+                        showAttachMcp = false
+                        if targetNodeId.isEmpty { targetNodeId = store.nodes.first?.id ?? "" }
+                    }
+                }
+            } label: {
+                Label("Dispatch Remote Prompt", systemImage: "paperplane")
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showRegisterNode.toggle()
+                    if showRegisterNode {
+                        showDispatchForm = false
+                        showAttachMcp = false
+                    }
+                }
+            } label: {
+                Label("Add Mesh Node", systemImage: "plus.circle")
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showAttachMcp.toggle()
+                    if showAttachMcp {
+                        showRegisterNode = false
+                        showDispatchForm = false
+                    }
+                }
+            } label: {
+                Label("Attach MCP Server", systemImage: "waveform")
+            }
+        } label: {
+            Label("Add", systemImage: "plus")
+                .font(.system(size: 11.5, weight: .medium))
+        }
     }
 
     private func nodeRow(_ node: NodeRecord) -> some View {
@@ -199,22 +219,28 @@ public struct MeshSheetView: View {
                 HStack(spacing: 6) {
                     Text(node.name)
                         .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(node.id)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Text(node.kind.displayName)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 if !node.capabilities.isEmpty {
                     Text(node.capabilities.joined(separator: " · "))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Toggle(
                 "",
@@ -245,6 +271,8 @@ public struct MeshSheetView: View {
                 HStack(spacing: 6) {
                     Text(mcp.name.isEmpty ? mcp.kind.displayName : mcp.name)
                         .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
                     Text(mcp.kind.rawValue)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -252,10 +280,12 @@ public struct MeshSheetView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(tint.opacity(0.14), in: Capsule())
+                        .fixedSize()
 
                     Text(mcp.transport.displayName)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
+                        .fixedSize()
                 }
 
                 Text(mcp.commandOrUrl)
@@ -265,12 +295,13 @@ public struct MeshSheetView: View {
                     .truncationMode(.middle)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if mcp.toolsCount > 0 {
                 Text("\(mcp.toolsCount) tools")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
             }
         }
         .padding(10)
@@ -282,13 +313,16 @@ public struct MeshSheetView: View {
             HStack(spacing: 6) {
                 Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                Spacer()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
                 Text(task.status.displayName)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(taskColor(task.status))
                     .padding(.horizontal, 6.5)
                     .padding(.vertical, 2)
                     .background(taskColor(task.status).opacity(0.14), in: Capsule())
+                    .fixedSize()
             }
 
             Text(task.prompt)

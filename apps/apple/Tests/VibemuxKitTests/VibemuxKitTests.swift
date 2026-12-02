@@ -299,6 +299,163 @@ struct VibemuxKitTests {
         #expect(cfg.baseURL == "http://127.0.0.1:4390")
     }
 
+    @Test("Clean mode filters shell init banners, stty, escape noise, and bare prompts while Raw stays 100% verbatim")
+    func cleanModeEnhancedFilteringAndRawVerbatim() {
+        let noisyPTY = """
+        Last login: Tue Dec  2 00:00:00 on ttys001
+        Restored session: Tue Dec  2 00:00:00 PST 2026
+        [oh-my-zsh] It's time to update!
+        Would you like to update? [Y/n]
+        stty -echo
+        stty rows 40 cols 120
+        nubs@mac vibemux % stty -echo
+        $ stty sane
+        ^[[?2004h
+        [?2004l
+        ^C
+        ^[[0m
+        ]7501;state=working;msg=init
+        0;276;0c
+        nubs@mac vibemux %
+        ➜  vibemux git:(main)
+        ➜  vibemux git:(main) ✗
+        bash-5.2$
+        ~/code/vibemux main ❯
+        MacBook-Pro:vibemux nubs$
+        %
+        $ pnpm test
+        \u{1B}[32m✓ All 42 tests passed\u{1B}[0m
+
+        ➜  vibemux git:(main) ✗ git status
+        Output summary line 1
+        [1, 2, 3]
+        ⚠ Warning: 1 dirty worktree
+        ✗ Build failed
+        Saving session...
+        ...copying shared history...
+        ...completed.
+        nubs@mac vibemux % ^[[?2004l
+        """
+
+        // Clean mode removes all noise banners, stty, echoed escapes, and bare prompts
+        let blocks = AnsiParser.parseCleanBlocks(noisyPTY, palette: .dark)
+        #expect(blocks.count == 4)
+        #expect(blocks[0].kind == .command)
+        #expect(blocks[0].lines[0].plainText == "$ pnpm test")
+        #expect(blocks[1].kind == .statusSuccess)
+        #expect(blocks[1].lines[0].plainText == "✓ All 42 tests passed")
+        #expect(blocks[2].kind == .command)
+        #expect(blocks[2].lines[0].plainText == "➜  vibemux git:(main) ✗ git status")
+        #expect(blocks[3].kind == .output)
+        #expect(blocks[3].lines.map(\.plainText) == ["Output summary line 1", "[1, 2, 3]", "⚠ Warning: 1 dirty worktree", "✗ Build failed"])
+
+        // Standalone warning/error status lines render with semantic status blocks
+        let standaloneBlocks = AnsiParser.parseCleanBlocks("⚠ Low disk\n\n✗ Failed", palette: .dark)
+        #expect(standaloneBlocks.count == 2)
+        #expect(standaloneBlocks[0].kind == .statusWarning)
+        #expect(standaloneBlocks[1].kind == .statusError)
+
+        // Raw mode remains 100% verbatim — zero lines dropped
+        let rawLines = AnsiParser.parseLines(noisyPTY, palette: .dark)
+        let expectedRawCount = noisyPTY.split(separator: "\n", omittingEmptySubsequences: false).count
+        #expect(rawLines.count == expectedRawCount)
+        #expect(rawLines.contains(where: { $0.plainText == "[oh-my-zsh] It's time to update!" }))
+        #expect(rawLines.contains(where: { $0.plainText == "stty -echo" }))
+        #expect(rawLines.contains(where: { $0.plainText == "^[[?2004h" }))
+        #expect(rawLines.contains(where: { $0.plainText == "➜  vibemux git:(main) ✗" }))
+    }
+
+    @Test("ComposerRoute labels and formats @mention prompts cleanly")
+    func composerRouteHelpers() {
+        #expect(ComposerRoute.direct.label(defaultHarness: .claude) == "Claude")
+        #expect(ComposerRoute.direct.label(defaultHarness: .codex) == "Codex")
+        #expect(ComposerRoute.direct.mentionPrefix == nil)
+        #expect(ComposerRoute.direct.composePrompt("  run tests  ") == "run tests")
+        #expect(ComposerRoute.direct.composePrompt("   \n  ") == nil)
+
+        let codexRoute = ComposerRoute.harness(.codex)
+        #expect(codexRoute.label(defaultHarness: .claude) == "Codex")
+        #expect(codexRoute.mentionPrefix == "@codex")
+        #expect(codexRoute.composePrompt("fix build") == "@codex fix build")
+        #expect(codexRoute.composePrompt("@gpu-box run cuda") == "@gpu-box run cuda")
+
+        let nodeRoute = ComposerRoute.node("gpu-box")
+        #expect(nodeRoute.label(defaultHarness: .claude) == "@gpu-box")
+        #expect(nodeRoute.mentionPrefix == "@gpu-box")
+        #expect(nodeRoute.composePrompt("benchmark") == "@gpu-box benchmark")
+    }
+
+    @Test("Store session ordering supports ⌘1…⌘9 sidebar slot switching")
+    @MainActor
+    func sessionShortcutSlotSwitching() throws {
+        let data = try #require(sampleSnapshotJSON.data(using: .utf8))
+        let snap = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: data)
+
+        let store = VibemuxStore(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"))
+        store.snapshot = snap
+
+        let ordered = store.orderedVisibleSessions
+        #expect(ordered.map(\.id) == ["sess-root-1", "sess-child-codex"])
+
+        #expect(store.selectSessionByIndex(1) == true)
+        #expect(store.selectedSessionId == "sess-root-1")
+
+        #expect(store.selectSessionByIndex(2) == true)
+        #expect(store.selectedSessionId == "sess-child-codex")
+
+        #expect(store.selectSessionByIndex(0) == false)
+        #expect(store.selectSessionByIndex(9) == false)
+        #expect(store.selectedSessionId == "sess-child-codex")
+    }
+
+    @Test("createPairing omits baseUrl when empty so daemon auto-detects Tailscale/LAN")
+    func createPairingAutoDetectsNetworkWhenOverrideEmpty() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_admin"),
+            sessionConfiguration: sessionConfig
+        )
+
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/pair/create")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["baseUrl"] == nil)
+
+            let payload = #"""
+            {
+              "url": "http://100.88.12.4:4390",
+              "fragmentUrl": "http://100.88.12.4:4390/#pair=abc",
+              "code": "PAIR-AUTO-1",
+              "expiresAt": 1796209999000,
+              "qrSvg": "<svg/>",
+              "qrAscii": "##",
+              "network": {
+                "preferredKind": "tailscale",
+                "baseUrl": "http://100.88.12.4:4390",
+                "tailscaleIp": "100.88.12.4",
+                "lanIp": "192.168.1.42",
+                "loopbackUrl": "http://127.0.0.1:4390"
+              }
+            }
+            """#
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 201,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(payload.utf8))
+        }
+
+        let created = try await client.createPairing(baseUrl: "   ")
+        #expect(created.network.preferredKind == .tailscale)
+        #expect(created.network.baseUrl == "http://100.88.12.4:4390")
+    }
+
     @Test("Clean mode filters shell prompt noise and groups scannable output blocks")
     func cleanModeBlockParsing() {
         let noisyPTY = """

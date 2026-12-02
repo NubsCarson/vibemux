@@ -95,6 +95,7 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const hooks: {
         pushChunk: ((chunk: StreamChunkEvent) => void) | null
       } = { pushChunk: null }
+      const pairingArgs: (string | undefined)[] = []
       const liveStore = createControlPlaneStore({
         fetchSnapshot: () => {
           fetchCalls += 1
@@ -104,6 +105,10 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         },
         postAction: () => Promise.resolve({ ok: true }),
         searchArchive: () => Promise.resolve([]),
+        createPairing: (baseUrl) => {
+          pairingArgs.push(baseUrl)
+          return Promise.resolve({ ok: false, error: "stub" })
+        },
         subscribeEvents: () => () => {},
         subscribeSessionStream: (_id, onChunk) => {
           hooks.pushChunk = onChunk
@@ -132,6 +137,8 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const afterSameMetaSnapshot = liveStore.getSnapshot().snapshot
       hooks.pushChunk?.({ seq: 3, text: "done\n", oscState: "done", status: "done", oscMessage: "" })
       const afterChangedMetaSnapshot = liveStore.getSnapshot().snapshot
+      await liveStore.requestPairing()
+      await liveStore.requestPairing("  http://100.64.0.9:4390  ")
       unsubLive()
 
       let tokenState: string | null = "stale_token"
@@ -160,6 +167,8 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         totalFetchCalls: fetchCalls,
         sameRefOnUnchangedMeta: beforeChunkSnapshot === afterSameMetaSnapshot,
         newRefOnChangedMeta: beforeChunkSnapshot !== afterChangedMetaSnapshot,
+        pairingAutoDetectArg: pairingArgs[0],
+        pairingOverrideArg: pairingArgs[1],
         authClearedToken: tokenState === null,
         authPaired: authState.paired,
         authRequired: !authState.snapshot.connected && authState.snapshot.authRequired === true,
@@ -167,8 +176,11 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
     })
 
     try Effect.try(() => {
-      const ansiLines = parseAnsiLines("\u001b]7501;working\u0007\u001b[32mPASS\u001b[0m build \u001b[31mERR\u001b[0m")
-      const noisyAnsi = parseAnsiLines("\nLast login: Mon Dec 1\nexport PATH=/usr/local/bin:$PATH\n\n\n\u001b[32mREADY\u001b[0m\n\n\nDone\n\n")
+      const ansiLines = parseAnsiLines("\u001b]7501;working\u0007\u001b[32mPASS\u001b[0m build \u001b[31mERR\u001b[0m\u001b=")
+      const bracketedPasteLines = parseAnsiLines("\u001b[200~clean text\u001b[201~")
+      const noisyAnsi = parseAnsiLines(
+        "\nLast login: Mon Dec 1\n[oh-my-zsh] It's time to update! You can do that by running `omz update`\nstty -echo\nnubs@mac vibemux % stty -echo\nprintf '\\033]7501;working\\007'\n^[[?2004h\nexport PATH=/usr/local/bin:$PATH\n\n\n\u001b[32mREADY\u001b[0m\n\n\nDone\nnubs@nubsmac .../vibemux \uE0B0 \uE0A0 main \uE0B0\u001b=\n\n",
+      )
       const cleanAnsi = filterCleanAnsiLines(noisyAnsi)
       const offlineParsed = parseSnapshot("<!doctype html><html></html>")
       const pairPayload = btoa(JSON.stringify({ url: "http://100.64.0.9:4390", code: "abc123xyz" }))
@@ -244,6 +256,8 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(storeCheck.totalFetchCalls, 3)
       assert.strictEqual(storeCheck.sameRefOnUnchangedMeta, true)
       assert.strictEqual(storeCheck.newRefOnChangedMeta, true)
+      assert.strictEqual(storeCheck.pairingAutoDetectArg, undefined)
+      assert.strictEqual(storeCheck.pairingOverrideArg, "http://100.64.0.9:4390")
       assert.strictEqual(storeCheck.authClearedToken, true)
       assert.strictEqual(storeCheck.authPaired, false)
       assert.strictEqual(storeCheck.authRequired, true)
@@ -253,6 +267,9 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(ansiLines[0]?.segments[0]?.className, "text-ok")
       assert.strictEqual(ansiLines[0]?.segments[2]?.text, "ERR")
       assert.strictEqual(ansiLines[0]?.segments[2]?.className, "text-destructive")
+      assert.strictEqual(ansiLines[0]?.segments.length, 3)
+      assert.strictEqual(bracketedPasteLines[0]?.segments[0]?.text, "clean text")
+      assert.strictEqual(noisyAnsi.length, 16)
       assert.strictEqual(cleanAnsi.length, 3)
       assert.strictEqual(cleanAnsi[0]?.segments[0]?.text, "READY")
       assert.strictEqual(cleanAnsi[2]?.segments[0]?.text, "Done")

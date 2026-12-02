@@ -91,16 +91,18 @@ public struct DiffInspectorView: View {
             .buttonStyle(.plain)
             .help("Refresh Diff & Checkpoints")
 
-            Button {
-                store.toggleDiffInspector()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
+            if embeddedInInspector {
+                Button {
+                    store.toggleDiffInspector()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("Close Diff Inspector (⌘D)")
             }
-            .buttonStyle(.plain)
-            .help("Close Diff Inspector (⌘D)")
         }
         .padding(.horizontal, 12)
         .frame(height: 42)
@@ -165,6 +167,7 @@ public struct DiffInspectorView: View {
                 Text("From")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Picker("From", selection: Binding(
                     get: { store.diffFromTurn ?? -1 },
                     set: { newVal in
@@ -177,6 +180,7 @@ public struct DiffInspectorView: View {
                         Text("Turn \(cp.turn)").tag(cp.turn)
                     }
                 }
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .controlSize(.small)
             }
@@ -189,6 +193,7 @@ public struct DiffInspectorView: View {
                 Text("To")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Picker("To", selection: Binding(
                     get: { store.diffToTurn ?? -1 },
                     set: { newVal in
@@ -201,11 +206,12 @@ public struct DiffInspectorView: View {
                         Text("Turn \(cp.turn)").tag(cp.turn)
                     }
                 }
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .controlSize(.small)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -231,12 +237,14 @@ public struct DiffInspectorView: View {
                             if file.additions > 0 {
                                 Text("+\(file.additions)")
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.emerald)
+                                    .foregroundStyle(VibemuxTheme.diffAdditionForeground(for: colorScheme))
+                                    .fixedSize()
                             }
                             if file.deletions > 0 {
                                 Text("-\(file.deletions)")
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.rose)
+                                    .foregroundStyle(VibemuxTheme.diffDeletionForeground(for: colorScheme))
+                                    .fixedSize()
                             }
                         }
                         .padding(.horizontal, 10)
@@ -301,11 +309,11 @@ public struct DiffInspectorView: View {
             bg = VibemuxTheme.workingBlue.opacity(0.08)
             weight = .medium
         } else if line.hasPrefix("+") {
-            fg = VibemuxTheme.emerald
+            fg = VibemuxTheme.diffAdditionForeground(for: colorScheme)
             bg = VibemuxTheme.emerald.opacity(colorScheme == .dark ? 0.11 : 0.14)
             weight = .regular
         } else if line.hasPrefix("-") {
-            fg = VibemuxTheme.rose
+            fg = VibemuxTheme.diffDeletionForeground(for: colorScheme)
             bg = VibemuxTheme.rose.opacity(colorScheme == .dark ? 0.11 : 0.14)
             weight = .regular
         } else {
@@ -380,16 +388,20 @@ public struct DiffInspectorView: View {
                                 HStack(spacing: 6) {
                                     Text("Turn \(cp.turn)")
                                         .font(.system(size: 12.5, weight: .semibold))
+                                        .fixedSize()
                                     Text(cp.shortSha)
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1.5)
                                         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
-                                    Spacer()
+                                        .fixedSize()
+                                    Spacer(minLength: 4)
                                     Text(VibemuxFormat.relativeTime(fromEpochMs: cp.createdAt))
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
 
                                 if !cp.label.isEmpty {
@@ -408,8 +420,9 @@ public struct DiffInspectorView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
+                                    .lineLimit(1)
 
-                                    Spacer()
+                                    Spacer(minLength: 4)
 
                                     Button("Rollback to Turn \(cp.turn)") {
                                         pendingRollbackTurn = cp.turn
@@ -417,6 +430,7 @@ public struct DiffInspectorView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                     .tint(VibemuxTheme.amber)
+                                    .lineLimit(1)
                                 }
                             }
                             .padding(10)

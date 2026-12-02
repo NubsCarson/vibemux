@@ -16,6 +16,7 @@ import {
   startDaemonServer,
   validatePairingBaseUrl,
 } from "../src/index.vibe"
+import { resolveSmartPairingNetwork } from "../src/platform.ts"
 import {
   bufferToUtf8,
   cleanupTempDirs,
@@ -1100,6 +1101,15 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
             body: { sourceHarness: "cli", targetNodeId: "gpu-box", targetHarness: "claude", prompt: "now allowed", requiresApproval: true },
           }),
         )
+        const loopbackSkillOk = try Effect.tryPromise(() => fetchHttp(`${running.url}/SKILL.md`))
+        const loopbackSkillProxyBlocked = try Effect.tryPromise(() =>
+          rawHttpRequest({
+            port: running.port,
+            method: "GET",
+            path: "/SKILL.md",
+            headers: { host: `127.0.0.1:${String(running.port)}`, "x-forwarded-for": "203.0.113.5" },
+          }),
+        )
 
         try Effect.try(() => {
           assert.strictEqual(q1.queued, true)
@@ -1121,6 +1131,9 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
           assert.strictEqual(resetPolicy.status, 200)
           assert.strictEqual(resetNodeJson.node.allowedCapabilities, undefined)
           assert.strictEqual(nowAllowedClaude.status, 201)
+          assert.strictEqual(loopbackSkillOk.status, 200)
+          assert.strictEqual(loopbackSkillOk.text.includes("name: vibemux"), true)
+          assert.strictEqual(loopbackSkillProxyBlocked.status, 403)
         })
       },
       effect {
@@ -1187,6 +1200,78 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
             headers: { authorization: `Bearer ${redeemedJson.token}` },
           }),
         )
+        const autoPairCreate = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/create`, {
+            method: "POST",
+            headers: { authorization: "Bearer super-secret-admin-token" },
+            body: {},
+          }),
+        )
+        const autoPairJson = autoPairCreate.json as {
+          readonly url: string
+          readonly fragmentUrl: string
+          readonly network: { readonly preferredKind: string; readonly baseUrl: string }
+        }
+        const expectedSmartNetwork = try Effect.try(() => resolveSmartPairingNetwork({ port: remoteServer.port }))
+        const skillRes = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/SKILL.md`))
+        const wellKnownSkillRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/.well-known/agent-skills/vibemux/SKILL.md`),
+        )
+        const headSkillRes = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/SKILL.md`, { method: "HEAD" }))
+        const postSkillUnauth = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/SKILL.md`, { method: "POST", body: {} }))
+
+        const smartExplicit = try Effect.try(() =>
+          resolveSmartPairingNetwork({
+            port: 4390,
+            overrideBaseUrl: "https://custom.vibemux.example:8443/ignored?x=1",
+            interfaces: {
+              utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
+              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+            },
+          }),
+        )
+        const smartTailscaleIp = try Effect.try(() =>
+          resolveSmartPairingNetwork({
+            port: 4390,
+            interfaces: {
+              lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+              docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+              utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
+            },
+          }),
+        )
+        const smartTailscaleDns = try Effect.try(() =>
+          resolveSmartPairingNetwork({
+            port: 4390,
+            tailscaleDnsName: "nubsmac.tail123.ts.net.",
+            interfaces: {
+              utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
+              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+            },
+          }),
+        )
+        const smartLanPrimary = try Effect.try(() =>
+          resolveSmartPairingNetwork({
+            port: 4390,
+            interfaces: {
+              lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+              en5: [{ address: "169.254.12.34", family: "IPv4", internal: false }],
+              docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+              utun1: [{ address: "192.168.99.1", family: "IPv4", internal: false }],
+              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+            },
+          }),
+        )
+        const smartLoopbackFallback = try Effect.try(() =>
+          resolveSmartPairingNetwork({
+            port: 4390,
+            interfaces: {
+              lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+              en5: [{ address: "169.254.42.10", family: "IPv4", internal: false }],
+            },
+          }),
+        )
 
         try Effect.try(() => {
           assert.strictEqual(htmlRes.status, 200)
@@ -1203,6 +1288,35 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
           assert.strictEqual(querySseRejected.status, 401)
           assert.strictEqual(bearerSseOk.status, 200)
           assert.strictEqual(bearerSseOk.log.includes("event: ready"), true)
+          assert.strictEqual(autoPairCreate.status, 201)
+          assert.strictEqual(autoPairJson.url, expectedSmartNetwork.baseUrl)
+          assert.strictEqual(autoPairJson.network.preferredKind, expectedSmartNetwork.preferredKind)
+          assert.strictEqual(autoPairJson.fragmentUrl.startsWith(`${expectedSmartNetwork.baseUrl}/#pair=`), true)
+          assert.strictEqual(autoPairJson.url.includes("169.254."), false)
+          assert.strictEqual(skillRes.status, 200)
+          assert.strictEqual(skillRes.headers["content-type"], "text/markdown; charset=utf-8")
+          assert.strictEqual(skillRes.headers["x-content-type-options"], "nosniff")
+          assert.strictEqual(skillRes.headers["x-frame-options"], "DENY")
+          assert.strictEqual(skillRes.headers["referrer-policy"], "no-referrer")
+          assert.strictEqual(Boolean(skillRes.headers["content-security-policy"]), true)
+          assert.strictEqual(skillRes.text.includes("name: vibemux"), true)
+          assert.strictEqual(wellKnownSkillRes.status, 200)
+          assert.strictEqual(wellKnownSkillRes.text, skillRes.text)
+          assert.strictEqual(headSkillRes.status, 200)
+          assert.strictEqual(headSkillRes.text, "")
+          assert.strictEqual(postSkillUnauth.status, 401)
+          assert.strictEqual(smartExplicit.baseUrl, "https://custom.vibemux.example:8443")
+          assert.strictEqual(smartTailscaleIp.preferredKind, "tailscale")
+          assert.strictEqual(smartTailscaleIp.baseUrl, "http://100.88.10.5:4390")
+          assert.strictEqual(smartTailscaleIp.lanIp, "10.0.0.243")
+          assert.strictEqual(smartTailscaleDns.preferredKind, "tailscale")
+          assert.strictEqual(smartTailscaleDns.baseUrl, "http://nubsmac.tail123.ts.net:4390")
+          assert.strictEqual(smartLanPrimary.preferredKind, "lan")
+          assert.strictEqual(smartLanPrimary.baseUrl, "http://10.0.0.243:4390")
+          assert.strictEqual(smartLanPrimary.lanIp, "10.0.0.243")
+          assert.strictEqual(smartLoopbackFallback.preferredKind, "loopback")
+          assert.strictEqual(smartLoopbackFallback.baseUrl, "http://127.0.0.1:4390")
+          assert.strictEqual(smartLoopbackFallback.lanIp, undefined)
         })
       },
       effect {

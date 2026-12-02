@@ -1,10 +1,13 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { hostname, platform } from "node:os";
+import { hostname, networkInterfaces, platform } from "node:os";
 import { join, resolve } from "node:path";
+import { validatePairingBaseUrl } from "./pairing.ts";
+import type { PairingNetworkInfo } from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
 
 /** @throws {never} */
@@ -202,4 +205,158 @@ export async function probeHttpMcpHealthSafe(rawUrl: string): Promise<"attached"
   } catch {
     return "configured";
   }
+}
+
+export interface PairingInterfaceEntry {
+  readonly address: string;
+  readonly family: string | number;
+  readonly internal: boolean;
+}
+
+export type PairingInterfaceMap = Readonly<Record<string, readonly PairingInterfaceEntry[] | undefined>>;
+
+export interface ResolvePairingNetworkOptions {
+  readonly port: number;
+  readonly overrideBaseUrl?: string;
+  readonly interfaces?: PairingInterfaceMap;
+  readonly tailscaleDnsName?: string;
+}
+
+const PRIMARY_LAN_INTERFACE_RE = /^(?:en0|eth0|wlan0|wi-fi|ethernet)$/i;
+const VIRTUAL_INTERFACE_RE =
+  /^(?:utun|tun|tap|ppp|docker|br-|bridge|virbr|veth|vmnet|vboxnet|tailscale|ts\d|zt|wg|anpi|ap\d|awdl|llw|ipsec)/i;
+const TAILSCALE_INTERFACE_RE = /^(?:tailscale|ts\d)/i;
+const VALID_DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function isTailscaleCgnatOctets(octets: readonly [number, number, number, number]): boolean {
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+}
+
+function isPrivateRfc1918Octets(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function isUnroutableOrLinkLocalOctets(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  return a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224;
+}
+
+function sanitizeMagicDnsName(raw: string | undefined): string | undefined {
+  const cleaned = raw?.trim().replace(/\.+$/, "").toLowerCase();
+  if (!cleaned || !VALID_DNS_HOSTNAME_RE.test(cleaned)) return undefined;
+  return cleaned;
+}
+
+function probeTailscaleMagicDnsName(): string | undefined {
+  const candidates =
+    platform() === "darwin"
+      ? ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+      : ["tailscale"];
+  for (const bin of candidates) {
+    if (bin.startsWith("/") && !existsSync(bin)) continue;
+    try {
+      const stdout = execFileSync(bin, ["status", "--json"], {
+        encoding: "utf8",
+        timeout: 500,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const parsed: unknown = JSON.parse(stdout);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const root = parsed as Record<string, unknown>;
+      if (root.BackendState !== "Running") return undefined;
+      const tailnet =
+        typeof root.CurrentTailnet === "object" && root.CurrentTailnet !== null && !Array.isArray(root.CurrentTailnet)
+          ? (root.CurrentTailnet as Record<string, unknown>)
+          : undefined;
+      if (tailnet?.MagicDNSEnabled !== true) return undefined;
+      const self =
+        typeof root.Self === "object" && root.Self !== null && !Array.isArray(root.Self)
+          ? (root.Self as Record<string, unknown>)
+          : undefined;
+      const dnsName = typeof self?.DNSName === "string" ? sanitizeMagicDnsName(self.DNSName) : undefined;
+      if (dnsName) return dnsName;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions): PairingNetworkInfo {
+  const loopbackUrl = `http://127.0.0.1:${String(options.port)}`;
+  let tailscaleIp: string | undefined;
+  let tailscaleIpv6: string | undefined;
+  const lanCandidates: { readonly address: string; readonly priority: number }[] = [];
+
+  const ifaceMap: PairingInterfaceMap = options.interfaces ?? networkInterfaces();
+  for (const [ifaceName, entries] of Object.entries(ifaceMap)) {
+    if (!entries) continue;
+    const isTsName = TAILSCALE_INTERFACE_RE.test(ifaceName);
+    for (const entry of entries) {
+      if (entry.internal) continue;
+      const isV4 = entry.family === "IPv4" || entry.family === 4;
+      const isV6 = entry.family === "IPv6" || entry.family === 6;
+      if (isV4) {
+        const octets = parseIpv4Octets(entry.address);
+        if (!octets || isUnroutableOrLinkLocalOctets(octets)) continue;
+        if (isTailscaleCgnatOctets(octets) || (isTsName && !tailscaleIp)) {
+          tailscaleIp = tailscaleIp ?? entry.address;
+        } else if (isPrivateRfc1918Octets(octets)) {
+          const priority = PRIMARY_LAN_INTERFACE_RE.test(ifaceName) ? 0 : VIRTUAL_INTERFACE_RE.test(ifaceName) ? 2 : 1;
+          lanCandidates.push({ address: entry.address, priority });
+        } else {
+          lanCandidates.push({ address: entry.address, priority: 3 });
+        }
+      } else if (isV6 && entry.address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
+        tailscaleIpv6 = tailscaleIpv6 ?? entry.address;
+      }
+    }
+  }
+
+  lanCandidates.sort((a, b) => a.priority - b.priority);
+  const lanIp = lanCandidates[0]?.address;
+  const explicitDns = sanitizeMagicDnsName(options.tailscaleDnsName);
+  const magicDns = explicitDns ?? (tailscaleIp && options.interfaces === undefined ? probeTailscaleMagicDnsName() : undefined);
+  const tailscaleHost = magicDns ?? tailscaleIp;
+
+  if (options.overrideBaseUrl && options.overrideBaseUrl.trim().length > 0) {
+    const cleanOverride = validatePairingBaseUrl(options.overrideBaseUrl);
+    return {
+      preferredKind: tailscaleHost ? "tailscale" : lanIp ? "lan" : "loopback",
+      baseUrl: cleanOverride,
+      ...(tailscaleIp ? { tailscaleIp } : {}),
+      ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
+      ...(lanIp ? { lanIp } : {}),
+      loopbackUrl,
+    };
+  }
+
+  if (tailscaleHost) {
+    return {
+      preferredKind: "tailscale",
+      baseUrl: `http://${tailscaleHost}:${String(options.port)}`,
+      ...(tailscaleIp ? { tailscaleIp } : {}),
+      ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
+      ...(lanIp ? { lanIp } : {}),
+      loopbackUrl,
+    };
+  }
+
+  if (lanIp) {
+    return {
+      preferredKind: "lan",
+      baseUrl: `http://${lanIp}:${String(options.port)}`,
+      ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
+      lanIp,
+      loopbackUrl,
+    };
+  }
+
+  return {
+    preferredKind: "loopback",
+    baseUrl: loopbackUrl,
+    ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
+    loopbackUrl,
+  };
 }

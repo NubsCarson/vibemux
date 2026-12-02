@@ -17,6 +17,7 @@ public struct WorktreesSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Worktrees & Disk")
@@ -24,8 +25,9 @@ public struct WorktreesSheetView: View {
                     Text("Zero-data-loss verification, attic backup, merge & prune")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button {
                     Task {
                         isScanning = true
@@ -35,24 +37,29 @@ public struct WorktreesSheetView: View {
                 } label: {
                     Label(isScanning ? "Scanning…" : "Scan", systemImage: "arrow.triangle.2.circlepath")
                         .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(isScanning)
 
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
+                if !isPopover {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -84,6 +91,7 @@ public struct WorktreesSheetView: View {
                             Text("Run Scan to inspect managed and external git worktrees.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 30)
@@ -99,14 +107,32 @@ public struct WorktreesSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: isPopover ? 480 : 600, height: isPopover ? 440 : 500)
+        .frame(width: isPopover ? 488 : 600, height: isPopover ? 440 : 500)
+        #else
+        .navigationTitle("Worktrees & Disk")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button(isScanning ? "Scanning…" : "Scan") {
+                    Task {
+                        isScanning = true
+                        await store.scanWorktrees()
+                        isScanning = false
+                    }
+                }
+                .disabled(isScanning)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
         #endif
     }
 
     private func diskSummaryBar(_ disk: DiskSnapshot) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             metricTile("Free Disk", value: disk.freeDiskFormatted, accent: disk.isLowDisk ? VibemuxTheme.amber : VibemuxTheme.emerald)
-            metricTile("Worktrees Used", value: VibemuxFormat.megabytes(disk.totalUsedMb), accent: .primary)
+            metricTile("Used", value: VibemuxFormat.megabytes(disk.totalUsedMb), accent: .primary)
             metricTile("Reclaimed", value: VibemuxFormat.megabytes(disk.reclaimedMb), accent: VibemuxTheme.workingBlue)
             metricTile("Min Floor", value: VibemuxFormat.megabytes(disk.minFreeDiskMb), accent: .secondary)
         }
@@ -117,12 +143,15 @@ public struct WorktreesSheetView: View {
             Text(label)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
-                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
                 .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
+        .padding(9)
         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
@@ -134,6 +163,8 @@ public struct WorktreesSheetView: View {
             HStack(spacing: 8) {
                 Text(wt.branch)
                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
                 Text(wt.status.displayName)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -141,11 +172,13 @@ public struct WorktreesSheetView: View {
                     .padding(.horizontal, 6.5)
                     .padding(.vertical, 2)
                     .background(color.opacity(0.14), in: Capsule())
+                    .fixedSize()
 
                 if wt.unpushedCommits > 0 {
                     Text("\(wt.unpushedCommits) unpushed")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.amber)
+                        .fixedSize()
                 }
 
                 if wt.backedUp {
@@ -155,11 +188,12 @@ public struct WorktreesSheetView: View {
                         .help("Safe backup recorded: \(wt.backupRef)")
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Text(VibemuxFormat.megabytes(wt.sizeMb))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
             }
 
             if !wt.pruned {

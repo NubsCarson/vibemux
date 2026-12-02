@@ -350,30 +350,78 @@ public enum AnsiParser {
         return blocks
     }
 
+    /// Returns `true` if a plain terminal line is shell init/bootstrap/escape noise that Clean mode should omit.
+    public static func isCleanModeNoiseLine(_ rawLine: String) -> Bool {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return isShellNoiseLine(trimmed)
+    }
+
     private static func isShellNoiseLine(_ trimmed: String) -> Bool {
         // Bare prompt indicators & zsh partial-line '%' markers
-        if trimmed == "%" || trimmed == "$" || trimmed == "#" || trimmed == ">" || trimmed == "❯" || trimmed == "➜" {
+        if trimmed == "%" || trimmed == "$" || trimmed == "#" || trimmed == ">"
+            || trimmed == "❯" || trimmed == "➜" || trimmed == "»" || trimmed == "λ" || trimmed == "›"
+        {
             return true
         }
-        if trimmed.hasPrefix("Last login:") || trimmed.hasPrefix("Restored session:") {
+
+        // macOS login & interactive shell session restore banners
+        if trimmed.hasPrefix("Last login:")
+            || trimmed.hasPrefix("Restored session:")
+            || trimmed == "Saving session..."
+            || trimmed == "...copying shared history..."
+            || trimmed.hasPrefix("...saving history...")
+            || trimmed == "...completed."
+            || trimmed.hasPrefix("Deleting expired sessions...")
+        {
             return true
         }
+
         if trimmed.hasPrefix("The default interactive shell is now zsh")
             || trimmed.hasPrefix("To update your account to use zsh")
             || trimmed.hasPrefix("For more details, please visit https://support.apple.com/")
         {
             return true
         }
-        if trimmed.hasPrefix("export PS1=") || trimmed.hasPrefix("PROMPT_COMMAND=") || trimmed.hasPrefix("unset PROMPT_COMMAND") {
-            return true
-        }
-        // Bare interactive shell prompt with no command following it (e.g., "nubs@mac vibemux %", "➜  vibemux git:(develop)")
-        if (trimmed.hasSuffix(" %") || trimmed.hasSuffix(" $") || trimmed.hasSuffix(" ❯"))
-            && trimmed.count <= 96
-            && (trimmed.contains("@") || trimmed.hasPrefix("~") || trimmed.hasPrefix("➜") || trimmed.hasPrefix("["))
+
+        // Oh-My-Zsh update & init banners
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("[oh-my-zsh]")
+            || lower == "would you like to update? [y/n]"
+            || lower == "[y/n]"
+            || lower.hasPrefix("updating oh my zsh")
+            || lower.hasPrefix("upgrade_oh_my_zsh")
+            || (lower.contains("oh-my-zsh") && (lower.contains("time to update") || lower.contains("disable_auto_update")))
         {
             return true
         }
+
+        // Echoed escape / control sequence noise (e.g. ^[[?2004h, [?2004l, ^C, ]7501;...)
+        if isEchoedEscapeNoise(trimmed) {
+            return true
+        }
+
+        // Raw PTY / shell bootstrap commands (standalone or after minimal $, ❯, › prefix)
+        if isShellBootstrapCommand(trimmed) {
+            return true
+        }
+        if trimmed.hasPrefix("$ ") || trimmed.hasPrefix("❯ ") || trimmed.hasPrefix("› ") {
+            let after = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            if after.isEmpty || isShellBootstrapCommand(after) || isEchoedEscapeNoise(after) {
+                return true
+            }
+        }
+
+        // Prompt-prefixed lines: bare prompts, prompt + bootstrap noise, or prompt + echoed escape noise
+        if let afterPrompt = stripShellPromptPrefix(trimmed) {
+            if afterPrompt.isEmpty
+                || isShellBootstrapCommand(afterPrompt)
+                || isEchoedEscapeNoise(afterPrompt)
+            {
+                return true
+            }
+        }
+
         // Pure separator noise of repeated box or control chars only
         if trimmed.allSatisfy({ $0 == "─" || $0 == "━" || $0 == "═" || $0 == "-" }) && trimmed.count >= 16 {
             return true
@@ -381,16 +429,247 @@ public enum AnsiParser {
         return false
     }
 
-    private static func isCommandPromptLine(_ trimmed: String) -> Bool {
-        if (trimmed.hasPrefix("$ ") || trimmed.hasPrefix("❯ ") || trimmed.hasPrefix("› ")) && trimmed.count > 2 {
+    private static func isShellBootstrapCommand(_ trimmed: String) -> Bool {
+        if trimmed == "stty -echo"
+            || trimmed == "stty echo"
+            || trimmed == "stty raw"
+            || trimmed == "stty sane"
+            || trimmed == "stty -icanon"
+            || trimmed == "stty icanon"
+            || trimmed == "stty size"
+        {
             return true
         }
-        // Prompt with command after `% ` e.g. "nubs@mac repo % pnpm test"
-        if let pctRange = trimmed.range(of: " % "),
-           trimmed[..<pctRange.lowerBound].contains("@") || trimmed.hasPrefix("~")
+        if trimmed.hasPrefix("stty ") {
+            let args = trimmed.dropFirst("stty ".count).split(whereSeparator: \.isWhitespace)
+            let sttyFlags: Set<String> = [
+                "-echo", "echo", "raw", "-raw", "sane", "icanon", "-icanon",
+                "isig", "-isig", "ixon", "-ixon", "icrnl", "-icrnl", "opost", "-opost",
+                "rows", "cols", "columns", "erase", "kill", "intr", "eof", "size",
+            ]
+            if !args.isEmpty, args.allSatisfy({ tok in
+                sttyFlags.contains(String(tok)) || Int(tok) != nil || tok.hasPrefix("^")
+            }) {
+                return true
+            }
+        }
+        if trimmed.hasPrefix("export PS1=")
+            || trimmed.hasPrefix("export PROMPT=")
+            || trimmed.hasPrefix("export RPROMPT=")
+            || trimmed.hasPrefix("export PROMPT_COMMAND=")
+            || trimmed.hasPrefix("PROMPT_COMMAND=")
+            || trimmed.hasPrefix("unset PROMPT_COMMAND")
+            || trimmed.hasPrefix("unsetopt PROMPT_SP")
+            || trimmed.hasPrefix("setopt PROMPT_SUBST")
+            || trimmed.hasPrefix("printf '\\e]7501;")
+            || trimmed.hasPrefix("printf \"\\e]7501;")
+            || trimmed.hasPrefix("printf '\\033]7501;")
+            || trimmed.hasPrefix("printf \"\\033]7501;")
         {
-            let after = trimmed[pctRange.upperBound...].trimmingCharacters(in: .whitespaces)
-            return !after.isEmpty
+            return true
+        }
+        return false
+    }
+
+    /// Detects lines composed solely of echoed escape / control noise (e.g. `^[[?2004h`, `[?2004l`, `^C`, `^[[0m`, `]7501;...`).
+    private static func isEchoedEscapeNoise(_ trimmed: String) -> Bool {
+        let chars = Array(trimmed)
+        guard !chars.isEmpty else { return false }
+
+        // Bare OSC payload echo (ESC missing): ]7501;..., ]133;..., ]1337;..., ]0;..., ]7;file://...
+        if trimmed.hasPrefix("]7501;")
+            || trimmed.hasPrefix("]133;")
+            || trimmed.hasPrefix("]1337;")
+            || trimmed.hasPrefix("]0;")
+            || trimmed.hasPrefix("]7;file://")
+        {
+            return true
+        }
+
+        // Echoed Device Attributes (DA1/DA2) response e.g. "1;2c", "0;276;0c", "?1;2c"
+        if trimmed.hasSuffix("c") && trimmed.count <= 20 {
+            let core = trimmed.dropLast()
+            if core.contains(";"), core.allSatisfy({ $0.isNumber || $0 == ";" || $0 == "?" || $0 == ">" }) {
+                return true
+            }
+        }
+
+        var i = 0
+        var matchedToken = false
+        while i < chars.count {
+            if chars[i].isWhitespace {
+                i += 1
+                continue
+            }
+
+            // Caret-escaped sequences: ^[[... , ^[]... , ^C / ^D / ^M / ^G / ^[
+            if chars[i] == "^", i + 1 < chars.count {
+                let next = chars[i + 1]
+                // ^[[ CSI sequence
+                if next == "[", i + 2 < chars.count, chars[i + 2] == "[" {
+                    var j = i + 3
+                    while j < chars.count {
+                        let c = chars[j]
+                        if let ascii = c.asciiValue, ascii >= 0x40 && ascii <= 0x7E {
+                            j += 1
+                            break
+                        }
+                        if c.isNumber || c == ";" || c == "?" || c == ">" || c == "<" || c == "=" || c == ":" {
+                            j += 1
+                        } else {
+                            return false
+                        }
+                    }
+                    matchedToken = true
+                    i = j
+                    continue
+                }
+                // ^[] OSC sequence up to ^G or ^[\ or end
+                if next == "[", i + 2 < chars.count, chars[i + 2] == "]" {
+                    var j = i + 3
+                    while j < chars.count {
+                        if chars[j] == "^", j + 1 < chars.count, chars[j + 1] == "G" {
+                            j += 2
+                            break
+                        }
+                        if chars[j] == "^", j + 2 < chars.count, chars[j + 1] == "[", chars[j + 2] == "\\" {
+                            j += 3
+                            break
+                        }
+                        j += 1
+                    }
+                    matchedToken = true
+                    i = j
+                    continue
+                }
+                // Single caret control char: ^C, ^D, ^M, ^G, ^H, ^Z, ^[, etc.
+                if let ascii = next.asciiValue, (ascii >= 0x40 && ascii <= 0x5F) {
+                    matchedToken = true
+                    i += 2
+                    continue
+                }
+                return false
+            }
+
+            // Unescaped CSI bracketed echo (ESC dropped): [?2004h, [?2004l, [?25l, [0m, [2K, [1;32m
+            if chars[i] == "[", i + 1 < chars.count {
+                if chars[i + 1] == "?" {
+                    var j = i + 2
+                    var sawParam = false
+                    while j < chars.count, chars[j].isNumber || chars[j] == ";" {
+                        sawParam = true
+                        j += 1
+                    }
+                    if sawParam, j < chars.count, chars[j].isLetter {
+                        matchedToken = true
+                        i = j + 1
+                        continue
+                    }
+                    return false
+                }
+                var j = i + 1
+                var sawDigit = false
+                while j < chars.count, chars[j].isNumber || chars[j] == ";" {
+                    if chars[j].isNumber { sawDigit = true }
+                    j += 1
+                }
+                if sawDigit, j < chars.count, "mKJHABCDEFG".contains(chars[j]) {
+                    matchedToken = true
+                    i = j + 1
+                    continue
+                }
+                return false
+            }
+
+            return false
+        }
+
+        return matchedToken
+    }
+
+    /// If `trimmed` begins with a recognized interactive shell prompt, returns the trailing command text (or `""` if bare).
+    private static func stripShellPromptPrefix(_ trimmed: String) -> String? {
+        // 1. Oh-My-Zsh robbyrussell / arrow prompt: "➜  vibemux git:(main) ✗ [cmd]"
+        if trimmed.hasPrefix("➜ ") || trimmed.hasPrefix("➜\t") {
+            let rest = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+            let tokens = rest.split(whereSeparator: \.isWhitespace)
+            if tokens.isEmpty { return "" }
+            // Must look like a short path/dir token (not prose starting with an arrow)
+            var idx = 1
+            if idx < tokens.count, tokens[idx].hasPrefix("git:("), tokens[idx].hasSuffix(")") {
+                idx += 1
+                if idx < tokens.count, ["✗", "✓", "⚡", "*", "+"].contains(String(tokens[idx])) {
+                    idx += 1
+                }
+                return tokens[idx...].joined(separator: " ")
+            }
+            if tokens.count == 1 {
+                let first = String(tokens[0])
+                if first == "~" || first == "/" || !first.contains(".") || first.hasPrefix("~/") || first.hasPrefix("/") {
+                    return ""
+                }
+            }
+            return nil
+        }
+
+        // 2. Classic bash/zsh/sh versioned prompt: "bash-5.2$ [cmd]", "zsh-5.9% [cmd]"
+        for prefix in ["bash-", "zsh-", "sh-"] {
+            if trimmed.hasPrefix(prefix) {
+                let afterPrefix = trimmed.dropFirst(prefix.count)
+                if let sepIdx = afterPrefix.firstIndex(where: { $0 == "$" || $0 == "%" || $0 == "#" }) {
+                    let versionPart = afterPrefix[..<sepIdx]
+                    if !versionPart.isEmpty, versionPart.allSatisfy({ $0.isNumber || $0 == "." }) {
+                        let after = afterPrefix[afterPrefix.index(after: sepIdx)...]
+                        if after.isEmpty || after.first == " " {
+                            return after.trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Standard user@host / ~/path / (venv) / starship prompts ending with %, $, #, or ❯
+        for marker in [" %", " $", " #", " ❯"] {
+            if let range = trimmed.range(of: marker) {
+                let head = String(trimmed[..<range.lowerBound])
+                let tail = String(trimmed[range.upperBound...])
+                guard head.count <= 96, tail.isEmpty || tail.hasPrefix(" ") else { continue }
+                let looksLikePrompt = head.contains("@")
+                    || head.hasPrefix("~")
+                    || head.hasPrefix("/")
+                    || head.hasPrefix("[")
+                    || head.hasPrefix("(")
+                    || head.contains("")
+                if looksLikePrompt {
+                    return tail.trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+
+        // 4. macOS default bash prompt: "MacBook-Pro:vibemux nubs$ [cmd]"
+        if let dollarIdx = trimmed.firstIndex(of: "$") {
+            let head = String(trimmed[..<dollarIdx])
+            let tail = String(trimmed[trimmed.index(after: dollarIdx)...])
+            if head.count <= 72,
+               head.contains(":"),
+               !head.contains("://"),
+               head.contains(" "),
+               tail.isEmpty || tail.hasPrefix(" ")
+            {
+                return tail.trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        return nil
+    }
+
+    private static func isCommandPromptLine(_ trimmed: String) -> Bool {
+        if (trimmed.hasPrefix("$ ") || trimmed.hasPrefix("❯ ") || trimmed.hasPrefix("› ")) && trimmed.count > 2 {
+            let after = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            return !after.isEmpty && !isShellBootstrapCommand(after) && !isEchoedEscapeNoise(after)
+        }
+        if let afterPrompt = stripShellPromptPrefix(trimmed) {
+            return !afterPrompt.isEmpty && !isShellBootstrapCommand(afterPrompt) && !isEchoedEscapeNoise(afterPrompt)
         }
         return false
     }

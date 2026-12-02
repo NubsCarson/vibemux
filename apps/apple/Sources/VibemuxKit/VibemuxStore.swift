@@ -217,6 +217,37 @@ public final class VibemuxStore {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// Ordered list of visible sessions matching sidebar display order (for ⌘1…⌘9 switching).
+    public var orderedVisibleSessions: [SessionRecord] {
+        var ordered: [SessionRecord] = []
+        var seen = Set<String>()
+        for project in projects {
+            if let root = rootSession(for: project), !seen.contains(root.id) {
+                ordered.append(root)
+                seen.insert(root.id)
+            }
+            for child in childSessions(for: project.id) where !seen.contains(child.id) {
+                ordered.append(child)
+                seen.insert(child.id)
+            }
+        }
+        for session in sessions where (showArchivedSessions || !session.archived) && !seen.contains(session.id) {
+            ordered.append(session)
+            seen.insert(session.id)
+        }
+        return ordered
+    }
+
+    /// Selects the 1-based session slot (`1...9`) in sidebar display order.
+    @discardableResult
+    public func selectSessionByIndex(_ oneBasedIndex: Int) -> Bool {
+        let index = oneBasedIndex - 1
+        let visible = orderedVisibleSessions
+        guard index >= 0, index < visible.count else { return false }
+        selectSession(visible[index].id)
+        return true
+    }
+
     public var activeAccount: AccountRecord? {
         guard let snap = snapshot else { return nil }
         if !snap.quotaPolicy.activeAccountId.isEmpty,

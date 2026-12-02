@@ -15,6 +15,7 @@ export function Select({ className, ...props }: SelectProps) {
 export interface StatusDotProps {
   readonly tone: "ok" | "warn" | "destructive" | "info" | "primary" | "muted";
   readonly label: string;
+  readonly title?: string;
   readonly pulse?: boolean;
   readonly className?: string;
 }
@@ -28,11 +29,12 @@ const DOT_TONES: Readonly<Record<StatusDotProps["tone"], string>> = {
   muted: "bg-muted-foreground",
 };
 
-export function StatusDot({ tone, label, pulse = false, className }: StatusDotProps) {
+export function StatusDot({ tone, label, title, pulse = false, className }: StatusDotProps) {
   return (
     <span
       role="img"
       aria-label={label}
+      title={title}
       className={cn(
         "inline-block size-2 shrink-0 rounded-full",
         DOT_TONES[tone],

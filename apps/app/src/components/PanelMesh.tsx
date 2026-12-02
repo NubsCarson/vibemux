@@ -510,7 +510,7 @@ function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
               type="button"
               variant="ghost"
               size="sm"
-              className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
+              className="min-h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
               loading={busy}
               onClick={onResetUnrestricted}
             >
@@ -520,7 +520,9 @@ function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
         </div>
       </div>
 
-      <span className="truncate font-mono text-xs text-muted-foreground">{node.endpoint}</span>
+      <span title={node.endpoint} className="truncate font-mono text-xs text-muted-foreground">
+        {node.endpoint}
+      </span>
 
       <div className="flex flex-wrap items-center gap-3 pt-0.5">
         {node.allowedCapabilities === undefined ? (
@@ -584,20 +586,25 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
             {attachments.map((mcp) => (
               <li
                 key={mcp.id}
-                className="flex items-start justify-between gap-2 px-4 py-3 text-xs"
+                className="flex flex-col gap-1.5 px-4 py-3 text-xs"
               >
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium text-foreground">{mcp.name}</span>
-                    <McpKindBadge kind={mcp.kind} />
-                    <span className="font-mono text-muted-foreground">{mcp.transport}</span>
-                  </div>
-                  <span className="truncate font-mono text-muted-foreground">
-                    {mcp.commandOrUrl}
+                <div className="flex items-center justify-between gap-2">
+                  <span title={mcp.name} className="min-w-0 truncate font-medium text-foreground">
+                    {mcp.name}
+                  </span>
+                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                    {mcp.toolsCount} tools
                   </span>
                 </div>
-                <span className="shrink-0 font-mono text-muted-foreground">
-                  {mcp.toolsCount} tools
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <McpKindBadge kind={mcp.kind} />
+                  <span className="font-mono text-muted-foreground">{mcp.transport}</span>
+                </div>
+                <span
+                  title={mcp.commandOrUrl}
+                  className="break-all font-mono text-muted-foreground/90"
+                >
+                  {mcp.commandOrUrl}
                 </span>
               </li>
             ))}

@@ -285,7 +285,7 @@ public struct CommandPaletteView: View {
                 title: "Pair Mobile QR",
                 subtitle: "Generate QR code or redeem a #pair= link",
                 symbol: "qrcode",
-                shortcut: nil,
+                shortcut: "⌘P",
                 action: { store.activeSheet = .pair }
             ),
             QuickCommand(
