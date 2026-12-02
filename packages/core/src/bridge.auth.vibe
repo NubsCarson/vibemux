@@ -1,0 +1,17 @@
+// spec/core/bridge.md, "Only a human actor may approve or reject a pending task"
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type { BridgeActor } from "../gen/core__bridge.effect.vibe"
+
+export type BridgeSender<By extends BridgeActor = BridgeActor> = Sender<By>
+
+export function authenticateHumanBridgeActor(): Sender<"ActorHuman"> {
+  return authenticated("ActorHuman")
+}
+
+export function authenticateAgentBridgeActor(): Sender<"ActorAgent"> {
+  return authenticated("ActorAgent")
+}
+
+export function authenticateBridgeActor<const Actor extends BridgeActor>(actor: Actor): Sender<Actor> {
+  return authenticated(actor)
+}

@@ -1,4 +1,4 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { ManagedRuntime } from "effect";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, expect, it } from "vitest";
@@ -9,7 +9,10 @@ import {
   type ConnectedSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
+  type DiscoveredChatFilter,
+  type DiscoveredChatSummary,
   type StreamChunkEvent,
+  type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
 } from "../src/types.ts";
 import { encodePcm16Wav } from "../src/voiceClient.ts";
@@ -361,9 +364,15 @@ it("shows honest offline empty state with zero fake data and switches all UiNav 
   await openWith(offlineTransport);
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorkspace");
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("none");
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnOffline");
+  await expect.element(page.getByRole("status", { name: "Voice phase" })).toHaveTextContent("VoiceIdle");
   await expect.element(page.getByRole("button", { name: "Workspace" })).toBeDisabled();
   await expect.element(page.getByText("vibemux daemon start")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Retry Connection" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelChats");
+  await expect.element(page.getByRole("button", { name: "Chats" })).toBeDisabled();
 
   await userEvent.click(page.getByRole("button", { name: "Quotas" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelQuotas");
@@ -491,6 +500,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
 
   await openWith(liveTransport);
 
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
   const daemonStatusDot = page.getByRole("img", { name: "Daemon Live :4390" });
   await expect.element(daemonStatusDot).toBeInTheDocument();
   await expect.element(daemonStatusDot).toHaveAttribute("title", expect.stringContaining("http://127.0.0.1:4390"));
@@ -547,6 +557,15 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await expect.element(page.getByText("Sub-agent finished verification")).toBeVisible();
   await userEvent.keyboard("{Escape}");
 
+  const mentionSelectEl = document.querySelector<HTMLSelectElement>('select[aria-label="Mention target"]');
+  expect(mentionSelectEl).toBeTruthy();
+  const routeOptionValues = Array.from(mentionSelectEl?.options ?? []).map((opt) => opt.value);
+  expect(routeOptionValues).toContain("@claude");
+  expect(routeOptionValues).toContain("@mac-local:claude");
+  expect(routeOptionValues).toContain("@mac-local:codex");
+  expect(routeOptionValues).toContain("@pi-home:shell");
+  expect(routeOptionValues.some((v) => v.startsWith("@locked-vps:"))).toBe(false);
+
   await userEvent.selectOptions(page.getByLabelText("Mention target"), "@codex");
   await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "verify build");
   const steerToggle = page.getByRole("button", { name: "Steer", exact: true });
@@ -559,6 +578,17 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
         call.path === "/api/sessions/vibemux/send" &&
         call.body.mode === "immediate" &&
         call.body.text === "@codex verify build",
+    ),
+  ).toBe(true);
+
+  await userEvent.selectOptions(page.getByLabelText("Mention target"), "@mac-local:claude");
+  await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "check remote status");
+  await userEvent.click(page.getByRole("button", { name: "Send", exact: true }));
+  expect(
+    posted.some(
+      (call) =>
+        call.path === "/api/sessions/vibemux/send" &&
+        call.body.text === "@mac-local:claude check remote status",
     ),
   ).toBe(true);
 
@@ -784,15 +814,19 @@ it("keeps sidebar brand untruncated and aligns composer controls across 1440px d
   await expect.element(page.getByRole("button", { name: "alpha" })).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "alpha" }));
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("alpha");
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelChats");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
 });
 
-it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice/speak on Test Voice, and handles Bluebox offline gracefully", async () => {
+it("separates composer Dictate from frosted-glass Live Voice Mode, drives AppMachine voice phases, and handles Bluebox offline gracefully", async () => {
   const speakCalls: VoiceSpeakRequest[] = [];
   let voiceHealthCalls = 0;
   let blueboxOnline = true;
+  const speakDeferred: { resolve: ((outcome: VoiceSpeakOutcome) => void) | null } = { resolve: null };
   const sampleWav = encodePcm16Wav(new Float32Array(160), 16000, 16000);
 
   const voiceTransport: ControlPlaneTransport = {
@@ -831,13 +865,8 @@ it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice
     },
     speakVoice: (request) => {
       speakCalls.push(request);
-      return Promise.resolve({
-        ok: true,
-        audio: sampleWav,
-        contentType: "audio/wav",
-        engine: "EngineKokoro",
-        voiceId: request.voiceId ?? "af_heart",
-        latencyMs: 112,
+      return new Promise<VoiceSpeakOutcome>((resolve) => {
+        speakDeferred.resolve = resolve;
       });
     },
     transcribeVoice: () =>
@@ -853,14 +882,18 @@ it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice
   };
 
   await openWith(voiceTransport);
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
 
-  const voiceToggle = page.getByRole("button", { name: "Voice", exact: true });
-  await expect.element(voiceToggle).toBeVisible();
-  await expect.element(voiceToggle).toHaveAttribute("aria-pressed", "false");
+  const dictateBtn = page.getByRole("button", { name: "Dictate", exact: true });
+  const liveVoiceToggle = page.getByRole("button", { name: "Live Voice", exact: true });
+  await expect.element(dictateBtn).toBeVisible();
+  await expect.element(dictateBtn).toHaveAttribute("aria-pressed", "false");
+  await expect.element(liveVoiceToggle).toBeVisible();
+  await expect.element(liveVoiceToggle).toHaveAttribute("aria-pressed", "false");
 
-  await userEvent.click(voiceToggle);
-  await expect.element(voiceToggle).toHaveAttribute("aria-pressed", "true");
-  await expect.element(page.getByRole("region", { name: "Voice mode controls" })).toBeVisible();
+  await userEvent.click(liveVoiceToggle);
+  await expect.element(liveVoiceToggle).toHaveAttribute("aria-pressed", "true");
+  await expect.element(page.getByRole("region", { name: "Live Voice Mode" })).toBeVisible();
   await expect.element(page.getByRole("img", { name: "Live voice audio level meter" })).toBeVisible();
   await expect.element(page.getByText("Ready", { exact: true })).toBeVisible();
   expect(voiceHealthCalls).toBe(1);
@@ -874,6 +907,11 @@ it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice
   await userEvent.click(kokoroBtn);
   await expect.element(kokoroBtn).toHaveAttribute("aria-pressed", "true");
 
+  const handsFreeBtn = page.getByRole("button", { name: "Hands-Free" });
+  await expect.element(handsFreeBtn).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(handsFreeBtn);
+  await expect.element(handsFreeBtn).toHaveAttribute("aria-pressed", "false");
+
   const autoSendBtn = page.getByRole("button", { name: "Auto-Send" });
   await expect.element(autoSendBtn).toHaveAttribute("aria-pressed", "true");
   await userEvent.click(autoSendBtn);
@@ -884,24 +922,263 @@ it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice
 
   await userEvent.click(page.getByRole("button", { name: "Test Voice" }));
   await expect.poll(() => speakCalls.length).toBe(1);
+  await expect.element(page.getByRole("status", { name: "Voice phase" })).toHaveTextContent("VoiceLiveSpeaking");
+  await expect.element(page.getByRole("button", { name: "Interrupt", exact: true })).toBeVisible();
+  await expect.element(dictateBtn).toBeDisabled();
   expect(speakCalls[0]).toEqual({
     text: "Vibemux voice mode is live.",
     voiceId: "am_michael",
     modelId: "kokoro-82m",
   });
+  await userEvent.click(page.getByRole("button", { name: "Stop Audio" }));
+  await expect.element(page.getByRole("status", { name: "Voice phase" })).toHaveTextContent("VoiceIdle");
+  speakDeferred.resolve?.({
+    ok: true,
+    audio: sampleWav,
+    contentType: "audio/wav",
+    engine: "EngineKokoro",
+    voiceId: "am_michael",
+    latencyMs: 112,
+  });
 
   await userEvent.click(page.getByRole("button", { name: "Close voice mode" }));
-  await expect.element(page.getByRole("region", { name: "Voice mode controls" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("region", { name: "Live Voice Mode" })).not.toBeInTheDocument();
 
   blueboxOnline = false;
   const offlineVoiceTransport: ControlPlaneTransport = {
     ...voiceTransport,
   };
   await openWith(offlineVoiceTransport);
-  await userEvent.click(page.getByRole("button", { name: "Voice", exact: true }));
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
+  await userEvent.click(page.getByRole("button", { name: "Dictate", exact: true }));
   await expect.element(page.getByText("Bluebox voice engine offline on http://127.0.0.1:4290")).toBeVisible();
+  await expect.element(page.getByRole("region", { name: "Live Voice Mode" })).not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: "Live Voice", exact: true }));
+  await expect.element(page.getByRole("region", { name: "Live Voice Mode" })).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Listen" })).toBeDisabled();
   await expect.element(page.getByRole("button", { name: "Test Voice" })).toBeDisabled();
   await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("discovers real local chats across Antigravity, Claude, and Codex, reads transcripts, and resumes Claude chats in Vibemux", async () => {
+  const discoveredAll: readonly DiscoveredChatSummary[] = [
+    {
+      id: "ag-conv-1",
+      source: "antigravity",
+      title: "Prove control plane state machine",
+      preview: "92/92 Dafny proof obligations verified",
+      projectName: "vibemux",
+      updatedAt: Date.now() - 180_000,
+      messageCount: 14,
+      resumable: false,
+      runState: "running",
+      nodeId: "local",
+      deviceName: "MacBook-Pro.local",
+    },
+    {
+      id: "claude-sess-7",
+      source: "claude",
+      title: "Implement Bonjour LAN discovery",
+      preview: "Mounted /api/chats/discovered and SSH hosts",
+      cwd: "/Users/dev/repos/vibemux",
+      projectName: "vibemux",
+      updatedAt: Date.now() - 600_000,
+      messageCount: 22,
+      resumable: true,
+      nodeId: "local",
+      deviceName: "MacBook-Pro.local",
+    },
+    {
+      id: "codex-rollout-3",
+      source: "codex",
+      title: "Audit worktree disk limits",
+      preview: "Checked prune safety invariants",
+      cwd: "/Users/dev/repos/alpha",
+      projectName: "alpha",
+      updatedAt: Date.now() - 3_600_000,
+      messageCount: 9,
+      resumable: true,
+      nodeId: "local",
+      deviceName: "MacBook-Pro.local",
+    },
+  ];
+  let snapshot = makeLiveSnapshot();
+  const filterRequests: (DiscoveredChatFilter | undefined)[] = [];
+  const resumedCalls: { readonly source: string; readonly id: string }[] = [];
+
+  const chatsTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchDiscoveredChats: (options) => {
+      filterRequests.push(options?.source);
+      const source = options?.source ?? "all";
+      const chats =
+        source === "all" ? discoveredAll : discoveredAll.filter((c) => c.source === source);
+      return Promise.resolve({
+        chats,
+        counts: { antigravity: 1, claude: 1, codex: 1, total: 3 },
+        scannedAt: Date.now(),
+      });
+    },
+    fetchDiscoveredChatDetail: (source, id) => {
+      const summary = discoveredAll.find((c) => c.source === source && c.id === id);
+      if (!summary) return Promise.resolve(null);
+      return Promise.resolve({
+        summary,
+        messages: [
+          { role: "user", text: `Inspect ${summary.title}`, timestamp: 1700000001000 },
+          { role: "assistant", text: `Completed ${summary.preview}`, timestamp: 1700000002000 },
+        ],
+        truncated: false,
+      });
+    },
+    resumeDiscoveredChat: (source, id) => {
+      resumedCalls.push({ source, id });
+      const baseSession = snapshot.sessions[0];
+      const baseProject = snapshot.projects[0];
+      if (!baseSession || !baseProject) {
+        return Promise.resolve({ ok: false, error: "Missing base session" });
+      }
+      const resumedSession = {
+        ...baseSession,
+        id: "resumed-claude-7",
+        projectId: "vibemux",
+        parentId: "vibemux",
+        harness: "claude",
+        recentOutput: "Resumed Claude session cleanly\n",
+      };
+      snapshot = { ...snapshot, sessions: [...snapshot.sessions, resumedSession] };
+      return Promise.resolve({
+        ok: true,
+        session: resumedSession,
+        project: baseProject,
+        resumedFrom: { source: "claude", id },
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(chatsTransport);
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
+
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelChats");
+  await expect.element(page.getByText("Prove control plane state machine")).toBeVisible();
+  await expect.element(page.getByText("Implement Bonjour LAN discovery")).toBeVisible();
+  await expect.element(page.getByText("Audit worktree disk limits")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: /Prove control plane state machine/ }));
+  await expect.element(page.getByText("Completed 92/92 Dafny proof obligations verified")).toBeVisible();
+  await expect.element(page.getByText("Read-only transcript")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Resume in Vibemux" })).not.toBeInTheDocument();
+
+  await userEvent.click(
+    page.getByRole("group", { name: "Chat source filter" }).getByRole("button", { name: "Claude" }),
+  );
+  expect(filterRequests).toContain("claude");
+  await expect.element(page.getByText("Implement Bonjour LAN discovery")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: /Implement Bonjour LAN discovery/ }));
+  await expect.element(page.getByText("Completed Mounted /api/chats/discovered and SSH hosts")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Resume in Vibemux" }));
+
+  expect(resumedCalls).toEqual([{ source: "claude", id: "claude-sess-7" }]);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorkspace");
+  await expect.element(page.getByRole("log", { name: "Session terminal output" })).toHaveTextContent(
+    "Resumed Claude session cleanly",
+  );
+});
+
+it("lists SSH Machines from ~/.ssh/config in PanelMesh with 1-click Register Device and Open SSH Terminal", async () => {
+  let snapshot = makeLiveSnapshot();
+  const posted: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+  const openedSshHosts: string[] = [];
+
+  const sshTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: (path, body) => {
+      posted.push({ path, body });
+      if (path === "/api/nodes" && body.id === "elizavps") {
+        snapshot = {
+          ...snapshot,
+          nodes: [
+            ...snapshot.nodes,
+            {
+              id: "elizavps",
+              name: "elizavps",
+              kind: "LinuxVps",
+              endpoint: "ssh://elizavps",
+              online: true,
+              capabilities: ["shell"],
+              allowedCapabilities: ["shell"],
+              lastSeenAt: 1700000009000,
+            },
+          ],
+        };
+      }
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    fetchSshHosts: () =>
+      Promise.resolve([
+        {
+          alias: "elizavps",
+          hostname: "1.2.3.4",
+          user: "root",
+          port: 22,
+          endpoint: "ssh://elizavps",
+        },
+      ]),
+    openSshSession: (request) => {
+      openedSshHosts.push(request.host);
+      const baseSession = snapshot.sessions[0];
+      const baseProject = snapshot.projects[0];
+      if (!baseSession || !baseProject) {
+        return Promise.resolve({ ok: false, error: "Missing base session" });
+      }
+      const sshSession = {
+        ...baseSession,
+        id: "ssh-elizavps-1",
+        projectId: "vibemux",
+        parentId: "vibemux",
+        harness: "shell",
+        recentOutput: "Connected to root@elizavps\n",
+      };
+      snapshot = { ...snapshot, sessions: [...snapshot.sessions, sshSession] };
+      return Promise.resolve({
+        ok: true,
+        host: request.host,
+        session: sshSession,
+        project: baseProject,
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(sshTransport);
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
+  await expect.element(page.getByText("SSH Machines (~/.ssh/config)")).toBeVisible();
+  await expect.element(page.getByText("ssh://elizavps")).toBeVisible();
+  await expect.element(page.getByText("root@1.2.3.4")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Register Device" }));
+  expect(
+    posted.some(
+      (call) => call.path === "/api/nodes" && call.body.endpoint === "ssh://elizavps",
+    ),
+  ).toBe(true);
+  await expect.element(page.getByRole("button", { name: "Registered" })).toBeDisabled();
+
+  await userEvent.click(page.getByRole("button", { name: "Open SSH Terminal" }));
+  expect(openedSshHosts).toEqual(["elizavps"]);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelWorkspace");
+  await expect.element(page.getByRole("log", { name: "Session terminal output" })).toHaveTextContent(
+    "Connected to root@elizavps",
+  );
 });

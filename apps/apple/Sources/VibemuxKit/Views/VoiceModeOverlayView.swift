@@ -737,56 +737,77 @@ public struct VoiceModeOverlayView: View {
         }
     }
 
-    // Custom popover pill matching WorkspaceCanvasView's routePickerPill (zero macOS NSPopUpButton clipping)
+    // Custom popover pill on macOS (zero NSPopUpButton clipping) + native Liquid Glass Menu on iOS (zero mobile clipping)
+    @ViewBuilder
     private var voicePickerPill: some View {
+        #if os(macOS)
         Button {
             PlatformHaptics.lightImpact()
             showVoicePicker.toggle()
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "person.wave.2")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(VibemuxTheme.cyan)
-                Text(voice.selectedVoiceDisplayName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(primaryInk)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(tertiaryInk)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(
-                        colorScheme == .dark
-                            ? Color.white.opacity(isVoicePillHovered ? 0.13 : 0.085)
-                            : Color.black.opacity(isVoicePillHovered ? 0.09 : 0.055)
-                    )
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(pillBorder, lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Capsule(style: .continuous))
+            voicePickerPillLabel
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .fixedSize()
-        #if os(macOS)
         .onHover { hovering in
             isVoicePillHovered = hovering
         }
-        #endif
         .popover(isPresented: $showVoicePicker, arrowEdge: .top) {
             voicePickerPopoverContent
-                #if os(iOS)
-                .presentationCompactAdaptation(.popover)
-                #endif
         }
         .help("Choose Bluebox neural voice")
+        #else
+        Menu {
+            ForEach(voice.availableVoices) { option in
+                Button {
+                    PlatformHaptics.lightImpact()
+                    voice.selectedVoiceId = option.id
+                } label: {
+                    let label = option.cloned == true ? "\(option.name) (Cloned)" : option.name
+                    if option.id == voice.selectedVoiceId {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Label(label, systemImage: option.cloned == true ? "sparkles" : "waveform")
+                    }
+                }
+            }
+        } label: {
+            voicePickerPillLabel
+        }
+        .fixedSize()
+        #endif
+    }
+
+    private var voicePickerPillLabel: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "person.wave.2")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(VibemuxTheme.cyan)
+            Text(voice.selectedVoiceDisplayName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(primaryInk)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(tertiaryInk)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(
+            Capsule(style: .continuous)
+                .fill(
+                    colorScheme == .dark
+                        ? Color.white.opacity(isVoicePillHovered ? 0.13 : 0.085)
+                        : Color.black.opacity(isVoicePillHovered ? 0.09 : 0.055)
+                )
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(pillBorder, lineWidth: 0.75)
+                .allowsHitTesting(false)
+        )
+        .contentShape(Capsule(style: .continuous))
     }
 
     private var voicePickerPopoverContent: some View {
@@ -1001,3 +1022,463 @@ public struct VoiceModeOverlayView: View {
         .help(help)
     }
 }
+
+#if os(iOS)
+// MARK: - Full-Height iOS 26 Liquid Glass Live Voice Conversation Sheet
+
+public struct IOSLiveVoiceSheetView: View {
+    @Bindable var voice: VoiceModeController
+    public let session: SessionRecord
+    public let selectedRoute: ComposerRoute
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    private static let barCount = 24
+
+    public init(
+        voice: VoiceModeController,
+        session: SessionRecord,
+        selectedRoute: ComposerRoute
+    ) {
+        self.voice = voice
+        self.session = session
+        self.selectedRoute = selectedRoute
+    }
+
+    private var accentPrimary: Color {
+        switch voice.state {
+        case .listening: VibemuxTheme.emerald
+        case .transcribing, .waitingForAgent: VibemuxTheme.indigo
+        case .speaking: VibemuxTheme.violet
+        case .error: VibemuxTheme.rose
+        case .idle: VibemuxTheme.cyan
+        }
+    }
+
+    private var accentSecondary: Color {
+        switch voice.state {
+        case .listening: VibemuxTheme.cyan
+        case .transcribing, .waitingForAgent: VibemuxTheme.workingBlue
+        case .speaking: VibemuxTheme.emerald
+        case .error: VibemuxTheme.amber
+        case .idle: VibemuxTheme.workingBlue
+        }
+    }
+
+    private var routeLabel: String {
+        selectedRoute.label(defaultHarness: session.harness)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ZStack {
+                VibemuxTheme.canvasBackground(for: colorScheme)
+                    .ignoresSafeArea()
+
+                RadialGradient(
+                    colors: [
+                        accentPrimary.opacity(colorScheme == .dark ? 0.24 : 0.14),
+                        accentSecondary.opacity(colorScheme == .dark ? 0.10 : 0.06),
+                        .clear,
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.30),
+                    startRadius: 12,
+                    endRadius: 340
+                )
+                .ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.35), value: voice.state)
+
+                VStack(spacing: 20) {
+                    Spacer(minLength: 8)
+
+                    // Breathing Luminescent Orb
+                    largeInteractiveOrb
+
+                    // Status & Engine Badge
+                    VStack(spacing: 6) {
+                        Text(headline)
+                            .font(.title3.weight(.semibold))
+                            .multilineTextAlignment(.center)
+
+                        HStack(spacing: 6) {
+                            Text(routeLabel)
+                                .font(.caption.weight(.semibold).monospaced())
+                                .foregroundStyle(accentSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(accentSecondary.opacity(0.14), in: Capsule())
+
+                            Text(VoiceModeController.friendlyModelLabel(for: voice.selectedTtsModel))
+                                .font(.caption.weight(.medium).monospaced())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+
+                            if let ms = voice.lastTtsLatencyMs, voice.state.isSpeaking, ms > 0 {
+                                Text("\(Int(ms.rounded()))ms")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+
+                    // Live 24-Bar Waveform
+                    liveWaveform
+
+                    // Conversational Exchange Cards
+                    conversationTranscriptBox
+                        .padding(.horizontal, 20)
+
+                    Spacer(minLength: 8)
+
+                    // Controls Dock
+                    bottomControlDock
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                }
+            }
+            .navigationTitle("Live Voice")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Section("Bluebox Voices") {
+                            ForEach(voice.availableVoices) { option in
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    voice.selectedVoiceId = option.id
+                                } label: {
+                                    let title = option.cloned == true ? "\(option.name) ★" : option.name
+                                    if option.id == voice.selectedVoiceId {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Label(title, systemImage: option.cloned == true ? "sparkles" : "waveform")
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("TTS Engine") {
+                            ForEach(voice.availableTtsModels, id: \.self) { modelId in
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    voice.selectedTtsModel = modelId
+                                } label: {
+                                    let label = VoiceModeController.friendlyModelLabel(for: modelId)
+                                    if modelId == voice.selectedTtsModel {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                voice.testVoice()
+                            } label: {
+                                Label("Test Voice", systemImage: "play.fill")
+                            }
+                            Button {
+                                voice.speakLatestReply()
+                            } label: {
+                                Label("Replay Last Reply", systemImage: "text.bubble")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.wave.2")
+                            Text(voice.selectedVoiceDisplayName)
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("End") {
+                        voice.close()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .onDisappear {
+            if voice.isLiveVoiceActive {
+                voice.close()
+            }
+        }
+    }
+
+    private var largeInteractiveOrb: some View {
+        let level = CGFloat(voice.activeAudioLevel)
+        let outerScale: CGFloat = voice.state.isBusy ? (1.06 + level * 0.36) : 0.96
+        let ringOpacity: Double = voice.state.isBusy ? (0.34 + Double(level) * 0.35) : 0.14
+
+        return Button {
+            voice.primaryActionTapped()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                accentPrimary.opacity(ringOpacity),
+                                accentSecondary.opacity(ringOpacity * 0.4),
+                                .clear,
+                            ],
+                            center: .center,
+                            startRadius: 16,
+                            endRadius: 84
+                        )
+                    )
+                    .frame(width: 164, height: 164)
+                    .scaleEffect(outerScale)
+                    .animation(.interpolatingSpring(stiffness: 200, damping: 18), value: voice.activeAudioLevel)
+
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                accentPrimary.opacity(colorScheme == .dark ? 0.50 : 0.32),
+                                accentSecondary.opacity(colorScheme == .dark ? 0.28 : 0.18),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 112, height: 112)
+                    .vibemuxGlassCircle(interactive: true, tint: accentPrimary.opacity(0.22))
+                    .shadow(color: accentPrimary.opacity(voice.state.isBusy ? 0.42 : 0.14), radius: 22, y: 6)
+
+                switch voice.state {
+                case .listening:
+                    Image(systemName: "waveform")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.white)
+                case .transcribing:
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                case .waitingForAgent:
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(.white)
+                case .speaking:
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(.white)
+                case .error:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 34, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.rose)
+                case .idle:
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var liveWaveform: some View {
+        let isThinking = voice.state.isTranscribing || voice.state.isWaitingForAgent
+        return TimelineView(.animation(minimumInterval: 0.08, paused: !isThinking)) { timeline in
+            let phase = timeline.date.timeIntervalSinceReferenceDate * 4.2
+            HStack(alignment: .center, spacing: 4) {
+                ForEach(0 ..< Self.barCount, id: \.self) { index in
+                    let normX = Double(index) / Double(max(1, Self.barCount - 1))
+                    let centerWeight = 0.45 + 0.55 * sin(normX * .pi)
+                    let height: CGFloat = {
+                        if isThinking {
+                            let wave = 0.25 + 0.58 * (0.5 + 0.5 * sin(phase + Double(index) * 0.42))
+                            return max(6, min(42, CGFloat(wave * centerWeight) * 38))
+                        }
+                        if voice.state == .idle || voice.state.errorMessage != nil {
+                            return max(6, CGFloat(0.16 + 0.16 * sin(normX * .pi)) * 28)
+                        }
+                        let src = voice.waveformLevels
+                        guard !src.isEmpty else { return 6 }
+                        let idx = min(src.count - 1, max(0, index * src.count / Self.barCount))
+                        let shaped = pow(max(0.05, Double(src[idx])), 0.78) * centerWeight
+                        return max(6, min(42, CGFloat(shaped) * 40 + 4))
+                    }()
+
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [accentPrimary, accentSecondary],
+                                startPoint: .bottom,
+                                endPoint: .top
+                            )
+                        )
+                        .opacity(voice.state == .idle ? 0.35 : 0.94)
+                        .frame(width: 4, height: height)
+                }
+            }
+            .frame(height: 44)
+            .animation(.interpolatingSpring(stiffness: 240, damping: 22), value: voice.waveformLevels)
+        }
+    }
+
+    @ViewBuilder
+    private var conversationTranscriptBox: some View {
+        if case .error(let message) = voice.state {
+            VStack(spacing: 10) {
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(VibemuxTheme.rose)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 10) {
+                    if voice.micPermissionDenied {
+                        Button {
+                            voice.openMicrophoneSettings()
+                        } label: {
+                            Label("Mic Settings", systemImage: "gearshape.fill")
+                        }
+                        .vibemuxGlassButtonStyle(prominent: true)
+                    }
+                    Button {
+                        Task { _ = await voice.refreshHealth() }
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                    }
+                    .vibemuxGlassButtonStyle(prominent: false)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity)
+            .vibemuxSmokedGlassSurface(cornerRadius: 18, colorScheme: colorScheme)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if !voice.transcript.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("YOU")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                        Text(voice.transcript)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                    }
+                }
+
+                if !voice.lastSpokenReply.isEmpty {
+                    if !voice.transcript.isEmpty {
+                        Divider().opacity(0.28)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "speaker.wave.2.fill")
+                                .font(.caption2)
+                                .foregroundStyle(VibemuxTheme.violet)
+                            Text(routeLabel.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VibemuxTheme.violet)
+                        }
+                        Text(voice.lastSpokenReply)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary.opacity(0.92))
+                            .lineLimit(4)
+                    }
+                }
+
+                if voice.transcript.isEmpty && voice.lastSpokenReply.isEmpty {
+                    Text(emptyHint)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vibemuxSmokedGlassSurface(cornerRadius: 18, colorScheme: colorScheme)
+        }
+    }
+
+    private var bottomControlDock: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Toggle(isOn: $voice.handsFreeLoop) {
+                    Label("Hands-Free", systemImage: "infinity")
+                        .font(.caption.weight(.semibold))
+                }
+                .toggleStyle(.button)
+                .tint(VibemuxTheme.emerald)
+                .controlSize(.small)
+
+                Toggle(isOn: $voice.autoSpeakReplies) {
+                    Label("Speak Back", systemImage: voice.autoSpeakReplies ? "speaker.wave.2" : "speaker.slash")
+                        .font(.caption.weight(.semibold))
+                }
+                .toggleStyle(.button)
+                .tint(VibemuxTheme.violet)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    voice.primaryActionTapped()
+                } label: {
+                    Label(primaryButtonTitle, systemImage: primaryButtonSymbol)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .vibemuxGlassButtonStyle(prominent: true)
+                .tint(accentPrimary)
+            }
+        }
+    }
+
+    private var headline: String {
+        switch voice.state {
+        case .listening: "Listening…"
+        case .transcribing: "Transcribing…"
+        case .waitingForAgent: "\(routeLabel) is thinking…"
+        case .speaking: "\(routeLabel) is speaking"
+        case .error: voice.micPermissionDenied ? "Microphone Access Needed" : "Bluebox Offline"
+        case .idle: "Ready to Talk"
+        }
+    }
+
+    private var emptyHint: String {
+        switch voice.state {
+        case .listening:
+            "Speak naturally — when you pause, \(routeLabel) will answer aloud."
+        case .waitingForAgent:
+            "Waiting for \(routeLabel) to reply aloud…"
+        default:
+            "Tap the orb below to start a live two-way voice conversation."
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        switch voice.state {
+        case .listening: "Send Now"
+        case .speaking: "Interrupt"
+        case .transcribing, .waitingForAgent: "Cancel"
+        case .idle, .error: "Start Listening"
+        }
+    }
+
+    private var primaryButtonSymbol: String {
+        switch voice.state {
+        case .listening: "arrow.up.circle.fill"
+        case .speaking: "hand.raised.fill"
+        case .transcribing, .waitingForAgent: "stop.circle.fill"
+        case .idle, .error: "mic.fill"
+        }
+    }
+}
+#endif

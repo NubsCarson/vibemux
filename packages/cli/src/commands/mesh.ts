@@ -9,6 +9,9 @@ import {
   type McpAttachmentRecord,
   type NodeRecord,
   type PairingCreateResult,
+  type ProjectRecord,
+  type SessionRecord,
+  type SshHostRecord,
 } from "@vibemux/daemon";
 import {
   assertContainedPath,
@@ -232,15 +235,18 @@ export const askCommand = defineCommand({
 
 export const nodeCommand = defineCommand({
   name: "node",
-  summary: "Manage mesh nodes, capability policies, and approve or reject gated cross-machine tasks",
-  usage: "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | approve <taskId> | reject <taskId>> [--json]",
+  summary: "Manage mesh nodes, SSH hosts, capability policies, and approve or reject gated cross-machine tasks",
+  usage:
+    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
   flags: {
     id: { kind: "string", description: "Unique mesh node ID" },
     name: { kind: "string", description: "Human-readable node label" },
     kind: { kind: "string", description: "Node kind (Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm)" },
-    endpoint: { kind: "string", description: "Node control plane URL (e.g. Tailscale URL)" },
+    endpoint: { kind: "string", description: "Node control plane URL or ssh://<alias> endpoint" },
     capabilities: { kind: "string", description: "Comma-separated allowed capabilities (e.g. claude,codex)" },
     online: { kind: "string", description: "Set node online status in policy subcommand (true|false)" },
+    project: { kind: "string", short: "p", description: "Target project ID for node ssh session" },
+    command: { kind: "string", short: "c", description: "Optional remote command to run in node ssh session" },
     url: { kind: "string", description: "Explicit daemon base URL" },
   },
   run: async ({ flags, positionals }) => {
@@ -340,9 +346,58 @@ export const nodeCommand = defineCommand({
           lines: [`Task ${t.id} ${t.status}${t.response ? `: ${t.response}` : ""}`],
         };
       }
+      if (subcommand === "ssh-hosts") {
+        const response = await daemonRequest<{ readonly ok: true; readonly hosts: readonly SshHostRecord[] }>(
+          "GET",
+          "/api/devices/ssh-hosts",
+          { baseUrl },
+        );
+        const lines =
+          response.hosts.length === 0
+            ? ["No SSH hosts found in ~/.ssh/config."]
+            : response.hosts.map((host) => {
+                const target = `${host.user ? `${host.user}@` : ""}${host.hostname ?? host.alias}${host.port !== undefined ? `:${String(host.port)}` : ""}`;
+                return `ssh ${host.alias}  target=${target}  endpoint=${host.endpoint}`;
+              });
+        return {
+          ok: true,
+          data: response,
+          lines,
+        };
+      }
+      if (subcommand === "ssh") {
+        const host = positionals[1]?.trim() ?? "";
+        if (host.length === 0) {
+          return {
+            ok: false,
+            message: "Usage: pnpm cli node ssh <host> [--project <id>] [--command <cmd>] [--json]",
+            exitCode: 2,
+          };
+        }
+        const response = await daemonRequest<{
+          readonly ok: true;
+          readonly host: string;
+          readonly session: SessionRecord;
+          readonly project: ProjectRecord;
+        }>("POST", "/api/devices/ssh-session", {
+          baseUrl,
+          body: {
+            host,
+            ...(flags.project ? { projectId: flags.project } : {}),
+            ...(flags.command ? { command: flags.command } : {}),
+          },
+        });
+        return {
+          ok: true,
+          data: response,
+          lines: [
+            `Opened SSH session ${response.session.id} to ${response.host} in project ${response.project.id}`,
+          ],
+        };
+      }
       return {
         ok: false,
-        message: `Unknown node subcommand "${subcommand}". Expected add, policy, ls, approve, or reject.`,
+        message: `Unknown node subcommand "${subcommand}". Expected add, policy, ls, ssh-hosts, ssh, approve, or reject.`,
         exitCode: 2,
       };
     } catch (error: unknown) {

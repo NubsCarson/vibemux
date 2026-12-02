@@ -3,14 +3,53 @@
   "specs": {
     "spec/app/index.md": {
       "@document": [
-        "947577dd7a83"
+        "776caae0e9f7"
       ],
       "## Story: Navigate Control Plane panels cleanly across desktop and mobile": [
-        "c4e9f9e1a523"
+        "e4f2e026e599"
       ],
       "Story: Navigate Control Plane panels cleanly across desktop and mobile / Control plane navigation tracks the active view and selected project": [
-        "e3b0c44298fc",
-        "1e5ac2c2ad69"
+        "a404ffa4b62a",
+        "31060648ec88"
+      ],
+      "## Story: Pair with a live daemon and recover cleanly from disconnects": [
+        "c1e6b7bea0b1"
+      ],
+      "Story: Pair with a live daemon and recover cleanly from disconnects / Pairing, reconnecting, losing connectivity, and unpairing keep voice state safe": [
+        "c264004c4689",
+        "f0fdb55338f0",
+        "2ce4f4e6709c"
+      ],
+      "## Story: Separate composer dictation from two-way Live Voice conversation": [
+        "0e8b1a70f26e"
+      ],
+      "Story: Separate composer dictation from two-way Live Voice conversation / Composer dictation runs only from a live idle state and returns to idle": [
+        "d88a2b4c1421",
+        "7f483979a839",
+        "2ce4f4e6709c"
+      ],
+      "Story: Separate composer dictation from two-way Live Voice conversation / Live Voice cycles through listening, thinking, speaking, hands-free return, and instant barge-in": [
+        "8cf1cd58febc",
+        "b522946b6488",
+        "2ce4f4e6709c"
+      ],
+      "## Story: Guarantee safety invariants and reachable journeys across navigation, connection, and voice": [
+        "280295ac4b92"
+      ],
+      "Story: Guarantee safety invariants and reachable journeys across navigation, connection, and voice / Active voice always requires a live connection and valid app state": [
+        "b6ba29b46bef",
+        "ffa414a509b2",
+        "2ce4f4e6709c"
+      ],
+      "Story: Guarantee safety invariants and reachable journeys across navigation, connection, and voice / Disconnects reset voice, barge-in enters listening, and voice modes never cross directly": [
+        "c66486dd236a",
+        "d151e8e58c66",
+        "2ce4f4e6709c"
+      ],
+      "Story: Guarantee safety invariants and reachable journeys across navigation, connection, and voice / Live voice replies, barge-in, dictation, chats, and mesh navigation with a project are all reachable": [
+        "c50c1f79c173",
+        "d540cf926396",
+        "2ce4f4e6709c"
       ]
     },
     "spec/core/bridge.md": {

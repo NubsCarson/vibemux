@@ -4,6 +4,13 @@ export * as Session from "../gen/core__session.effect.vibe"
 export * as Worktree from "../gen/core__worktree.effect.vibe"
 
 export {
+  authenticateAgentBridgeActor,
+  authenticateBridgeActor,
+  authenticateHumanBridgeActor,
+  type BridgeSender,
+} from "./bridge.auth.vibe"
+
+export {
   VIBEMUX_VERSION,
   decodeBase64UrlToUtf8,
   formatBytes,

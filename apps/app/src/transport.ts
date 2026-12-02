@@ -5,11 +5,19 @@ import {
   type ControlPlaneSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
+  type DiscoveredChatDetail,
+  type DiscoveredChatFilter,
+  type DiscoveredChatResumeOutcome,
+  type DiscoveredChatSource,
+  type DiscoveredChatsResult,
   type PairingCreateOutcome,
   type PairingRedeemOutcome,
+  type PermissionMode,
   type SearchHit,
   type SessionCheckpointRecord,
   type SessionDiffResult,
+  type SshHostRecord,
+  type SshSessionOpenOutcome,
   type StreamChunkEvent,
   type VoiceHealthResponse,
   type VoiceSpeakOutcome,
@@ -19,11 +27,16 @@ import {
   parseActionResult,
   parseCheckpoints,
   parseChunkEvent,
+  parseDiscoveredChatDetail,
+  parseDiscoveredChatResume,
+  parseDiscoveredChats,
   parsePairingCreate,
   parsePairingRedeem,
   parseSearchHits,
   parseSessionDiff,
   parseSnapshot,
+  parseSshHosts,
+  parseSshSessionOpen,
   parseVoiceHealth,
   parseVoiceList,
   parseVoiceTranscribe,
@@ -477,6 +490,149 @@ async function transcribeVoiceHttp(
   }
 }
 
+async function fetchDiscoveredChatsHttp(
+  auth: HttpAuthContext,
+  options?: { readonly limit?: number; readonly source?: DiscoveredChatFilter },
+): Promise<DiscoveredChatsResult | null> {
+  const params = new URLSearchParams();
+  params.set("limit", String(options?.limit ?? 40));
+  if (options?.source) params.set("source", options.source);
+  try {
+    const response = await fetch(`/api/chats/discovered?${params.toString()}`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseDiscoveredChats(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDiscoveredChatDetailHttp(
+  auth: HttpAuthContext,
+  source: DiscoveredChatSource,
+  id: string,
+  maxMessages?: number,
+): Promise<DiscoveredChatDetail | null> {
+  if (!id) return null;
+  const qs = maxMessages !== undefined ? `?maxMessages=${encodeURIComponent(String(maxMessages))}` : "";
+  try {
+    const response = await fetch(
+      `/api/chats/discovered/${encodeURIComponent(source)}/${encodeURIComponent(id)}${qs}`,
+      {
+        method: "GET",
+        headers: auth.buildHeaders({ accept: "application/json" }),
+        cache: "no-store",
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseDiscoveredChatDetail(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resumeDiscoveredChatHttp(
+  auth: HttpAuthContext,
+  source: DiscoveredChatSource,
+  id: string,
+  options?: { readonly cwd?: string; readonly permissionMode?: PermissionMode },
+): Promise<DiscoveredChatResumeOutcome> {
+  try {
+    const response = await fetch(
+      `/api/chats/discovered/${encodeURIComponent(source)}/${encodeURIComponent(id)}/resume`,
+      {
+        method: "POST",
+        headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+        body: JSON.stringify({
+          ...(options?.cwd ? { cwd: options.cwd } : {}),
+          ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        }),
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseDiscoveredChatResume(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchSshHostsHttp(auth: HttpAuthContext): Promise<readonly SshHostRecord[]> {
+  try {
+    const response = await fetch("/api/devices/ssh-hosts", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return [];
+    }
+    if (!response.ok) return [];
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseSshHosts(parsed.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function openSshSessionHttp(
+  auth: HttpAuthContext,
+  request: { readonly host: string; readonly projectId?: string; readonly command?: string },
+): Promise<SshSessionOpenOutcome> {
+  try {
+    const response = await fetch("/api/devices/ssh-session", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({
+        host: request.host,
+        ...(request.projectId ? { projectId: request.projectId } : {}),
+        ...(request.command ? { command: request.command } : {}),
+      }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseSshSessionOpen(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
 export function createHttpTransport(): ControlPlaneTransport {
   let authToken: string | null = readStoredToken();
 
@@ -504,6 +660,13 @@ export function createHttpTransport(): ControlPlaneTransport {
     fetchVoiceHealth: () => fetchVoiceHealthHttp(auth),
     speakVoice: (request) => speakVoiceHttp(auth, request),
     transcribeVoice: (audioWav, mimeType) => transcribeVoiceHttp(auth, audioWav, mimeType),
+    fetchDiscoveredChats: (options) => fetchDiscoveredChatsHttp(auth, options),
+    fetchDiscoveredChatDetail: (source, id, maxMessages) =>
+      fetchDiscoveredChatDetailHttp(auth, source, id, maxMessages),
+    resumeDiscoveredChat: (source, id, options) =>
+      resumeDiscoveredChatHttp(auth, source, id, options),
+    fetchSshHosts: () => fetchSshHostsHttp(auth),
+    openSshSession: (request) => openSshSessionHttp(auth, request),
     subscribeEvents(onEvent: () => void, onError?: (status?: number) => void): () => void {
       return openFetchSseStream(
         "/api/events",

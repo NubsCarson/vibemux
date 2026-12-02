@@ -46,6 +46,15 @@ function buildQuickActions({
   onRefresh,
 }: QuickActionArgs): readonly QuickActionItem[] {
   const navItems: QuickActionItem[] = [];
+  if (activePanel !== "PanelChats") {
+    navItems.push({
+      id: "nav-chats",
+      label: "Go to Chats",
+      hint: "Antigravity, Claude & Codex",
+      keywords: "chats local history transcripts antigravity claude codex",
+      run: () => onNavigatePanel("PanelChats"),
+    });
+  }
   if (activePanel !== "PanelWorkspace") {
     navItems.push({
       id: "nav-workspace",

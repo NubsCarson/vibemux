@@ -2,6 +2,11 @@
 import SwiftUI
 
 public struct SidebarView: View {
+    private enum SidebarItem: Hashable {
+        case discoveredChat(String)
+        case session(String)
+    }
+
     private enum FooterRow: Hashable {
         case quotas
         case worktrees
@@ -13,17 +18,32 @@ public struct SidebarView: View {
     @State private var showQuotasPopover = false
     @State private var showWorktreesPopover = false
     @State private var showMeshPopover = false
+    @State private var showAllRecentChats = false
 
     public init(store: VibemuxStore) {
         self.store = store
     }
 
-    private var selectionBinding: Binding<String?> {
+    private var selectionBinding: Binding<SidebarItem?> {
         Binding(
-            get: { store.selectedSessionId },
-            set: { newId in
-                if let newId {
-                    store.selectSession(newId)
+            get: {
+                if let chat = store.selectedDiscoveredChat {
+                    return .discoveredChat(chat.compositeId)
+                }
+                if let sid = store.selectedSessionId {
+                    return .session(sid)
+                }
+                return nil
+            },
+            set: { next in
+                guard let next else { return }
+                switch next {
+                case .discoveredChat(let compositeId):
+                    if let chat = store.discoveredChats.first(where: { $0.compositeId == compositeId }) {
+                        store.selectDiscoveredChat(chat)
+                    }
+                case .session(let sid):
+                    store.selectSession(sid)
                 }
             }
         )
@@ -31,11 +51,35 @@ public struct SidebarView: View {
 
     public var body: some View {
         List(selection: selectionBinding) {
-            if store.projects.isEmpty {
-                emptyProjectsRow
-            } else {
-                ForEach(store.projects) { project in
-                    projectSection(project)
+            // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
+            if !store.discoveredChats.isEmpty || store.isLoadingDiscoveredChats {
+                recentChatsSection
+            }
+
+            // Section 2: Git Workspaces (clean folder/terminal icon + repo name + branch ONLY)
+            Section {
+                if store.projects.isEmpty {
+                    emptyProjectsRow
+                } else {
+                    ForEach(store.projects) { project in
+                        workspaceRows(project)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Workspaces")
+                    Spacer()
+                    if store.connectionState.isOnline {
+                        Button {
+                            store.activeSheet = .newProject
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Add Workspace (⌘N)")
+                    }
                 }
             }
 
@@ -64,82 +108,209 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Project & Sub-Agent Tree
+    // MARK: - Recent Local Chats Section
 
-    @ViewBuilder
-    private func projectSection(_ project: ProjectRecord) -> some View {
-        let root = store.rootSession(for: project)
-        let children = store.childSessions(for: project.id)
+    private var recentChatsSection: some View {
+        let visibleChats = showAllRecentChats
+            ? store.discoveredChats
+            : Array(store.discoveredChats.prefix(10))
 
-        Section {
-            if let root {
-                projectRootRow(project: project, root: root)
-                    .tag(root.id)
-                    .contextMenu {
-                        Button("Spawn Sub-Agent…") {
-                            store.activeSheet = .spawnSubAgent(projectId: project.id)
-                        }
-                        Button("Open Diff Inspector") {
-                            store.selectSession(root.id)
-                            if !store.showDiffInspector { store.toggleDiffInspector() }
-                        }
-                        Divider()
-                        Button("Stop Root Session") {
-                            Task { await store.stopSession(root.id) }
-                        }
-                    }
-            } else {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(VibemuxTheme.slate.opacity(0.45))
-                        .frame(width: 6, height: 6)
-                    Text(project.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(project.defaultBranch)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+        return Section {
+            if store.discoveredChats.isEmpty && store.isLoadingDiscoveredChats {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Scanning local chats…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
                 }
-                .contextMenu {
-                    Button("Spawn Sub-Agent…") {
-                        store.activeSheet = .spawnSubAgent(projectId: project.id)
+                .padding(.vertical, 2)
+            } else {
+                ForEach(visibleChats, id: \.compositeId) { chat in
+                    recentChatRow(chat)
+                        .tag(SidebarItem.discoveredChat(chat.compositeId))
+                        .contextMenu {
+                            if chat.resumable {
+                                Button("Resume in Vibemux") {
+                                    Task { _ = await store.resumeDiscoveredChat(chat) }
+                                }
+                            } else {
+                                Button("Open Workspace") {
+                                    Task { _ = await store.openWorkspaceForDiscoveredChat(chat) }
+                                }
+                            }
+                            Divider()
+                            Button("Refresh Recent Chats") {
+                                Task { await store.refreshDiscoveredChats() }
+                            }
+                        }
+                }
+
+                if store.discoveredChats.count > 10 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showAllRecentChats.toggle()
+                        }
+                    } label: {
+                        Text(showAllRecentChats ? "Show fewer" : "Show all \(store.discoveredChats.count) chats")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 1)
                 }
             }
-
-            ForEach(children) { child in
-                childSessionRow(child)
-                    .tag(child.id)
-                    .contextMenu {
-                        Button("Send Ctrl-C") {
-                            store.selectSession(child.id)
-                            Task { await store.sendKey(.ctrlC) }
-                        }
-                        Button("Stop Session") {
-                            Task { await store.stopSession(child.id) }
-                        }
-                        Divider()
-                        if child.archived {
-                            Button("Reopen Session") {
-                                Task { await store.reopenSession(child.id) }
-                            }
-                        } else {
-                            Button("Archive Session") {
-                                Task { await store.archiveSession(child.id) }
-                            }
-                        }
-                    }
+        } header: {
+            HStack {
+                Text("Recent Chats")
+                Spacer()
+                Button {
+                    Task { await store.refreshDiscoveredChats() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Rescan Antigravity, Claude Code & Codex chats")
             }
         }
     }
 
-    private func projectRootRow(project: ProjectRecord, root: SessionRecord) -> some View {
+    private func recentChatRow(_ chat: DiscoveredChatSummary) -> some View {
+        let tint = VibemuxTheme.chatSourceColor(for: chat.source)
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: chat.source.sfSymbol)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 15, height: 15)
+                .padding(.top, 1.5)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(chat.cleanTitle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 4)
+
+                    Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+
+                HStack(spacing: 4) {
+                    if let proj = chat.subtitleLabel {
+                        Text(proj)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text(chat.source.displayName)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if chat.resumable {
+                        Text("·")
+                            .foregroundStyle(.quaternary)
+                        Text(chat.source.displayName)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Workspaces & Sub-Agent Tree
+
+    @ViewBuilder
+    private func workspaceRows(_ project: ProjectRecord) -> some View {
+        let root = store.rootSession(for: project)
+        let children = store.childSessions(for: project.id)
+
+        if let root {
+            workspaceRootRow(project: project, root: root)
+                .tag(SidebarItem.session(root.id))
+                .contextMenu {
+                    Button("Spawn Sub-Agent…") {
+                        store.activeSheet = .spawnSubAgent(projectId: project.id)
+                    }
+                    Button("Open Diff Inspector") {
+                        store.selectSession(root.id)
+                        if !store.showDiffInspector { store.toggleDiffInspector() }
+                    }
+                    Divider()
+                    Button("Stop Root Session") {
+                        Task { await store.stopSession(root.id) }
+                    }
+                }
+        } else {
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 15)
+                Text(project.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Spacer()
+                Text(project.defaultBranch)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .contextMenu {
+                Button("Spawn Sub-Agent…") {
+                    store.activeSheet = .spawnSubAgent(projectId: project.id)
+                }
+            }
+        }
+
+        ForEach(children) { child in
+            childSessionRow(child)
+                .tag(SidebarItem.session(child.id))
+                .contextMenu {
+                    Button("Send Ctrl-C") {
+                        store.selectSession(child.id)
+                        Task { await store.sendKey(.ctrlC) }
+                    }
+                    Button("Stop Session") {
+                        Task { await store.stopSession(child.id) }
+                    }
+                    Divider()
+                    if child.archived {
+                        Button("Reopen Session") {
+                            Task { await store.reopenSession(child.id) }
+                        }
+                    } else {
+                        Button("Archive Session") {
+                            Task { await store.archiveSession(child.id) }
+                        }
+                    }
+                }
+        }
+    }
+
+    private func workspaceRootRow(project: ProjectRecord, root: SessionRecord) -> some View {
         let status = store.effectiveStatus(for: root)
         let branch = root.branch.isEmpty ? project.defaultBranch : root.branch
 
         return HStack(spacing: 7) {
-            StatusDotView(status: status, size: 6)
+            Image(systemName: status == .working ? "terminal.fill" : "folder")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(status == .working || status == .blocked ? VibemuxTheme.statusColor(for: status) : .secondary)
+                .frame(width: 15)
 
             Text(project.name)
                 .font(.system(size: 13, weight: .medium))
@@ -157,6 +328,10 @@ public struct SidebarView: View {
                     .padding(.vertical, 1)
                     .background(VibemuxTheme.workingBlue.opacity(0.14), in: Capsule())
                     .fixedSize()
+            }
+
+            if status == .working || status == .blocked {
+                StatusDotView(status: status, size: 5.5)
             }
 
             Text(branch)
@@ -179,18 +354,8 @@ public struct SidebarView: View {
 
             StatusDotView(status: status, size: 5)
 
-            Text(session.harness.rawValue)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(session.archived ? .tertiary : .secondary)
-                .lineLimit(1)
-                .fixedSize()
-
-            Text("·")
-                .font(.system(size: 11))
-                .foregroundStyle(.quaternary)
-
             Text(label)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(session.archived ? .tertiary : .primary)
                 .lineLimit(1)
                 .truncationMode(.middle)

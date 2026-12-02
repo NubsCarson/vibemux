@@ -12,7 +12,7 @@ public struct MacWorkspaceRootView: View {
 
     private var inspectorBinding: Binding<Bool> {
         Binding(
-            get: { store.showDiffInspector && store.selectedSession != nil },
+            get: { store.showDiffInspector && store.selectedSession != nil && store.selectedDiscoveredChat == nil },
             set: { next in
                 if next != store.showDiffInspector {
                     store.toggleDiffInspector()
@@ -25,37 +25,43 @@ public struct MacWorkspaceRootView: View {
         ZStack {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 SidebarView(store: store)
-                    .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
+                    .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 340)
             } detail: {
-                WorkspaceCanvasView(store: store, showInlineHeader: false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .navigationTitle(detailTitle)
-                    .navigationSubtitle(detailSubtitle)
-                    .toolbar {
-                        if store.selectedSession != nil {
-                            ToolbarItem(placement: .principal) {
-                                Picker("Output Mode", selection: $store.terminalMode) {
-                                    ForEach(TerminalRenderMode.allCases) { mode in
-                                        Text(mode.rawValue).tag(mode)
-                                    }
+                Group {
+                    if let chat = store.selectedDiscoveredChat {
+                        DiscoveredChatView(store: store, chat: chat)
+                    } else {
+                        WorkspaceCanvasView(store: store, showInlineHeader: false)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(detailTitle)
+                .navigationSubtitle(detailSubtitle)
+                .toolbar {
+                    if store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                        ToolbarItem(placement: .principal) {
+                            Picker("Output Mode", selection: $store.terminalMode) {
+                                ForEach(TerminalRenderMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
                                 }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .frame(width: 126)
-                                .help("Switch between Clean scannable view and Raw terminal stream (⌥⌘R)")
                             }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 126)
+                            .help("Switch between Clean scannable view and Raw terminal stream (⌥⌘R)")
                         }
+                    }
 
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            if store.selectedSession != nil {
-                                Button {
-                                    store.toggleDiffInspector()
-                                } label: {
-                                    Label("Diff", systemImage: "doc.text.magnifyingglass")
-                                }
-                                .tint(store.showDiffInspector ? .accentColor : nil)
-                                .help("Toggle Diff & Checkpoints Inspector (⌘D)")
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                            Button {
+                                store.toggleDiffInspector()
+                            } label: {
+                                Label("Diff", systemImage: "doc.text.magnifyingglass")
                             }
+                            .tint(store.showDiffInspector ? .accentColor : nil)
+                            .help("Toggle Diff & Checkpoints Inspector (⌘D)")
+                        }
 
                             Button {
                                 store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
@@ -194,6 +200,9 @@ public struct MacWorkspaceRootView: View {
     }
 
     private var detailTitle: String {
+        if let chat = store.selectedDiscoveredChat {
+            return chat.cleanTitle
+        }
         if let project = store.selectedProject {
             return project.name
         }
@@ -204,17 +213,29 @@ public struct MacWorkspaceRootView: View {
     }
 
     private var detailSubtitle: String {
+        if let chat = store.selectedDiscoveredChat {
+            var parts: [String] = [chat.source.displayName]
+            if let proj = chat.subtitleLabel {
+                parts.append(proj)
+            }
+            if chat.messageCount > 0 {
+                parts.append("\(chat.messageCount) messages")
+            }
+            return parts.joined(separator: " · ")
+        }
         guard let session = store.selectedSession else {
             return store.connectionState.isOnline ? "Ready" : "Daemon Offline"
         }
-        var parts: [String] = [
-            session.isRoot ? "root" : session.id,
-            session.harness.displayName,
-        ]
+        var parts: [String] = []
+        if !session.isRoot {
+            parts.append(session.id)
+        }
         if !session.branch.isEmpty {
             parts.append(session.branch)
+        } else if let project = store.selectedProject, !project.defaultBranch.isEmpty {
+            parts.append(project.defaultBranch)
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? "Workspace" : parts.joined(separator: " · ")
     }
 
     private func bannerToast(_ banner: VibemuxBanner) -> some View {

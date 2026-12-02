@@ -143,6 +143,14 @@ public enum VibemuxTheme {
         case .custom: slate
         }
     }
+
+    public static func chatSourceColor(for source: DiscoveredChatSource) -> Color {
+        switch source {
+        case .antigravity: violet
+        case .claude: amber
+        case .codex: emerald
+        }
+    }
 }
 
 // MARK: - macOS 26 / iOS 26 Liquid Glass Primitives (with macOS 15 / iOS 18 Material Fallback)

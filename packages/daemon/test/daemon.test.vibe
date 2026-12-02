@@ -10,6 +10,9 @@ import {
   assertSafeGitRef,
   assertSafeGitRemote,
   buildPermissionModeArgs,
+  discoverLocalChats,
+  listSshConfigHosts,
+  parseSshTarget,
   probeHarnesses,
   resolveBlueboxVoiceBaseUrl,
   resolveTerminalKeyBytes,
@@ -17,6 +20,7 @@ import {
   sanitizeSpokenText,
   serveMcpStdio,
   splitUtf8Chunks,
+  startBonjourAdvertiser,
   startDaemonServer,
   validatePairingBaseUrl,
 } from "../src/index.vibe"
@@ -28,6 +32,7 @@ import {
   concatBuffersToUtf8,
   corruptMachineStateInDb,
   createStdioStreams,
+  createTestSymlink,
   decodeBase64SliceAscii,
   fetchBinaryHttp,
   fetchHttp,
@@ -46,10 +51,14 @@ import {
   removeTestPath,
   reserveClosedLoopbackPort,
   runGitCommand,
+  startMockAntigravityLsServer,
   startMockBlueboxVoiceServer,
   startMockHealthServer,
+  startMockRemoteAskServer,
   waitForCondition,
   withEnvVar,
+  withPrependedPath,
+  writeExecutableScript,
   writeLargeTestFile,
   writeTestFile,
 } from "./helpers.ts"
@@ -1784,6 +1793,591 @@ describe('Hardened loopback-only Bluebox voice relay over authenticated daemon r
       },
       effect {
         Effect.tryPromise(() => ssrfServer.close()) catch () => undefined
+      },
+    )
+  })
+})
+
+describe('Real local chats discovery, secret scrubbing, and 1-click Claude/Codex resume (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("discovers Antigravity, Claude Code, and Codex transcripts, scrubs secrets, enriches live metadata, and resumes Claude/Codex in their real cwd", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-discovery-"))
+    const dataDir = joinPath(root, "data")
+    const fakeHome = joinPath(root, "home")
+    const repoDir = joinPath(root, "workspace-repo")
+    const binDir = joinPath(root, "bin")
+    try Effect.try(() => {
+      makeDir(fakeHome)
+      makeDir(repoDir)
+      makeDir(binDir)
+    })
+
+    const agId = "11111111-2222-3333-4444-555555555555"
+    const agWorkerId = "99999999-8888-7777-6666-555555555555"
+    const agDir = joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs")
+    const agWorkerDir = joinPath(fakeHome, ".gemini", "antigravity", "brain", agWorkerId, ".system_generated", "logs")
+    try Effect.try(() => {
+      makeDir(agDir)
+      makeDir(agWorkerDir)
+      writeTestFile(
+        joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, "task.md"),
+        "# Vibemux Discovery Plan\n- Ship real chats\n",
+      )
+      writeTestFile(
+        joinPath(agDir, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            type: "USER_INPUT",
+            created_at: "2026-12-02T10:00:00Z",
+            content: `<CONTEXT_SUMMARY>hidden</CONTEXT_SUMMARY><USER_REQUEST>\nBuild real chats in ${repoDir} with key sk-ant-secretvalue1234567890\n</USER_REQUEST><SYSTEM_MESSAGE>ignore me</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            created_at: "2026-12-02T10:01:00Z",
+            content: "Scanning local transcripts safely without leaking secrets.",
+          }),
+        ].join("\n") + "\n",
+      )
+      writeTestFile(
+        joinPath(agWorkerDir, "transcript.jsonl"),
+        JSON.stringify({
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM",
+          created_at: "2026-12-02T10:02:00Z",
+          content: "<SYSTEM_MESSAGE>worker boot</SYSTEM_MESSAGE>",
+        }) + "\n",
+      )
+    })
+
+    const claudeId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    const claudeProjDir = joinPath(fakeHome, ".claude", "projects", "-Users-test-workspace-repo")
+    const claudeSynthDir = joinPath(fakeHome, ".claude", "projects", "-some-dir")
+    const claudeTempDir = joinPath(fakeHome, ".claude", "projects", "-var-folders-tmp-fake")
+    try Effect.try(() => {
+      makeDir(claudeProjDir)
+      makeDir(claudeSynthDir)
+      makeDir(claudeTempDir)
+      writeTestFile(joinPath(claudeSynthDir, "test-session-123.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "synthetic" } }) + "\n")
+      writeTestFile(joinPath(claudeTempDir, "temp-chat.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "temp" } }) + "\n")
+      writeTestFile(joinPath(claudeProjDir, "empty-chat.jsonl"), "")
+      writeTestFile(
+        joinPath(claudeProjDir, `${claudeId}.jsonl`),
+        [
+          JSON.stringify({ type: "custom-title", customTitle: "Audit Auth Flow sk-ant-secretvalue1234567890", sessionId: claudeId }),
+          JSON.stringify({
+            type: "user",
+            sessionId: claudeId,
+            cwd: repoDir,
+            timestamp: "2026-12-02T11:00:00Z",
+            message: { role: "user", content: "<task-notification>noise</task-notification>\nFix PKCE verification" },
+          }),
+          JSON.stringify({
+            type: "user",
+            sessionId: claudeId,
+            cwd: repoDir,
+            timestamp: "2026-12-02T11:00:05Z",
+            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "raw tool output" }] },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            sessionId: claudeId,
+            cwd: repoDir,
+            timestamp: "2026-12-02T11:01:00Z",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "thinking", thinking: "hidden thought" },
+                { type: "text", text: "PKCE verification hardened with token ghp_1234567890abcdefghijklmnopqrstuvwx99." },
+              ],
+            },
+          }),
+        ].join("\n") + "\n",
+      )
+    })
+
+    const codexId = "01a23875-5665-7fb3-bffc-ebb8027ecf11"
+    const codexSubId = "01a23876-302e-72b3-a4bc-a321d6eba122"
+    const codexDir = joinPath(fakeHome, ".codex", "sessions", "2026", "12", "02")
+    try Effect.try(() => {
+      makeDir(codexDir)
+      writeTestFile(
+        joinPath(codexDir, `rollout-2026-12-02T12-00-00-${codexId}.jsonl`),
+        [
+          JSON.stringify({ type: "session_meta", payload: { id: codexId, session_id: codexId, cwd: repoDir, source: "cli" } }),
+          JSON.stringify({
+            type: "response_item",
+            timestamp: "2026-12-02T12:00:01Z",
+            payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "Internal system prompt" }] },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            timestamp: "2026-12-02T12:00:02Z",
+            payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<app-context>desktop</app-context><multi_agent_role>root</multi_agent_role>" }] },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            timestamp: "2026-12-02T12:00:03Z",
+            payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>" }] },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            timestamp: "2026-12-02T12:00:05Z",
+            payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Add Bonjour LAN discovery for iOS" }] },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            timestamp: "2026-12-02T12:01:00Z",
+            payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Wired _vibemux._tcp advertiser cleanly." }] },
+          }),
+        ].join("\n") + "\n",
+      )
+      writeTestFile(
+        joinPath(codexDir, `rollout-2026-12-02T12-02-00-${codexSubId}.jsonl`),
+        [
+          JSON.stringify({
+            type: "session_meta",
+            payload: { id: codexSubId, cwd: repoDir, source: { subagent: { thread_spawn: { parent_thread_id: codexId } } } },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Subagent task" }] },
+          }),
+        ].join("\n") + "\n",
+      )
+      writeExecutableScript(joinPath(binDir, "claude"), "#!/bin/sh\necho \"CLAUDE_RESUME_ARGS:$*\"\necho \"CLAUDE_CWD:$PWD\"\nsleep 2\n")
+      writeExecutableScript(joinPath(binDir, "codex"), "#!/bin/sh\necho \"CODEX_RESUME_ARGS:$*\"\necho \"CODEX_CWD:$PWD\"\nsleep 2\n")
+    })
+
+    const mockLs = try Effect.tryPromise(() =>
+      startMockAntigravityLsServer(
+        [
+          {
+            id: agId,
+            annotations: { title: "Live Antigravity Title" },
+            state: { runState: "RUN_STATE_RUNNING", updateTime: "2026-12-02T12:30:00Z" },
+          },
+        ],
+        "csrf-test-token",
+      ),
+    )
+
+    try Effect.ensuring(
+      effect {
+        const enriched = try Effect.tryPromise(() =>
+          discoverLocalChats({
+            homeDir: fakeHome,
+            nodeId: "mac-studio",
+            deviceName: "Mac Studio",
+            antigravityLsAddress: mockLs.address,
+            antigravityCsrfToken: "csrf-test-token",
+          }),
+        )
+        const agEnriched = enriched.chats.find((c) => c.source === "antigravity" && c.id === agId)
+        try Effect.try(() => {
+          assert.strictEqual(agEnriched?.title, "Live Antigravity Title")
+          assert.strictEqual(agEnriched?.runState, "RUN_STATE_RUNNING")
+          assert.strictEqual(agEnriched?.nodeId, "mac-studio")
+          assert.strictEqual(agEnriched?.deviceName, "Mac Studio")
+        })
+      },
+      effect {
+        Effect.tryPromise(() => mockLs.close()) catch () => undefined
+      },
+    )
+
+    try Effect.tryPromise(() =>
+      withPrependedPath(binDir, async () => {
+        const running = await startDaemonServer({
+          dataDir,
+          host: "127.0.0.1",
+          port: 0,
+          homeDir: fakeHome,
+          localNodeId: "mac-main",
+          claudeBinary: joinPath(binDir, "claude"),
+          codexBinary: joinPath(binDir, "codex"),
+        })
+        try {
+          const listRes = await fetchHttp(`${running.url}/api/chats/discovered?limit=40&source=all`)
+          const listBody = listRes.json as {
+            readonly ok: boolean
+            readonly chats: readonly {
+              readonly id: string
+              readonly source: string
+              readonly title: string
+              readonly preview: string
+              readonly cwd?: string
+              readonly projectName?: string
+              readonly resumable: boolean
+              readonly nodeId: string
+              readonly deviceName: string
+            }[]
+            readonly counts: { readonly antigravity: number; readonly claude: number; readonly codex: number; readonly total: number }
+            readonly scannedAt: number
+          }
+          assert.strictEqual(listRes.status, 200)
+          assert.strictEqual(listBody.ok, true)
+          assert.strictEqual(listBody.counts.antigravity, 1)
+          assert.strictEqual(listBody.counts.claude, 1)
+          assert.strictEqual(listBody.counts.codex, 1)
+          assert.strictEqual(listBody.counts.total, 3)
+          assert.strictEqual(listBody.chats.some((c) => c.id === agWorkerId), false)
+          assert.strictEqual(listBody.chats.some((c) => c.id === codexSubId), false)
+
+          const agItem = listBody.chats.find((c) => c.source === "antigravity")
+          const claudeItem = listBody.chats.find((c) => c.source === "claude")
+          const codexItem = listBody.chats.find((c) => c.source === "codex")
+          assert.strictEqual(agItem?.resumable, false)
+          assert.strictEqual(agItem?.title.includes("sk-ant-secretvalue1234567890"), false)
+          assert.strictEqual(agItem?.title.includes("<USER_REQUEST>"), false)
+          assert.strictEqual(agItem?.title.includes("hidden"), false)
+          assert.strictEqual(agItem?.nodeId, "mac-main")
+          assert.strictEqual(Boolean(agItem?.deviceName && agItem.deviceName.length > 0), true)
+
+          assert.strictEqual(claudeItem?.resumable, true)
+          assert.strictEqual(claudeItem?.projectName, "workspace-repo")
+          assert.strictEqual(claudeItem?.title.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+          assert.strictEqual(claudeItem?.preview.includes("ghp_1234567890"), false)
+
+          assert.strictEqual(codexItem?.resumable, true)
+          assert.strictEqual(codexItem?.title, "Add Bonjour LAN discovery for iOS")
+          assert.strictEqual(codexItem?.preview.includes("Wired _vibemux._tcp"), true)
+
+          const filteredRes = await fetchHttp(`${running.url}/api/chats/discovered?source=codex&limit=10`)
+          const filteredBody = filteredRes.json as { readonly counts: { readonly codex: number; readonly total: number } }
+          assert.strictEqual(filteredRes.status, 200)
+          assert.strictEqual(filteredBody.counts.codex, 1)
+          assert.strictEqual(filteredBody.counts.total, 1)
+
+          const detailRes = await fetchHttp(`${running.url}/api/chats/discovered/codex/${codexId}`)
+          const detailBody = detailRes.json as {
+            readonly ok: boolean
+            readonly chat: {
+              readonly summary: { readonly id: string; readonly title: string }
+              readonly messages: readonly { readonly role: string; readonly text: string }[]
+              readonly truncated: boolean
+            }
+          }
+          assert.strictEqual(detailRes.status, 200)
+          assert.strictEqual(detailBody.ok, true)
+          assert.strictEqual(detailBody.chat.messages.length, 2)
+          assert.strictEqual(detailBody.chat.messages[0]?.role, "user")
+          assert.strictEqual(detailBody.chat.messages[0]?.text, "Add Bonjour LAN discovery for iOS")
+          assert.strictEqual(detailBody.chat.messages[1]?.role, "assistant")
+          assert.strictEqual(detailBody.chat.truncated, false)
+
+          const agResumeRes = await fetchHttp(`${running.url}/api/chats/discovered/antigravity/${agId}/resume`, {
+            method: "POST",
+            body: {},
+          })
+          assert.strictEqual(agResumeRes.status, 400)
+          assert.strictEqual((agResumeRes.json as { readonly code?: string }).code, "CHAT_NOT_RESUMABLE")
+
+          const claudeResumeRes = await fetchHttp(`${running.url}/api/chats/discovered/claude/${claudeId}/resume`, {
+            method: "POST",
+            body: {},
+          })
+          const claudeResume = claudeResumeRes.json as {
+            readonly ok: boolean
+            readonly session: { readonly id: string; readonly harness: string; readonly projectId: string }
+            readonly project: { readonly id: string; readonly rootPath: string }
+            readonly resumedFrom: { readonly source: string; readonly id: string }
+          }
+          assert.strictEqual(claudeResumeRes.status, 201)
+          assert.strictEqual(claudeResume.ok, true)
+          assert.strictEqual(claudeResume.session.harness, "claude")
+          assert.strictEqual(claudeResume.project.rootPath, repoDir)
+          assert.strictEqual(claudeResume.resumedFrom.id, claudeId)
+
+          await waitForCondition(async () =>
+            (await running.daemon.captureSession(claudeResume.session.id)).text.includes(`CLAUDE_RESUME_ARGS:--resume ${claudeId}`),
+          )
+
+          const codexResumeRes = await fetchHttp(`${running.url}/api/chats/discovered/codex/${codexId}/resume`, {
+            method: "POST",
+            body: {},
+          })
+          const codexResume = codexResumeRes.json as {
+            readonly ok: boolean
+            readonly session: { readonly id: string; readonly harness: string; readonly projectId: string }
+            readonly project: { readonly id: string }
+          }
+          assert.strictEqual(codexResumeRes.status, 201)
+          assert.strictEqual(codexResume.project.id, claudeResume.project.id)
+
+          await waitForCondition(async () =>
+            (await running.daemon.captureSession(codexResume.session.id)).text.includes(`CODEX_RESUME_ARGS:resume ${codexId}`),
+          )
+        } finally {
+          await running.close()
+        }
+      }),
+    )
+  })
+})
+
+describe('SSH config discovery, injection guards, real SSH/HTTP remote bridge execution, multi-MacBook @node:harness routing, and Bonjour advertiser (spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit")', () => {
+  it.live("parses ~/.ssh/config safely, blocks SSH injection, opens interactive SSH PTY, executes SSH and HTTP remote bridge tasks, disambiguates @node:harness, and handles Bonjour safely", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-remote-"))
+    const dataDir = joinPath(root, "data")
+    const fakeHome = joinPath(root, "home")
+    const repoDir = joinPath(root, "repo")
+    const sshDir = joinPath(fakeHome, ".ssh")
+    const sshConfigPath = joinPath(sshDir, "config")
+    const symlinkConfigPath = joinPath(sshDir, "config-link")
+    const fakeSshPath = joinPath(root, "fake-ssh")
+    try Effect.try(() => {
+      makeDir(sshDir)
+      makeDir(repoDir)
+      writeTestFile(
+        sshConfigPath,
+        [
+          "Host github.com",
+          "  HostName github.com",
+          "  User git",
+          "",
+          "Host *.internal",
+          "  User ignored",
+          "",
+          "Host elizavps",
+          "  HostName 203.0.113.10",
+          "  User root",
+          "",
+          "Host eliza-hub 203.0.113.11",
+          "  HostName 203.0.113.11",
+          "  User admin",
+          "  Port 2222",
+          "",
+          "Match host blocked-match",
+          "  User nope",
+          "",
+          "Host debian",
+          "  HostName 198.51.100.7",
+          "  User nubs",
+        ].join("\n") + "\n",
+      )
+      createTestSymlink(sshConfigPath, symlinkConfigPath)
+      writeExecutableScript(
+        fakeSshPath,
+        [
+          "#!/bin/sh",
+          "echo \"FAKE_SSH_ARGV:$*\"",
+          "case \"$*\" in",
+          "  *FAIL_ME*) echo \"remote boom\" >&2; exit 2 ;;",
+          "  *SECRET_ME*) echo \"SSH_OK sk-ant-secretvalue1234567890\"; exit 0 ;;",
+          "esac",
+          "sleep 1",
+          "exit 0",
+        ].join("\n") + "\n",
+      )
+    })
+
+    try Effect.try(() => {
+      const symlinkHosts = listSshConfigHosts({ configPath: symlinkConfigPath })
+      assert.strictEqual(symlinkHosts.length, 0)
+
+      assert.deepStrictEqual(parseSshTarget("elizavps"), { host: "elizavps" })
+      assert.deepStrictEqual(parseSshTarget("ssh://root@elizavps:2222"), { host: "root@elizavps", port: 2222 })
+      for (const bad of ["-oProxyCommand=id", "user@-evil", "host;rm -rf /", "$(whoami)", "bad host", "ssh://host:99999", "host..bad"]) {
+        assert.throws(() => parseSshTarget(bad))
+      }
+
+      const loopbackBonjour = startBonjourAdvertiser({ port: 4390, host: "127.0.0.1" })
+      assert.strictEqual(loopbackBonjour.active, false)
+      loopbackBonjour.stop()
+
+      const linuxBonjour = startBonjourAdvertiser({ port: 4390, host: "0.0.0.0", platformOverride: "linux" })
+      assert.strictEqual(linuxBonjour.active, false)
+      linuxBonjour.stop()
+
+      const missingBinBonjour = startBonjourAdvertiser({
+        port: 4390,
+        host: "0.0.0.0",
+        platformOverride: "darwin",
+        dnsSdPath: joinPath(root, "does-not-exist-dns-sd"),
+      })
+      assert.strictEqual(missingBinBonjour.active, false)
+      missingBinBonjour.stop()
+    })
+
+    const mockAskOk = try Effect.tryPromise(() => startMockRemoteAskServer({ status: 200 }))
+    const mockAskFail = try Effect.tryPromise(() => startMockRemoteAskServer({ status: 500, responseText: "peer overloaded" }))
+
+    try Effect.ensuring(
+      effect {
+        try Effect.tryPromise(() =>
+          withEnvVar("VIBEMUX_NODE_TOKEN_MACBOOK_PRO", "peer-secret-token-xyz", async () => {
+            const running = await startDaemonServer({
+              dataDir,
+              host: "127.0.0.1",
+              port: 0,
+              homeDir: fakeHome,
+              sshConfigPath,
+              sshBinary: fakeSshPath,
+              remoteTaskTimeoutMs: 5000,
+            })
+            try {
+              const hostsRes = await fetchHttp(`${running.url}/api/devices/ssh-hosts`)
+              const hostsBody = hostsRes.json as {
+                readonly ok: boolean
+                readonly hosts: readonly {
+                  readonly alias: string
+                  readonly hostname?: string
+                  readonly user?: string
+                  readonly port?: number
+                  readonly endpoint: string
+                }[]
+              }
+              assert.strictEqual(hostsRes.status, 200)
+              assert.strictEqual(hostsBody.ok, true)
+              assert.deepStrictEqual(
+                hostsBody.hosts.map((h) => h.alias),
+                ["elizavps", "eliza-hub", "debian"],
+              )
+              assert.strictEqual(hostsBody.hosts[1]?.port, 2222)
+              assert.strictEqual(hostsBody.hosts[0]?.endpoint, "ssh://elizavps")
+
+              const badSshRes = await fetchHttp(`${running.url}/api/devices/ssh-session`, {
+                method: "POST",
+                body: { host: "-oProxyCommand=touch /tmp/pwned" },
+              })
+              assert.strictEqual(badSshRes.status, 400)
+              assert.strictEqual((badSshRes.json as { readonly code?: string }).code, "INVALID_SSH_TARGET")
+
+              const sshSessRes = await fetchHttp(`${running.url}/api/devices/ssh-session`, {
+                method: "POST",
+                body: { host: "elizavps" },
+              })
+              const sshSessBody = sshSessRes.json as {
+                readonly ok: boolean
+                readonly host: string
+                readonly session: { readonly id: string }
+                readonly project: { readonly id: string }
+              }
+              assert.strictEqual(sshSessRes.status, 201)
+              assert.strictEqual(sshSessBody.ok, true)
+              assert.strictEqual(sshSessBody.host, "elizavps")
+              await waitForCondition(async () =>
+                (await running.daemon.captureSession(sshSessBody.session.id)).text.includes("FAKE_SSH_ARGV:-- elizavps"),
+              )
+
+              await fetchHttp(`${running.url}/api/nodes`, {
+                method: "POST",
+                body: { id: "elizavps", name: "Eliza VPS", kind: "LinuxVps", endpoint: "ssh://elizavps", capabilities: ["shell", "claude"] },
+              })
+              await fetchHttp(`${running.url}/api/nodes`, {
+                method: "POST",
+                body: { id: "macbook-pro", name: "MacBook Pro", kind: "Mac", endpoint: mockAskOk.url, capabilities: ["claude", "codex"] },
+              })
+              await fetchHttp(`${running.url}/api/nodes`, {
+                method: "POST",
+                body: { id: "mac-studio", name: "Mac Studio", kind: "Mac", endpoint: mockAskFail.url, capabilities: ["claude", "codex"] },
+              })
+
+              const sshDispatch = await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+                method: "POST",
+                body: {
+                  sourceHarness: "cli",
+                  targetNodeId: "elizavps",
+                  targetHarness: "shell",
+                  prompt: "SECRET_ME",
+                  requiresApproval: true,
+                },
+              })
+              const sshTaskId = (sshDispatch.json as { readonly task: { readonly id: string } }).task.id
+              const sshApproved = await fetchHttp(`${running.url}/api/bridge/tasks/${sshTaskId}/approve`, { method: "POST", body: {} })
+              assert.strictEqual(sshApproved.status, 200)
+              assert.strictEqual((sshApproved.json as { readonly task: { readonly status: string } }).task.status, "queued")
+
+              await waitForCondition(async () => {
+                const snap = await running.daemon.getSnapshot()
+                const t = snap.tasks.find((item) => item.id === sshTaskId)
+                return t?.status === "completed"
+              })
+              const snapAfterSsh = await running.daemon.getSnapshot()
+              const completedSshTask = snapAfterSsh.tasks.find((item) => item.id === sshTaskId)
+              assert.strictEqual(completedSshTask?.response.includes("SSH_OK"), true)
+              assert.strictEqual(completedSshTask?.response.includes("sk-ant-secretvalue1234567890"), false)
+              assert.strictEqual(completedSshTask?.response.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+
+              const sshFailDispatch = await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+                method: "POST",
+                body: { sourceHarness: "cli", targetNodeId: "elizavps", targetHarness: "shell", prompt: "FAIL_ME", requiresApproval: false },
+              })
+              const sshFailId = (sshFailDispatch.json as { readonly task: { readonly id: string } }).task.id
+              await waitForCondition(async () => {
+                const snap = await running.daemon.getSnapshot()
+                return snap.tasks.find((item) => item.id === sshFailId)?.status === "failed"
+              })
+
+              const httpDispatch = await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+                method: "POST",
+                body: {
+                  sourceHarness: "cli",
+                  targetNodeId: "macbook-pro",
+                  targetHarness: "claude",
+                  prompt: "Summarize PR 42",
+                  requiresApproval: true,
+                },
+              })
+              const httpTaskId = (httpDispatch.json as { readonly task: { readonly id: string } }).task.id
+              await fetchHttp(`${running.url}/api/bridge/tasks/${httpTaskId}/approve`, { method: "POST", body: {} })
+              await waitForCondition(async () => {
+                const snap = await running.daemon.getSnapshot()
+                return snap.tasks.find((item) => item.id === httpTaskId)?.status === "completed"
+              })
+              const snapAfterHttp = await running.daemon.getSnapshot()
+              const completedHttpTask = snapAfterHttp.tasks.find((item) => item.id === httpTaskId)
+              assert.strictEqual(completedHttpTask?.response, "remote-ok:claude:Summarize PR 42")
+              assert.strictEqual(mockAskOk.requests[0]?.path, "/api/ask")
+              assert.strictEqual(mockAskOk.requests[0]?.authorization, "Bearer peer-secret-token-xyz")
+
+              const httpFailDispatch = await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+                method: "POST",
+                body: { sourceHarness: "cli", targetNodeId: "mac-studio", targetHarness: "claude", prompt: "Run check", requiresApproval: false },
+              })
+              const httpFailId = (httpFailDispatch.json as { readonly task: { readonly id: string } }).task.id
+              await waitForCondition(async () => {
+                const snap = await running.daemon.getSnapshot()
+                return snap.tasks.find((item) => item.id === httpFailId)?.status === "failed"
+              })
+
+              await fetchHttp(`${running.url}/api/projects`, {
+                method: "POST",
+                body: { id: "multi-mac", name: "Multi Mac", rootPath: repoDir, harness: "shell" },
+              })
+              const routeA = await fetchHttp(`${running.url}/api/sessions/multi-mac/send`, {
+                method: "POST",
+                body: { text: "@macbook-pro:claude audit auth", submit: true },
+              })
+              const routeB = await fetchHttp(`${running.url}/api/sessions/multi-mac/send`, {
+                method: "POST",
+                body: { text: "@mac-studio:claude run swift test", submit: true },
+              })
+              const taskA = (routeA.json as { readonly dispatchedTask?: { readonly targetNodeId: string; readonly targetHarness: string; readonly status: string } }).dispatchedTask
+              const taskB = (routeB.json as { readonly dispatchedTask?: { readonly targetNodeId: string; readonly targetHarness: string; readonly status: string } }).dispatchedTask
+              assert.strictEqual(routeA.status, 200)
+              assert.strictEqual(taskA?.targetNodeId, "macbook-pro")
+              assert.strictEqual(taskA?.targetHarness, "claude")
+              assert.strictEqual(taskA?.status, "pending_approval")
+              assert.strictEqual(routeB.status, 200)
+              assert.strictEqual(taskB?.targetNodeId, "mac-studio")
+              assert.strictEqual(taskB?.targetHarness, "claude")
+              assert.strictEqual(taskB?.status, "pending_approval")
+
+              const askSelf = await fetchHttp(`${running.url}/api/ask`, {
+                method: "POST",
+                body: { prompt: "ping local daemon", targetHarness: "shell" },
+              })
+              assert.strictEqual(askSelf.status, 200)
+              assert.strictEqual((askSelf.json as { readonly ok: boolean }).ok, true)
+            } finally {
+              await running.close()
+            }
+          }),
+        )
+      },
+      effect {
+        Effect.tryPromise(() => mockAskOk.close()) catch () => undefined
+        Effect.tryPromise(() => mockAskFail.close()) catch () => undefined
       },
     )
   })

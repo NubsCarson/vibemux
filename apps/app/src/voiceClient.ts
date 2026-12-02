@@ -1,7 +1,6 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { filterCleanAnsiLines, parseAnsiLines } from "./ansi.ts";
 import {
-  type VoiceSessionStatus,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
   type VoiceTranscribeOutcome,
@@ -19,18 +18,24 @@ interface WindowWithWebkitAudio extends Window {
   readonly webkitAudioContext?: typeof AudioContext;
 }
 
-export interface VoiceControllerSnapshot {
-  readonly status: VoiceSessionStatus;
-  readonly levels: readonly number[];
-  readonly error: string | null;
-  readonly transcript: string;
-  readonly engineMeta: string;
-}
+export type VoiceCaptureStartResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string; readonly cancelled?: boolean };
+
+export type VoiceStopTranscribeResult =
+  | { readonly ok: true; readonly text: string; readonly engineMeta: string }
+  | { readonly ok: false; readonly error: string; readonly cancelled?: boolean };
+
+export type VoiceSpeakPlaybackResult =
+  | { readonly ok: true; readonly completedSynchronously: boolean; readonly engineMeta: string }
+  | { readonly ok: false; readonly error: string; readonly cancelled?: boolean };
 
 export interface VoiceSessionControllerOptions {
   readonly transcribe: (audioWav: Uint8Array) => Promise<VoiceTranscribeOutcome>;
   readonly speak: (request: VoiceSpeakRequest) => Promise<VoiceSpeakOutcome>;
-  readonly onStateChange?: (snapshot: VoiceControllerSnapshot) => void;
+  readonly onLevels?: (levels: readonly number[]) => void;
+  readonly onEngineMeta?: (engineMeta: string) => void;
+  readonly onPlaybackEnded?: (error?: string) => void;
 }
 
 function writeAscii(view: DataView, offset: number, text: string): void {
@@ -356,14 +361,6 @@ function computeWavPlaybackLevels(audioBytes: Uint8Array, currentTimeSec: number
 
 export class VoiceSessionController {
   private readonly options: VoiceSessionControllerOptions;
-  private readonly listeners = new Set<(snapshot: VoiceControllerSnapshot) => void>();
-  private snapshot: VoiceControllerSnapshot = {
-    status: "idle",
-    levels: IDLE_VOICE_LEVELS,
-    error: null,
-    transcript: "",
-    engineMeta: "",
-  };
   private operationId = 0;
   private mediaStream: MediaStream | null = null;
   private audioContext: AudioContext | null = null;
@@ -381,23 +378,8 @@ export class VoiceSessionController {
     this.options = options;
   }
 
-  subscribe(listener: (snapshot: VoiceControllerSnapshot) => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  getSnapshot(): VoiceControllerSnapshot {
-    return this.snapshot;
-  }
-
-  private update(patch: Partial<VoiceControllerSnapshot>): void {
-    this.snapshot = { ...this.snapshot, ...patch };
-    this.options.onStateChange?.(this.snapshot);
-    for (const listener of this.listeners) {
-      listener(this.snapshot);
-    }
+  private emitLevels(levels: readonly number[]): void {
+    this.options.onLevels?.(levels);
   }
 
   private releaseCaptureResources(): void {
@@ -450,7 +432,7 @@ export class VoiceSessionController {
     }
   }
 
-  async startListening(): Promise<boolean> {
+  async startCapture(): Promise<VoiceCaptureStartResult> {
     this.operationId += 1;
     const op = this.operationId;
     this.releasePlaybackResources();
@@ -463,29 +445,27 @@ export class VoiceSessionController {
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      return {
+        ok: false,
         error: "Microphone capture requires localhost or HTTPS in a supported browser.",
-      });
-      return false;
+      };
     }
 
     const AudioCtx = getAudioContextConstructor();
     if (!AudioCtx) {
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      return {
+        ok: false,
         error: "Web Audio API is unavailable in this browser.",
-      });
-      return false;
+      };
     }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (op !== this.operationId) {
         for (const track of stream.getTracks()) track.stop();
-        return false;
+        return { ok: false, error: "Capture cancelled", cancelled: true };
       }
 
       const context = new AudioCtx();
@@ -495,7 +475,7 @@ export class VoiceSessionController {
       if (op !== this.operationId) {
         for (const track of stream.getTracks()) track.stop();
         void context.close().catch(() => {});
-        return false;
+        return { ok: false, error: "Capture cancelled", cancelled: true };
       }
 
       const source = context.createMediaStreamSource(stream);
@@ -533,7 +513,7 @@ export class VoiceSessionController {
             }
           }
           if (this.analyserNode) {
-            this.update({ levels: computeBarLevels(this.analyserNode, freqData, timeData) });
+            this.emitLevels(computeBarLevels(this.analyserNode, freqData, timeData));
           }
         };
         source.connect(processor);
@@ -543,26 +523,19 @@ export class VoiceSessionController {
         this.muteGainNode = muteGain;
       }
 
-      this.update({
-        status: "listening",
-        error: null,
-        levels: computeBarLevels(analyser, freqData, timeData),
-      });
-      return true;
+      this.emitLevels(computeBarLevels(analyser, freqData, timeData));
+      return { ok: true };
     } catch (error) {
-      if (op !== this.operationId) return false;
+      if (op !== this.operationId) {
+        return { ok: false, error: "Capture cancelled", cancelled: true };
+      }
       this.releaseCaptureResources();
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
-        error: describeMicError(error),
-      });
-      return false;
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      return { ok: false, error: describeMicError(error) };
     }
   }
 
-  async stopAndTranscribe(): Promise<VoiceTranscribeOutcome | null> {
-    if (this.snapshot.status !== "listening") return null;
+  async stopCaptureAndTranscribe(): Promise<VoiceStopTranscribeResult> {
     this.operationId += 1;
     const op = this.operationId;
     const chunks = this.captureChunks;
@@ -571,85 +544,58 @@ export class VoiceSessionController {
     this.captureChunks = [];
     this.capturedSamples = 0;
     this.releaseCaptureResources();
+    this.emitLevels(IDLE_VOICE_LEVELS);
 
     const minSamples = Math.max(1, Math.round(sampleRate * MIN_CAPTURE_SECONDS));
     if (totalSamples < minSamples) {
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
+      return {
+        ok: false,
         error: "No microphone audio captured — speak clearly and try again.",
-      });
-      return null;
+      };
     }
 
     const merged = mergeFloat32Chunks(chunks, totalSamples);
     const wavBytes = encodePcm16Wav(merged, sampleRate, 16000);
-
-    this.update({
-      status: "transcribing",
-      levels: IDLE_VOICE_LEVELS,
-      error: null,
-    });
-
     const outcome = await this.options.transcribe(wavBytes);
-    if (op !== this.operationId) return null;
-
+    if (op !== this.operationId) {
+      return { ok: false, error: "Transcription cancelled", cancelled: true };
+    }
     if (!outcome.ok) {
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
-        error: outcome.error,
-      });
-      return outcome;
+      return { ok: false, error: outcome.error };
     }
 
     const transcript = outcome.text.trim();
-    this.update({
-      status: "idle",
-      levels: IDLE_VOICE_LEVELS,
-      error: transcript.length === 0 ? "No speech detected — try speaking closer to the mic." : null,
-      transcript,
-      engineMeta: formatEngineMeta(outcome.engine, outcome.latencyMs),
-    });
-    return { ...outcome, text: transcript };
+    const engineMeta = formatEngineMeta(outcome.engine, outcome.latencyMs);
+    this.options.onEngineMeta?.(engineMeta);
+    if (transcript.length === 0) {
+      return { ok: false, error: "No speech detected — try speaking closer to the mic." };
+    }
+    return { ok: true, text: transcript, engineMeta };
   }
 
-  async speak(request: VoiceSpeakRequest): Promise<boolean> {
+  async speak(request: VoiceSpeakRequest): Promise<VoiceSpeakPlaybackResult> {
     const cleanText = request.text.trim();
-    if (!cleanText) return false;
+    if (!cleanText) return { ok: false, error: "Nothing to speak." };
 
     this.operationId += 1;
     const op = this.operationId;
     this.releaseCaptureResources();
     this.releasePlaybackResources();
-
-    this.update({
-      status: "speaking",
-      levels: IDLE_VOICE_LEVELS,
-      error: null,
-    });
+    this.emitLevels(IDLE_VOICE_LEVELS);
 
     const outcome = await this.options.speak({ ...request, text: cleanText });
-    if (op !== this.operationId) return false;
-
+    if (op !== this.operationId) {
+      return { ok: false, error: "Speech cancelled", cancelled: true };
+    }
     if (!outcome.ok) {
-      this.update({
-        status: "error",
-        levels: IDLE_VOICE_LEVELS,
-        error: outcome.error,
-      });
-      return false;
+      return { ok: false, error: outcome.error };
     }
 
     const engineMeta = formatEngineMeta(outcome.engine, outcome.latencyMs);
+    this.options.onEngineMeta?.(engineMeta);
     if (typeof Audio === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
-      this.update({
-        status: "idle",
-        levels: IDLE_VOICE_LEVELS,
-        error: null,
-        engineMeta,
-      });
-      return true;
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      return { ok: true, completedSynchronously: true, engineMeta };
     }
 
     const wavCopy = new Uint8Array(outcome.audio.byteLength);
@@ -663,21 +609,17 @@ export class VoiceSessionController {
     const finishPlayback = (playbackError?: string) => {
       if (op !== this.operationId) return;
       this.releasePlaybackResources();
-      this.update({
-        status: playbackError ? "error" : "idle",
-        levels: IDLE_VOICE_LEVELS,
-        error: playbackError ?? null,
-        engineMeta,
-      });
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      this.options.onPlaybackEnded?.(playbackError);
     };
 
     audio.onplaying = () => {
       if (op !== this.operationId) return;
-      this.update({ levels: computeWavPlaybackLevels(wavCopy, audio.currentTime) });
+      this.emitLevels(computeWavPlaybackLevels(wavCopy, audio.currentTime));
     };
     audio.ontimeupdate = () => {
       if (op !== this.operationId || !this.playbackAudio) return;
-      this.update({ levels: computeWavPlaybackLevels(wavCopy, audio.currentTime) });
+      this.emitLevels(computeWavPlaybackLevels(wavCopy, audio.currentTime));
     };
     audio.onended = () => {
       finishPlayback();
@@ -686,27 +628,30 @@ export class VoiceSessionController {
       finishPlayback("Audio playback failed for synthesized speech.");
     };
 
-    this.update({ engineMeta, levels: computeWavPlaybackLevels(wavCopy, 0) });
+    this.emitLevels(computeWavPlaybackLevels(wavCopy, 0));
 
     try {
       await audio.play();
       if (op !== this.operationId) {
         this.releasePlaybackResources();
-        return false;
+        return { ok: false, error: "Speech cancelled", cancelled: true };
       }
-      return true;
+      return { ok: true, completedSynchronously: false, engineMeta };
     } catch (error) {
-      if (op !== this.operationId) return false;
+      if (op !== this.operationId) {
+        return { ok: false, error: "Speech cancelled", cancelled: true };
+      }
       const isAutoplay =
         (error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError";
       this.releasePlaybackResources();
-      this.update({
-        status: isAutoplay ? "error" : "idle",
-        levels: IDLE_VOICE_LEVELS,
-        error: isAutoplay ? "Audio playback blocked by browser — click Test Voice to enable sound." : null,
-        engineMeta,
-      });
-      return !isAutoplay;
+      this.emitLevels(IDLE_VOICE_LEVELS);
+      if (isAutoplay) {
+        return {
+          ok: false,
+          error: "Audio playback blocked by browser — click Test Voice to enable sound.",
+        };
+      }
+      return { ok: true, completedSynchronously: true, engineMeta };
     }
   }
 
@@ -716,11 +661,7 @@ export class VoiceSessionController {
     this.capturedSamples = 0;
     this.releaseCaptureResources();
     this.releasePlaybackResources();
-    this.update({
-      status: "idle",
-      levels: IDLE_VOICE_LEVELS,
-      error: null,
-    });
+    this.emitLevels(IDLE_VOICE_LEVELS);
   }
 
   dispose(): void {
@@ -729,6 +670,5 @@ export class VoiceSessionController {
     this.capturedSamples = 0;
     this.releaseCaptureResources();
     this.releasePlaybackResources();
-    this.listeners.clear();
   }
 }

@@ -6,6 +6,9 @@ import {
   Session,
   VIBEMUX_VERSION,
   Worktree,
+  authenticateAgentBridgeActor,
+  authenticateBridgeActor,
+  authenticateHumanBridgeActor,
   decodeBase64UrlToUtf8,
   formatBytes,
   isValidEntityId,
@@ -299,7 +302,9 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
 
     provide Bridge.machine() {
       const m = try Bridge.Machine
-      try m.send({ type: "registerNode", nodeId: "pi-home", label: "Raspberry Pi", kind: "NodeRaspberryPi" }, "ActorHuman")
+      const human = authenticateHumanBridgeActor()
+      const agent = authenticateAgentBridgeActor()
+      try m.send({ type: "registerNode", nodeId: "pi-home", label: "Raspberry Pi", kind: "NodeRaspberryPi" }, human)
       try m.send(
         {
           type: "requestTask",
@@ -310,14 +315,14 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
           targetNodeId: "pi-home",
           requiresApproval: true,
         },
-        "ActorAgent",
+        agent,
       )
-      const unapprovedStartTag = m.send({ type: "startTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
-      const agentApproveTag = m.send({ type: "approveTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
-      const agentRejectTag = m.send({ type: "rejectTask", taskId: "task-1" }, "ActorAgent") catch (error) => error._tag
-      try m.send({ type: "approveTask", taskId: "task-1" }, "ActorHuman")
-      try m.send({ type: "startTask", taskId: "task-1" }, "ActorAgent")
-      const completed = try m.send({ type: "completeTask", taskId: "task-1", summary: safeSummary }, "ActorAgent")
+      const unapprovedStartTag = m.send({ type: "startTask", taskId: "task-1" }, agent) catch (error) => error._tag
+      const agentApproveTag = m.receive({ type: "approveTask", taskId: "task-1" }, agent) catch (error) => error._tag
+      const agentRejectTag = m.receive({ type: "rejectTask", taskId: "task-1" }, agent) catch (error) => error._tag
+      try m.send({ type: "approveTask", taskId: "task-1" }, human)
+      try m.send({ type: "startTask", taskId: "task-1" }, agent)
+      const completed = try m.send({ type: "completeTask", taskId: "task-1", summary: safeSummary }, agent)
 
       try m.send(
         {
@@ -329,9 +334,9 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
           targetNodeId: "pi-home",
           requiresApproval: true,
         },
-        "ActorAgent",
+        authenticateBridgeActor("ActorAgent"),
       )
-      const rejected = try m.send({ type: "rejectTask", taskId: "task-2" }, "ActorHuman")
+      const rejected = try m.send({ type: "rejectTask", taskId: "task-2" }, authenticateBridgeActor("ActorHuman"))
 
       try Effect.try(() => {
         assert.strictEqual(unapprovedStartTag, "Rejected")

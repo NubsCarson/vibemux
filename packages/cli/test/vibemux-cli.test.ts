@@ -1725,4 +1725,116 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(workDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("chats ls/read/resume and node ssh-hosts/ssh commands work end-to-end", async () => {
+    const dataDir = makeTempDir("vibemux-cli-chats-data-");
+    const fakeHome = makeTempDir("vibemux-cli-chats-home-");
+    const repoDir = makeTempDir("vibemux-cli-chats-repo-");
+    const binDir = makeTempDir("vibemux-cli-chats-bin-");
+
+    const claudeId = "12345678-aaaa-bbbb-cccc-1234567890ab";
+    const claudeDir = path.join(fakeHome, ".claude", "projects", "-Users-test-cli-repo");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, `${claudeId}.jsonl`),
+      [
+        JSON.stringify({
+          type: "user",
+          sessionId: claudeId,
+          cwd: repoDir,
+          timestamp: "2026-12-02T14:00:00Z",
+          message: { role: "user", content: "Inspect daemon chats route" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          sessionId: claudeId,
+          cwd: repoDir,
+          timestamp: "2026-12-02T14:00:05Z",
+          message: { role: "assistant", content: [{ type: "text", text: "All routes are authenticated." }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const sshDir = path.join(fakeHome, ".ssh");
+    fs.mkdirSync(sshDir, { recursive: true });
+    const sshConfigPath = path.join(sshDir, "config");
+    fs.writeFileSync(
+      sshConfigPath,
+      "Host github.com\n  HostName github.com\n\nHost elizavps\n  HostName 203.0.113.20\n  User root\n",
+      "utf8",
+    );
+
+    const fakeClaude = path.join(binDir, "claude");
+    fs.writeFileSync(fakeClaude, "#!/bin/sh\necho \"CLI_CLAUDE:$*\"\nsleep 1\n", { mode: 0o755 });
+    fs.chmodSync(fakeClaude, 0o755);
+    const fakeSsh = path.join(binDir, "ssh");
+    fs.writeFileSync(fakeSsh, "#!/bin/sh\necho \"CLI_SSH:$*\"\nsleep 1\n", { mode: 0o755 });
+    fs.chmodSync(fakeSsh, 0o755);
+
+    const prevPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${prevPath}`;
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: fakeHome,
+      sshConfigPath,
+      sshBinary: fakeSsh,
+      claudeBinary: fakeClaude,
+    });
+    try {
+      const lsRes = await runJson<{
+        readonly ok: boolean;
+        readonly chats: readonly { readonly id: string; readonly source: string; readonly title: string }[];
+        readonly counts: { readonly claude: number; readonly total: number };
+      }>(["chats", "ls", "--source", "claude", "--limit", "10", "--url", running.url]);
+      expect(lsRes.code).toBe(0);
+      expect(lsRes.payload.ok).toBe(true);
+      expect(lsRes.payload.data?.counts.claude).toBe(1);
+      expect(lsRes.payload.data?.chats[0]?.id).toBe(claudeId);
+
+      const readRes = await runJson<{
+        readonly ok: boolean;
+        readonly chat: { readonly messages: readonly { readonly role: string; readonly text: string }[] };
+      }>(["chats", "read", "claude", claudeId, "--url", running.url]);
+      expect(readRes.code).toBe(0);
+      expect(readRes.payload.data?.chat.messages.length).toBe(2);
+      expect(readRes.payload.data?.chat.messages[0]?.text).toBe("Inspect daemon chats route");
+
+      const resumeRes = await runJson<{
+        readonly ok: boolean;
+        readonly session: { readonly id: string; readonly harness: string };
+        readonly project: { readonly rootPath: string };
+      }>(["chats", "resume", "claude", claudeId, "--url", running.url]);
+      expect(resumeRes.code).toBe(0);
+      expect(resumeRes.payload.data?.session.harness).toBe("claude");
+      expect(resumeRes.payload.data?.project.rootPath).toBe(fs.realpathSync(repoDir));
+
+      const hostsRes = await runJson<{
+        readonly ok: boolean;
+        readonly hosts: readonly { readonly alias: string; readonly endpoint: string }[];
+      }>(["node", "ssh-hosts", "--url", running.url]);
+      expect(hostsRes.code).toBe(0);
+      expect(hostsRes.payload.data?.hosts).toEqual([
+        { alias: "elizavps", hostname: "203.0.113.20", user: "root", endpoint: "ssh://elizavps" },
+      ]);
+
+      const sshRes = await runJson<{
+        readonly ok: boolean;
+        readonly host: string;
+        readonly session: { readonly id: string };
+      }>(["node", "ssh", "elizavps", "--url", running.url]);
+      expect(sshRes.code).toBe(0);
+      expect(sshRes.payload.data?.host).toBe("elizavps");
+      expect(Boolean(sshRes.payload.data?.session.id)).toBe(true);
+    } finally {
+      process.env.PATH = prevPath;
+      await running.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

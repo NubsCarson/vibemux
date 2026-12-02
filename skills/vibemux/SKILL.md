@@ -70,6 +70,7 @@ Every `--json` command emits `{ "ok": true, "command": "<name>", "data": ... }` 
 - `VIBEMUX_TOKEN` — Bearer token for non-loopback listeners (loopback auto-discovers `~/.vibemux/admin.token` when unset)
 - `VIBEMUX_HOME` — persistent data directory (default `~/.vibemux`)
 - `VIBEMUX_BLUEBOX_URL` — optional loopback-only `http:` Bluebox base URL override for `/api/voice/*` (defaults to attached `bluebox` HTTP MCP URL stripped of `/mcp`, or `http://127.0.0.1:4290`; non-loopback or non-`http:` URLs are refused with `403 BLUEBOX_LOOPBACK_ONLY`)
+- `VIBEMUX_NODE_TOKEN_<NORMALIZED_ID>` — optional per-node Bearer token forwarded on outbound HTTP mesh dispatch (`POST ${endpoint}/api/ask`) for remote node `<nodeId>`
 - `VIBEMUX_SESSION` / `VIBEMUX_PROJECT` (and `VIBEMUX_SESSION_ID` / `VIBEMUX_PROJECT_ID`) — automatically injected into every spawned PTY
 
 ---
@@ -127,6 +128,15 @@ vibemux capture <sessionId> --lines 200 [--max-chars 65536] --json
 vibemux search "token rotation" --limit 25 --json
 ```
 
+### Real Local Chats Discovery & 1-Click Resume (`Antigravity`, `Claude Code`, `Codex`)
+Fast, bounded, secret-scrubbed read-only discovery across `~/.gemini/antigravity/brain`, `~/.claude/projects`, and `~/.codex/sessions`, with 1-click live PTY resume for Claude (`claude --resume <id>`) and Codex (`codex resume <id>`):
+
+```bash
+vibemux chats ls [--source all|antigravity|claude|codex] [--limit 30] --json
+vibemux chats read <antigravity|claude|codex> <id> [--max-messages 120] --json
+vibemux chats resume <claude|codex> <id> [--cwd /path/to/repo] [--permission-mode supervised] --json
+```
+
 ### Hidden Git Turn Checkpoints, Per-Turn Diff & Isolated Rollback
 Snapshots are saved to hidden refs `refs/vibemux/checkpoints/<sessionId>/<turn>` before prompts (`pre-prompt`) and on turn completion (`turn-complete`) without dirtying branches:
 
@@ -161,13 +171,17 @@ vibemux worktree prune <worktreeId> --json   # 409 MACHINE_REJECTED if dirty/unm
 
 ### Any-Agent-Through-Any-Agent Mesh, Approvals, Pairing, MCP & Skill
 ```bash
-# Mesh nodes & capability policies (deny-by-default 403 CAPABILITY_DENIED; --capabilities '*' resets unrestricted)
+# Mesh nodes, ~/.ssh/config discovery, interactive SSH PTYs & capability policies (deny-by-default 403 CAPABILITY_DENIED; --capabilities '*' resets unrestricted)
 vibemux node add --id win-gpu --name "Windows GPU" --kind WindowsGpu \
   --endpoint https://win-gpu.tailnet.ts.net:4390 --capabilities claude,codex --json
+vibemux node add --id elizavps --name "Eliza VPS" --kind LinuxVps \
+  --endpoint ssh://elizavps --capabilities shell,claude --json
 vibemux node policy win-gpu --online true --capabilities claude,codex --json
 vibemux node ls --json
+vibemux node ssh-hosts --json
+vibemux node ssh elizavps [--project <id>] [--command "uname -a"] --json
 
-# Cross-agent / cross-machine dispatch
+# Cross-agent / cross-machine dispatch (also supports @<nodeId>:<harness> e.g. @macbook-pro:claude in session send)
 vibemux ask "Audit auth middleware" --target codex --project myapp --json
 vibemux ask "Run CUDA eval suite" --target win-gpu --harness codex --approval --idempotency-key eval-01 --json
 
@@ -249,6 +263,8 @@ Feature query `\x1b]7501;?\x1b\\` (or BEL `\x07`) receives `\x1b]7501;ok\x1b\\` 
 - **Agent Skill Discovery:** `GET`/`HEAD` `/SKILL.md`, `/.well-known/agent-skills/vibemux/SKILL.md` (`text/markdown; charset=utf-8`, security headers, loopback-guarded when bound loopback)
 - **MCP:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0)
 - **Health & State:** `GET /api/health`, `GET /api/snapshot`, `GET /api/events` (SSE), `GET /api/sessions`, `GET /api/search?q=...&limit=25`
+- **Real Local Chats Discovery & Resume:** `GET /api/chats/discovered?limit=40&source=all|antigravity|claude|codex`, `GET /api/chats/discovered/:source/:id`, `POST /api/chats/discovered/:source/:id/resume`
 - **Sessions:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff}`, `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}`, `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
-- **Quotas, Worktrees, Mesh, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`
+- **Devices, SSH & Mesh Dispatch (with Bonjour `_vibemux._tcp` LAN discovery on non-loopback macOS listeners):** `GET /api/devices/ssh-hosts`, `POST /api/devices/ssh-session`, `POST /api/ask`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`
+- **Quotas, Worktrees, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`
 - **Bluebox Voice Relay (Authenticated, Loopback-Only Bluebox, Airgap-Protected):** `GET /api/voice/health` (`200` graceful degradation when offline; `403 BLUEBOX_LOOPBACK_ONLY` on non-loopback target), `GET /api/voice/voices`, `POST /api/voice/speak` (`audio/wav` + `X-Vibemux-Voice-{Engine,Id,Latency-Ms}`, or JSON via `?format=json` / `Accept: application/json`), `POST /api/voice/transcribe` (raw `audio/*` ≤12 MB or JSON `{ audioBase64, mimeType?, model?, language? }` ≤16 MB JSON / ≤12 MB decoded)

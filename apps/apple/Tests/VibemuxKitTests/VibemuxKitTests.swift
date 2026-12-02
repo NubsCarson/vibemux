@@ -295,7 +295,11 @@ struct VibemuxKitTests {
     @Test("Defaults loopback daemon port to 4390 to coexist with Bluebox on 4290")
     func defaultPort4390() {
         #expect(DaemonConnectionConfig.defaultLoopbackURL == "http://127.0.0.1:4390")
-        let cfg = DaemonConnectionConfig.loadDefault(environment: [:], defaults: UserDefaults(suiteName: "dev.vibemux.test.empty.\(UUID().uuidString)")!)
+        let cfg = DaemonConnectionConfig.loadDefault(
+            environment: [:],
+            defaults: UserDefaults(suiteName: "dev.vibemux.test.empty.\(UUID().uuidString)")!,
+            readKeychain: false
+        )
         #expect(cfg.baseURL == "http://127.0.0.1:4390")
     }
 
@@ -953,5 +957,408 @@ struct VibemuxKitTests {
         #expect(sttRes.engine == "phonon-2")
         #expect(sttRes.latencyMs == 92.0)
         #expect(sttRes.isFinal == true)
+    }
+
+    // MARK: - Discovered Chats, SSH Hosts & Multi-Device Route Tests
+
+    @Test("Decodes DiscoveredChatSummary, DiscoveredChatDetail, and SshHostRecord JSON matching daemon contract")
+    func decodeDiscoveredChatsAndSshHosts() throws {
+        let listJSON = #"""
+        {
+          "ok": true,
+          "chats": [
+            {
+              "id": "conv-ag-1",
+              "source": "antigravity",
+              "title": "Refactor Liquid Glass voice UX",
+              "preview": "Split dictate mic from conversational live voice.",
+              "cwd": "/Users/nubs/.gemini/antigravity/scratch/vibemux",
+              "projectName": "vibemux",
+              "updatedAt": 1764684000000,
+              "messageCount": 24,
+              "resumable": false,
+              "runState": "IDLE",
+              "nodeId": "local",
+              "deviceName": "MacBook-Pro.local"
+            },
+            {
+              "id": "sess-claude-9",
+              "source": "claude",
+              "title": "Fix Bluebox Kokoro streaming latency",
+              "preview": "Benchmarked Paradee-8M at 48ms TTFB.",
+              "cwd": "/Users/nubs/.gemini/antigravity/scratch/bluebox",
+              "projectName": "bluebox",
+              "updatedAt": 1764683500000,
+              "messageCount": 14,
+              "resumable": true,
+              "nodeId": "local",
+              "deviceName": "MacBook-Pro.local"
+            },
+            {
+              "id": "sess-codex-3",
+              "source": "codex",
+              "title": "Add Bonjour LAN advertiser",
+              "preview": "Wired dns-sd _vibemux._tcp on non-loopback bind.",
+              "updatedAt": 1764683000000,
+              "messageCount": 8,
+              "resumable": true,
+              "nodeId": "mac-studio",
+              "deviceName": "Mac-Studio.local"
+            }
+          ],
+          "counts": { "antigravity": 1, "claude": 1, "codex": 1, "total": 3 },
+          "scannedAt": 1764684010000
+        }
+        """#
+
+        let list = try JSONDecoder().decode(DiscoveredChatsListResponse.self, from: Data(listJSON.utf8))
+        #expect(list.ok == true)
+        #expect(list.chats.count == 3)
+        #expect(list.counts.total == 3)
+        #expect(list.chats[0].source == .antigravity)
+        #expect(list.chats[0].resumable == false)
+        #expect(list.chats[0].deviceName == "MacBook-Pro.local")
+        #expect(list.chats[1].source == .claude)
+        #expect(list.chats[1].resumable == true)
+        #expect(list.chats[1].subtitleLabel == "bluebox")
+        #expect(list.chats[2].source == .codex)
+        #expect(list.chats[2].nodeId == "mac-studio")
+
+        let detailJSON = #"""
+        {
+          "ok": true,
+          "chat": {
+            "summary": {
+              "id": "sess-claude-9",
+              "source": "claude",
+              "title": "Fix Bluebox Kokoro streaming latency",
+              "preview": "Benchmarked Paradee-8M at 48ms TTFB.",
+              "cwd": "/Users/nubs/.gemini/antigravity/scratch/bluebox",
+              "projectName": "bluebox",
+              "updatedAt": 1764683500000,
+              "messageCount": 2,
+              "resumable": true
+            },
+            "messages": [
+              { "role": "user", "text": "Benchmark Paradee-8M latency", "timestamp": 1764683400000 },
+              { "role": "assistant", "text": "Paradee-8M synthesized in 48ms.", "timestamp": 1764683500000 }
+            ],
+            "truncated": false
+          }
+        }
+        """#
+
+        let detailResp = try JSONDecoder().decode(DiscoveredChatDetailResponse.self, from: Data(detailJSON.utf8))
+        #expect(detailResp.ok == true)
+        #expect(detailResp.chat.messages.count == 2)
+        #expect(detailResp.chat.messages[0].isUser == true)
+        #expect(detailResp.chat.messages[1].isUser == false)
+        #expect(detailResp.chat.truncated == false)
+
+        let sshHostsJSON = #"""
+        {
+          "ok": true,
+          "hosts": [
+            { "alias": "elizavps", "hostname": "198.51.100.12", "user": "root", "port": 22, "endpoint": "ssh://elizavps" },
+            { "alias": "eliza-box", "hostname": "10.0.0.44", "user": "nubs", "port": 2222, "endpoint": "ssh://eliza-box" },
+            { "alias": "debian", "endpoint": "ssh://debian" }
+          ]
+        }
+        """#
+
+        let sshResp = try JSONDecoder().decode(SshHostsResponse.self, from: Data(sshHostsJSON.utf8))
+        #expect(sshResp.ok == true)
+        #expect(sshResp.hosts.count == 3)
+        #expect(sshResp.hosts[0].alias == "elizavps")
+        #expect(sshResp.hosts[0].connectionSummary == "root@198.51.100.12")
+        #expect(sshResp.hosts[1].connectionSummary == "nubs@10.0.0.44:2222")
+        #expect(sshResp.hosts[2].connectionSummary == "ssh://debian")
+    }
+
+    @Test("ComposerRoute supports multi-MacBook @<nodeId>:<harness> disambiguation cleanly")
+    func composerRouteMultiDeviceHarness() {
+        let route = ComposerRoute.nodeHarness(nodeId: "macbook-pro", harness: .claude)
+        #expect(route.label(defaultHarness: .codex) == "macbook-pro · Claude")
+        #expect(route.mentionPrefix == "@macbook-pro:claude")
+        #expect(route.composePrompt("run xcodebuild") == "@macbook-pro:claude run xcodebuild")
+        #expect(route.composePrompt("@mac-studio:codex test") == "@mac-studio:codex test")
+
+        let macNode = NodeRecord(
+            id: "macbook-pro",
+            name: "MacBook Pro M4",
+            kind: .mac,
+            endpoint: "http://100.64.0.10:4390",
+            online: true,
+            capabilities: ["claude", "codex", "shell"],
+            allowedCapabilities: ["claude", "codex"],
+            lastSeenAt: 1764684000000
+        )
+        #expect(ComposerRoute.selectableHarnesses(for: macNode) == [.claude, .codex])
+
+        let sshNode = NodeRecord(
+            id: "elizavps",
+            name: "Eliza VPS",
+            kind: .linuxVps,
+            endpoint: "ssh://elizavps",
+            online: true,
+            capabilities: ["claude"],
+            lastSeenAt: 1764684000000
+        )
+        #expect(ComposerRoute.selectableHarnesses(for: sshNode) == [.claude, .shell])
+    }
+
+    // MARK: - Dictate vs Live Voice Separation & Quiescence Reply Detection
+
+    @Test("Dictate inserts text into composer ONLY and NEVER opens Live Voice or speaks back")
+    @MainActor
+    func dictateNeverOpensOverlayOrSpeaksBack() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        var speakCallCount = 0
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/voice/speak" {
+                speakCallCount += 1
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+        let store = VibemuxStore(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"), client: client)
+        store.snapshot = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
+        store.selectedSessionId = "sess-root-1"
+
+        store.voice.inputMode = .dictate
+        store.voice.isOpen = false
+        store.voice.state = .transcribing
+
+        await store.voice.processTranscribedText("Check the iPhone pairing flow", mode: .dictate)
+
+        #expect(store.voice.pendingDraftTranscript == "Check the iPhone pairing flow")
+        #expect(store.voice.isOpen == false)
+        #expect(store.voice.inputMode == .idle)
+        #expect(store.voice.state == .idle)
+        #expect(store.voice.lastSpokenReply.isEmpty)
+
+        // Even when session output updates arrive, Dictate NEVER speaks back
+        store.voice.handleSessionUpdate(
+            sessionId: "sess-root-1",
+            text: "Agent finished checking the pairing flow.",
+            status: .done,
+            oscState: .done,
+            oscMessage: "Finished"
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        #expect(store.voice.lastSpokenReply.isEmpty)
+        #expect(speakCallCount == 0)
+    }
+
+    @Test("Live Voice reliably triggers Bluebox spoken reply on output quiescence even without OSC 7501 done")
+    @MainActor
+    func liveVoiceQuiescenceReplyFallbackWithoutOsc7501() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        final class SpeakRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var spokenTexts: [String] = []
+            func record(_ text: String) {
+                lock.lock()
+                spokenTexts.append(text)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return spokenTexts
+            }
+        }
+        let recorder = SpeakRecorder()
+        let syntheticWav = encodePcm16Wav(samples: Array(repeating: 0, count: 160), sampleRate: 16_000)
+
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/voice/speak" {
+                if let body = readRequestBody(request),
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let text = obj["text"] as? String
+                {
+                    recorder.record(text)
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "audio/wav",
+                        "X-Vibemux-Voice-Engine": "paradee-8m",
+                        "X-Vibemux-Voice-Id": "nubs_clone",
+                        "X-Vibemux-Voice-Latency-Ms": "52",
+                    ]
+                )!
+                return (resp, syntheticWav)
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+        let store = VibemuxStore(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"), client: client)
+        store.snapshot = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
+        store.selectedSessionId = "sess-root-1"
+        store.voice.replyQuiescenceNanoseconds = 40_000_000 // 40ms for fast deterministic test
+        store.voice.handsFreeLoop = false
+        store.voice.isOpen = true
+        store.voice.inputMode = .liveConversation
+
+        let baseline = "nubs@mac vibemux % \n"
+        store.sessionBuffers["sess-root-1"] = baseline
+        store.voice.beginWaitingForAgentReply(
+            sessionId: "sess-root-1",
+            baseline: baseline,
+            prompt: "Summarize the test status"
+        )
+
+        // Simulate a plain Claude/Codex/Shell session that NEVER sends OSC 7501 done (stays .working)
+        let afterReply = baseline + "Summarize the test status\nAll 20 Swift tests passed with zero warnings.\n"
+        store.sessionBuffers["sess-root-1"] = afterReply
+        store.voice.handleSessionUpdate(
+            sessionId: "sess-root-1",
+            text: afterReply,
+            status: .working,
+            oscState: .working,
+            oscMessage: ""
+        )
+
+        // Wait for quiescence timer + Bluebox /api/voice/speak synthesis round-trip
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        #expect(store.voice.lastSpokenReply == "All 20 Swift tests passed with zero warnings.")
+        #expect(recorder.snapshot() == ["All 20 Swift tests passed with zero warnings."])
+        store.voice.close()
+    }
+
+    // MARK: - QR Transient LAN Retry, Deduplication & Bonjour Formatting
+
+    @Test("redeemPairingLink retries transient LAN errors (Local Network prompt) and dedupes concurrent scans")
+    @MainActor
+    func qrPairingTransientRetryAndDedupe() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        final class AttemptCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var redeemCalls = 0
+            func nextRedeemCall() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                redeemCalls += 1
+                return redeemCalls
+            }
+            func count() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return redeemCalls
+            }
+        }
+
+        let counter = AttemptCounter()
+
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/pair/redeem" {
+                let n = counter.nextRedeemCall()
+                if n == 1 {
+                    throw URLError(.cannotConnectToHost)
+                }
+                if n == 2 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EHOSTUNREACH), userInfo: nil)
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (resp, Data(#"{"token":"vbm_paired_retry_ok","expiresAt":null,"label":"vibemux-ios"}"#.utf8))
+            }
+            if request.url?.path == "/api/snapshot" {
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (resp, Data(sampleSnapshotJSON.utf8))
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data(#"{"error":"Not found"}"#.utf8))
+        }
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"),
+            sessionConfiguration: sessionConfig
+        )
+        let store = VibemuxStore(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"), client: client)
+        let link = "vibemux://pair?url=http://192.168.1.42:4390&code=VBM-RETRY-1"
+
+        // Launch two concurrent redemptions for the exact same single-use code (simulating QR + onOpenURL race)
+        async let first = store.redeemPairingLink(link, deviceLabel: "vibemux-ios", retryDelaysNanoseconds: [15_000_000, 15_000_000, 15_000_000])
+        async let second = store.redeemPairingLink(link, deviceLabel: "vibemux-ios", retryDelaysNanoseconds: [15_000_000, 15_000_000, 15_000_000])
+        let (r1, r2) = await (first, second)
+
+        #expect(counter.count() == 3) // 2 transient failures + 1 success — NEVER duplicated to 6!
+        if case .success(let val1) = r1 {
+            #expect(val1.token == "vbm_paired_retry_ok")
+        } else {
+            Issue.record("Expected first redemption to succeed after transient retries")
+        }
+        if case .success(let val2) = r2 {
+            #expect(val2.token == "vbm_paired_retry_ok")
+        } else {
+            Issue.record("Expected deduped second redemption to share success result")
+        }
+
+        // Non-transient HTTP 410 expired code must NOT be retried
+        let expiredCounter = AttemptCounter()
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/pair/redeem" {
+                _ = expiredCounter.nextRedeemCall()
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 410,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (resp, Data(#"{"error":"Pairing code expired","code":"PAIR_EXPIRED"}"#.utf8))
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+
+        let expiredResult = await store.redeemPairingLink(
+            "vibemux://pair?url=http://192.168.1.42:4390&code=VBM-EXPIRED",
+            deviceLabel: "vibemux-ios",
+            retryDelaysNanoseconds: [10_000_000, 10_000_000]
+        )
+        #expect(expiredCounter.count() == 1)
+        if case .failure(let err) = expiredResult {
+            #expect((err as? DaemonClientError)?.httpStatus == 410)
+        } else {
+            Issue.record("Expected HTTP 410 pairing redemption to fail without retrying")
+        }
+
+        // Verify Bonjour display name and baseURL formatting
+        let mac = DiscoveredBonjourMac(id: "mbp", name: "Nubs MacBook Pro Vibemux", host: "192.168.1.42", port: 4390, baseURL: "http://192.168.1.42:4390")
+        #expect(mac.displayName == "Nubs MacBook Pro")
+        #expect(DiscoveredBonjourMac.formatBaseURL(host: "192.168.1.42%en0", port: 4390) == "http://192.168.1.42:4390")
+        #expect(DiscoveredBonjourMac.formatBaseURL(host: "fe80::1%en0", port: 4390) == "http://[fe80::1]:4390")
+
+        store.stop()
     }
 }

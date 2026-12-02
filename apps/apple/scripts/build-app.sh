@@ -201,6 +201,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_vibemux._tcp</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Vibemux connects to your local or Tailscale daemon to stream live agent sessions.</string>
     <key>NSMicrophoneUsageDescription</key>

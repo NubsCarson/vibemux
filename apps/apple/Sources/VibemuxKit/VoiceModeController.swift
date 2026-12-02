@@ -8,7 +8,13 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Voice Mode State
+// MARK: - Voice Mode State & Input Mode
+
+public enum VoiceInputMode: Equatable, Sendable {
+    case idle
+    case dictate
+    case liveConversation
+}
 
 public enum VoiceModeState: Equatable, Sendable {
     case idle
@@ -186,17 +192,18 @@ public enum VoiceReplyFormatter {
         before: String,
         after: String,
         oscMessage: String = "",
+        userPrompt: String = "",
         maxLength: Int = defaultMaxLength
     ) -> String {
         let cap = max(24, maxLength)
         let rawDelta = computeDelta(before: before, after: after)
-        let cleanedDelta = cleanForSpeech(rawDelta)
+        let cleanedDelta = cleanForSpeech(rawDelta, echoedPrompt: userPrompt)
 
         if hasSubstantiveSpeech(cleanedDelta) {
             return truncateNaturally(cleanedDelta, maxLength: cap)
         }
 
-        let cleanedOsc = cleanForSpeech(oscMessage)
+        let cleanedOsc = cleanForSpeech(oscMessage, echoedPrompt: userPrompt)
         if hasSubstantiveSpeech(cleanedOsc),
            !genericOscStates.contains(cleanedOsc.lowercased())
         {
@@ -241,11 +248,12 @@ public enum VoiceReplyFormatter {
         return after
     }
 
-    private static func cleanForSpeech(_ raw: String) -> String {
+    private static func cleanForSpeech(_ raw: String, echoedPrompt: String = "") -> String {
         guard !raw.isEmpty else { return "" }
 
         let stripped = AnsiParser.stripANSI(raw)
         let withoutFences = stripFencedCodeBlocks(stripped)
+        let normalizedPrompt = collapseSpaces(echoedPrompt).lowercased()
 
         let rawLines = withoutFences.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var sentences: [String] = []
@@ -259,6 +267,12 @@ public enum VoiceReplyFormatter {
 
             let spokenLine = sanitizeProseLine(trimmed)
             guard hasSubstantiveSpeech(spokenLine) else { continue }
+            if !normalizedPrompt.isEmpty {
+                let normalizedLine = spokenLine.lowercased()
+                if normalizedLine == normalizedPrompt {
+                    continue
+                }
+            }
             sentences.append(spokenLine)
         }
 
@@ -660,7 +674,7 @@ private final class VoiceAudioCaptureSession: @unchecked Sendable {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
+            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
         )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
     }
@@ -695,6 +709,7 @@ private final class VoicePlayerDelegate: NSObject, AVAudioPlayerDelegate, @unche
 public final class VoiceModeController {
     // Public Observable UI State
     public var isOpen = false
+    public var inputMode: VoiceInputMode = .idle
     public var state: VoiceModeState = .idle
     public var health: VoiceHealthResponse?
     public var isLoadingHealth = false
@@ -714,6 +729,17 @@ public final class VoiceModeController {
     public var lastTtsLatencyMs: Double?
 
     public var activeRoute: ComposerRoute = .direct
+
+    /// Configurable quiescence fallback delay (default 1.8s) for CLIs/shells without OSC 7501 completion signals.
+    public var replyQuiescenceNanoseconds: UInt64 = 1_800_000_000
+
+    public var isDictating: Bool {
+        inputMode == .dictate && (state == .listening || state == .transcribing)
+    }
+
+    public var isLiveVoiceActive: Bool {
+        isOpen && inputMode == .liveConversation
+    }
 
     // Persisted Preferences
     public var selectedVoiceId: String {
@@ -752,11 +778,13 @@ public final class VoiceModeController {
     private var playbackMeterTask: Task<Void, Never>?
     private var activeWorkTask: Task<Void, Never>?
 
-    // Agent Reply Tracking
+    // Agent Reply Tracking (Live Conversation ONLY)
     private var waitingSessionId: String?
     private var baselineOutput: String = ""
+    private var lastSentVoicePrompt: String = ""
     private var sawWorkingTransition = false
-    private var lastObservedTextCount = 0
+    private var lastObservedText: String = ""
+    private var lastObservedOscMessage: String = ""
     private var replySettleTask: Task<Void, Never>?
     private var waitingTimeoutTask: Task<Void, Never>?
 
@@ -778,7 +806,8 @@ public final class VoiceModeController {
 
     public static let fallbackTtsModels: [String] = ["paradee-8m", "kokoro-82m"]
 
-    private static let autoStopSilenceSeconds: TimeInterval = 1.4
+    private static let autoStopSilenceSeconds: TimeInterval = 1.35
+    private static let dictateAutoStopSilenceSeconds: TimeInterval = 1.65
     private static let maxCaptureSeconds: TimeInterval = 60.0
 
     public init(store: VibemuxStore? = nil, defaults: UserDefaults = .standard) {
@@ -852,18 +881,82 @@ public final class VoiceModeController {
 
     // MARK: - Public Lifecycle & Controls
 
-    public func toggleOpen(route: ComposerRoute? = nil) {
+    /// Toggles fast local Bluebox STT dictation directly into the composer TextField (NEVER speaks back or opens Live Voice overlay).
+    public func toggleDictate() {
+        if inputMode == .dictate {
+            switch state {
+            case .listening:
+                stopListeningAndTranscribe()
+            case .transcribing:
+                cancelDictate()
+            default:
+                cancelDictate()
+            }
+        } else {
+            startDictate()
+        }
+    }
+
+    /// Begins fast inline Dictate STT recording into the composer box.
+    public func startDictate() {
+        if isOpen {
+            close()
+        }
+        stopAllAudioAndWatchers()
+        inputMode = .dictate
+        isOpen = false
+        PlatformHaptics.lightImpact()
+
+        activeWorkTask?.cancel()
+        activeWorkTask = Task { [weak self] in
+            guard let self else { return }
+            if self.health?.available != true {
+                let ok = await self.refreshHealth(surfaceErrorsInState: false)
+                guard !Task.isCancelled, self.inputMode == .dictate else { return }
+                if !ok {
+                    let msg = self.health?.error?.nilIfEmpty ?? "Bluebox Voice OS is offline — start Bluebox on :4290 to dictate."
+                    self.inputMode = .idle
+                    self.state = .idle
+                    self.store?.showBanner(.error, msg)
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.inputMode == .dictate else { return }
+            await self.startListening(for: .dictate)
+        }
+    }
+
+    public func cancelDictate() {
+        guard inputMode == .dictate else { return }
+        stopAllAudioAndWatchers()
+        inputMode = .idle
+        state = .idle
+        #if os(iOS)
+        VoiceAudioCaptureSession.deactivateIOSAudioSession()
+        #endif
+    }
+
+    /// Toggles full two-way Conversational Live Voice Mode (Waveform icon / ⇧⌘V).
+    public func toggleLiveVoice(route: ComposerRoute? = nil) {
         if let route {
             activeRoute = route
         }
-        if isOpen {
+        if isOpen && inputMode == .liveConversation {
             close()
         } else {
             open(autoStartListening: true)
         }
     }
 
+    public func toggleOpen(route: ComposerRoute? = nil) {
+        toggleLiveVoice(route: route)
+    }
+
     public func open(autoStartListening: Bool = true) {
+        if inputMode == .dictate {
+            cancelDictate()
+        }
+        inputMode = .liveConversation
         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
             isOpen = true
         }
@@ -871,10 +964,10 @@ public final class VoiceModeController {
         activeWorkTask?.cancel()
         activeWorkTask = Task { [weak self] in
             guard let self else { return }
-            let ok = await self.refreshHealth()
-            guard !Task.isCancelled, self.isOpen else { return }
+            let ok = await self.refreshHealth(surfaceErrorsInState: true)
+            guard !Task.isCancelled, self.isOpen, self.inputMode == .liveConversation else { return }
             if ok && autoStartListening {
-                await self.startListening()
+                await self.startListening(for: .liveConversation)
             }
         }
     }
@@ -883,6 +976,7 @@ public final class VoiceModeController {
         stopAllAudioAndWatchers()
         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
             isOpen = false
+            inputMode = .idle
             state = .idle
         }
         #if os(iOS)
@@ -892,6 +986,10 @@ public final class VoiceModeController {
 
     /// Cancels any active capture, transcription, wait, or speech; closes Voice Mode if already idle.
     public func cancel() {
+        if inputMode == .dictate {
+            cancelDictate()
+            return
+        }
         if state == .idle {
             close()
             return
@@ -901,7 +999,7 @@ public final class VoiceModeController {
     }
 
     @discardableResult
-    public func refreshHealth() async -> Bool {
+    public func refreshHealth(surfaceErrorsInState: Bool = true) async -> Bool {
         guard let store else { return false }
         isLoadingHealth = true
         defer { isLoadingHealth = false }
@@ -912,7 +1010,9 @@ public final class VoiceModeController {
             reconcileDefaults(with: response)
             if !response.available {
                 let reason = response.error?.nilIfEmpty ?? "Bluebox Voice OS is offline at \(response.blueboxUrl.isEmpty ? "127.0.0.1:4290" : response.blueboxUrl)."
-                self.state = .error(reason)
+                if surfaceErrorsInState {
+                    self.state = .error(reason)
+                }
                 return false
             }
             if case .error = state, !micPermissionDenied {
@@ -920,23 +1020,29 @@ public final class VoiceModeController {
             }
             return true
         } catch {
-            self.state = .error(error.localizedDescription)
+            if surfaceErrorsInState {
+                self.state = .error(error.localizedDescription)
+            }
             return false
         }
     }
 
     public func primaryActionTapped() {
         PlatformHaptics.lightImpact()
+        if inputMode == .dictate {
+            toggleDictate()
+            return
+        }
         switch state {
         case .idle, .error:
             activeWorkTask?.cancel()
             activeWorkTask = Task { [weak self] in
                 guard let self else { return }
                 if self.health?.available != true {
-                    let ok = await self.refreshHealth()
+                    let ok = await self.refreshHealth(surfaceErrorsInState: true)
                     guard ok else { return }
                 }
-                await self.startListening()
+                await self.startListening(for: .liveConversation)
             }
         case .listening:
             stopListeningAndTranscribe()
@@ -948,29 +1054,51 @@ public final class VoiceModeController {
     }
 
     public func bargeInAndListen() {
+        guard isOpen && inputMode == .liveConversation else { return }
         PlatformHaptics.lightImpact()
         stopPlaybackOnly()
         cancelReplyWatchers()
         activeWorkTask?.cancel()
         activeWorkTask = Task { [weak self] in
-            await self?.startListening()
+            await self?.startListening(for: .liveConversation)
         }
     }
 
     public func startListening() async {
-        guard isOpen else { return }
+        await startListening(for: inputMode == .dictate ? .dictate : .liveConversation)
+    }
+
+    public func startListening(for mode: VoiceInputMode) async {
+        switch mode {
+        case .idle:
+            return
+        case .dictate:
+            guard !isOpen, inputMode == .dictate else { return }
+        case .liveConversation:
+            guard isOpen, inputMode == .liveConversation else { return }
+        }
+
         stopAllAudioAndWatchers()
 
         let permitted = await requestMicrophonePermission()
-        guard !Task.isCancelled, isOpen else { return }
+        guard !Task.isCancelled else { return }
+        if mode == .dictate, (isOpen || inputMode != .dictate) { return }
+        if mode == .liveConversation, (!isOpen || inputMode != .liveConversation) { return }
 
         guard permitted else {
             micPermissionDenied = true
             #if os(macOS)
-            state = .error("Microphone permission denied. Enable Vibemux in Privacy & Security → Microphone.")
+            let denialMessage = "Microphone permission denied. Enable Vibemux in Privacy & Security → Microphone."
             #else
-            state = .error("Microphone permission denied. Enable Microphone access in iOS Settings.")
+            let denialMessage = "Microphone permission denied. Enable Microphone access in iOS Settings."
             #endif
+            if mode == .dictate {
+                inputMode = .idle
+                state = .idle
+                store?.showBanner(.error, denialMessage)
+            } else {
+                state = .error(denialMessage)
+            }
             return
         }
         micPermissionDenied = false
@@ -979,7 +1107,13 @@ public final class VoiceModeController {
         do {
             try session.start()
         } catch {
-            state = .error(error.localizedDescription)
+            if mode == .dictate {
+                inputMode = .idle
+                state = .idle
+                store?.showBanner(.error, error.localizedDescription)
+            } else {
+                state = .error(error.localizedDescription)
+            }
             return
         }
 
@@ -999,10 +1133,14 @@ public final class VoiceModeController {
                 self.inputLevel = m.level
                 self.pushWaveformLevel(max(0.05, m.level))
 
-                // Auto-Silence VAD in Hands-Free mode (or safety cap at 60s)
-                let silenceTriggered = self.handsFreeLoop
+                // Auto-Silence VAD (both Dictate & Hands-Free Live Voice) or safety cap at 60s
+                let silenceThreshold = mode == .dictate
+                    ? Self.dictateAutoStopSilenceSeconds
+                    : Self.autoStopSilenceSeconds
+                let autoStopEnabled = mode == .dictate || self.handsFreeLoop
+                let silenceTriggered = autoStopEnabled
                     && m.hasDetectedSpeech
-                    && m.silenceDuration >= Self.autoStopSilenceSeconds
+                    && m.silenceDuration >= silenceThreshold
                 let maxLengthReached = m.elapsedDuration >= Self.maxCaptureSeconds
 
                 if silenceTriggered || maxLengthReached {
@@ -1017,9 +1155,13 @@ public final class VoiceModeController {
         capturePollTask?.cancel()
         capturePollTask = nil
 
+        let mode = inputMode
         guard let capture = captureSession else {
             if state == .listening {
                 state = .idle
+                if mode == .dictate {
+                    inputMode = .idle
+                }
             }
             return
         }
@@ -1031,6 +1173,12 @@ public final class VoiceModeController {
         guard pcmSamples.count >= 3_200 else {
             resetWaveform(baseline: 0.04)
             state = .idle
+            if mode == .dictate {
+                inputMode = .idle
+                #if os(iOS)
+                VoiceAudioCaptureSession.deactivateIOSAudioSession()
+                #endif
+            }
             return
         }
 
@@ -1043,7 +1191,7 @@ public final class VoiceModeController {
         state = .transcribing
         activeWorkTask?.cancel()
         activeWorkTask = Task { [weak self] in
-            await self?.runTranscriptionAndDispatch(wavData: wavData)
+            await self?.runTranscriptionAndDispatch(wavData: wavData, mode: mode)
         }
     }
 
@@ -1056,7 +1204,7 @@ public final class VoiceModeController {
         activeWorkTask = Task { [weak self] in
             guard let self else { return }
             if self.health == nil {
-                _ = await self.refreshHealth()
+                _ = await self.refreshHealth(surfaceErrorsInState: true)
             }
             await self.synthesizeAndSpeak(text: sample, resumeListeningAfter: false)
         }
@@ -1104,7 +1252,20 @@ public final class VoiceModeController {
         #endif
     }
 
-    // MARK: - Session Output Observer (Duplex Agent Reply Loop)
+    // MARK: - Session Output Observer (Duplex Agent Reply Loop — Live Conversation ONLY)
+
+    public func beginWaitingForAgentReply(sessionId: String, baseline: String, prompt: String = "") {
+        guard isOpen, inputMode == .liveConversation else { return }
+        cancelReplyWatchers()
+        waitingSessionId = sessionId
+        baselineOutput = baseline
+        lastSentVoicePrompt = prompt
+        lastObservedText = baseline
+        lastObservedOscMessage = ""
+        sawWorkingTransition = false
+        state = .waitingForAgent
+        armWaitingTimeout(for: sessionId)
+    }
 
     public func handleSessionUpdate(
         sessionId: String,
@@ -1113,21 +1274,28 @@ public final class VoiceModeController {
         oscState: Osc7501State,
         oscMessage: String
     ) {
-        guard isOpen, state == .waitingForAgent, waitingSessionId == sessionId else { return }
+        // Strict isolation: Dictate mode NEVER watches session output or speaks back!
+        guard isOpen,
+              inputMode == .liveConversation,
+              state == .waitingForAgent,
+              waitingSessionId == sessionId
+        else { return }
 
         if status == .working || oscState == .working {
             sawWorkingTransition = true
         }
 
-        let textChanged = text.count != lastObservedTextCount && text != baselineOutput
+        let textChanged = (text != lastObservedText) && (text != baselineOutput)
         if textChanged {
-            lastObservedTextCount = text.count
+            lastObservedText = text
         }
+        lastObservedOscMessage = oscMessage
 
         let extracted = VoiceReplyFormatter.extractSpokenReply(
             before: baselineOutput,
             after: text,
-            oscMessage: oscMessage
+            oscMessage: oscMessage,
+            userPrompt: lastSentVoicePrompt
         )
 
         let explicitCompletion = (status == .done || status == .blocked || oscState == .done || oscState == .blocked)
@@ -1138,22 +1306,37 @@ public final class VoiceModeController {
             return
         }
 
-        // Quiet-settle fallback for plain shells or CLIs without OSC 7501 completion signals
-        if textChanged, !extracted.isEmpty, status != .working, oscState != .working {
+        // Quiescence fallback (~1.8s after new non-empty output chunks arrive):
+        // Works reliably even for standard Claude/Codex/Shell sessions without OSC 7501 completion signals!
+        if textChanged && !extracted.isEmpty {
             replySettleTask?.cancel()
+            let settleNs = replyQuiescenceNanoseconds
             replySettleTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_550_000_000)
+                try? await Task.sleep(nanoseconds: settleNs)
                 guard let self, !Task.isCancelled else { return }
-                guard self.isOpen, self.state == .waitingForAgent, self.waitingSessionId == sessionId else { return }
-                guard let store = self.store, let session = store.sessions.first(where: { $0.id == sessionId }) else { return }
-                let latestStatus = store.effectiveStatus(for: session)
-                let latestOsc = store.effectiveOscState(for: session)
-                guard latestStatus != .working, latestOsc != .working else { return }
+                guard self.isOpen,
+                      self.inputMode == .liveConversation,
+                      self.state == .waitingForAgent,
+                      self.waitingSessionId == sessionId
+                else { return }
+
+                let latestText: String
+                let latestOsc: String
+                if let store = self.store, let session = store.sessions.first(where: { $0.id == sessionId }) {
+                    let storeText = store.effectiveText(for: session)
+                    latestText = storeText.count >= self.lastObservedText.count ? storeText : self.lastObservedText
+                    let storeOsc = store.effectiveOscMessage(for: session)
+                    latestOsc = storeOsc.isEmpty ? self.lastObservedOscMessage : storeOsc
+                } else {
+                    latestText = self.lastObservedText
+                    latestOsc = self.lastObservedOscMessage
+                }
 
                 let finalReply = VoiceReplyFormatter.extractSpokenReply(
                     before: self.baselineOutput,
-                    after: store.effectiveText(for: session),
-                    oscMessage: store.effectiveOscMessage(for: session)
+                    after: latestText,
+                    oscMessage: latestOsc,
+                    userPrompt: self.lastSentVoicePrompt
                 )
                 if !finalReply.isEmpty {
                     self.triggerSpokenReply(finalReply)
@@ -1164,27 +1347,70 @@ public final class VoiceModeController {
 
     // MARK: - Internal Pipeline
 
-    private func runTranscriptionAndDispatch(wavData: Data) async {
+    private func runTranscriptionAndDispatch(wavData: Data, mode: VoiceInputMode) async {
         guard let store else {
             state = .idle
+            if mode == .dictate { inputMode = .idle }
             return
         }
 
         do {
             let sttModel = health?.defaultSttModel.nilIfEmpty
             let response = try await store.client.transcribeVoice(wavData: wavData, model: sttModel)
-            guard !Task.isCancelled, isOpen else { return }
+            guard !Task.isCancelled else { return }
 
             self.lastSttEngine = response.engine ?? sttModel
             self.lastSttLatencyMs = response.latencyMs
 
             let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            await processTranscribedText(cleaned, mode: mode)
+        } catch {
+            guard !Task.isCancelled else { return }
+            if mode == .dictate {
+                inputMode = .idle
+                state = .idle
+                store.showBanner(.error, error.localizedDescription)
+                #if os(iOS)
+                VoiceAudioCaptureSession.deactivateIOSAudioSession()
+                #endif
+            } else {
+                state = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Processes a completed STT transcript strictly according to `VoiceInputMode` (`.dictate` inserts into composer ONLY; `.liveConversation` sends & speaks back).
+    public func processTranscribedText(_ rawText: String, mode: VoiceInputMode) async {
+        let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch mode {
+        case .idle:
+            state = .idle
+            return
+
+        case .dictate:
+            // Dictate NEVER opens the full studio overlay, NEVER auto-sends, and NEVER speaks back!
+            if !cleaned.isEmpty {
+                transcript = cleaned
+                pendingDraftTranscript = cleaned
+                PlatformHaptics.success()
+            }
+            inputMode = .idle
+            state = .idle
+            #if os(iOS)
+            VoiceAudioCaptureSession.deactivateIOSAudioSession()
+            #endif
+            return
+
+        case .liveConversation:
+            guard isOpen, inputMode == .liveConversation else { return }
+
             guard !cleaned.isEmpty else {
                 transcript = ""
                 if handsFreeLoop {
                     try? await Task.sleep(nanoseconds: 350_000_000)
-                    guard !Task.isCancelled, isOpen else { return }
-                    await startListening()
+                    guard !Task.isCancelled, isOpen, inputMode == .liveConversation else { return }
+                    await startListening(for: .liveConversation)
                 } else {
                     state = .idle
                 }
@@ -1194,35 +1420,38 @@ public final class VoiceModeController {
             transcript = cleaned
             PlatformHaptics.success()
 
-            if autoSend, let session = store.selectedSession, !session.archived {
+            if autoSend, let store, let session = store.selectedSession, !session.archived {
                 let finalPrompt = activeRoute.composePrompt(cleaned) ?? cleaned
                 let baseline = store.effectiveText(for: session)
 
                 if autoSpeakReplies {
-                    waitingSessionId = session.id
-                    baselineOutput = baseline
-                    lastObservedTextCount = baseline.count
-                    sawWorkingTransition = false
-                    state = .waitingForAgent
-                    armWaitingTimeout(for: session.id)
+                    beginWaitingForAgentReply(sessionId: session.id, baseline: baseline, prompt: finalPrompt)
                 } else {
                     state = .idle
                 }
 
                 await store.sendPrompt(text: finalPrompt, mode: .auto)
 
-                if !autoSpeakReplies && handsFreeLoop && isOpen {
+                if autoSpeakReplies,
+                   state == .waitingForAgent,
+                   let refreshedSession = store.sessions.first(where: { $0.id == session.id })
+                {
+                    handleSessionUpdate(
+                        sessionId: session.id,
+                        text: store.effectiveText(for: refreshedSession),
+                        status: store.effectiveStatus(for: refreshedSession),
+                        oscState: store.effectiveOscState(for: refreshedSession),
+                        oscMessage: store.effectiveOscMessage(for: refreshedSession)
+                    )
+                } else if !autoSpeakReplies && handsFreeLoop && isOpen && inputMode == .liveConversation {
                     try? await Task.sleep(nanoseconds: 350_000_000)
-                    guard !Task.isCancelled, isOpen else { return }
-                    await startListening()
+                    guard !Task.isCancelled, isOpen, inputMode == .liveConversation else { return }
+                    await startListening(for: .liveConversation)
                 }
             } else {
                 pendingDraftTranscript = cleaned
                 state = .idle
             }
-        } catch {
-            guard !Task.isCancelled else { return }
-            state = .error(error.localizedDescription)
         }
     }
 
@@ -1238,6 +1467,7 @@ public final class VoiceModeController {
     }
 
     private func triggerSpokenReply(_ reply: String) {
+        guard isOpen, inputMode == .liveConversation else { return }
         cancelReplyWatchers()
         lastSpokenReply = reply
         let shouldResume = handsFreeLoop
@@ -1270,7 +1500,7 @@ public final class VoiceModeController {
                 modelId: selectedTtsModel,
                 speed: speechSpeed
             )
-            guard !Task.isCancelled, isOpen else { return }
+            guard !Task.isCancelled, isOpen, inputMode == .liveConversation else { return }
 
             self.lastTtsEngine = result.engine ?? selectedTtsModel
             self.lastTtsLatencyMs = result.latencyMs
@@ -1336,7 +1566,7 @@ public final class VoiceModeController {
         stopPlaybackOnly()
         resetWaveform(baseline: 0.04)
 
-        guard isOpen else {
+        guard isOpen, inputMode == .liveConversation else {
             state = .idle
             return
         }
@@ -1347,8 +1577,8 @@ public final class VoiceModeController {
             activeWorkTask = Task { [weak self] in
                 // Brief acoustic echo tail guard before reopening the microphone
                 try? await Task.sleep(nanoseconds: 340_000_000)
-                guard let self, !Task.isCancelled, self.isOpen, self.handsFreeLoop else { return }
-                await self.startListening()
+                guard let self, !Task.isCancelled, self.isOpen, self.inputMode == .liveConversation, self.handsFreeLoop else { return }
+                await self.startListening(for: .liveConversation)
             }
         } else {
             state = .idle
@@ -1445,6 +1675,9 @@ public final class VoiceModeController {
         waitingTimeoutTask = nil
         waitingSessionId = nil
         sawWorkingTransition = false
+        lastSentVoicePrompt = ""
+        lastObservedText = ""
+        lastObservedOscMessage = ""
     }
 
     private func stopAllAudioAndWatchers() {

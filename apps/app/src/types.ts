@@ -329,7 +329,97 @@ export type VoiceTranscribeOutcome =
       readonly offline?: boolean;
     };
 
-export type VoiceSessionStatus = "idle" | "listening" | "transcribing" | "speaking" | "error";
+export type DiscoveredChatSource = "antigravity" | "claude" | "codex";
+export type DiscoveredChatFilter = "all" | DiscoveredChatSource;
+
+export interface DiscoveredChatSummary {
+  readonly id: string;
+  readonly source: DiscoveredChatSource;
+  readonly title: string;
+  readonly preview: string;
+  readonly cwd?: string;
+  readonly projectName?: string;
+  readonly updatedAt: number;
+  readonly messageCount: number;
+  readonly resumable: boolean;
+  readonly runState?: string;
+  readonly nodeId: string;
+  readonly deviceName: string;
+}
+
+export interface DiscoveredChatCounts {
+  readonly antigravity: number;
+  readonly claude: number;
+  readonly codex: number;
+  readonly total: number;
+}
+
+export interface DiscoveredChatsResult {
+  readonly chats: readonly DiscoveredChatSummary[];
+  readonly counts: DiscoveredChatCounts;
+  readonly scannedAt: number;
+}
+
+export interface DiscoveredChatMessage {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly timestamp?: number;
+}
+
+export interface DiscoveredChatDetail {
+  readonly summary: DiscoveredChatSummary;
+  readonly messages: readonly DiscoveredChatMessage[];
+  readonly truncated: boolean;
+}
+
+export type DiscoveredChatResumeOutcome =
+  | {
+      readonly ok: true;
+      readonly session: SessionRecord;
+      readonly project: ProjectRecord;
+      readonly resumedFrom: { readonly source: "claude" | "codex"; readonly id: string };
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface SshHostRecord {
+  readonly alias: string;
+  readonly hostname?: string;
+  readonly user?: string;
+  readonly port?: number;
+  readonly endpoint: string;
+}
+
+export type SshSessionOpenOutcome =
+  | {
+      readonly ok: true;
+      readonly host: string;
+      readonly session: SessionRecord;
+      readonly project: ProjectRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface ComposerRouteOption {
+  readonly value: string;
+  readonly label: string;
+}
+
+export interface ComposerRouteGroup {
+  readonly id: string;
+  readonly label: string;
+  readonly options: readonly ComposerRouteOption[];
+}
 
 export interface ControlPlaneTransport {
   readonly fetchSnapshot: () => Promise<ControlPlaneSnapshot>;
@@ -343,6 +433,26 @@ export interface ControlPlaneTransport {
   readonly fetchVoiceHealth?: () => Promise<VoiceHealthResponse>;
   readonly speakVoice?: (request: VoiceSpeakRequest) => Promise<VoiceSpeakOutcome>;
   readonly transcribeVoice?: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
+  readonly fetchDiscoveredChats?: (options?: {
+    readonly limit?: number;
+    readonly source?: DiscoveredChatFilter;
+  }) => Promise<DiscoveredChatsResult | null>;
+  readonly fetchDiscoveredChatDetail?: (
+    source: DiscoveredChatSource,
+    id: string,
+    maxMessages?: number,
+  ) => Promise<DiscoveredChatDetail | null>;
+  readonly resumeDiscoveredChat?: (
+    source: DiscoveredChatSource,
+    id: string,
+    options?: { readonly cwd?: string; readonly permissionMode?: PermissionMode },
+  ) => Promise<DiscoveredChatResumeOutcome>;
+  readonly fetchSshHosts?: () => Promise<readonly SshHostRecord[]>;
+  readonly openSshSession?: (request: {
+    readonly host: string;
+    readonly projectId?: string;
+    readonly command?: string;
+  }) => Promise<SshSessionOpenOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
   readonly subscribeEvents: (onEvent: () => void, onError?: (status?: number) => void) => () => void;
@@ -1011,6 +1121,291 @@ export function formatCompactPath(rawPath: string, maxSegments = 3): string {
   const parts = cleaned.split(/[/\\]/).filter((part) => part.length > 0);
   if (parts.length <= maxSegments) return cleaned;
   return `…/${parts.slice(-maxSegments).join("/")}`;
+}
+
+export const EMPTY_DISCOVERED_CHAT_COUNTS: DiscoveredChatCounts = {
+  antigravity: 0,
+  claude: 0,
+  codex: 0,
+  total: 0,
+};
+
+export function makeDiscoveredChatKey(source: DiscoveredChatSource, id: string): string {
+  return `${source}:${id}`;
+}
+
+function parseDiscoveredChatSource(raw: unknown): DiscoveredChatSource | null {
+  if (raw === "antigravity" || raw === "claude" || raw === "codex") return raw;
+  return null;
+}
+
+function parseDiscoveredChatSummary(raw: Record<string, unknown>): DiscoveredChatSummary | null {
+  const source = parseDiscoveredChatSource(raw.source);
+  const id = readString(raw, "id");
+  if (!source || !id) return null;
+  const cwd = readString(raw, "cwd");
+  const projectName = readString(raw, "projectName");
+  const runState = readString(raw, "runState");
+  return {
+    id,
+    source,
+    title: readString(raw, "title", id),
+    preview: readString(raw, "preview"),
+    ...(cwd ? { cwd } : {}),
+    ...(projectName ? { projectName } : {}),
+    updatedAt: readNumber(raw, "updatedAt"),
+    messageCount: readNumber(raw, "messageCount"),
+    resumable: readBoolean(raw, "resumable", source !== "antigravity"),
+    ...(runState ? { runState } : {}),
+    nodeId: readString(raw, "nodeId", "local"),
+    deviceName: readString(raw, "deviceName", "local"),
+  };
+}
+
+export function parseDiscoveredChats(input: unknown): DiscoveredChatsResult | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  const chats: DiscoveredChatSummary[] = [];
+  if (Array.isArray(input.chats)) {
+    for (const item of input.chats) {
+      if (!isRecord(item)) continue;
+      const parsed = parseDiscoveredChatSummary(item);
+      if (parsed) chats.push(parsed);
+    }
+  }
+  const rawCounts = isRecord(input.counts) ? input.counts : {};
+  const antigravity = readNumber(rawCounts, "antigravity", chats.filter((c) => c.source === "antigravity").length);
+  const claude = readNumber(rawCounts, "claude", chats.filter((c) => c.source === "claude").length);
+  const codex = readNumber(rawCounts, "codex", chats.filter((c) => c.source === "codex").length);
+  const total = readNumber(rawCounts, "total", antigravity + claude + codex);
+  return {
+    chats,
+    counts: { antigravity, claude, codex, total },
+    scannedAt: readNumber(input, "scannedAt"),
+  };
+}
+
+function parseDiscoveredChatMessage(raw: Record<string, unknown>): DiscoveredChatMessage | null {
+  const role = raw.role === "user" || raw.role === "assistant" ? raw.role : null;
+  if (!role) return null;
+  const timestamp = readNullableNumber(raw, "timestamp");
+  return {
+    role,
+    text: readString(raw, "text"),
+    ...(timestamp !== null ? { timestamp } : {}),
+  };
+}
+
+export function parseDiscoveredChatDetail(input: unknown): DiscoveredChatDetail | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  const chatObj = isRecord(input.chat) ? input.chat : input;
+  if (!isRecord(chatObj.summary)) return null;
+  const summary = parseDiscoveredChatSummary(chatObj.summary);
+  if (!summary) return null;
+  const messages: DiscoveredChatMessage[] = [];
+  if (Array.isArray(chatObj.messages)) {
+    for (const item of chatObj.messages) {
+      if (!isRecord(item)) continue;
+      const parsed = parseDiscoveredChatMessage(item);
+      if (parsed) messages.push(parsed);
+    }
+  }
+  return {
+    summary,
+    messages,
+    truncated: readBoolean(chatObj, "truncated"),
+  };
+}
+
+export function parseDiscoveredChatResume(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): DiscoveredChatResumeOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected chat resume response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to resume chat",
+    };
+  }
+  if (!isRecord(input.session) || !isRecord(input.project)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Chat resume response missing session or project",
+    };
+  }
+  const resumedObj = isRecord(input.resumedFrom) ? input.resumedFrom : {};
+  const resumedSource = resumedObj.source === "codex" ? "codex" : "claude";
+  return {
+    ok: true,
+    session: parseSession(input.session),
+    project: parseProject(input.project),
+    resumedFrom: {
+      source: resumedSource,
+      id: readString(resumedObj, "id"),
+    },
+  };
+}
+
+function parseSshHost(raw: Record<string, unknown>): SshHostRecord | null {
+  const alias = readString(raw, "alias").trim();
+  if (!alias) return null;
+  const hostname = readString(raw, "hostname").trim();
+  const user = readString(raw, "user").trim();
+  const port = readNullableNumber(raw, "port");
+  const endpoint = readString(raw, "endpoint").trim() || `ssh://${alias}`;
+  return {
+    alias,
+    ...(hostname ? { hostname } : {}),
+    ...(user ? { user } : {}),
+    ...(port !== null && port > 0 ? { port } : {}),
+    endpoint,
+  };
+}
+
+export function parseSshHosts(input: unknown): readonly SshHostRecord[] {
+  const list = Array.isArray(input)
+    ? input
+    : isRecord(input) && !readBoolean(input, "offline") && input.ok !== false
+      ? input.hosts
+      : null;
+  if (!Array.isArray(list)) return [];
+  const hosts: SshHostRecord[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const parsed = parseSshHost(item);
+    if (parsed) hosts.push(parsed);
+  }
+  return hosts;
+}
+
+export function parseSshSessionOpen(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SshSessionOpenOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected SSH session response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to open SSH session",
+    };
+  }
+  if (!isRecord(input.session) || !isRecord(input.project)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "SSH session response missing session or project",
+    };
+  }
+  return {
+    ok: true,
+    host: readString(input, "host"),
+    session: parseSession(input.session),
+    project: parseProject(input.project),
+  };
+}
+
+export function formatHarnessDisplayName(harness: string): string {
+  const normalized = harness.trim().toLowerCase();
+  if (normalized === "claude") return "Claude";
+  if (normalized === "codex") return "Codex";
+  if (normalized === "agy" || normalized === "antigravity") return "Antigravity";
+  if (normalized === "shell") return "Shell";
+  if (!normalized) return "Agent";
+  return `${normalized[0]?.toUpperCase() ?? ""}${normalized.slice(1)}`;
+}
+
+function dedupeHarnesses(items: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const clean = item.trim().toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function resolveNodeAllowedHarnesses(node: MeshNodeRecord): readonly string[] {
+  const caps = dedupeHarnesses(node.capabilities);
+  if (node.allowedCapabilities === undefined) return caps;
+  if (node.allowedCapabilities.length === 0) return [];
+  const allowed = dedupeHarnesses(node.allowedCapabilities);
+  if (caps.length === 0) return allowed;
+  const intersection = allowed.filter((cap) => caps.includes(cap));
+  return intersection.length > 0 ? intersection : allowed;
+}
+
+export function buildComposerRouteGroups(snapshot: ConnectedSnapshot): readonly ComposerRouteGroup[] {
+  const localIds = dedupeHarnesses([
+    "claude",
+    "codex",
+    "agy",
+    ...snapshot.daemon.harnesses.filter((h) => h.available).map((h) => h.id),
+  ]);
+  const groups: ComposerRouteGroup[] = [
+    {
+      id: "local",
+      label: "This Machine",
+      options: localIds.map((id) => ({
+        value: `@${id}`,
+        label: formatHarnessDisplayName(id),
+      })),
+    },
+  ];
+
+  for (const node of snapshot.nodes) {
+    if (!node.online || node.id === "local") continue;
+    const harnesses = resolveNodeAllowedHarnesses(node);
+    if (harnesses.length === 0) continue;
+    groups.push({
+      id: `node:${node.id}`,
+      label: node.name || node.id,
+      options: harnesses.map((harness) => ({
+        value: `@${node.id}:${harness}`,
+        label: `${node.id} · ${formatHarnessDisplayName(harness)}`,
+      })),
+    });
+  }
+
+  return groups;
+}
+
+export function formatRelativeTime(ts: number, now = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "--";
+  const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 30) return `${diffDays}d ago`;
+  const diffMonths = Math.floor(diffDays / 30);
+  return `${diffMonths}mo ago`;
 }
 
 export function resolveActiveSession(

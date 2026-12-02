@@ -142,6 +142,7 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized(String)
     case httpError(status: Int, code: String?, message: String)
     case decodingError(String)
+    case transientNetworkError(String)
     case networkError(String)
 
     public var errorDescription: String? {
@@ -158,6 +159,8 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
             }
         case .decodingError(let detail):
             "Failed to decode daemon response: \(detail)"
+        case .transientNetworkError(let detail):
+            detail
         case .networkError(let detail):
             detail
         }
@@ -174,6 +177,60 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
         case .httpError(let status, _, _): status
         default: nil
         }
+    }
+
+    /// True when the error represents a transient LAN / Local Network permission failure that is safe to retry.
+    public static func isTransientLANError(_ error: Error) -> Bool {
+        if case .transientNetworkError = (error as? DaemonClientError) {
+            return true
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cannotConnectToHost,
+                 .notConnectedToInternet,
+                 .networkConnectionLost,
+                 .timedOut,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff:
+                return true
+            default:
+                break
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            let transientCodes: Set<Int> = [
+                NSURLErrorCannotConnectToHost,
+                NSURLErrorNotConnectedToInternet,
+                NSURLErrorNetworkConnectionLost,
+                NSURLErrorTimedOut,
+                NSURLErrorCannotFindHost,
+                NSURLErrorDNSLookupFailed,
+                NSURLErrorDataNotAllowed,
+                NSURLErrorInternationalRoamingOff,
+            ]
+            if transientCodes.contains(nsError.code) {
+                return true
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            let transientPosix: Set<Int> = [
+                Int(EHOSTUNREACH),
+                Int(ECONNREFUSED),
+                Int(ENETUNREACH),
+                Int(EHOSTDOWN),
+                Int(ETIMEDOUT),
+            ]
+            if transientPosix.contains(nsError.code) {
+                return true
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isTransientLANError(underlying)
+        }
+        return false
     }
 }
 
@@ -817,6 +874,78 @@ public actor DaemonClient {
         return try await execute(request)
     }
 
+    // MARK: - Discovered Local Chats & SSH Devices
+
+    public func fetchDiscoveredChats(
+        limit: Int = 40,
+        source: DiscoveredChatSource? = nil
+    ) async throws -> DiscoveredChatsListResponse {
+        var items = [URLQueryItem(name: "limit", value: String(limit))]
+        if let source {
+            items.append(URLQueryItem(name: "source", value: source.rawValue))
+        }
+        return try await send(method: "GET", path: "/api/chats/discovered", queryItems: items)
+    }
+
+    public func fetchDiscoveredChatDetail(
+        source: DiscoveredChatSource,
+        id: String
+    ) async throws -> DiscoveredChatDetail {
+        let encodedSource = encodePathSegment(source.rawValue)
+        let encodedId = encodePathSegment(id)
+        let response: DiscoveredChatDetailResponse = try await send(
+            method: "GET",
+            path: "/api/chats/discovered/\(encodedSource)/\(encodedId)"
+        )
+        return response.chat
+    }
+
+    public func resumeDiscoveredChat(
+        source: DiscoveredChatSource,
+        id: String,
+        cwd: String? = nil,
+        permissionMode: PermissionMode? = nil
+    ) async throws -> ResumeDiscoveredChatResponse {
+        struct Body: Encodable {
+            let cwd: String?
+            let permissionMode: String?
+        }
+        let encodedSource = encodePathSegment(source.rawValue)
+        let encodedId = encodePathSegment(id)
+        let body = Body(
+            cwd: cwd?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            permissionMode: permissionMode?.rawValue
+        )
+        return try await send(
+            method: "POST",
+            path: "/api/chats/discovered/\(encodedSource)/\(encodedId)/resume",
+            body: body
+        )
+    }
+
+    public func fetchSshHosts() async throws -> [SshHostRecord] {
+        let response: SshHostsResponse = try await send(method: "GET", path: "/api/devices/ssh-hosts")
+        return response.hosts
+    }
+
+    public func openSshSession(
+        host: String,
+        projectId: String? = nil,
+        command: String? = nil
+    ) async throws -> SshSessionResponse {
+        struct Body: Encodable {
+            let host: String
+            let projectId: String?
+            let command: String?
+        }
+        let body = Body(
+            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+            projectId: projectId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            command: command?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        )
+        return try await send(method: "POST", path: "/api/devices/ssh-session", body: body)
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public func eventsStream() -> AsyncThrowingStream<DaemonSSEEvent, Error> {
@@ -1042,6 +1171,9 @@ public actor DaemonClient {
     private static func mapError(_ error: Error) -> DaemonClientError {
         if let clientError = error as? DaemonClientError {
             return clientError
+        }
+        if DaemonClientError.isTransientLANError(error) {
+            return DaemonClientError.transientNetworkError(error.localizedDescription)
         }
         return DaemonClientError.networkError(error.localizedDescription)
     }

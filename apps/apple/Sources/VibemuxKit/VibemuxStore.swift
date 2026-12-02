@@ -63,6 +63,7 @@ public struct VibemuxBanner: Identifiable, Equatable, Sendable {
 public final class VibemuxStore {
     public let client: DaemonClient
     public let voice: VoiceModeController
+    public let bonjour: BonjourDiscovery
 
     // Connection & Snapshot
     public var config: DaemonConnectionConfig
@@ -72,12 +73,24 @@ public final class VibemuxStore {
 
     // Selection & UI Chrome
     public var selectedSessionId: String?
+    public var selectedDiscoveredChat: DiscoveredChatSummary?
+    public var selectedDiscoveredChatDetail: DiscoveredChatDetail?
+    public var isLoadingDiscoveredChatDetail = false
+    public var discoveredChatError: String?
+    public var isResumingDiscoveredChat = false
     public var terminalMode: TerminalRenderMode = .clean
     public var showArchivedSessions = false
     public var showDiffInspector = false
     public var showCommandPalette = false
     public var activeSheet: VibemuxSheet?
     public var banner: VibemuxBanner?
+
+    // Discovered Local Chats & SSH Hosts
+    public var discoveredChats: [DiscoveredChatSummary] = []
+    public var discoveredChatCounts = DiscoveredChatsCounts()
+    public var isLoadingDiscoveredChats = false
+    public var sshHosts: [SshHostRecord] = []
+    public var isLoadingSshHosts = false
 
     // Live Terminal Stream State
     public var sessionBuffers: [String: String] = [:]
@@ -96,6 +109,9 @@ public final class VibemuxStore {
     // Pairing State
     public var activePairing: PairingCreateResult?
     public var isLoadingPairing = false
+    public var pairingStatusMessage: String?
+    public var prefilledPairBaseURL: String?
+    public var prefilledPairMacName: String?
 
     // Internal Tasks
     private var eventsTask: Task<Void, Never>?
@@ -103,6 +119,8 @@ public final class VibemuxStore {
     private var streamingSessionId: String?
     private var refreshDebounceTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
+    private var discoveredChatDetailTask: Task<Void, Never>?
+    private var inFlightPairingRedemptions: [String: Task<Result<PairingRedeemResult, Error>, Never>] = [:]
     private var isStarted = false
 
     private static let maxBufferChars = 220_000
@@ -111,11 +129,32 @@ public final class VibemuxStore {
         self.config = config
         self.client = client ?? DaemonClient(config: config)
         self.voice = VoiceModeController()
+        self.bonjour = BonjourDiscovery()
         self.voice.store = self
     }
 
+    public var isUnpairedMobileClient: Bool {
+        #if os(iOS)
+        return config.bearerToken.isEmpty
+            && DaemonConnectionConfig.isLoopbackURL(config.baseURL)
+            && snapshot == nil
+        #else
+        return false
+        #endif
+    }
+
+    public func openPairSheet(prefilledBaseURL: String? = nil, macName: String? = nil) {
+        prefilledPairBaseURL = prefilledBaseURL
+        prefilledPairMacName = macName
+        activeSheet = .pair
+    }
+
     public func toggleVoiceMode() {
-        voice.toggleOpen()
+        voice.toggleLiveVoice()
+    }
+
+    public func toggleDictate() {
+        voice.toggleDictate()
     }
 
     // MARK: - Lifecycle
@@ -123,6 +162,14 @@ public final class VibemuxStore {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+
+        #if os(iOS)
+        if isUnpairedMobileClient {
+            bonjour.start()
+            return
+        }
+        #endif
+
         Task {
             await refreshSnapshot(initial: true)
             startEventsLoop()
@@ -132,6 +179,7 @@ public final class VibemuxStore {
     public func stop() {
         isStarted = false
         voice.close()
+        bonjour.stop()
         eventsTask?.cancel()
         eventsTask = nil
         sessionStreamTask?.cancel()
@@ -139,9 +187,17 @@ public final class VibemuxStore {
         streamingSessionId = nil
         refreshDebounceTask?.cancel()
         refreshDebounceTask = nil
+        discoveredChatDetailTask?.cancel()
+        discoveredChatDetailTask = nil
     }
 
     public func retryConnection() {
+        #if os(iOS)
+        if isUnpairedMobileClient {
+            bonjour.start()
+            return
+        }
+        #endif
         connectionState = .connecting
         eventsTask?.cancel()
         sessionStreamTask?.cancel()
@@ -160,6 +216,12 @@ public final class VibemuxStore {
         liveOscStates.removeAll()
         liveOscMessages.removeAll()
         liveStatuses.removeAll()
+        discoveredChats = []
+        discoveredChatCounts = DiscoveredChatsCounts()
+        selectedDiscoveredChat = nil
+        selectedDiscoveredChatDetail = nil
+        discoveredChatError = nil
+        sshHosts = []
         currentDiff = nil
         checkpoints = []
         activePairing = nil
@@ -170,6 +232,9 @@ public final class VibemuxStore {
         connectionState = .connecting
 
         let ok = await refreshSnapshot(initial: true)
+        if ok {
+            bonjour.stop()
+        }
         startEventsLoop()
         return ok
     }
@@ -329,6 +394,12 @@ public final class VibemuxStore {
             if showDiffInspector, let sid = selectedSessionId, initial || currentDiff?.sessionId != sid {
                 await loadDiffAndCheckpoints()
             }
+            if initial || discoveredChats.isEmpty {
+                Task { await refreshDiscoveredChats() }
+            }
+            if initial || sshHosts.isEmpty {
+                Task { await refreshSshHosts() }
+            }
             if let active = selectedSession {
                 voice.handleSessionUpdate(
                     sessionId: active.id,
@@ -343,6 +414,9 @@ public final class VibemuxStore {
             let detail = error.localizedDescription
             if snapshot == nil {
                 connectionState = .offline(detail)
+                if voice.isOpen || voice.isDictating {
+                    voice.close()
+                }
             } else {
                 connectionState = .reconnecting(detail)
             }
@@ -352,6 +426,12 @@ public final class VibemuxStore {
 
     public func selectSession(_ sessionId: String) {
         let changed = selectedSessionId != sessionId
+        selectedDiscoveredChat = nil
+        selectedDiscoveredChatDetail = nil
+        discoveredChatError = nil
+        discoveredChatDetailTask?.cancel()
+        discoveredChatDetailTask = nil
+
         selectedSessionId = sessionId
         attachSessionStreamIfNeeded(sessionId: sessionId)
 
@@ -364,6 +444,142 @@ public final class VibemuxStore {
             if showDiffInspector {
                 Task { await loadDiffAndCheckpoints() }
             }
+        }
+    }
+
+    // MARK: - Discovered Local Chats (Antigravity, Claude Code, Codex)
+
+    public func refreshDiscoveredChats(limit: Int = 40, source: DiscoveredChatSource? = nil) async {
+        isLoadingDiscoveredChats = true
+        defer { isLoadingDiscoveredChats = false }
+        do {
+            let res = try await client.fetchDiscoveredChats(limit: limit, source: source)
+            discoveredChats = res.chats
+            discoveredChatCounts = res.counts
+        } catch {
+            // Older daemons without /api/chats/discovered fail silently without disrupting workspaces
+        }
+    }
+
+    public func selectDiscoveredChat(_ chat: DiscoveredChatSummary) {
+        selectedDiscoveredChat = chat
+        selectedDiscoveredChatDetail = nil
+        discoveredChatError = nil
+        isLoadingDiscoveredChatDetail = true
+
+        discoveredChatDetailTask?.cancel()
+        discoveredChatDetailTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadDiscoveredChatDetail(source: chat.source, id: chat.id)
+        }
+    }
+
+    public func loadDiscoveredChatDetail(source: DiscoveredChatSource, id: String) async {
+        isLoadingDiscoveredChatDetail = true
+        discoveredChatError = nil
+        do {
+            let detail = try await client.fetchDiscoveredChatDetail(source: source, id: id)
+            guard !Task.isCancelled else { return }
+            if selectedDiscoveredChat?.id == id && selectedDiscoveredChat?.source == source {
+                selectedDiscoveredChatDetail = detail
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            discoveredChatError = error.localizedDescription
+        }
+        isLoadingDiscoveredChatDetail = false
+    }
+
+    @discardableResult
+    public func resumeDiscoveredChat(_ chat: DiscoveredChatSummary) async -> SessionRecord? {
+        guard chat.resumable else { return nil }
+        isResumingDiscoveredChat = true
+        defer { isResumingDiscoveredChat = false }
+        do {
+            let res = try await client.resumeDiscoveredChat(source: chat.source, id: chat.id, cwd: chat.cwd)
+            await refreshSnapshot()
+            selectSession(res.session.id)
+            showBanner(.success, "Resumed \(chat.source.displayName) chat in \(res.project.name)")
+            return res.session
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func openWorkspaceForDiscoveredChat(_ chat: DiscoveredChatSummary) async -> SessionRecord? {
+        if let cwd = chat.cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
+            if let existing = projects.first(where: { $0.rootPath == cwd }),
+               let root = rootSession(for: existing)
+            {
+                selectSession(root.id)
+                return root
+            }
+            let inferredName = chat.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (inferredName?.isEmpty == false ? inferredName! : URL(fileURLWithPath: cwd).lastPathComponent)
+            let ok = await registerProject(
+                name: name.isEmpty ? "workspace" : name,
+                rootPath: cwd,
+                harness: .claude,
+                defaultBranch: "main",
+                autoMerge: false
+            )
+            if ok {
+                return selectedSession
+            }
+            return nil
+        }
+
+        if let name = chat.projectName,
+           let existing = projects.first(where: { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }),
+           let root = rootSession(for: existing)
+        {
+            selectSession(root.id)
+            return root
+        }
+
+        if let first = projects.first, let root = rootSession(for: first) {
+            selectSession(root.id)
+            return root
+        }
+        showBanner(.info, "No workspace path recorded for this chat.")
+        return nil
+    }
+
+    // MARK: - SSH Config Hosts & Interactive SSH Sessions
+
+    public func refreshSshHosts() async {
+        isLoadingSshHosts = true
+        defer { isLoadingSshHosts = false }
+        do {
+            sshHosts = try await client.fetchSshHosts()
+        } catch {
+            // Graceful fallback on older daemons
+        }
+    }
+
+    @discardableResult
+    public func openSshSession(
+        host: String,
+        projectId: String? = nil,
+        command: String? = nil
+    ) async -> SessionRecord? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            let res = try await client.openSshSession(
+                host: trimmed,
+                projectId: projectId,
+                command: command
+            )
+            await refreshSnapshot()
+            selectSession(res.session.id)
+            showBanner(.success, "Opened SSH terminal to \(res.host)")
+            return res.session
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
         }
     }
 
@@ -894,21 +1110,68 @@ public final class VibemuxStore {
         }
     }
 
-    public func redeemPairingLink(_ rawLink: String, deviceLabel: String) async -> Result<PairingRedeemResult, Error> {
+    public func redeemPairingLink(
+        _ rawLink: String,
+        deviceLabel: String,
+        retryDelaysNanoseconds: [UInt64] = [800_000_000, 1_100_000_000, 1_200_000_000]
+    ) async -> Result<PairingRedeemResult, Error> {
+        let payload: PairingFragmentPayload
         do {
-            let payload = try PairingFragmentPayload.decode(from: rawLink)
-            let redeemed = try await client.redeemPairing(
-                targetBaseURL: payload.url,
-                code: payload.code,
-                label: deviceLabel
-            )
-            _ = await applyConnection(baseURL: payload.url, bearerToken: redeemed.token, persist: true)
-            showBanner(.success, "Paired with \(payload.url)")
-            return .success(redeemed)
+            payload = try PairingFragmentPayload.decode(from: rawLink)
         } catch {
             showBanner(.error, error.localizedDescription)
             return .failure(error)
         }
+
+        // Dedupe concurrent redemptions for the same single-use pairing code
+        if let existingTask = inFlightPairingRedemptions[payload.code] {
+            return await existingTask.value
+        }
+
+        let task = Task<Result<PairingRedeemResult, Error>, Never> { @MainActor [weak self] in
+            guard let self else {
+                return .failure(DaemonClientError.networkError("Store deallocated during pairing."))
+            }
+            defer {
+                self.inFlightPairingRedemptions.removeValue(forKey: payload.code)
+                self.pairingStatusMessage = nil
+            }
+
+            self.pairingStatusMessage = "Connecting to Mac…"
+            var lastError: Error?
+
+            for attempt in 0 ... retryDelaysNanoseconds.count {
+                do {
+                    let redeemed = try await self.client.redeemPairing(
+                        targetBaseURL: payload.url,
+                        code: payload.code,
+                        label: deviceLabel
+                    )
+                    self.pairingStatusMessage = "Connected! Syncing workspace…"
+                    _ = await self.applyConnection(baseURL: payload.url, bearerToken: redeemed.token, persist: true)
+                    self.prefilledPairBaseURL = nil
+                    self.prefilledPairMacName = nil
+                    self.showBanner(.success, "Paired with \(payload.url)")
+                    return .success(redeemed)
+                } catch {
+                    lastError = error
+                    let canRetry = attempt < retryDelaysNanoseconds.count && DaemonClientError.isTransientLANError(error)
+                    if canRetry {
+                        self.pairingStatusMessage = "Connecting to Mac (allow Local Network if prompted)…"
+                        try? await Task.sleep(nanoseconds: retryDelaysNanoseconds[attempt])
+                        continue
+                    }
+                    break
+                }
+            }
+
+            let finalError = lastError ?? DaemonClientError.networkError("Pairing failed.")
+            self.showBanner(.error, finalError.localizedDescription)
+            return .failure(finalError)
+        }
+
+        inFlightPairingRedemptions[payload.code] = task
+        return await task.value
     }
 
     // MARK: - Search & Notifications

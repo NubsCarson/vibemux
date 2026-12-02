@@ -1,8 +1,8 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"
 import { Alert, Button, Dialog, DialogContent, DialogTitle, cn } from "@repo/ui";
 import { type ManagedRuntime } from "effect";
 import { Suspense, lazy, useCallback, useState, useSyncExternalStore } from "react";
-import { type Machine, type PanelView } from "../gen/app.effect.vibe";
+import { type AppState, type ConnectionPhase, type Machine, type PanelView } from "../gen/app.effect.vibe";
 import { useMachine } from "../gen/app.react.ts";
 import { AddProjectDialog } from "./components/AddProjectDialog.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
@@ -19,6 +19,9 @@ import {
   resolveWorktreeStatus,
 } from "./types.ts";
 
+const LazyPanelChats = lazy(() =>
+  import("./components/PanelChats.tsx").then((m) => ({ default: m.PanelChats })),
+);
 const LazyPanelQuotas = lazy(() =>
   import("./components/PanelQuotas.tsx").then((m) => ({ default: m.PanelQuotas })),
 );
@@ -65,6 +68,7 @@ function useIsDesktop(): boolean {
 }
 
 const MOBILE_PANELS: readonly { readonly id: PanelView; readonly label: string }[] = [
+  { id: "PanelChats", label: "Chats" },
   { id: "PanelWorkspace", label: "Workspace" },
   { id: "PanelQuotas", label: "Quotas" },
   { id: "PanelWorktrees", label: "Worktrees" },
@@ -72,6 +76,7 @@ const MOBILE_PANELS: readonly { readonly id: PanelView; readonly label: string }
 ];
 
 interface MobileTopBarProps {
+  readonly connection: ConnectionPhase;
   readonly connected: boolean;
   readonly refreshing: boolean;
   readonly paired: boolean;
@@ -82,6 +87,7 @@ interface MobileTopBarProps {
 }
 
 function MobileTopBar({
+  connection,
   connected,
   refreshing,
   paired,
@@ -90,6 +96,7 @@ function MobileTopBar({
   onOpenPalette,
   onOpenPairMobile,
 }: MobileTopBarProps) {
+  const connecting = connection === "ConnConnecting";
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 bg-card/65 px-3 backdrop-blur-xl">
       <div className="flex min-w-0 items-center gap-2">
@@ -123,7 +130,11 @@ function MobileTopBar({
           </Button>
         ) : (
           <div className="flex items-center gap-2">
-            <StatusDot tone="warn" label="Daemon Offline" pulse={refreshing} />
+            <StatusDot
+              tone={connecting ? "info" : "warn"}
+              label={connecting ? "Daemon Connecting" : "Daemon Offline"}
+              pulse={refreshing || connecting}
+            />
             <span className="font-mono text-sm font-semibold text-foreground">vibemux</span>
           </div>
         )}
@@ -178,7 +189,7 @@ function MobileBottomNav({
   return (
     <nav
       aria-label="Control Plane panels"
-      className="grid shrink-0 grid-cols-4 gap-1 border-t border-foreground/8 bg-card/75 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-xl"
+      className="grid shrink-0 grid-cols-5 gap-1 border-t border-foreground/8 bg-card/75 px-1.5 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-xl"
     >
       {MOBILE_PANELS.map((panel) => {
         const active = activePanel === panel.id;
@@ -192,7 +203,7 @@ function MobileBottomNav({
             disabled={!canSelectPanel(panel.id)}
             onClick={() => onSelectPanel(panel.id)}
             className={cn(
-              "flex min-h-11 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-xs font-medium transition-colors",
+              "flex min-h-11 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium transition-colors",
               active
                 ? "bg-foreground/8 text-foreground"
                 : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
@@ -276,33 +287,41 @@ function MobileProjectsDrawer({
 }
 
 interface ActivePanelViewProps {
-  readonly panel: PanelView;
+  readonly appState: AppState;
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
-  readonly selectedProjectId: string;
   readonly showDiff: boolean;
   readonly onToggleDiff: () => void;
   readonly onCloseDiff: () => void;
   readonly onOpenAddProject: () => void;
+  readonly onOpenSession: (projectId: string, sessionId: string) => void;
 }
 
 function ActivePanelView({
-  panel,
+  appState,
   state,
   store,
-  selectedProjectId,
   showDiff,
   onToggleDiff,
   onCloseDiff,
   onOpenAddProject,
+  onOpenSession,
 }: ActivePanelViewProps) {
+  const panel = appState.activePanel;
   switch (panel) {
+    case "PanelChats":
+      return (
+        <Suspense fallback={<PanelLoadingFallback label="Loading local chats" />}>
+          <LazyPanelChats state={state} store={store} onResumedSession={onOpenSession} />
+        </Suspense>
+      );
     case "PanelWorkspace":
       return (
         <PanelWorkspace
+          appState={appState}
           state={state}
           store={store}
-          selectedProjectId={selectedProjectId}
+          selectedProjectId={appState.selectedProjectId}
           showDiff={showDiff}
           onToggleDiff={onToggleDiff}
           onCloseDiff={onCloseDiff}
@@ -324,7 +343,7 @@ function ActivePanelView({
     case "PanelMesh":
       return (
         <Suspense fallback={<PanelLoadingFallback label="Loading mesh panel" />}>
-          <LazyPanelMesh state={state} store={store} />
+          <LazyPanelMesh state={state} store={store} onOpenSession={onOpenSession} />
         </Suspense>
       );
     default: {
@@ -336,7 +355,7 @@ function ActivePanelView({
 
 export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   const { state, cause, can, send } = useMachine(runtime);
-  const { state: cpState, store } = useControlPlane(transport);
+  const { state: cpState, store } = useControlPlane(transport, runtime);
   const isDesktop = useIsDesktop();
   const [pairOpen, setPairOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -415,6 +434,11 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     if (can({ type: "selectPanel", panel })) {
       void send({ type: "selectPanel", panel });
     }
+    if (panel === "PanelChats" && cpState.snapshot.connected) {
+      void store.loadDiscoveredChats();
+    } else if (panel === "PanelMesh" && cpState.snapshot.connected) {
+      void store.loadSshHosts();
+    }
   }
 
   function handleSelectProjectSession(projectId: string, sessionId: string) {
@@ -457,11 +481,14 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       <div className="sr-only">
         <output aria-label="Active panel">{state.activePanel}</output>
         <output aria-label="Selected project">{state.selectedProjectId || "none"}</output>
+        <output aria-label="Connection phase">{state.connection}</output>
+        <output aria-label="Voice phase">{state.voice}</output>
       </div>
 
       {isDesktop ? (
         <StudioSidebar
           state={cpState}
+          connection={state.connection}
           activePanel={state.activePanel}
           activeSessionId={activeSession?.id ?? ""}
           selectedProjectId={state.selectedProjectId}
@@ -478,6 +505,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         />
       ) : (
         <MobileTopBar
+          connection={state.connection}
           connected={connected}
           refreshing={cpState.refreshing}
           paired={cpState.paired}
@@ -507,14 +535,14 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         ) : null}
 
         <ActivePanelView
-          panel={state.activePanel}
+          appState={state}
           state={cpState}
           store={store}
-          selectedProjectId={state.selectedProjectId}
           showDiff={showDiff}
           onToggleDiff={handleToggleDiff}
           onCloseDiff={() => setShowDiff(false)}
           onOpenAddProject={() => setAddProjectOpen(true)}
+          onOpenSession={handleSelectProjectSession}
         />
       </main>
 

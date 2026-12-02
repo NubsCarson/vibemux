@@ -6,6 +6,14 @@ public struct IOSRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab = 0
     @State private var busyWorktreeId: String?
+    @State private var showOnboardingQRScanner = false
+    @State private var navPath = NavigationPath()
+
+    private struct SessionRoute: Hashable {
+        let sessionId: String
+        let title: String
+        let subtitle: String
+    }
 
     public init(store: VibemuxStore) {
         self.store = store
@@ -32,7 +40,15 @@ public struct IOSRootView: View {
                 case .worktrees:
                     WorktreesSheetView(store: store)
                 case .mesh:
-                    MeshSheetView(store: store)
+                    MeshSheetView(store: store) { openedSession in
+                        let projName = store.projects.first(where: { $0.id == openedSession.projectId })?.name ?? openedSession.projectId
+                        selectedTab = 0
+                        navPath.append(SessionRoute(
+                            sessionId: openedSession.id,
+                            title: projName,
+                            subtitle: openedSession.branch.isEmpty ? "ssh" : openedSession.branch
+                        ))
+                    }
                 case .pair:
                     PairSheetView(store: store, initialMode: .connect)
                 case .settings:
@@ -41,6 +57,13 @@ public struct IOSRootView: View {
                     NewProjectSheetView(store: store)
                 case .spawnSubAgent(let projectId):
                     SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
+                }
+            }
+        }
+        .sheet(isPresented: $showOnboardingQRScanner) {
+            IOSQRScannerView { scanned in
+                Task {
+                    _ = await store.redeemPairingLink(scanned, deviceLabel: "vibemux-ios")
                 }
             }
         }
@@ -80,21 +103,23 @@ public struct IOSRootView: View {
         }
     }
 
-    // MARK: - Tab 1: Sessions
+    // MARK: - Tab 1: Sessions & Recent Chats
 
     private var sessionsTab: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
-                if case .offline(let reason) = store.connectionState, store.snapshot == nil {
+                if store.isUnpairedMobileClient {
+                    unpairedOnboardingView
+                } else if case .offline(let reason) = store.connectionState, store.snapshot == nil {
                     OfflineEmptyStateView(store: store, reason: reason)
-                } else if store.projects.isEmpty {
+                } else if store.projects.isEmpty && store.discoveredChats.isEmpty {
                     ContentUnavailableView {
-                        Label("No Projects Yet", systemImage: "terminal")
+                        Label("No Workspaces Yet", systemImage: "terminal")
                     } description: {
-                        Text("Pair with your Mac daemon over Wi-Fi or Tailscale, or register a project.")
+                        Text("Pair with your Mac daemon over Wi-Fi or Tailscale, or register a workspace.")
                     } actions: {
                         Button {
-                            store.activeSheet = .pair
+                            store.openPairSheet()
                         } label: {
                             Label("Pair with Mac", systemImage: "qrcode.viewfinder")
                         }
@@ -102,52 +127,72 @@ public struct IOSRootView: View {
                     }
                 } else {
                     List {
-                        ForEach(store.projects) { project in
+                        // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
+                        if !store.discoveredChats.isEmpty {
                             Section {
-                                if let root = store.rootSession(for: project) {
+                                ForEach(store.discoveredChats.prefix(15), id: \.compositeId) { chat in
                                     NavigationLink {
-                                        IOSSessionDetailView(
-                                            store: store,
-                                            sessionId: root.id,
-                                            title: project.name,
-                                            subtitle: "\(root.harness.displayName) · \(root.branch.isEmpty ? project.defaultBranch : root.branch)"
-                                        )
+                                        DiscoveredChatView(store: store, chat: chat) { liveSession in
+                                            let projName = store.projects.first(where: { $0.id == liveSession.projectId })?.name ?? liveSession.projectId
+                                            navPath.append(SessionRoute(
+                                                sessionId: liveSession.id,
+                                                title: projName,
+                                                subtitle: liveSession.branch.isEmpty ? liveSession.harness.displayName : liveSession.branch
+                                            ))
+                                        }
+                                        .toolbar(.hidden, for: .tabBar)
+                                        .navigationTitle(chat.source.displayName)
+                                        .navigationBarTitleDisplayMode(.inline)
                                     } label: {
-                                        iosSessionRow(
-                                            session: root,
-                                            title: project.name,
-                                            subtitle: root.branch.isEmpty ? project.defaultBranch : root.branch,
-                                            isChild: false
-                                        )
-                                    }
-                                }
-
-                                ForEach(store.childSessions(for: project.id)) { child in
-                                    NavigationLink {
-                                        IOSSessionDetailView(
-                                            store: store,
-                                            sessionId: child.id,
-                                            title: child.branch.isEmpty ? child.id : child.branch,
-                                            subtitle: "\(project.name) · \(child.harness.displayName)"
-                                        )
-                                    } label: {
-                                        iosSessionRow(
-                                            session: child,
-                                            title: child.harness.displayName,
-                                            subtitle: child.branch.isEmpty ? child.id : child.branch,
-                                            isChild: true
-                                        )
+                                        iosDiscoveredChatRow(chat)
                                     }
                                 }
                             } header: {
                                 HStack {
-                                    Text(project.name)
+                                    Text("Recent Chats")
                                     Spacer()
-                                    Button {
-                                        store.activeSheet = .spawnSubAgent(projectId: project.id)
-                                    } label: {
-                                        Image(systemName: "plus")
-                                            .font(.caption.weight(.semibold))
+                                    if store.isLoadingDiscoveredChats {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Section 2: Git Workspaces (clean folder/terminal icon + repo name + branch ONLY)
+                        if !store.projects.isEmpty {
+                            Section("Workspaces") {
+                                ForEach(store.projects) { project in
+                                    if let root = store.rootSession(for: project) {
+                                        let branch = root.branch.isEmpty ? project.defaultBranch : root.branch
+                                        NavigationLink(
+                                            value: SessionRoute(
+                                                sessionId: root.id,
+                                                title: project.name,
+                                                subtitle: branch
+                                            )
+                                        ) {
+                                            iosWorkspaceRow(
+                                                session: root,
+                                                name: project.name,
+                                                branch: branch
+                                            )
+                                        }
+                                    }
+
+                                    ForEach(store.childSessions(for: project.id)) { child in
+                                        let branch = child.branch.isEmpty ? child.id : child.branch
+                                        NavigationLink(
+                                            value: SessionRoute(
+                                                sessionId: child.id,
+                                                title: branch,
+                                                subtitle: project.name
+                                            )
+                                        ) {
+                                            iosChildSessionRow(
+                                                session: child,
+                                                label: branch
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -156,43 +201,62 @@ public struct IOSRootView: View {
                     .listStyle(.insetGrouped)
                     .refreshable {
                         await store.refreshSnapshot()
+                        await store.refreshDiscoveredChats()
                     }
                 }
+            }
+            .navigationDestination(for: SessionRoute.self) { route in
+                IOSSessionDetailView(
+                    store: store,
+                    sessionId: route.sessionId,
+                    title: route.title,
+                    subtitle: route.subtitle
+                )
             }
             .navigationTitle("Vibemux")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(store.connectionState.isOnline ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                            .fill(
+                                store.isUnpairedMobileClient
+                                    ? VibemuxTheme.cyan
+                                    : (store.connectionState.isOnline ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                            )
                             .frame(width: 7.5, height: 7.5)
-                        Text(store.connectionState.isOnline ? "Live" : "Offline")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Text(
+                            store.isUnpairedMobileClient
+                                ? "Ready to Pair"
+                                : (store.connectionState.isOnline ? "Live" : "Offline")
+                        )
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     }
                     .fixedSize()
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            store.activeSheet = .newProject
+                    if !store.isUnpairedMobileClient {
+                        Menu {
+                            Button {
+                                store.activeSheet = .newProject
+                            } label: {
+                                Label("New Workspace", systemImage: "folder.badge.plus")
+                            }
+                            Button {
+                                store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
+                            } label: {
+                                Label("Spawn Sub-Agent", systemImage: "plus.rectangle.on.rectangle")
+                            }
+                            .disabled(store.projects.isEmpty)
                         } label: {
-                            Label("New Project", systemImage: "folder.badge.plus")
+                            Image(systemName: "plus")
                         }
-                        Button {
-                            store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
-                        } label: {
-                            Label("Spawn Sub-Agent", systemImage: "plus.rectangle.on.rectangle")
-                        }
-                        .disabled(store.projects.isEmpty)
-                    } label: {
-                        Image(systemName: "plus")
                     }
 
                     Button {
-                        store.activeSheet = .pair
+                        store.openPairSheet()
                     } label: {
                         Image(systemName: "qrcode.viewfinder")
                     }
@@ -207,38 +271,241 @@ public struct IOSRootView: View {
         }
     }
 
-    private func iosSessionRow(
-        session: SessionRecord,
-        title: String,
-        subtitle: String,
-        isChild: Bool
-    ) -> some View {
-        let status = store.effectiveStatus(for: session)
-        return HStack(spacing: 10) {
-            if isChild {
-                Text("↳")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 4)
-            }
+    // MARK: - Clean Unpaired iPhone Onboarding (Bonjour + Scan QR + Paste Link — ZERO 127.0.0.1 offline error!)
 
-            StatusDotView(status: status, size: isChild ? 6 : 7)
+    private var unpairedOnboardingView: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                VStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [VibemuxTheme.cyan.opacity(0.28), VibemuxTheme.emerald.opacity(0.08), .clear],
+                                    center: .center,
+                                    startRadius: 6,
+                                    endRadius: 52
+                                )
+                            )
+                            .frame(width: 100, height: 100)
+
+                        Image(systemName: "laptopcomputer.and.iphone")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(VibemuxTheme.cyan)
+                            .frame(width: 72, height: 72)
+                            .vibemuxGlassCircle(interactive: false)
+                    }
+
+                    Text("Connect to Your Mac")
+                        .font(.title2.weight(.bold))
+
+                    Text("Pair with Vibemux on your Mac over Wi-Fi or Tailscale to browse your real chats, workspaces, SSH machines, and live voice.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                }
+                .padding(.top, 16)
+
+                if let statusMsg = store.pairingStatusMessage {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(statusMsg)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
+                }
+
+                // Nearby Bonjour Macs (_vibemux._tcp)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("NEARBY MACS ON WI-FI")
+                            .font(.caption2.weight(.semibold))
+                            .tracking(0.6)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if store.bonjour.isBrowsing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                    }
+
+                    if store.bonjour.discoveredMacs.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wifi")
+                                .font(.subheadline)
+                                .foregroundStyle(VibemuxTheme.cyan)
+                            Text("Searching your Wi-Fi for Macs running Vibemux…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(14)
+                        .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(store.bonjour.discoveredMacs) { mac in
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    store.openPairSheet(
+                                        prefilledBaseURL: mac.baseURL,
+                                        macName: mac.displayName
+                                    )
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "laptopcomputer")
+                                            .font(.title3)
+                                            .foregroundStyle(VibemuxTheme.emerald)
+                                            .frame(width: 34, height: 34)
+                                            .background(VibemuxTheme.emerald.opacity(0.14), in: Circle())
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(mac.displayName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(mac.baseURL ?? "Resolving local network address…")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer()
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(14)
+                                    .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme, interactive: true)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                // Primary Pairing CTAs
+                LiquidGlassGroup(spacing: 12) {
+                    VStack(spacing: 12) {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            showOnboardingQRScanner = true
+                        } label: {
+                            Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .vibemuxGlassButtonStyle(prominent: true)
+
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            if let clip = PlatformClipboard.read(),
+                               (try? PairingFragmentPayload.decode(from: clip)) != nil
+                            {
+                                Task {
+                                    _ = await store.redeemPairingLink(clip, deviceLabel: "vibemux-ios")
+                                }
+                            } else {
+                                store.openPairSheet()
+                            }
+                        } label: {
+                            Label("Paste Pairing Link", systemImage: "doc.on.clipboard")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                        }
+                        .vibemuxGlassButtonStyle(prominent: false)
+                    }
+                }
+
+                Button("Manual Daemon URL & Token") {
+                    store.activeSheet = .settings
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 32)
+        }
+        .onAppear {
+            store.bonjour.start()
+        }
+    }
+
+    private func iosDiscoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {
+        let tint = VibemuxTheme.chatSourceColor(for: chat.source)
+
+        return HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(tint.opacity(0.14))
+                    .frame(width: 28, height: 28)
+                Image(systemName: chat.source.sfSymbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(title)
-                        .font(.subheadline.weight(isChild ? .medium : .semibold))
+                    Text(chat.cleanTitle)
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(session.harness.rawValue)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    Spacer(minLength: 4)
+                    Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                         .fixedSize()
                 }
-                Text(subtitle)
+
+                HStack(spacing: 5) {
+                    Text(chat.source.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                    if let project = chat.subtitleLabel {
+                        Text("·")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Text(project)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func iosWorkspaceRow(
+        session: SessionRecord,
+        name: String,
+        branch: String
+    ) -> some View {
+        let status = store.effectiveStatus(for: session)
+
+        return HStack(spacing: 11) {
+            Image(systemName: status == .working ? "terminal.fill" : "folder")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(status == .working || status == .blocked ? VibemuxTheme.statusColor(for: status) : .secondary)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(branch)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -256,6 +523,33 @@ public struct IOSRootView: View {
                     .background(VibemuxTheme.workingBlue.opacity(0.14), in: Capsule())
                     .fixedSize()
             }
+
+            if status == .working || status == .blocked {
+                StatusDotView(status: status, size: 6.5)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func iosChildSessionRow(
+        session: SessionRecord,
+        label: String
+    ) -> some View {
+        let status = store.effectiveStatus(for: session)
+        return HStack(spacing: 10) {
+            Text("↳")
+                .font(.caption.monospaced())
+                .foregroundStyle(.tertiary)
+                .padding(.leading, 6)
+
+            StatusDotView(status: status, size: 6)
+
+            Text(label)
+                .font(.subheadline.monospaced())
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
 
             Text(status.label)
                 .font(.caption2.weight(.medium).monospaced())
@@ -358,6 +652,44 @@ public struct IOSRootView: View {
                                     )
                                 )
                                 .labelsHidden()
+                            }
+                        }
+                    }
+                }
+
+                if !store.sshHosts.isEmpty {
+                    Section("SSH Machines (\(store.sshHosts.count))") {
+                        ForEach(store.sshHosts) { host in
+                            HStack(spacing: 10) {
+                                Image(systemName: "apple.terminal")
+                                    .foregroundStyle(VibemuxTheme.cyan)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(host.alias)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(host.connectionSummary)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button("SSH") {
+                                    PlatformHaptics.lightImpact()
+                                    Task {
+                                        if let session = await store.openSshSession(host: host.alias) {
+                                            selectedTab = 0
+                                            navPath.append(SessionRoute(
+                                                sessionId: session.id,
+                                                title: host.alias,
+                                                subtitle: "ssh"
+                                            ))
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                     }
@@ -675,12 +1007,12 @@ private struct IOSSessionDetailView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         PlatformHaptics.lightImpact()
-                        store.voice.toggleOpen()
+                        store.voice.toggleLiveVoice()
                     } label: {
-                        Image(systemName: store.voice.isOpen ? "waveform.circle.fill" : "waveform")
-                            .foregroundStyle(store.voice.isOpen ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                        Image(systemName: store.voice.isLiveVoiceActive ? "waveform.circle.fill" : "waveform")
+                            .foregroundStyle(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : VibemuxTheme.cyan)
                     }
-                    .accessibilityLabel(store.voice.isOpen ? "Close Voice Mode" : "Open Voice Mode")
+                    .accessibilityLabel(store.voice.isLiveVoiceActive ? "Close Live Voice" : "Open Live Voice")
 
                     Button {
                         PlatformHaptics.lightImpact()

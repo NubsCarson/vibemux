@@ -1,11 +1,11 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { hostname, networkInterfaces, platform } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, hostname, networkInterfaces, platform } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { validatePairingBaseUrl } from "./pairing.ts";
 import type { PairingNetworkInfo } from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
@@ -358,5 +358,87 @@ export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions
     baseUrl: loopbackUrl,
     ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
     loopbackUrl,
+  };
+}
+
+/** @throws {never} */
+export function homeDirectory(): string {
+  return homedir();
+}
+
+/** @throws {never} */
+export function pathBasename(targetPath: string): string {
+  return basename(targetPath);
+}
+
+export interface BonjourAdvertiserOptions {
+  readonly port: number;
+  readonly host: string;
+  readonly serviceName?: string;
+  readonly platformOverride?: NodeJS.Platform;
+  readonly dnsSdPath?: string;
+}
+
+export interface BonjourAdvertiserHandle {
+  readonly active: boolean;
+  readonly serviceName: string;
+  readonly stop: () => void;
+}
+
+function isLoopbackHostForBonjour(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+function sanitizeBonjourName(raw: string): string {
+  const stripped = raw
+    .trim()
+    .replace(/\.local$/i, "")
+    .replace(/[^\x20-\x7e]/g, "")
+    .trim();
+  const base = stripped.length > 0 ? stripped.slice(0, 48) : "Mac";
+  return `${base} Vibemux`;
+}
+
+export function startBonjourAdvertiser(options: BonjourAdvertiserOptions): BonjourAdvertiserHandle {
+  const serviceName = options.serviceName?.trim() || sanitizeBonjourName(hostName());
+  const targetPlatform = options.platformOverride ?? platform();
+  if (targetPlatform !== "darwin" || isLoopbackHostForBonjour(options.host)) {
+    return { active: false, serviceName, stop: () => undefined };
+  }
+  const dnsSdBin = options.dnsSdPath ?? "/usr/bin/dns-sd";
+  if (!existsSync(dnsSdBin)) {
+    return { active: false, serviceName, stop: () => undefined };
+  }
+  let child: ChildProcess;
+  try {
+    child = spawn(dnsSdBin, ["-R", serviceName, "_vibemux._tcp", "local", String(options.port)], {
+      stdio: "ignore",
+    });
+  } catch {
+    return { active: false, serviceName, stop: () => undefined };
+  }
+  child.on("error", () => undefined);
+  child.unref();
+
+  let stopped = false;
+  const terminate = (): void => {
+    if (stopped) return;
+    stopped = true;
+    process.off("exit", terminate);
+    if (child.exitCode === null && !child.killed) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
+      }
+    }
+  };
+  process.once("exit", terminate);
+
+  return {
+    active: true,
+    serviceName,
+    stop: terminate,
   };
 }

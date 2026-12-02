@@ -1,13 +1,17 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { Alert, Button, cn, focusRing } from "@repo/ui";
-import { type VoiceHealthResponse, type VoiceOption, type VoiceSessionStatus } from "../types.ts";
+import { type ConnectionPhase, type VoicePhase } from "../../gen/app.effect.vibe";
+import { type VoiceHealthResponse, type VoiceOption } from "../types.ts";
 import { VOICE_LEVEL_BAR_COUNT } from "../voiceClient.ts";
 import { StatusDot, type StatusDotProps } from "./StatusPrimitives.tsx";
 
 export interface VoiceModePanelProps {
+  readonly connection: ConnectionPhase;
+  readonly voicePhase: VoicePhase;
+  readonly handsFree: boolean;
+  readonly interrupted: boolean;
   readonly health: VoiceHealthResponse | null;
   readonly healthLoading: boolean;
-  readonly status: VoiceSessionStatus;
   readonly error: string | null;
   readonly transcript: string;
   readonly engineMeta: string;
@@ -17,8 +21,10 @@ export interface VoiceModePanelProps {
   readonly autoSend: boolean;
   readonly autoSpeakReplies: boolean;
   readonly onStartListening: () => void;
-  readonly onStopAndTranscribe: () => void;
-  readonly onCancelActivity: () => void;
+  readonly onSubmitTurn: () => void;
+  readonly onBargeIn: () => void;
+  readonly onStopVoice: () => void;
+  readonly onToggleHandsFree: () => void;
   readonly onTestVoice: () => void;
   readonly onRetryHealth: () => void;
   readonly onSelectVoiceId: (voiceId: string) => void;
@@ -43,35 +49,50 @@ const MODEL_CHOICES: readonly { readonly id: string; readonly label: string }[] 
 const BAR_SLOTS: readonly number[] = Array.from({ length: VOICE_LEVEL_BAR_COUNT }, (_, idx) => idx);
 
 function resolveStatusMeta(
-  status: VoiceSessionStatus,
+  voicePhase: VoicePhase,
+  interrupted: boolean,
+  error: string | null,
   health: VoiceHealthResponse | null,
   healthLoading: boolean,
 ): StatusBadgeMeta {
-  switch (status) {
-    case "listening":
-      return { label: "Listening…", tone: "ok", pulse: true, pillClass: "border-ok/25 bg-ok/12 text-ok" };
-    case "transcribing":
+  switch (voicePhase) {
+    case "VoiceLiveListening":
       return {
-        label: "Transcribing…",
+        label: interrupted ? "Interrupted · Listening…" : "Listening…",
+        tone: "ok",
+        pulse: true,
+        pillClass: "border-ok/25 bg-ok/12 text-ok",
+      };
+    case "VoiceLiveThinking":
+      return {
+        label: "Thinking…",
         tone: "info",
         pulse: true,
         pillClass: "border-info/25 bg-info/12 text-info",
       };
-    case "speaking":
+    case "VoiceLiveSpeaking":
       return {
         label: "Speaking…",
         tone: "primary",
         pulse: true,
         pillClass: "border-primary/25 bg-primary/12 text-primary",
       };
-    case "error":
+    case "VoiceDictating":
       return {
-        label: "Attention",
-        tone: "destructive",
-        pulse: false,
-        pillClass: "border-destructive/25 bg-destructive/12 text-destructive",
+        label: "Dictating…",
+        tone: "ok",
+        pulse: true,
+        pillClass: "border-ok/25 bg-ok/12 text-ok",
       };
-    case "idle": {
+    case "VoiceIdle": {
+      if (error) {
+        return {
+          label: "Attention",
+          tone: "destructive",
+          pulse: false,
+          pillClass: "border-destructive/25 bg-destructive/12 text-destructive",
+        };
+      }
       if (healthLoading && !health) {
         return {
           label: "Connecting…",
@@ -91,38 +112,38 @@ function resolveStatusMeta(
       return { label: "Ready", tone: "ok", pulse: false, pillClass: "border-ok/20 bg-ok/10 text-ok" };
     }
     default: {
-      const exhaustive: never = status;
+      const exhaustive: never = voicePhase;
       return exhaustive;
     }
   }
 }
 
-function resolveMeterToneClass(status: VoiceSessionStatus): string {
-  switch (status) {
-    case "listening":
+function resolveMeterToneClass(voicePhase: VoicePhase, hasError: boolean): string {
+  switch (voicePhase) {
+    case "VoiceLiveListening":
+    case "VoiceDictating":
       return "text-ok";
-    case "transcribing":
+    case "VoiceLiveThinking":
       return "text-info motion-safe:animate-pulse";
-    case "speaking":
+    case "VoiceLiveSpeaking":
       return "text-primary";
-    case "error":
-      return "text-destructive/55";
-    case "idle":
-      return "text-foreground/25";
+    case "VoiceIdle":
+      return hasError ? "text-destructive/55" : "text-foreground/25";
     default: {
-      const exhaustive: never = status;
+      const exhaustive: never = voicePhase;
       return exhaustive;
     }
   }
 }
 
 interface VoiceLevelMeterProps {
-  readonly status: VoiceSessionStatus;
+  readonly voicePhase: VoicePhase;
+  readonly hasError: boolean;
   readonly levels: readonly number[];
 }
 
-function VoiceLevelMeter({ status, levels }: VoiceLevelMeterProps) {
-  const toneClass = resolveMeterToneClass(status);
+function VoiceLevelMeter({ voicePhase, hasError, levels }: VoiceLevelMeterProps) {
+  const toneClass = resolveMeterToneClass(voicePhase, hasError);
   return (
     <svg
       role="img"
@@ -136,7 +157,7 @@ function VoiceLevelMeter({ status, levels }: VoiceLevelMeterProps) {
         const raw = levels[barIdx] ?? 0;
         const clamped = Math.min(1, Math.max(0, raw));
         const barHeight =
-          status === "transcribing"
+          voicePhase === "VoiceLiveThinking"
             ? 8 + ((barIdx * 5) % 12)
             : Math.max(4, Math.round(clamped * 22));
         const y = (24 - barHeight) / 2;
@@ -157,30 +178,34 @@ function VoiceLevelMeter({ status, levels }: VoiceLevelMeterProps) {
 }
 
 interface VoiceModeControlsRowProps {
-  readonly available: boolean;
-  readonly status: VoiceSessionStatus;
+  readonly canTest: boolean;
+  readonly speaking: boolean;
   readonly voices: readonly VoiceOption[];
   readonly resolvedVoiceValue: string;
   readonly selectedTtsModel: string;
+  readonly handsFree: boolean;
   readonly autoSend: boolean;
   readonly autoSpeakReplies: boolean;
   readonly onSelectVoiceId: (voiceId: string) => void;
   readonly onSelectTtsModel: (modelId: string) => void;
+  readonly onToggleHandsFree: () => void;
   readonly onToggleAutoSend: () => void;
   readonly onToggleAutoSpeakReplies: () => void;
   readonly onTestVoice: () => void;
 }
 
 function VoiceModeControlsRow({
-  available,
-  status,
+  canTest,
+  speaking,
   voices,
   resolvedVoiceValue,
   selectedTtsModel,
+  handsFree,
   autoSend,
   autoSpeakReplies,
   onSelectVoiceId,
   onSelectTtsModel,
+  onToggleHandsFree,
   onToggleAutoSend,
   onToggleAutoSpeakReplies,
   onTestVoice,
@@ -254,6 +279,28 @@ function VoiceModeControlsRow({
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
+          aria-pressed={handsFree}
+          onClick={onToggleHandsFree}
+          className={cn(
+            focusRing,
+            "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
+            handsFree
+              ? "border-info/30 bg-info/15 text-info"
+              : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+          )}
+        >
+          <span
+            aria-hidden
+            className={cn(
+              "size-1.5 shrink-0 rounded-full transition-colors",
+              handsFree ? "bg-info" : "bg-muted-foreground/45",
+            )}
+          />
+          <span>Hands-Free</span>
+        </button>
+
+        <button
+          type="button"
           aria-pressed={autoSend}
           onClick={onToggleAutoSend}
           className={cn(
@@ -300,8 +347,8 @@ function VoiceModeControlsRow({
           type="button"
           variant="outline"
           size="sm"
-          disabled={!available || status === "listening" || status === "transcribing"}
-          loading={status === "speaking"}
+          disabled={!canTest}
+          loading={speaking}
           className="h-11 shrink-0 whitespace-nowrap rounded-full border-foreground/15 bg-card/50 px-3 text-xs sm:h-7"
           onClick={onTestVoice}
         >
@@ -313,9 +360,12 @@ function VoiceModeControlsRow({
 }
 
 export function VoiceModePanel({
+  connection,
+  voicePhase,
+  handsFree,
+  interrupted,
   health,
   healthLoading,
-  status,
   error,
   transcript,
   engineMeta,
@@ -325,8 +375,10 @@ export function VoiceModePanel({
   autoSend,
   autoSpeakReplies,
   onStartListening,
-  onStopAndTranscribe,
-  onCancelActivity,
+  onSubmitTurn,
+  onBargeIn,
+  onStopVoice,
+  onToggleHandsFree,
   onTestVoice,
   onRetryHealth,
   onSelectVoiceId,
@@ -336,8 +388,9 @@ export function VoiceModePanel({
   onClose,
 }: VoiceModePanelProps) {
   const available = health?.available ?? false;
+  const liveConnected = connection === "ConnLive";
   const voices = health?.voices ?? [];
-  const statusMeta = resolveStatusMeta(status, health, healthLoading);
+  const statusMeta = resolveStatusMeta(voicePhase, interrupted, error, health, healthLoading);
   const offlineMessage =
     health && !health.available
       ? health.error || `Bluebox voice engine offline at ${health.blueboxUrl} — start Bluebox to enable neural voice.`
@@ -350,7 +403,7 @@ export function VoiceModePanel({
 
   return (
     <section
-      aria-label="Voice mode controls"
+      aria-label="Live Voice Mode"
       className="mb-2 flex flex-col gap-2.5 rounded-xl border border-foreground/10 bg-card/75 px-3.5 py-2.5 shadow-lg backdrop-blur-xl"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -370,7 +423,7 @@ export function VoiceModePanel({
             <span>{statusMeta.label}</span>
           </span>
 
-          <VoiceLevelMeter status={status} levels={levels} />
+          <VoiceLevelMeter voicePhase={voicePhase} hasError={error !== null} levels={levels} />
 
           {engineMeta ? (
             <span className="hidden truncate font-mono text-xs text-muted-foreground md:inline">
@@ -380,48 +433,80 @@ export function VoiceModePanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {status === "speaking" ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7"
-              onClick={onCancelActivity}
-            >
-              Stop Audio
-            </Button>
-          ) : null}
-
-          {status === "listening" ? (
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7"
-              onClick={onStopAndTranscribe}
-            >
-              {autoSend ? "Stop & Send" : "Stop"}
-            </Button>
-          ) : status === "transcribing" ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              loading
-              className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs sm:h-7"
-            >
-              Transcribing…
-            </Button>
+          {voicePhase === "VoiceLiveSpeaking" ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7"
+                onClick={onStopVoice}
+              >
+                Stop Audio
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={!available || !liveConnected}
+                className="h-11 shrink-0 whitespace-nowrap rounded-full px-3.5 text-xs shadow-sm sm:h-7"
+                onClick={onBargeIn}
+              >
+                Interrupt
+              </Button>
+            </>
+          ) : voicePhase === "VoiceLiveListening" ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7"
+                onClick={onStopVoice}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7"
+                onClick={onSubmitTurn}
+              >
+                {autoSend ? "Stop & Send" : "Stop"}
+              </Button>
+            </>
+          ) : voicePhase === "VoiceLiveThinking" ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7"
+                onClick={onStopVoice}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                loading
+                className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs sm:h-7"
+              >
+                Thinking…
+              </Button>
+            </>
           ) : (
             <Button
               type="button"
               variant="primary"
               size="sm"
-              disabled={!available}
+              disabled={!available || !liveConnected || voicePhase !== "VoiceIdle"}
               className="h-11 shrink-0 whitespace-nowrap rounded-full px-3.5 text-xs shadow-sm sm:h-7"
               onClick={onStartListening}
             >
-              {status === "speaking" ? "Interrupt & Listen" : "Listen"}
+              Listen
             </Button>
           )}
 
@@ -430,7 +515,7 @@ export function VoiceModePanel({
             variant="ghost"
             size="sm"
             aria-label="Close voice mode"
-            title="Close Voice Mode"
+            title="Close Live Voice Mode"
             className="h-11 min-w-11 rounded-full px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:size-7 sm:min-w-0 sm:p-0"
             onClick={onClose}
           >
@@ -470,15 +555,17 @@ export function VoiceModePanel({
       ) : null}
 
       <VoiceModeControlsRow
-        available={available}
-        status={status}
+        canTest={available && liveConnected && voicePhase === "VoiceIdle"}
+        speaking={voicePhase === "VoiceLiveSpeaking"}
         voices={voices}
         resolvedVoiceValue={resolvedVoiceValue}
         selectedTtsModel={selectedTtsModel}
+        handsFree={handsFree}
         autoSend={autoSend}
         autoSpeakReplies={autoSpeakReplies}
         onSelectVoiceId={onSelectVoiceId}
         onSelectTtsModel={onSelectTtsModel}
+        onToggleHandsFree={onToggleHandsFree}
         onToggleAutoSend={onToggleAutoSend}
         onToggleAutoSpeakReplies={onToggleAutoSpeakReplies}
         onTestVoice={onTestVoice}

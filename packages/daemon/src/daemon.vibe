@@ -5,6 +5,9 @@ import {
   Session,
   VIBEMUX_VERSION,
   Worktree,
+  authenticateAgentBridgeActor,
+  authenticateBridgeActor,
+  authenticateHumanBridgeActor,
   isValidEntityId,
   normalizeProviderId,
   normalizeSendMode,
@@ -18,15 +21,26 @@ import {
   type RateLimitDetection,
   type RateLimitWindow,
 } from "@vibemux/core"
+import {
+  discoverLocalChats,
+  isValidDiscoveredChatId,
+  parseDiscoveredChatSource,
+  parseDiscoveredChatSourceFilter,
+  readDiscoveredChat,
+  type DiscoverLocalChatsResult,
+  type DiscoveredChatDetail,
+} from "./discovery.ts"
 import { buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
 import {
   InvalidMcpUrlError,
   canonicalRealpath,
   currentPid,
   ensureSecureDir,
+  homeDirectory,
   hostName,
   hostPlatform,
   joinPaths,
+  pathBasename,
   pathExists,
   probeHttpMcpHealthSafe,
   randomBase64Url,
@@ -38,11 +52,21 @@ import {
   InvalidDockerImageError,
   PtySessionHandle,
   assertSafeDockerImage,
+  buildPermissionModeArgs,
+  findExecutable,
   isValidTerminalKey,
   probeHarnessesAsync,
   probeHarnessesFast,
   type PtyChunkPayload,
 } from "./pty.ts"
+import {
+  InvalidRemoteEndpointError,
+  InvalidSshTargetError,
+  executeRemoteBridgeTask,
+  listSshConfigHosts,
+  parseSshTarget,
+  type SshHostRecord,
+} from "./remote.ts"
 import { CorruptMachineStateError, DaemonStore } from "./store.ts"
 import {
   DaemonError,
@@ -105,6 +129,12 @@ export interface VibemuxDaemonOptions {
   readonly minFreeDiskMb?: number
   readonly maxActiveWorktrees?: number
   readonly localNodeId?: string
+  readonly homeDir?: string
+  readonly sshConfigPath?: string
+  readonly sshBinary?: string
+  readonly claudeBinary?: string
+  readonly codexBinary?: string
+  readonly remoteTaskTimeoutMs?: number
 }
 
 interface SessionSpawnSpec {
@@ -158,6 +188,12 @@ function toDaemonError(error: unknown, status = 500, code = "INTERNAL_ERROR"): D
   }
   if (error instanceof InvalidMcpUrlError) {
     return new DaemonError({ status: 400, code: "INVALID_MCP_URL", message: safeMessage(error) })
+  }
+  if (error instanceof InvalidSshTargetError) {
+    return new DaemonError({ status: 400, code: "INVALID_SSH_TARGET", message: safeMessage(error) })
+  }
+  if (error instanceof InvalidRemoteEndpointError) {
+    return new DaemonError({ status: 400, code: "INVALID_REMOTE_ENDPOINT", message: safeMessage(error) })
   }
   return new DaemonError({ status, code, message: safeMessage(error) })
 }
@@ -215,13 +251,14 @@ function makeId(prefix: string): string {
   return `${prefix}-${randomHex(4)}`
 }
 
-function extractMention(text: string): { readonly target: string; readonly rest: string } | undefined {
-  const hit = /^@([a-zA-Z0-9._-]+)\s+([\s\S]+)$/.exec(text.trim())
+function extractMention(text: string): { readonly target: string; readonly harness?: string; readonly rest: string } | undefined {
+  const hit = /^@([a-zA-Z0-9._-]+)(?::([a-zA-Z0-9._-]+))?\s+([\s\S]+)$/.exec(text.trim())
   if (!hit) return undefined
   const target = hit[1]
-  const rest = hit[2]
+  const harness = hit[2]
+  const rest = hit[3]
   if (!target || !rest) return undefined
-  return { target, rest: rest.trim() }
+  return harness !== undefined ? { target, harness, rest: rest.trim() } : { target, rest: rest.trim() }
 }
 
 function defaultLocalNodeKind(): Bridge.NodeKind {
@@ -286,7 +323,7 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
     const kind = defaultLocalNodeKind()
     const label = hostName()
     try sendMachine(
-      bridgeMachine.send({ type: "registerNode", nodeId: localNodeId, label, kind }, "ActorHuman"),
+      bridgeMachine.send({ type: "registerNode", nodeId: localNodeId, label, kind }, authenticateHumanBridgeActor()),
       `Failed to register local node "${localNodeId}"`,
     )
     try runSyncStep(() => {
@@ -373,12 +410,22 @@ export class VibemuxDaemon {
   private readonly coalesceBuffers = new Map<string, CoalesceBuffer>()
   private readonly sessionLocks = new Map<string, Semaphore.Semaphore>()
   private readonly worktreeLocks = new Map<string, Semaphore.Semaphore>()
+  private readonly bridgeLock = Semaphore.makeUnsafe(1)
+  private readonly remoteTaskFibers = new Set<Fiber.Fiber<void, never>>()
+  private readonly remoteTaskAborts = new Set<AbortController>()
   private readonly worktreeBackupHashes = new Map<string, string>()
   private readonly changeListeners = new Set<(event: DaemonChangeEvent) => void>()
   private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
   private harnessesCache: HarnessInfo[]
   private harnessProbeFiber: Fiber.Fiber<void, never> | null = null
   private readonly checkpointsDir: string
+  private readonly homeDir: string | undefined
+  private readonly sshConfigPath: string | undefined
+  private readonly sshBinary: string | undefined
+  private readonly claudeBinary: string | undefined
+  private readonly codexBinary: string | undefined
+  private readonly remoteTaskTimeoutMs: number | undefined
+  private shuttingDown = false
   private lastQuotaClockMs: number
 
   constructor(options: VibemuxDaemonOptions) {
@@ -386,6 +433,12 @@ export class VibemuxDaemon {
     this.lastQuotaClockMs = this.startedAt
     this.port = options.port ?? 4390
     this.localNodeId = options.localNodeId ?? "local"
+    this.homeDir = options.homeDir
+    this.sshConfigPath = options.sshConfigPath
+    this.sshBinary = options.sshBinary
+    this.claudeBinary = options.claudeBinary
+    this.codexBinary = options.codexBinary
+    this.remoteTaskTimeoutMs = options.remoteTaskTimeoutMs
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.checkpointsDir = boot.checkpointsDir
@@ -1201,6 +1254,69 @@ export class VibemuxDaemon {
 
     const mention = extractMention(input.text)
     if (mention) {
+      if (mention.harness !== undefined) {
+        const explicitHarness = parseHarnessId(mention.harness)
+        if (explicitHarness === undefined) {
+          throw new DaemonError({
+            status: 400,
+            code: "INVALID_HARNESS",
+            message: `Unsupported target harness: ${JSON.stringify(mention.harness)}`,
+          })
+        }
+        const loweredNode = mention.target.toLowerCase()
+        const allNodes = try runSyncStep(() => this.store.listNodes())
+        const targetNode = allNodes.find(
+          (node) => node.id.toLowerCase() === loweredNode || node.name.toLowerCase() === loweredNode,
+        )
+        if (!targetNode) {
+          throw new DaemonError({
+            status: 404,
+            code: "NODE_NOT_FOUND",
+            message: `Node "${mention.target}" not found`,
+          })
+        }
+        if (targetNode.id === this.localNodeId) {
+          try this.assertNodeAllowsTaskEffect(targetNode.id, explicitHarness)
+          const allSessions = try runSyncStep(() => this.store.listSessions())
+          const existing = allSessions.find(
+            (s) => s.projectId === session.projectId && !s.archived && s.harness === explicitHarness && this.ptys.get(s.id)?.isAlive(),
+          )
+          const targetSessionId = existing
+            ? existing.id
+            : (
+                try this.spawnSessionEffect({
+                  projectId: session.projectId,
+                  parentId: session.rootId,
+                  harness: explicitHarness,
+                  worktreePath: session.worktreePath,
+                  branch: session.branch,
+                })
+              ).id
+          try this.captureSessionCheckpointEffect(targetSessionId, "pre-prompt")
+          const targetPty = this.ptys.get(targetSessionId)
+          if (targetPty) {
+            try runAsyncStep(() => targetPty.sendText(mention.rest, input.submit ?? true, input.paste))
+          }
+          try runSyncStep(() => {
+            this.store.appendAudit(
+              "session.route",
+              `Routed @${targetNode.id}:${explicitHarness} prompt from ${sessionId} to ${targetSessionId}`,
+            )
+          })
+          this.emitChange("session.route", targetSessionId)
+          return { routedToSessionId: targetSessionId, sent: true }
+        }
+        const task = try this.dispatchBridgeTaskEffect({
+          sourceHarness: input.fromAgent || session.harness,
+          targetNodeId: targetNode.id,
+          targetHarness: explicitHarness,
+          prompt: mention.rest,
+          requiresApproval: true,
+          actor: input.actor ?? "ActorAgent",
+        })
+        return { dispatchedTask: task, sent: true }
+      }
+
       const parsedTargetHarness = parseHarnessId(mention.target)
       if (parsedTargetHarness !== undefined) {
         const allSessions = try runSyncStep(() => this.store.listSessions())
@@ -2606,7 +2722,7 @@ export class VibemuxDaemon {
     }
     const coreKind = normalizeNodeKind(input.kind ?? "Mac")
     try sendMachine(
-      this.bridgeMachine.send({ type: "registerNode", nodeId, label, kind: coreKind }, "ActorHuman"),
+      this.bridgeMachine.send({ type: "registerNode", nodeId, label, kind: coreKind }, authenticateHumanBridgeActor()),
       `Node "${nodeId}" already exists or has invalid fields`,
     )
     const record: NodeRecord = {
@@ -2651,7 +2767,7 @@ export class VibemuxDaemon {
     const nextOnline = input.online ?? existing.online
     if (input.online !== undefined) {
       try sendMachine(
-        this.bridgeMachine.send({ type: "setNodeOnline", nodeId, online: nextOnline }, "ActorHuman"),
+        this.bridgeMachine.send({ type: "setNodeOnline", nodeId, online: nextOnline }, authenticateHumanBridgeActor()),
         `Cannot update online status for node "${nodeId}"`,
       )
     }
@@ -2766,7 +2882,7 @@ export class VibemuxDaemon {
           targetNodeId,
           requiresApproval,
         },
-        actor,
+        authenticateBridgeActor(actor),
       ),
       `Cannot dispatch task "${taskId}" to node "${targetNodeId}" (node offline/unknown or duplicate idempotencyKey)`,
     )
@@ -2828,7 +2944,7 @@ export class VibemuxDaemon {
     }
     try this.assertNodeAllowsTaskEffect(existing.targetNodeId, targetHarness)
     const nextState = try sendMachine(
-      this.bridgeMachine.send({ type: "approveTask", taskId }, by),
+      this.bridgeMachine.receive({ type: "approveTask", taskId }, authenticateBridgeActor(by)),
       by === "ActorAgent"
         ? "Only a human operator may approve bridge tasks"
         : `Bridge task "${taskId}" is not pending approval`,
@@ -2862,7 +2978,7 @@ export class VibemuxDaemon {
       throw new DaemonError({ status: 404, code: "TASK_NOT_FOUND", message: `Bridge task "${taskId}" not found` })
     }
     const nextState = try sendMachine(
-      this.bridgeMachine.send({ type: "rejectTask", taskId }, by),
+      this.bridgeMachine.receive({ type: "rejectTask", taskId }, authenticateBridgeActor(by)),
       by === "ActorAgent"
         ? "Only a human operator may reject bridge tasks"
         : `Bridge task "${taskId}" is not pending approval`,
@@ -2890,12 +3006,370 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.rejectBridgeTaskEffect(taskId, by))
   }
 
+  private localDeviceName(): string {
+    const localNode = this.store.getNode(this.localNodeId)
+    return localNode?.name.trim() || hostName()
+  }
+
+  private effect ensureProjectForDirectoryEffect(dirPath: string, defaultHarness: HarnessId): ProjectRecord!DaemonError {
+    const resolvedDir = resolveAbsolutePath(dirPath)
+    if (!pathExists(resolvedDir)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_WORKDIR",
+        message: `Working directory does not exist: ${resolvedDir}`,
+      })
+    }
+    const targetCanonical = try runSyncStep(() => canonicalRealpath(resolvedDir), 400, "INVALID_WORKDIR")
+    const projects = try runSyncStep(() => this.store.listProjects())
+    for (const existing of projects) {
+      const existingCanonical = Effect.try(() => canonicalRealpath(existing.rootPath)) catch () => resolveAbsolutePath(existing.rootPath)
+      if (existingCanonical === targetCanonical) {
+        return existing
+      }
+    }
+    const baseName = pathBasename(targetCanonical) || "workspace"
+    const candidateId = makeSlug(baseName, "proj")
+    const projectId = projects.some((p) => p.id === candidateId) ? makeSlug(`${baseName}-${randomHex(2)}`, "proj") : candidateId
+    const registered = try this.registerProjectEffect({
+      id: projectId,
+      name: baseName,
+      rootPath: targetCanonical,
+      harness: defaultHarness,
+    })
+    return registered.project
+  }
+
+  effect discoverLocalChatsEffect(input?: { readonly limit?: number; readonly source?: string }): DiscoverLocalChatsResult!DaemonError {
+    let sourceFilter: "all" | "antigravity" | "claude" | "codex" = "all"
+    if (input?.source !== undefined && input.source.trim().length > 0) {
+      const parsed = parseDiscoveredChatSourceFilter(input.source)
+      if (parsed === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_CHAT_SOURCE",
+          message: `Unsupported chat source ${JSON.stringify(input.source)}; expected all, antigravity, claude, or codex`,
+        })
+      }
+      sourceFilter = parsed
+    }
+    const deviceName = try runSyncStep(() => this.localDeviceName())
+    return try runAsyncStep(() =>
+      discoverLocalChats({
+        ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+        source: sourceFilter,
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir, enrichLiveAntigravity: false } : {}),
+        nodeId: this.localNodeId,
+        deviceName,
+      }),
+    )
+  }
+
+  async discoverLocalChats(input?: { readonly limit?: number; readonly source?: string }): Promise<DiscoverLocalChatsResult> {
+    return runDaemonPromise(this.discoverLocalChatsEffect(input))
+  }
+
+  effect readDiscoveredChatEffect(sourceRaw: string, idRaw: string, maxMessages?: number): DiscoveredChatDetail!DaemonError {
+    const source = parseDiscoveredChatSource(sourceRaw)
+    if (source === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CHAT_SOURCE",
+        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+      })
+    }
+    const id = idRaw.trim()
+    if (!isValidDiscoveredChatId(id)) {
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+    }
+    const deviceName = try runSyncStep(() => this.localDeviceName())
+    const detail = try runAsyncStep(() =>
+      readDiscoveredChat(source, id, {
+        ...(maxMessages !== undefined ? { maxMessages } : {}),
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir, enrichLiveAntigravity: false } : {}),
+        nodeId: this.localNodeId,
+        deviceName,
+      }),
+    )
+    if (!detail) {
+      throw new DaemonError({ status: 404, code: "CHAT_NOT_FOUND", message: `Discovered ${source} chat "${id}" not found` })
+    }
+    return detail
+  }
+
+  async readDiscoveredChat(source: string, id: string, maxMessages?: number): Promise<DiscoveredChatDetail> {
+    return runDaemonPromise(this.readDiscoveredChatEffect(source, id, maxMessages))
+  }
+
+  effect resumeDiscoveredChatEffect(
+    sourceRaw: string,
+    idRaw: string,
+    input?: { readonly cwd?: string; readonly permissionMode?: string },
+  ): {
+    readonly ok: true
+    readonly session: SessionRecord
+    readonly project: ProjectRecord
+    readonly resumedFrom: { readonly source: "claude" | "codex"; readonly id: string }
+  }!DaemonError {
+    const source = parseDiscoveredChatSource(sourceRaw)
+    if (source === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CHAT_SOURCE",
+        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+      })
+    }
+    const id = idRaw.trim()
+    if (!isValidDiscoveredChatId(id)) {
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+    }
+    if (source === "antigravity") {
+      throw new DaemonError({
+        status: 400,
+        code: "CHAT_NOT_RESUMABLE",
+        message: "Antigravity chats are read-only; open a fresh Vibemux session in the workspace instead",
+      })
+    }
+    const detail = try this.readDiscoveredChatEffect(source, id)
+    const fallbackDir = this.homeDir ?? homeDirectory()
+    const targetCwd = input?.cwd?.trim() || detail.summary.cwd || fallbackDir
+    const project = try this.ensureProjectForDirectoryEffect(targetCwd, source)
+
+    let parsedPerm: PermissionMode | undefined
+    if (input?.permissionMode !== undefined && input.permissionMode.trim().length > 0) {
+      parsedPerm = parsePermissionMode(input.permissionMode)
+      if (parsedPerm === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_PERMISSION_MODE",
+          message: `Unsupported permissionMode: ${JSON.stringify(input.permissionMode)}`,
+        })
+      }
+    }
+    const args: readonly string[] =
+      source === "claude"
+        ? ["--resume", id, ...(parsedPerm !== undefined ? buildPermissionModeArgs("claude", parsedPerm) : [])]
+        : ["resume", id]
+
+    const commandOverride = source === "claude" ? this.claudeBinary : this.codexBinary
+    const session = try this.spawnSessionEffect({
+      projectId: project.id,
+      harness: source,
+      permissionMode: parsedPerm,
+      worktreePath: project.rootPath,
+      ...(commandOverride !== undefined ? { command: commandOverride } : {}),
+      args,
+    })
+    return {
+      ok: true,
+      session,
+      project,
+      resumedFrom: { source, id },
+    }
+  }
+
+  async resumeDiscoveredChat(
+    source: string,
+    id: string,
+    input?: { readonly cwd?: string; readonly permissionMode?: string },
+  ): Promise<{
+    readonly ok: true
+    readonly session: SessionRecord
+    readonly project: ProjectRecord
+    readonly resumedFrom: { readonly source: "claude" | "codex"; readonly id: string }
+  }> {
+    return runDaemonPromise(this.resumeDiscoveredChatEffect(source, id, input))
+  }
+
+  effect listSshHostsEffect(): readonly SshHostRecord[]!DaemonError {
+    return try runSyncStep(() =>
+      listSshConfigHosts({
+        ...(this.sshConfigPath !== undefined ? { configPath: this.sshConfigPath } : {}),
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+      }),
+    )
+  }
+
+  async listSshHosts(): Promise<readonly SshHostRecord[]> {
+    return runDaemonPromise(this.listSshHostsEffect())
+  }
+
+  effect openSshSessionEffect(input: {
+    readonly host: string
+    readonly projectId?: string
+    readonly command?: string
+  }): { readonly ok: true; readonly host: string; readonly session: SessionRecord; readonly project: ProjectRecord }!DaemonError {
+    const parsedTarget = try runSyncStep(() => parseSshTarget(input.host), 400, "INVALID_SSH_TARGET")
+    const remoteCommand = input.command?.trim()
+    if (remoteCommand !== undefined && (remoteCommand.includes("\0") || remoteCommand.length > 4096)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_SSH_COMMAND",
+        message: "SSH remote command contains null bytes or exceeds 4096 characters",
+      })
+    }
+
+    let project: ProjectRecord
+    const explicitProjectId = input.projectId?.trim()
+    if (explicitProjectId && explicitProjectId.length > 0) {
+      const found = try runSyncStep(() => this.store.getProject(explicitProjectId))
+      if (!found) {
+        throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${explicitProjectId}" not found` })
+      }
+      project = found
+    } else {
+      const existingSsh = try runSyncStep(() => this.store.getProject("ssh-devices"))
+      if (existingSsh) {
+        project = existingSsh
+      } else {
+        const baseDir = this.homeDir ?? homeDirectory()
+        const registered = try this.registerProjectEffect({
+          id: "ssh-devices",
+          name: "SSH Devices",
+          rootPath: baseDir,
+          harness: "shell",
+        })
+        project = registered.project
+      }
+    }
+
+    const sshBin = this.sshBinary ?? findExecutable("ssh") ?? "ssh"
+    const portArgs = parsedTarget.port !== undefined ? ["-p", String(parsedTarget.port)] : []
+    const sshArgs =
+      remoteCommand && remoteCommand.length > 0
+        ? ["-tt", ...portArgs, "--", parsedTarget.host, remoteCommand]
+        : [...portArgs, "--", parsedTarget.host]
+
+    const session = try this.spawnSessionEffect({
+      projectId: project.id,
+      harness: "shell",
+      command: sshBin,
+      args: sshArgs,
+      worktreePath: project.rootPath,
+    })
+    return {
+      ok: true,
+      host: parsedTarget.host,
+      session,
+      project,
+    }
+  }
+
+  async openSshSession(input: {
+    readonly host: string
+    readonly projectId?: string
+    readonly command?: string
+  }): Promise<{ readonly ok: true; readonly host: string; readonly session: SessionRecord; readonly project: ProjectRecord }> {
+    return runDaemonPromise(this.openSshSessionEffect(input))
+  }
+
+  private spawnRemoteBridgeExecution(taskId: string, task: BridgeTaskRecord, endpoint: string): void {
+    const controller = new AbortController()
+    this.remoteTaskAborts.add(controller)
+    let trackedFiber: Fiber.Fiber<void, never> | null = null
+    let finished = false
+    const fiber = runFork(
+      Effect.ensuring(
+        effect {
+          if (this.shuttingDown || controller.signal.aborted) return
+          const started = try this.bridgeLock.withPermits(1)(
+            effect {
+              if (this.shuttingDown || controller.signal.aborted) return false
+              const current = Effect.try(() => this.store.getBridgeTask(taskId)) catch () => undefined
+              if (!current || current.status !== "queued") return false
+              const startRes = try exit(this.bridgeMachine.send({ type: "startTask", taskId }, authenticateAgentBridgeActor()))
+              if (!Exit.isSuccess(startRes)) return false
+              Effect.try(() => {
+                this.store.upsertBridgeTask({
+                  ...current,
+                  approved: true,
+                  status: "running",
+                  response: `Running on remote node ${current.targetNodeId} (${current.targetHarness})`,
+                  updatedAt: Date.now(),
+                })
+              }) catch () => undefined
+              this.emitChange("bridge.update")
+              return true
+            },
+          )
+          if (!started || this.shuttingDown || controller.signal.aborted) return
+
+          const targetHarness = parseHarnessId(task.targetHarness)
+          let result: { readonly ok: boolean; readonly summary: string }
+          if (targetHarness === undefined) {
+            result = { ok: false, summary: `Unsupported target harness: ${task.targetHarness}` }
+          } else {
+            result = Effect.tryPromise(() =>
+              executeRemoteBridgeTask({
+                nodeId: task.targetNodeId,
+                endpoint,
+                targetHarness,
+                sourceHarness: task.sourceHarness,
+                prompt: task.prompt,
+                idempotencyKey: task.idempotencyKey,
+                ...(this.remoteTaskTimeoutMs !== undefined ? { timeoutMs: this.remoteTaskTimeoutMs } : {}),
+                signal: controller.signal,
+                ...(this.sshBinary !== undefined ? { sshBinary: this.sshBinary } : {}),
+              }),
+            ) catch (error) => ({ ok: false, summary: safeMessage(error) })
+          }
+
+          if (this.shuttingDown || controller.signal.aborted) return
+          const safeSummary = scrubSecrets(result.summary) || (result.ok ? "Completed" : "Failed")
+          try this.bridgeLock.withPermits(1)(
+            effect {
+              if (this.shuttingDown || controller.signal.aborted) return
+              const current = Effect.try(() => this.store.getBridgeTask(taskId)) catch () => undefined
+              if (!current || current.status !== "running") return
+              const finRes = try exit(
+                this.bridgeMachine.send(
+                  result.ok
+                    ? { type: "completeTask", taskId, summary: safeSummary }
+                    : { type: "failTask", taskId, summary: safeSummary },
+                  authenticateAgentBridgeActor(),
+                ),
+              )
+              if (!Exit.isSuccess(finRes)) return
+              const finished: BridgeTaskRecord = {
+                ...current,
+                approved: true,
+                status: result.ok ? "completed" : "failed",
+                response: safeSummary,
+                updatedAt: Date.now(),
+              }
+              Effect.try(() => {
+                this.store.runInTransaction(() => {
+                  this.store.upsertBridgeTask(finished)
+                  this.store.appendAudit(result.ok ? "bridge.complete" : "bridge.fail", `Bridge task ${taskId}: ${safeSummary}`)
+                })
+              }) catch () => undefined
+              this.emitChange("bridge.update")
+            },
+          )
+        },
+        Effect.sync(() => {
+          finished = true
+          this.remoteTaskAborts.delete(controller)
+          if (trackedFiber !== null) {
+            this.remoteTaskFibers.delete(trackedFiber)
+          }
+        }),
+      ),
+    )
+    trackedFiber = fiber
+    if (!finished) {
+      this.remoteTaskFibers.add(fiber)
+    }
+  }
+
   private effect executeQueuedBridgeTaskEffect(taskId: string): BridgeTaskRecord!DaemonError {
     const task = try runSyncStep(() => this.store.getBridgeTask(taskId))
     if (!task) {
       throw new DaemonError({ status: 404, code: "TASK_NOT_FOUND", message: `Bridge task "${taskId}" not found` })
     }
     if (task.targetNodeId !== this.localNodeId) {
+      const targetNode = try runSyncStep(() => this.store.getNode(task.targetNodeId))
+      const endpoint = targetNode?.endpoint.trim() ?? ""
       const queuedRemote: BridgeTaskRecord = {
         ...task,
         approved: true,
@@ -2910,11 +3384,14 @@ export class VibemuxDaemon {
         })
       })
       this.emitChange("bridge.update")
+      if (!this.shuttingDown && /^(?:ssh|https?):\/\//i.test(endpoint)) {
+        this.spawnRemoteBridgeExecution(taskId, queuedRemote, endpoint)
+      }
       return queuedRemote
     }
 
     try sendMachine(
-      this.bridgeMachine.send({ type: "startTask", taskId }, "ActorAgent"),
+      this.bridgeMachine.send({ type: "startTask", taskId }, authenticateAgentBridgeActor()),
       `Bridge task "${taskId}" is not queued`,
     )
     try runSyncStep(() => {
@@ -2954,7 +3431,7 @@ export class VibemuxDaemon {
     try sendMachine(
       this.bridgeMachine.send(
         succeeded ? { type: "completeTask", taskId, summary: safeSummary } : { type: "failTask", taskId, summary: safeSummary },
-        "ActorAgent",
+        authenticateAgentBridgeActor(),
       ),
       `Cannot finalize bridge task "${taskId}"`,
     )
@@ -3115,6 +3592,15 @@ export class VibemuxDaemon {
   }
 
   effect shutdownEffect(): void!! {
+    this.shuttingDown = true
+    for (const controller of [...this.remoteTaskAborts]) {
+      this.remoteTaskAborts.delete(controller)
+      controller.abort()
+    }
+    for (const fiber of [...this.remoteTaskFibers]) {
+      this.remoteTaskFibers.delete(fiber)
+      try Fiber.interrupt(fiber)
+    }
     if (this.harnessProbeFiber !== null) {
       const fiber = this.harnessProbeFiber
       this.harnessProbeFiber = null

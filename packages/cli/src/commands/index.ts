@@ -1,4 +1,5 @@
 import type { RegisteredCommand } from "../runner.ts";
+import { chatsCommand } from "./chats.ts";
 import { daemonCommand } from "./daemon.ts";
 import { deployCommand } from "./deploy.ts";
 import { deviceCommand } from "./device.ts";
@@ -29,6 +30,7 @@ export const commands: readonly RegisteredCommand[] = [
   deviceCommand,
   daemonCommand,
   projectCommand,
+  chatsCommand,
   lsCommand,
   spawnCommand,
   runCommand,

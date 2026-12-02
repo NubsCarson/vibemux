@@ -1,4 +1,4 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { assert, it } from "@effect/vitest"
 import { Machine, machine } from "../gen/app.effect.vibe"
 import { filterCleanAnsiLines, parseAnsiLines } from "../src/ansi.ts"
@@ -8,6 +8,8 @@ import {
   type ConnectedSnapshot,
   type StreamChunkEvent,
   type VoiceSpeakRequest,
+  buildComposerRouteGroups,
+  formatRelativeTime,
   hasPairFragmentParam,
   isSafeQrSvg,
   isWorktreeAutoMergeable,
@@ -18,11 +20,16 @@ import {
   normalizePermissionMode,
   normalizeProvider,
   parseCheckpoints,
+  parseDiscoveredChatDetail,
+  parseDiscoveredChatResume,
+  parseDiscoveredChats,
   parsePairFragment,
   parsePairingCreate,
   parsePairingRedeem,
   parseSessionDiff,
   parseSnapshot,
+  parseSshHosts,
+  parseSshSessionOpen,
   parseVoiceHealth,
   parseVoiceTranscribe,
 } from "../src/types.ts"
@@ -70,9 +77,21 @@ const sampleConnectedSnapshot: ConnectedSnapshot = {
 it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store safety guarantees", () => effect {
   provide machine() {
     const m = try Machine
+    const chatsPanel = try m.send({ type: "selectPanel", panel: "PanelChats" })
     const mesh = try m.send({ type: "selectPanel", panel: "PanelMesh" })
     const withProject = try m.send({ type: "selectProject", projectId: "vibemux" })
     const samePanelTag = m.send({ type: "selectPanel", panel: "PanelMesh" }) catch (error) => error._tag
+    const connecting = try m.send({ type: "beginConnect" })
+    const live = try m.send({ type: "pairSucceeded" })
+    const dictating = try m.send({ type: "startDictate" })
+    const crossVoiceTag = m.send({ type: "startLiveVoice" }) catch (error) => error._tag
+    const dictateDone = try m.send({ type: "finishDictate" })
+    const listening = try m.send({ type: "startLiveVoice" })
+    const thinking = try m.send({ type: "submitVoiceTurn" })
+    const speaking = try m.send({ type: "beginVoiceReply" })
+    const barged = try m.send({ type: "bargeInVoice" })
+    const stoppedVoice = try m.send({ type: "stopVoice" })
+    const lostAfterLive = try m.send({ type: "connectionLost" })
 
     const storeCheck = try Effect.tryPromise(async () => {
       let eventsOpened = 0
@@ -92,6 +111,7 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       })
       const unsub = offlineStore.subscribe(() => {})
       await offlineStore.refresh()
+      const offlineMachineState = await offlineStore.getMachineState()
       unsub()
 
       let fetchCalls = 0
@@ -121,21 +141,26 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
           }
         },
       })
+      const flushUntil = async (predicate: () => boolean) => {
+        for (let i = 0; i < 64 && !predicate(); i += 1) {
+          await Promise.resolve()
+        }
+      }
       const unsubLive = liveStore.subscribe(() => {})
-      await Promise.resolve()
+      await flushUntil(() => pendingResolvers.length > 0)
       pendingResolvers.shift()?.(sampleConnectedSnapshot)
-      await Promise.resolve()
-      await Promise.resolve()
+      await flushUntil(() => !liveStore.getSnapshot().refreshing && !liveStore.getSnapshot().loading)
       const p1 = liveStore.refresh()
       const p2 = liveStore.refresh()
       const p3 = liveStore.refresh()
       const callsWhileInFlight = fetchCalls
+      await flushUntil(() => pendingResolvers.length > 0)
       pendingResolvers.shift()?.(sampleConnectedSnapshot)
       await Promise.all([p1, p2, p3])
-      await Promise.resolve()
+      await flushUntil(() => pendingResolvers.length > 0)
       pendingResolvers.shift()?.(sampleConnectedSnapshot)
-      await Promise.resolve()
-      await Promise.resolve()
+      await flushUntil(() => !liveStore.getSnapshot().refreshing)
+      const liveMachineState = await liveStore.getMachineState()
       const beforeChunkSnapshot = liveStore.getSnapshot().snapshot
       hooks.pushChunk?.({ seq: 2, text: "line2\n", oscState: "working", status: "working", oscMessage: "building" })
       const afterSameMetaSnapshot = liveStore.getSnapshot().snapshot
@@ -161,6 +186,7 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const unsubAuth = authStore.subscribe(() => {})
       await authStore.refresh()
       const authState = authStore.getSnapshot()
+      const authMachineState = await authStore.getMachineState()
       unsubAuth()
 
       const spokenRequests: VoiceSpeakRequest[] = []
@@ -193,6 +219,51 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
             latencyMs: 95,
           })
         },
+        fetchDiscoveredChats: () =>
+          Promise.resolve({
+            chats: [
+              {
+                id: "chat-claude-1",
+                source: "claude",
+                title: "Refactor voice pipeline",
+                preview: "Wired AppMachine transitions",
+                cwd: "/repos/p1",
+                projectName: "p1",
+                updatedAt: 1764684000000,
+                messageCount: 12,
+                resumable: true,
+                nodeId: "local",
+                deviceName: "MacBook-Pro.local",
+              },
+            ],
+            counts: { antigravity: 0, claude: 1, codex: 0, total: 1 },
+            scannedAt: 1764684000000,
+          }),
+        fetchDiscoveredChatDetail: () =>
+          Promise.resolve({
+            summary: {
+              id: "chat-claude-1",
+              source: "claude",
+              title: "Refactor voice pipeline",
+              preview: "Wired AppMachine transitions",
+              cwd: "/repos/p1",
+              projectName: "p1",
+              updatedAt: 1764684000000,
+              messageCount: 2,
+              resumable: true,
+              nodeId: "local",
+              deviceName: "MacBook-Pro.local",
+            },
+            messages: [
+              { role: "user", text: "Wire gen/app.ts", timestamp: 1764683990000 },
+              { role: "assistant", text: "Done cleanly.", timestamp: 1764684000000 },
+            ],
+            truncated: false,
+          }),
+        fetchSshHosts: () =>
+          Promise.resolve([
+            { alias: "elizavps", hostname: "1.2.3.4", user: "root", port: 22, endpoint: "ssh://elizavps" },
+          ]),
         subscribeEvents: () => () => {},
         subscribeSessionStream: (_id, onChunk) => {
           voiceHooks.pushChunk = onChunk
@@ -204,6 +275,8 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const unsubVoice = voiceStore.subscribe(() => {})
       await voiceStore.refresh()
       await voiceStore.fetchVoiceHealth()
+      await voiceStore.setHandsFree(false)
+      const handsFreeAfterToggle = (await voiceStore.getMachineState()).handsFree
       voiceStore.setSelectedVoiceId("am_michael")
       voiceStore.setSelectedTtsModel("kokoro-82m")
       voiceStore.registerVoiceTurnForReply("s1")
@@ -214,15 +287,21 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         status: "done",
         oscMessage: "",
       })
-      await Promise.resolve()
-      await Promise.resolve()
+      await flushUntil(() => spokenRequests.length > 0)
+      await voiceStore.loadDiscoveredChats()
+      await voiceStore.selectDiscoveredChat("claude", "chat-claude-1")
+      await voiceStore.loadSshHosts()
       const voiceStoreSnap = voiceStore.getSnapshot()
+      const voiceMachineAfterReply = await voiceStore.getMachineState()
       unsubVoice()
 
       return {
         eventsOpened,
         streamOpened,
         connected: offlineStore.getSnapshot().snapshot.connected,
+        offlineConn: offlineMachineState.connection,
+        liveConn: liveMachineState.connection,
+        authConn: authMachineState.connection,
         coalescedFetchCalls: callsWhileInFlight,
         totalFetchCalls: fetchCalls,
         sameRefOnUnchangedMeta: beforeChunkSnapshot === afterSameMetaSnapshot,
@@ -236,6 +315,12 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         voiceAutoSpokenText: spokenRequests[0]?.text ?? "",
         voiceAutoSpokenVoiceId: spokenRequests[0]?.voiceId ?? "",
         voiceAutoSpokenModelId: spokenRequests[0]?.modelId ?? "",
+        handsFreeAfterToggle,
+        voiceAfterNonHandsFreeReply: voiceMachineAfterReply.voice,
+        discoveredChatsLoadedCount: voiceStoreSnap.discoveredChats.length,
+        discoveredDetailMessages:
+          voiceStoreSnap.discoveredChatDetailByKey["claude:chat-claude-1"]?.messages.length ?? 0,
+        sshHostsLoadedCount: voiceStoreSnap.sshHosts.length,
       }
     })
 
@@ -343,13 +428,125 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const verifiedWt = { ...baseWt, dirty: false, testsPassed: true, status: "WtVerified" as const }
       const prunedWt = { ...baseWt, pruned: true, status: "WtPruned" as const }
 
+      const parsedChats = parseDiscoveredChats({
+        ok: true,
+        chats: [
+          {
+            id: "ag-1",
+            source: "antigravity",
+            title: "Verify formal specs",
+            preview: "92/92 Dafny proofs",
+            updatedAt: 1764684000000,
+            messageCount: 8,
+            resumable: false,
+            runState: "running",
+            nodeId: "local",
+            deviceName: "MacBook-Pro.local",
+          },
+        ],
+        counts: { antigravity: 1, claude: 0, codex: 0, total: 1 },
+        scannedAt: 1764684000000,
+      })
+      const parsedChatDetail = parseDiscoveredChatDetail({
+        ok: true,
+        chat: {
+          summary: {
+            id: "ag-1",
+            source: "antigravity",
+            title: "Verify formal specs",
+            preview: "92/92 Dafny proofs",
+            updatedAt: 1764684000000,
+            messageCount: 2,
+            resumable: false,
+            nodeId: "local",
+            deviceName: "MacBook-Pro.local",
+          },
+          messages: [
+            { role: "user", text: "Check proofs", timestamp: 1764683990000 },
+            { role: "assistant", text: "All 92 verified.", timestamp: 1764684000000 },
+          ],
+          truncated: false,
+        },
+      })
+      const parsedChatResumeBlocked = parseDiscoveredChatResume(
+        { ok: false, code: "CHAT_NOT_RESUMABLE", error: "Antigravity chats are read-only" },
+        false,
+        400,
+      )
+      const parsedSshHosts = parseSshHosts({
+        ok: true,
+        hosts: [
+          { alias: "elizavps", hostname: "1.2.3.4", user: "root", port: 22, endpoint: "ssh://elizavps" },
+        ],
+      })
+      const parsedSshSession = parseSshSessionOpen(
+        {
+          ok: true,
+          host: "elizavps",
+          session: sampleConnectedSnapshot.sessions[0],
+          project: sampleConnectedSnapshot.projects[0],
+        },
+        true,
+        201,
+      )
+      const routeGroups = buildComposerRouteGroups({
+        ...sampleConnectedSnapshot,
+        nodes: [
+          {
+            id: "macbook-pro",
+            name: "MacBook Pro",
+            kind: "Mac",
+            endpoint: "http://100.64.0.10:4390",
+            online: true,
+            capabilities: ["claude", "codex", "agy"],
+            allowedCapabilities: ["claude", "codex"],
+            lastSeenAt: 1,
+          },
+          {
+            id: "elizavps",
+            name: "Eliza VPS",
+            kind: "LinuxVps",
+            endpoint: "ssh://elizavps",
+            online: true,
+            capabilities: ["shell"],
+            lastSeenAt: 1,
+          },
+          {
+            id: "locked-box",
+            name: "Locked",
+            kind: "LinuxVps",
+            endpoint: "ssh://locked",
+            online: true,
+            capabilities: ["shell"],
+            allowedCapabilities: [],
+            lastSeenAt: 1,
+          },
+        ],
+      })
+
       assert.strictEqual(typeof App, "function")
+      assert.strictEqual(chatsPanel.activePanel, "PanelChats")
       assert.strictEqual(mesh.activePanel, "PanelMesh")
       assert.strictEqual(withProject.selectedProjectId, "vibemux")
       assert.strictEqual(samePanelTag, "Rejected")
+      assert.strictEqual(connecting.connection, "ConnConnecting")
+      assert.strictEqual(live.connection, "ConnLive")
+      assert.strictEqual(dictating.voice, "VoiceDictating")
+      assert.strictEqual(crossVoiceTag, "Rejected")
+      assert.strictEqual(dictateDone.voice, "VoiceIdle")
+      assert.strictEqual(listening.voice, "VoiceLiveListening")
+      assert.strictEqual(thinking.voice, "VoiceLiveThinking")
+      assert.strictEqual(speaking.voice, "VoiceLiveSpeaking")
+      assert.strictEqual(barged.voice, "VoiceLiveListening")
+      assert.strictEqual(barged.interrupted, true)
+      assert.strictEqual(stoppedVoice.voice, "VoiceIdle")
+      assert.strictEqual(lostAfterLive.connection, "ConnOffline")
       assert.strictEqual(storeCheck.eventsOpened, 0)
       assert.strictEqual(storeCheck.streamOpened, 0)
       assert.strictEqual(storeCheck.connected, false)
+      assert.strictEqual(storeCheck.offlineConn, "ConnOffline")
+      assert.strictEqual(storeCheck.liveConn, "ConnLive")
+      assert.strictEqual(storeCheck.authConn, "ConnUnpaired")
       assert.strictEqual(storeCheck.coalescedFetchCalls, 2)
       assert.strictEqual(storeCheck.totalFetchCalls, 3)
       assert.strictEqual(storeCheck.sameRefOnUnchangedMeta, true)
@@ -435,6 +632,23 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(storeCheck.voiceAutoSpokenText, "Build passed cleanly. Ready for review.")
       assert.strictEqual(storeCheck.voiceAutoSpokenVoiceId, "am_michael")
       assert.strictEqual(storeCheck.voiceAutoSpokenModelId, "kokoro-82m")
+      assert.strictEqual(storeCheck.handsFreeAfterToggle, false)
+      assert.strictEqual(storeCheck.voiceAfterNonHandsFreeReply, "VoiceIdle")
+      assert.strictEqual(storeCheck.discoveredChatsLoadedCount, 1)
+      assert.strictEqual(storeCheck.discoveredDetailMessages, 2)
+      assert.strictEqual(storeCheck.sshHostsLoadedCount, 1)
+      assert.strictEqual(parsedChats?.counts.antigravity, 1)
+      assert.strictEqual(parsedChatDetail?.messages.length, 2)
+      assert.strictEqual(parsedChatResumeBlocked.ok, false)
+      assert.strictEqual(!parsedChatResumeBlocked.ok ? parsedChatResumeBlocked.code : "", "CHAT_NOT_RESUMABLE")
+      assert.strictEqual(parsedSshHosts[0]?.endpoint, "ssh://elizavps")
+      assert.strictEqual(parsedSshSession.ok, true)
+      assert.strictEqual(routeGroups.length, 3)
+      assert.strictEqual(routeGroups[0]?.label, "This Machine")
+      assert.strictEqual(routeGroups[1]?.options[0]?.value, "@macbook-pro:claude")
+      assert.strictEqual(routeGroups[1]?.options[0]?.label, "macbook-pro · Claude")
+      assert.strictEqual(routeGroups[2]?.options[0]?.value, "@elizavps:shell")
+      assert.strictEqual(formatRelativeTime(1764683820000, 1764684000000), "3m ago")
     })
   }
 })

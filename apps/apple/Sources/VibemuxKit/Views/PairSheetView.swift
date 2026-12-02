@@ -14,23 +14,26 @@ public struct PairSheetView: View {
     @State private var mode: Mode
     @State private var overrideBaseURL = ""
     @State private var rawPairInput = ""
+    @State private var manualHostURL = ""
     @State private var deviceLabel: String
     @State private var redeemError: String?
     @State private var isRedeeming = false
     @State private var copiedLink = false
     #if os(iOS)
-    @State private var showQRScanner = false
+    @State private var showQRScanner: Bool
     #endif
 
-    public init(store: VibemuxStore, initialMode: Mode? = nil) {
+    public init(store: VibemuxStore, initialMode: Mode? = nil, autoStartScanner: Bool = false) {
         self.store = store
         #if os(iOS)
         _mode = State(initialValue: initialMode ?? .connect)
         _deviceLabel = State(initialValue: "vibemux-ios")
+        _showQRScanner = State(initialValue: autoStartScanner)
         #else
         _mode = State(initialValue: initialMode ?? .share)
         _deviceLabel = State(initialValue: "vibemux-mac")
         #endif
+        _manualHostURL = State(initialValue: store.prefilledPairBaseURL ?? "")
     }
 
     public var body: some View {
@@ -104,10 +107,21 @@ public struct PairSheetView: View {
             if mode == .share, store.activePairing == nil, store.connectionState.isOnline {
                 await store.generatePairingCode(overrideBaseURL: nil)
             }
+            if mode == .connect {
+                store.bonjour.start()
+            }
         }
         .onChange(of: mode) { _, next in
             if next == .share, store.activePairing == nil, store.connectionState.isOnline {
                 Task { await store.generatePairingCode(overrideBaseURL: nil) }
+            }
+            if next == .connect {
+                store.bonjour.start()
+            }
+        }
+        .onDisappear {
+            if !store.isUnpairedMobileClient {
+                store.bonjour.stop()
             }
         }
     }
@@ -311,10 +325,36 @@ public struct PairSheetView: View {
         .padding(.bottom, 16)
     }
 
-    // MARK: - Redeem #pair= Fragment or vibemux://pair
+    // MARK: - Redeem #pair= Fragment, vibemux://pair, or Bonjour Mac + Code
+
+    private var resolvedLinkInput: String {
+        let trimmedInput = rawPairInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (try? PairingFragmentPayload.decode(from: trimmedInput)) != nil {
+            return trimmedInput
+        }
+        let trimmedHost = manualHostURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty,
+           !trimmedInput.isEmpty,
+           !trimmedInput.contains("://"),
+           !trimmedInput.contains("#")
+        {
+            var comps = URLComponents()
+            comps.scheme = "vibemux"
+            comps.host = "pair"
+            comps.queryItems = [
+                URLQueryItem(name: "url", value: DaemonConnectionConfig.normalizeBaseURL(trimmedHost)),
+                URLQueryItem(name: "code", value: trimmedInput),
+            ]
+            if let assembled = comps.string {
+                return assembled
+            }
+        }
+        return trimmedInput
+    }
 
     private var connectPairView: some View {
-        let parsed = try? PairingFragmentPayload.decode(from: rawPairInput)
+        let effectiveLink = resolvedLinkInput
+        let parsed = try? PairingFragmentPayload.decode(from: effectiveLink)
 
         return VStack(alignment: .leading, spacing: 14) {
             #if os(iOS)
@@ -323,7 +363,7 @@ public struct PairSheetView: View {
                     PlatformHaptics.lightImpact()
                     showQRScanner = true
                 } label: {
-                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                    Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
                         .frame(maxWidth: .infinity)
                 }
                 .vibemuxGlassButtonStyle(prominent: true)
@@ -340,18 +380,110 @@ public struct PairSheetView: View {
             }
             #endif
 
+            // Nearby Macs via Bonjour (_vibemux._tcp)
+            if !store.bonjour.discoveredMacs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("NEARBY MACS ON WI-FI")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(.secondary)
+
+                    ForEach(store.bonjour.discoveredMacs) { mac in
+                        let isSelected = mac.baseURL != nil && manualHostURL == mac.baseURL
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            if let url = mac.baseURL {
+                                manualHostURL = url
+                                store.prefilledPairBaseURL = url
+                                store.prefilledPairMacName = mac.displayName
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "laptopcomputer")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                                    .frame(width: 22)
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(mac.displayName)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(mac.baseURL ?? "Resolving local address…")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isSelected ? VibemuxTheme.emerald.opacity(0.12) : VibemuxTheme.subtleFill(for: colorScheme))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(isSelected ? VibemuxTheme.emerald.opacity(0.35) : .clear, lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !manualHostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(store.prefilledPairMacName.map { "Selected Mac: \($0)" } ?? "Target Mac URL")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Clear") {
+                            manualHostURL = ""
+                            store.prefilledPairBaseURL = nil
+                            store.prefilledPairMacName = nil
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                    TextField("http://192.168.x.x:4390", text: $manualHostURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        #endif
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
-                Text("Pairing Link (#pair= or vibemux://pair)")
+                Text(manualHostURL.isEmpty ? "Pairing Link (#pair= or vibemux://pair)" : "Pairing Code or #pair= Link")
                     .font(.system(size: 12.5, weight: .semibold))
 
-                TextField("Paste #pair= or vibemux://pair link…", text: $rawPairInput, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-                    .lineLimit(2 ... 4)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    #endif
+                TextField(
+                    manualHostURL.isEmpty
+                        ? "Paste #pair= or vibemux://pair link…"
+                        : "Enter pairing code (VBM-…) or paste #pair= link…",
+                    text: $rawPairInput,
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .lineLimit(2 ... 4)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                #endif
             }
 
             if let parsed {
@@ -359,7 +491,7 @@ public struct PairSheetView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(VibemuxTheme.emerald)
-                        Text("Valid pairing link")
+                        Text("Ready to pair")
                             .font(.system(size: 12, weight: .medium))
                     }
                     Text("Daemon: \(parsed.url)")
@@ -383,15 +515,28 @@ public struct PairSheetView: View {
                     .font(.system(size: 12.5))
             }
 
-            if let redeemError {
+            if isRedeeming || store.pairingStatusMessage != nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(store.pairingStatusMessage ?? "Connecting to Mac (allow Local Network if prompted)…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VibemuxTheme.workingBlue.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if let redeemError {
                 Text(redeemError)
                     .font(.system(size: 12))
                     .foregroundStyle(VibemuxTheme.rose)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
                 Spacer()
-                Button(isRedeeming ? "Pairing…" : "Redeem & Connect") {
+                Button(isRedeeming ? "Connecting…" : "Redeem & Connect") {
                     Task { await redeemCurrentInput() }
                 }
                 #if os(macOS)
@@ -406,11 +551,12 @@ public struct PairSheetView: View {
     }
 
     private func redeemCurrentInput() async {
+        guard !isRedeeming else { return }
         isRedeeming = true
         redeemError = nil
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let result = await store.redeemPairingLink(
-            rawPairInput,
+            resolvedLinkInput,
             deviceLabel: label.isEmpty ? "vibemux-apple" : label
         )
         isRedeeming = false

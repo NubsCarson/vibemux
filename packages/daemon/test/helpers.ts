@@ -1,6 +1,17 @@
 // spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -51,6 +62,15 @@ export function fileMode(targetPath: string): number {
 
 export function writeTestFile(filePath: string, content: string): void {
   writeFileSync(filePath, content, "utf8");
+}
+
+export function writeExecutableScript(filePath: string, content: string): void {
+  writeFileSync(filePath, content, { encoding: "utf8", mode: 0o755 });
+  chmodSync(filePath, 0o755);
+}
+
+export function createTestSymlink(target: string, linkPath: string): void {
+  symlinkSync(target, linkPath);
 }
 
 export function writeLargeTestFile(filePath: string, sizeBytes: number): void {
@@ -560,6 +580,20 @@ export async function startMockBlueboxVoiceServer(options?: {
   };
 }
 
+export async function withPrependedPath<T>(binDir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.PATH;
+  process.env.PATH = prev ? `${binDir}:${prev}` : binDir;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = prev;
+    }
+  }
+}
+
 export async function reserveClosedLoopbackPort(): Promise<number> {
   const probe = createServer();
   await new Promise<void>((resolveReady) => {
@@ -570,4 +604,121 @@ export async function reserveClosedLoopbackPort(): Promise<number> {
     probe.close(() => resolveClosed());
   });
   return port;
+}
+
+export interface MockRemoteAskRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly authorization?: string;
+  readonly body?: Record<string, unknown>;
+}
+
+export interface MockRemoteAskServer {
+  readonly port: number;
+  readonly url: string;
+  readonly requests: MockRemoteAskRequest[];
+  readonly close: () => Promise<void>;
+}
+
+export async function startMockRemoteAskServer(options?: {
+  readonly status?: number;
+  readonly responseText?: string;
+}): Promise<MockRemoteAskServer> {
+  const requests: MockRemoteAskRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let parsedBody: Record<string, unknown> | undefined;
+      if (raw.trim().length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            parsedBody = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedBody = undefined;
+        }
+      }
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      requests.push({
+        method: req.method ?? "GET",
+        path: pathname,
+        ...(authorization !== undefined ? { authorization } : {}),
+        ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+      });
+      const status = options?.status ?? 200;
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      if (status >= 400) {
+        res.end(JSON.stringify({ error: options?.responseText ?? "remote failure" }));
+        return;
+      }
+      const targetHarnessStr = typeof parsedBody?.targetHarness === "string" ? parsedBody.targetHarness : "";
+      const promptStr = typeof parsedBody?.prompt === "string" ? parsedBody.prompt : "";
+      res.end(
+        JSON.stringify({
+          ok: true,
+          response: options?.responseText ?? `remote-ok:${targetHarnessStr}:${promptStr}`,
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${String(port)}`,
+    requests,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+export async function startMockAntigravityLsServer(
+  conversations: readonly Record<string, unknown>[],
+  expectedCsrf: string,
+): Promise<{ readonly address: string; readonly close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const csrf = req.headers["x-antigravity-csrf-token"];
+      if (req.url === "/product.v1.ConversationService/ListConversations" && csrf === expectedCsrf) {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ conversations }));
+        return;
+      }
+      res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "forbidden" }));
+    });
+  });
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    address: `127.0.0.1:${String(port)}`,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
 }

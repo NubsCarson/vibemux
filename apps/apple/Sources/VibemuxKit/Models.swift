@@ -1368,3 +1368,237 @@ public struct VoiceSpeakResult: Codable, Sendable, Hashable {
         self.contentType = contentType
     }
 }
+
+// MARK: - Discovered Local Chats (Antigravity, Claude Code, Codex)
+
+public enum DiscoveredChatSource: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case antigravity
+    case claude
+    case codex
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .antigravity: "Antigravity"
+        case .claude: "Claude"
+        case .codex: "Codex"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .antigravity: "sparkles"
+        case .claude: "bubble.left.and.text.bubble.right"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).lowercased()
+        self = DiscoveredChatSource(rawValue: raw) ?? .claude
+    }
+}
+
+public struct DiscoveredChatSummary: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let source: DiscoveredChatSource
+    public let title: String
+    public let preview: String
+    public let cwd: String?
+    public let projectName: String?
+    public let updatedAt: Double
+    public let messageCount: Int
+    public let resumable: Bool
+    public let runState: String?
+    public let nodeId: String?
+    public let deviceName: String?
+
+    public var compositeId: String {
+        "\(source.rawValue):\(id)"
+    }
+
+    public var cleanTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "\(source.displayName) Chat" : trimmed
+    }
+
+    public var subtitleLabel: String? {
+        if let proj = projectName?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
+            return proj
+        }
+        if let cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
+            return URL(fileURLWithPath: cwd).lastPathComponent
+        }
+        return nil
+    }
+
+    public init(
+        id: String,
+        source: DiscoveredChatSource,
+        title: String,
+        preview: String = "",
+        cwd: String? = nil,
+        projectName: String? = nil,
+        updatedAt: Double,
+        messageCount: Int = 0,
+        resumable: Bool = false,
+        runState: String? = nil,
+        nodeId: String? = nil,
+        deviceName: String? = nil
+    ) {
+        self.id = id
+        self.source = source
+        self.title = title
+        self.preview = preview
+        self.cwd = cwd
+        self.projectName = projectName
+        self.updatedAt = updatedAt
+        self.messageCount = messageCount
+        self.resumable = resumable
+        self.runState = runState
+        self.nodeId = nodeId
+        self.deviceName = deviceName
+    }
+}
+
+public struct DiscoveredChatsCounts: Codable, Sendable, Hashable {
+    public let antigravity: Int
+    public let claude: Int
+    public let codex: Int
+    public let total: Int
+
+    public init(antigravity: Int = 0, claude: Int = 0, codex: Int = 0, total: Int = 0) {
+        self.antigravity = antigravity
+        self.claude = claude
+        self.codex = codex
+        self.total = total
+    }
+}
+
+public struct DiscoveredChatsListResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let chats: [DiscoveredChatSummary]
+    public let counts: DiscoveredChatsCounts
+    public let scannedAt: Double
+
+    public init(
+        ok: Bool = true,
+        chats: [DiscoveredChatSummary],
+        counts: DiscoveredChatsCounts,
+        scannedAt: Double
+    ) {
+        self.ok = ok
+        self.chats = chats
+        self.counts = counts
+        self.scannedAt = scannedAt
+    }
+}
+
+public struct DiscoveredChatMessage: Codable, Sendable, Hashable, Identifiable {
+    public let role: String
+    public let text: String
+    public let timestamp: Double?
+
+    public var id: String {
+        "\(role)-\(timestamp ?? 0)-\(text.prefix(32).hashValue)"
+    }
+
+    public var isUser: Bool {
+        role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user"
+    }
+
+    public init(role: String, text: String, timestamp: Double? = nil) {
+        self.role = role
+        self.text = text
+        self.timestamp = timestamp
+    }
+}
+
+public struct DiscoveredChatDetail: Codable, Sendable, Hashable {
+    public let summary: DiscoveredChatSummary
+    public let messages: [DiscoveredChatMessage]
+    public let truncated: Bool
+
+    public init(summary: DiscoveredChatSummary, messages: [DiscoveredChatMessage], truncated: Bool = false) {
+        self.summary = summary
+        self.messages = messages
+        self.truncated = truncated
+    }
+}
+
+public struct DiscoveredChatDetailResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let chat: DiscoveredChatDetail
+}
+
+public struct ResumedFromRef: Codable, Sendable, Hashable {
+    public let source: DiscoveredChatSource
+    public let id: String
+
+    public init(source: DiscoveredChatSource, id: String) {
+        self.source = source
+        self.id = id
+    }
+}
+
+public struct ResumeDiscoveredChatResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let session: SessionRecord
+    public let project: ProjectRecord
+    public let resumedFrom: ResumedFromRef
+}
+
+// MARK: - SSH Config Hosts & Interactive SSH Session DTOs
+
+public struct SshHostRecord: Codable, Sendable, Hashable, Identifiable {
+    public let alias: String
+    public let hostname: String?
+    public let user: String?
+    public let port: Int?
+    public let endpoint: String
+
+    public var id: String { alias }
+
+    public var connectionSummary: String {
+        var parts: [String] = []
+        if let user, !user.isEmpty, let hostname, !hostname.isEmpty {
+            parts.append("\(user)@\(hostname)")
+        } else if let hostname, !hostname.isEmpty {
+            parts.append(hostname)
+        } else {
+            parts.append(endpoint)
+        }
+        if let port, port != 22 {
+            parts.append(":\(port)")
+        }
+        return parts.joined()
+    }
+
+    public init(
+        alias: String,
+        hostname: String? = nil,
+        user: String? = nil,
+        port: Int? = nil,
+        endpoint: String
+    ) {
+        self.alias = alias
+        self.hostname = hostname
+        self.user = user
+        self.port = port
+        self.endpoint = endpoint
+    }
+}
+
+public struct SshHostsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let hosts: [SshHostRecord]
+}
+
+public struct SshSessionResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let host: String
+    public let session: SessionRecord
+    public let project: ProjectRecord
+}

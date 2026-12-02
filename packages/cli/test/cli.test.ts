@@ -129,6 +129,7 @@ describe("project CLI", () => {
       "device",
       "daemon",
       "project",
+      "chats",
       "ls",
       "spawn",
       "run",

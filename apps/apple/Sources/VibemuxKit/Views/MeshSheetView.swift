@@ -1,21 +1,73 @@
 import SwiftUI
 
 public struct MeshSheetView: View {
+    public enum DevicePreset: String, CaseIterable, Identifiable {
+        case mac = "Mac"
+        case windowsPc = "Windows PC"
+        case linuxVps = "Linux / VPS"
+        case raspberryPi = "Raspberry Pi"
+        case sshMachine = "SSH Machine"
+
+        public var id: String { rawValue }
+
+        public var nodeKind: NodeDisplayKind {
+            switch self {
+            case .mac: .mac
+            case .windowsPc: .windowsGpu
+            case .linuxVps: .linuxVps
+            case .raspberryPi: .raspberryPi
+            case .sshMachine: .linuxVps
+            }
+        }
+
+        public var sfSymbol: String {
+            switch self {
+            case .mac: "laptopcomputer"
+            case .windowsPc: "desktopcomputer"
+            case .linuxVps: "server.rack"
+            case .raspberryPi: "cpu"
+            case .sshMachine: "apple.terminal"
+            }
+        }
+
+        public var defaultCapabilities: String {
+            switch self {
+            case .mac: "claude,codex,shell"
+            case .windowsPc: "codex,claude,shell"
+            case .linuxVps: "claude,codex,shell"
+            case .raspberryPi: "shell,docker"
+            case .sshMachine: "shell,claude,codex"
+            }
+        }
+
+        public var endpointPlaceholder: String {
+            switch self {
+            case .mac: "http://100.x.y.z:4390 or ssh://macbook-pro"
+            case .windowsPc: "http://100.x.y.z:4390 or ssh://win-pc"
+            case .linuxVps: "ssh://vps-alias or http://100.x.y.z:4390"
+            case .raspberryPi: "ssh://pi@raspberrypi.local"
+            case .sshMachine: "ssh://elizavps"
+            }
+        }
+    }
+
     @Bindable var store: VibemuxStore
     public let isPopover: Bool
+    public let onOpenSshSession: ((SessionRecord) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showRegisterNode = false
     @State private var showDispatchForm = false
     @State private var showAttachMcp = false
+    @State private var openingSshHost: String?
 
-    // Register Node fields
+    // Add Device Wizard fields
+    @State private var devicePreset: DevicePreset = .mac
     @State private var nodeId = ""
     @State private var nodeName = ""
-    @State private var nodeKind: NodeDisplayKind = .mac
     @State private var nodeEndpoint = ""
-    @State private var nodeCapabilities = "claude,codex"
+    @State private var nodeCapabilities = "claude,codex,shell"
 
     // Dispatch fields
     @State private var targetNodeId = ""
@@ -29,9 +81,14 @@ public struct MeshSheetView: View {
     @State private var mcpTransport: McpTransportKind = .http
     @State private var mcpCommandOrUrl = "http://127.0.0.1:4290/mcp"
 
-    public init(store: VibemuxStore, isPopover: Bool = false) {
+    public init(
+        store: VibemuxStore,
+        isPopover: Bool = false,
+        onOpenSshSession: ((SessionRecord) -> Void)? = nil
+    ) {
         self.store = store
         self.isPopover = isPopover
+        self.onOpenSshSession = onOpenSshSession
     }
 
     public var body: some View {
@@ -39,9 +96,9 @@ public struct MeshSheetView: View {
             #if os(macOS)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Mesh, Approvals & MCP")
+                    Text("Devices, SSH & Approvals")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Cross-machine nodes, human approvals & attached MCP servers")
+                    Text("Multi-Mac, PC, Linux VPS, SSH machines & human approvals")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -92,21 +149,56 @@ public struct MeshSheetView: View {
                         }
                     }
 
-                    // Mesh Nodes
+                    // Mesh Nodes / Devices
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("MESH NODES (\(store.nodes.count))")
+                        Text("DEVICES & MESH NODES (\(store.nodes.count))")
                             .font(.system(size: 10.5, weight: .semibold))
                             .tracking(0.5)
                             .foregroundStyle(.secondary)
 
                         if store.nodes.isEmpty {
-                            Text("No remote nodes registered yet.")
+                            Text("No remote devices added yet. Click Add → Add Device to connect another Mac, Windows PC, Linux VPS, or SSH box.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.tertiary)
                                 .padding(.vertical, 6)
                         } else {
                             ForEach(store.nodes) { node in
                                 nodeRow(node)
+                            }
+                        }
+                    }
+
+                    // Auto-discovered SSH Hosts (~/.ssh/config)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("SSH MACHINES (~/.SSH/CONFIG)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.5)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if store.isLoadingSshHosts {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Button {
+                                    Task { await store.refreshSshHosts() }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Rescan ~/.ssh/config")
+                            }
+                        }
+
+                        if store.sshHosts.isEmpty {
+                            Text("No hosts found in ~/.ssh/config.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .padding(.vertical, 4)
+                        } else {
+                            ForEach(store.sshHosts) { host in
+                                sshHostRow(host)
                             }
                         }
                     }
@@ -149,9 +241,9 @@ public struct MeshSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: isPopover ? 488 : 620, height: isPopover ? 460 : 540)
+        .frame(width: isPopover ? 520 : 640, height: isPopover ? 500 : 580)
         #else
-        .navigationTitle("Mesh & MCP")
+        .navigationTitle("Devices & SSH")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -162,10 +254,25 @@ public struct MeshSheetView: View {
             }
         }
         #endif
+        .task {
+            await store.refreshSshHosts()
+        }
     }
 
     private var addActionMenu: some View {
         Menu {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showRegisterNode.toggle()
+                    if showRegisterNode {
+                        showDispatchForm = false
+                        showAttachMcp = false
+                    }
+                }
+            } label: {
+                Label("Add Device / SSH Machine", systemImage: "laptopcomputer.badge.plus")
+            }
+
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     showDispatchForm.toggle()
@@ -177,18 +284,6 @@ public struct MeshSheetView: View {
                 }
             } label: {
                 Label("Dispatch Remote Prompt", systemImage: "paperplane")
-            }
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    showRegisterNode.toggle()
-                    if showRegisterNode {
-                        showDispatchForm = false
-                        showAttachMcp = false
-                    }
-                }
-            } label: {
-                Label("Add Mesh Node", systemImage: "plus.circle")
             }
 
             Button {
@@ -208,9 +303,92 @@ public struct MeshSheetView: View {
         }
     }
 
+    private func sshHostRow(_ host: SshHostRecord) -> some View {
+        let alreadyAdded = store.nodes.contains(where: {
+            $0.id.caseInsensitiveCompare(host.alias) == .orderedSame
+                || $0.endpoint.caseInsensitiveCompare(host.endpoint) == .orderedSame
+        })
+        let isOpening = openingSshHost == host.alias
+
+        return HStack(spacing: 10) {
+            Image(systemName: "apple.terminal")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(VibemuxTheme.cyan)
+                .frame(width: 24, height: 24)
+                .background(VibemuxTheme.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(host.alias)
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                Text(host.connectionSummary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 6)
+
+            if !alreadyAdded {
+                Button("Add Device") {
+                    PlatformHaptics.lightImpact()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        devicePreset = .sshMachine
+                        nodeId = host.alias
+                        nodeName = host.alias
+                        nodeEndpoint = host.endpoint
+                        nodeCapabilities = DevicePreset.sshMachine.defaultCapabilities
+                        showRegisterNode = true
+                        showDispatchForm = false
+                        showAttachMcp = false
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+
+            Button {
+                PlatformHaptics.lightImpact()
+                Task {
+                    openingSshHost = host.alias
+                    let session = await store.openSshSession(host: host.alias)
+                    openingSshHost = nil
+                    if let session {
+                        onOpenSshSession?(session)
+                        dismiss()
+                    }
+                }
+            } label: {
+                if isOpening {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Label("Open SSH Terminal", systemImage: "terminal")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(VibemuxTheme.cyan)
+            .controlSize(.small)
+            .disabled(isOpening)
+            .fixedSize()
+        }
+        .padding(10)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     private func nodeRow(_ node: NodeRecord) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: node.kind.sfSymbol)
+        let sshTarget: String? = {
+            if node.endpoint.lowercased().hasPrefix("ssh://") {
+                return String(node.endpoint.dropFirst("ssh://".count))
+            }
+            return nil
+        }()
+
+        return HStack(spacing: 10) {
+            Image(systemName: sshTarget != nil ? "apple.terminal" : node.kind.sfSymbol)
                 .font(.system(size: 14))
                 .foregroundStyle(node.online ? VibemuxTheme.emerald : .secondary)
                 .frame(width: 22)
@@ -225,22 +403,52 @@ public struct MeshSheetView: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Text(node.kind.displayName)
+                    Text(sshTarget != nil ? "SSH" : node.kind.displayName)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .fixedSize()
                 }
-                if !node.capabilities.isEmpty {
-                    Text(node.capabilities.joined(separator: " · "))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    if !node.endpoint.isEmpty {
+                        Text(node.endpoint)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if !node.capabilities.isEmpty {
+                        Text(node.capabilities.joined(separator: " · "))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
 
             Spacer(minLength: 4)
+
+            if let sshTarget, !sshTarget.isEmpty {
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task {
+                        openingSshHost = sshTarget
+                        let session = await store.openSshSession(host: sshTarget)
+                        openingSshHost = nil
+                        if let session {
+                            onOpenSshSession?(session)
+                            dismiss()
+                        }
+                    }
+                } label: {
+                    Label("SSH", systemImage: "terminal")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+            }
 
             Toggle(
                 "",
@@ -389,48 +597,166 @@ public struct MeshSheetView: View {
     }
 
     private var registerNodeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Register Mesh Node")
-                .font(.system(size: 12.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Device")
+                .font(.system(size: 13, weight: .semibold))
+
+            // 5-preset device type bar (Mac, Windows PC, Linux / VPS, Raspberry Pi, SSH Machine)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(DevicePreset.allCases) { preset in
+                        let isSelected = devicePreset == preset
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            devicePreset = preset
+                            nodeCapabilities = preset.defaultCapabilities
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: preset.sfSymbol)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(preset.rawValue)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.16) : VibemuxTheme.subtleFill(for: colorScheme))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                    }
+                }
+            }
+
+            // 1-click quick-fill from ~/.ssh/config hosts
+            if !store.sshHosts.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Quick-fill from ~/.ssh/config:")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(store.sshHosts) { host in
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    devicePreset = .sshMachine
+                                    nodeId = host.alias
+                                    nodeName = host.alias
+                                    nodeEndpoint = host.endpoint
+                                    nodeCapabilities = DevicePreset.sshMachine.defaultCapabilities
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "apple.terminal")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(VibemuxTheme.cyan)
+                                        Text(host.alias)
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(VibemuxTheme.cyan.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
+
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    Text("Node ID").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("e.g. gpu-box", text: $nodeId).textFieldStyle(.roundedBorder)
+                    Text("Device ID").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("e.g. macbook-pro or elizavps", text: $nodeId)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                 }
                 GridRow {
                     Text("Name").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("e.g. Windows RTX 5090", text: $nodeName).textFieldStyle(.roundedBorder)
-                }
-                GridRow {
-                    Text("Kind").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Picker("Kind", selection: $nodeKind) {
-                        ForEach(NodeDisplayKind.allCases) { k in Text(k.displayName).tag(k) }
-                    }
-                    .labelsHidden()
+                    TextField("e.g. MacBook Pro M4 / Eliza VPS", text: $nodeName)
+                        .textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Endpoint").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("Optional http://100.x.y.z:4390", text: $nodeEndpoint).textFieldStyle(.roundedBorder)
+                    TextField(devicePreset.endpointPlaceholder, text: $nodeEndpoint)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                 }
                 GridRow {
-                    Text("Capabilities").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("Comma-separated (claude,codex,gpu)", text: $nodeCapabilities).textFieldStyle(.roundedBorder)
+                    Text("Harnesses").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("claude,codex,shell", text: $nodeCapabilities)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                 }
             }
+
             HStack {
+                if nodeEndpoint.lowercased().hasPrefix("ssh://") || devicePreset == .sshMachine {
+                    let targetHost = nodeEndpoint.lowercased().hasPrefix("ssh://")
+                        ? String(nodeEndpoint.dropFirst("ssh://".count))
+                        : nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        Task {
+                            if let session = await store.openSshSession(host: targetHost) {
+                                onOpenSshSession?(session)
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("Open SSH Terminal", systemImage: "terminal")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(targetHost.isEmpty)
+                }
+
                 Spacer()
+
                 Button("Cancel") { showRegisterNode = false }.buttonStyle(.bordered).controlSize(.small)
-                Button("Register") {
+                Button("Add Device") {
                     let caps = nodeCapabilities
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
+                    let cleanedId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanedName = nodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanedEndpoint: String = {
+                        let raw = nodeEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if devicePreset == .sshMachine && !raw.isEmpty && !raw.contains("://") {
+                            return "ssh://\(raw)"
+                        }
+                        if devicePreset == .sshMachine && raw.isEmpty && !cleanedId.isEmpty {
+                            return "ssh://\(cleanedId)"
+                        }
+                        return raw
+                    }()
                     Task {
                         if await store.registerNode(
-                            id: nodeId.trimmingCharacters(in: .whitespacesAndNewlines),
-                            name: nodeName.trimmingCharacters(in: .whitespacesAndNewlines),
-                            kind: nodeKind,
-                            endpoint: nodeEndpoint,
+                            id: cleanedId,
+                            name: cleanedName.isEmpty ? cleanedId : cleanedName,
+                            kind: devicePreset.nodeKind,
+                            endpoint: cleanedEndpoint,
                             capabilities: caps
                         ) {
                             nodeId = ""
@@ -442,7 +768,7 @@ public struct MeshSheetView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(nodeId.trimmingCharacters(in: .whitespaces).isEmpty || nodeName.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(nodeId.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(12)

@@ -24,6 +24,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_vibemux._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Vibemux connects to your local or Tailscale daemon to stream live agent sessions and manage worktrees.</string>
 	<key>NSMicrophoneUsageDescription</key>

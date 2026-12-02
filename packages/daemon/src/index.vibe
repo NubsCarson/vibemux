@@ -1,5 +1,40 @@
 export { DaemonError, VibemuxDaemon, createVibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe"
 export {
+  discoverLocalChats,
+  isValidDiscoveredChatId,
+  parseDiscoveredChatSource,
+  parseDiscoveredChatSourceFilter,
+  readDiscoveredChat,
+  type DiscoverLocalChatsOptions,
+  type DiscoverLocalChatsResult,
+  type DiscoveredChatCounts,
+  type DiscoveredChatDetail,
+  type DiscoveredChatMessage,
+  type DiscoveredChatSource,
+  type DiscoveredChatSourceFilter,
+  type DiscoveredChatSummary,
+  type ReadDiscoveredChatOptions,
+} from "./discovery.ts"
+export {
+  startBonjourAdvertiser,
+  type BonjourAdvertiserHandle,
+  type BonjourAdvertiserOptions,
+} from "./platform.ts"
+export {
+  InvalidRemoteEndpointError,
+  InvalidSshTargetError,
+  buildRemoteSshCommand,
+  executeRemoteBridgeTask,
+  listSshConfigHosts,
+  normalizeNodeTokenEnvKey,
+  parseSshTarget,
+  validateRemoteHttpEndpoint,
+  type ExecuteRemoteBridgeTaskInput,
+  type ParsedSshTarget,
+  type RemoteBridgeExecutionResult,
+  type SshHostRecord,
+} from "./remote.ts"
+export {
   VIBEMUX_MCP_TOOLS,
   handleMcpJsonRpc,
   handleMcpJsonRpcEffect,

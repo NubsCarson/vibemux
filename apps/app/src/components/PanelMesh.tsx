@@ -9,6 +9,7 @@ import {
   EmptyState,
   Input,
   Label,
+  Spinner,
   Textarea,
 } from "@repo/ui";
 import { type FormEvent, useState } from "react";
@@ -19,6 +20,7 @@ import {
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type MeshNodeRecord,
+  type SshHostRecord,
   formatShortTime,
   isTaskPendingApproval,
   normalizeMcpAttachmentKind,
@@ -28,6 +30,7 @@ import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "
 export interface PanelMeshProps {
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
+  readonly onOpenSession?: (projectId: string, sessionId: string) => void;
 }
 
 function parseCapabilityCsv(raw: string): string[] {
@@ -641,7 +644,133 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
   );
 }
 
-export function PanelMesh({ state, store }: PanelMeshProps) {
+function formatSshTargetMeta(host: SshHostRecord): string {
+  if (!host.hostname) return "";
+  const userPrefix = host.user ? `${host.user}@` : "";
+  const portSuffix = host.port && host.port !== 22 ? `:${host.port}` : "";
+  return `${userPrefix}${host.hostname}${portSuffix}`;
+}
+
+interface SshMachinesSectionProps {
+  readonly hosts: readonly SshHostRecord[];
+  readonly nodes: readonly MeshNodeRecord[];
+  readonly loading: boolean;
+  readonly loaded: boolean;
+  readonly busyAction: string | null;
+  readonly onRefresh: () => void;
+  readonly onRegisterDevice: (host: SshHostRecord) => void;
+  readonly onOpenTerminal: (host: SshHostRecord) => void;
+}
+
+function SshMachinesSection({
+  hosts,
+  nodes,
+  loading,
+  loaded,
+  busyAction,
+  onRefresh,
+  onRegisterDevice,
+  onOpenTerminal,
+}: SshMachinesSectionProps) {
+  return (
+    <section aria-label="SSH Machines" className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-medium text-muted-foreground">
+            SSH Machines (~/.ssh/config)
+          </h2>
+          {loaded ? (
+            <span className="font-mono text-xs tabular-nums text-muted-foreground/75">
+              {hosts.length}
+            </span>
+          ) : null}
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Refresh SSH hosts"
+          loading={loading}
+          className="min-h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
+          onClick={onRefresh}
+        >
+          Refresh
+        </Button>
+      </div>
+
+      {loading && !loaded ? (
+        <div className="flex items-center justify-center rounded-xl border border-foreground/10 bg-card/60 p-5 shadow-sm backdrop-blur-md">
+          <Spinner size="sm" label="Scanning SSH config hosts" />
+        </div>
+      ) : hosts.length === 0 ? (
+        <div className="rounded-xl border border-foreground/10 bg-card/60 px-4 py-3 text-xs text-muted-foreground shadow-sm backdrop-blur-md">
+          No SSH hosts discovered in ~/.ssh/config.
+        </div>
+      ) : (
+        <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
+          {hosts.map((host) => {
+            const targetMeta = formatSshTargetMeta(host);
+            const alreadyRegistered = nodes.some(
+              (node) =>
+                node.endpoint === host.endpoint ||
+                node.id.toLowerCase() === host.alias.toLowerCase(),
+            );
+            return (
+              <li
+                key={host.alias}
+                className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusDot
+                      tone={alreadyRegistered ? "ok" : "info"}
+                      label={`SSH host ${host.alias}`}
+                    />
+                    <span className="truncate text-sm font-medium text-foreground">
+                      {host.alias}
+                    </span>
+                    <span className="font-mono text-xs text-muted-foreground">{host.endpoint}</span>
+                  </div>
+                  {targetMeta ? (
+                    <span className="truncate font-mono text-xs text-muted-foreground/85">
+                      {targetMeta}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={alreadyRegistered}
+                    loading={busyAction === `ssh-register:${host.alias}`}
+                    className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+                    onClick={() => onRegisterDevice(host)}
+                  >
+                    {alreadyRegistered ? "Registered" : "Register Device"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    loading={busyAction === `ssh-session:${host.alias}`}
+                    className="min-h-11 rounded-full px-3 text-xs sm:h-7 sm:min-h-0"
+                    onClick={() => onOpenTerminal(host)}
+                  >
+                    Open SSH Terminal
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [attachMcpOpen, setAttachMcpOpen] = useState(false);
@@ -740,6 +869,40 @@ export function PanelMesh({ state, store }: PanelMeshProps) {
             </ul>
           </section>
         ) : null}
+
+        <SshMachinesSection
+          hosts={state.sshHosts}
+          nodes={nodes}
+          loading={state.sshHostsLoading}
+          loaded={state.sshHostsLoaded}
+          busyAction={state.busyAction}
+          onRefresh={() => {
+            void store.loadSshHosts();
+          }}
+          onRegisterDevice={(host) => {
+            void store.runAction(
+              `ssh-register:${host.alias}`,
+              "/api/nodes",
+              {
+                id: host.alias,
+                name: host.alias,
+                kind: "LinuxVps",
+                endpoint: host.endpoint,
+                capabilities: ["shell"],
+                allowedCapabilities: ["shell"],
+              },
+              `Registered SSH device ${host.alias}`,
+            );
+          }}
+          onOpenTerminal={(host) => {
+            void (async () => {
+              const outcome = await store.openSshSession(host.alias);
+              if (outcome.ok) {
+                onOpenSession?.(outcome.project.id, outcome.session.id);
+              }
+            })();
+          }}
+        />
 
         <section className="flex flex-col gap-2">
           <h2 className="px-1 text-xs font-medium text-muted-foreground">Mesh Nodes</h2>

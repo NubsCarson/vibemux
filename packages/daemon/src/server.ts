@@ -9,7 +9,7 @@ import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { IpRateLimiter } from "./pairing.ts";
-import { resolveSmartPairingNetwork } from "./platform.ts";
+import { resolveSmartPairingNetwork, startBonjourAdvertiser } from "./platform.ts";
 import {
   parseRateLimitWindow,
   type McpAttachmentKind,
@@ -552,6 +552,78 @@ async function routeApiRequest(
     const q = url.searchParams.get("q") ?? "";
     const limitParam = Number(url.searchParams.get("limit") ?? "25");
     sendJson(res, 200, { results: await daemon.searchTranscripts(q, Number.isFinite(limitParam) ? limitParam : 25) });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/chats/discovered") {
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
+    const rawSource = url.searchParams.get("source") ?? undefined;
+    const discovered = await daemon.discoverLocalChats({
+      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      ...(rawSource !== undefined ? { source: rawSource } : {}),
+    });
+    sendJson(res, 200, { ok: true, ...discovered });
+    return true;
+  }
+
+  const discoveredResumeMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/resume$/.exec(path);
+  if (method === "POST" && discoveredResumeMatch) {
+    const source = safeDecodeParam(discoveredResumeMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredResumeMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.resumeDiscoveredChat(source, chatId, {
+      cwd: asOptionalString(body, "cwd"),
+      permissionMode: asOptionalString(body, "permissionMode"),
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+
+  const discoveredDetailMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/.exec(path);
+  if (method === "GET" && discoveredDetailMatch) {
+    const source = safeDecodeParam(discoveredDetailMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredDetailMatch[2] ?? "");
+    const rawMax = url.searchParams.get("maxMessages");
+    const parsedMax = rawMax !== null && rawMax.trim().length > 0 ? Number(rawMax) : undefined;
+    const chat = await daemon.readDiscoveredChat(
+      source,
+      chatId,
+      parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined,
+    );
+    sendJson(res, 200, { ok: true, chat });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/devices/ssh-hosts") {
+    const hosts = await daemon.listSshHosts();
+    sendJson(res, 200, { ok: true, hosts });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/devices/ssh-session") {
+    const body = await readJsonBody(req);
+    const result = await daemon.openSshSession({
+      host: asOptionalString(body, "host") ?? "",
+      projectId: asOptionalString(body, "projectId"),
+      command: asOptionalString(body, "command"),
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/ask") {
+    const body = await readJsonBody(req);
+    const task = await daemon.dispatchBridgeTask({
+      idempotencyKey: asOptionalString(body, "idempotencyKey"),
+      sourceHarness: asOptionalString(body, "sourceHarness", "fromAgent") ?? "remote-mesh",
+      targetNodeId: daemon.localNodeId,
+      targetHarness: asOptionalString(body, "targetHarness", "harness", "toAgent") ?? "claude",
+      prompt: asOptionalString(body, "prompt") ?? "",
+      requiresApproval: false,
+      actor: "ActorHuman",
+    });
+    sendJson(res, 200, { ok: true, task, response: task.response });
     return true;
   }
 
@@ -1138,6 +1210,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const actualPort = address ? address.port : requestedPort;
   boundPort = actualPort;
   daemon.setPort(actualPort);
+  const bonjour = !loopbackOnly ? startBonjourAdvertiser({ port: actualPort, host }) : undefined;
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
 
   return {
@@ -1147,6 +1220,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
     port: actualPort,
     url,
     close: async () => {
+      bonjour?.stop();
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());
         server.closeAllConnections();

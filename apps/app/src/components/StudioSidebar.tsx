@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { Button, Spinner, cn, focusRing } from "@repo/ui";
-import { type PanelView } from "../../gen/app.effect.vibe";
+import { type ConnectionPhase, type PanelView } from "../../gen/app.effect.vibe";
 import { type ControlPlaneState } from "../controlPlaneStore.ts";
 import {
   type AccountRecord,
@@ -131,6 +131,7 @@ export function ProjectTreeList({
 
 export interface StudioSidebarProps {
   readonly state: ControlPlaneState;
+  readonly connection: ConnectionPhase;
   readonly activePanel: PanelView;
   readonly activeSessionId: string;
   readonly selectedProjectId: string;
@@ -156,6 +157,8 @@ interface SidebarUtilityRailProps {
   readonly connected: boolean;
   readonly refreshing: boolean;
   readonly activePanel: PanelView;
+  readonly discoveredChatCount: number;
+  readonly discoveredChatsLoaded: boolean;
   readonly projectCount: number;
   readonly activeAccount: AccountRecord | undefined;
   readonly quotaPct: number;
@@ -173,6 +176,8 @@ function SidebarUtilityRail({
   connected,
   refreshing,
   activePanel,
+  discoveredChatCount,
+  discoveredChatsLoaded,
   projectCount,
   activeAccount,
   quotaPct,
@@ -192,6 +197,27 @@ function SidebarUtilityRail({
   return (
     <div className="flex shrink-0 flex-col gap-1 border-t border-foreground/8 px-2 py-2">
       <nav aria-label="Control Plane panels" className="flex flex-col gap-0.5">
+        <button
+          type="button"
+          aria-label="Chats"
+          disabled={!canSelectPanel("PanelChats")}
+          onClick={() => onSelectPanel("PanelChats")}
+          className={cn(
+            focusRing,
+            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
+            activePanel === "PanelChats"
+              ? "bg-foreground/8 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+          )}
+        >
+          <span aria-hidden className="shrink-0">Chats</span>
+          {connected && discoveredChatsLoaded ? (
+            <span aria-hidden className="shrink-0 font-mono tabular-nums text-muted-foreground/80">
+              {discoveredChatCount}
+            </span>
+          ) : null}
+        </button>
+
         <button
           type="button"
           aria-label="Workspace"
@@ -340,6 +366,7 @@ function SidebarUtilityRail({
 
 export function StudioSidebar({
   state,
+  connection,
   activePanel,
   activeSessionId,
   selectedProjectId,
@@ -352,8 +379,8 @@ export function StudioSidebar({
   onOpenPairMobile,
   onRefresh,
 }: StudioSidebarProps) {
-  const connected = state.snapshot.connected;
-  const snapshot = connected ? state.snapshot : null;
+  const connected = connection === "ConnLive" && state.snapshot.connected;
+  const snapshot = state.snapshot.connected ? state.snapshot : null;
 
   const projectCount = snapshot ? snapshot.projects.length : 0;
   const activeAccount = snapshot ? findActiveAccount(snapshot) : undefined;
@@ -369,9 +396,23 @@ export function StudioSidebar({
     ? snapshot.tasks.filter((t) => isTaskPendingApproval(t)).length
     : 0;
 
-  const daemonTooltip = connected
-    ? `Daemon Live · http://127.0.0.1:${state.snapshot.daemon.port} (v${state.snapshot.version})`
-    : state.snapshot.reason;
+  const daemonTooltip = snapshot
+    ? `Daemon Live · http://127.0.0.1:${snapshot.daemon.port} (v${snapshot.version})`
+    : state.snapshot.connected
+      ? `Daemon Live · http://127.0.0.1:${state.snapshot.daemon.port}`
+      : state.snapshot.reason;
+  const daemonTone =
+    connection === "ConnLive" && snapshot
+      ? "ok"
+      : connection === "ConnConnecting"
+        ? "info"
+        : "warn";
+  const daemonLabel =
+    connection === "ConnLive" && snapshot
+      ? `Daemon Live :${snapshot.daemon.port}`
+      : connection === "ConnConnecting"
+        ? "Daemon Connecting"
+        : "Daemon Offline";
 
   return (
     <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-foreground/8 bg-card/55 backdrop-blur-xl">
@@ -395,10 +436,10 @@ export function StudioSidebar({
             vibemux
           </span>
           <StatusDot
-            tone={connected ? "ok" : "warn"}
-            label={connected ? `Daemon Live :${state.snapshot.daemon.port}` : "Daemon Offline"}
+            tone={daemonTone}
+            label={daemonLabel}
             title={daemonTooltip}
-            pulse={state.refreshing}
+            pulse={state.refreshing || connection === "ConnConnecting"}
             className={connected ? "ring-2 ring-ok/25 shadow-sm" : "ring-2 ring-warn/25"}
           />
         </div>
@@ -451,7 +492,7 @@ export function StudioSidebar({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         <div className="mb-1.5 flex items-center justify-between px-2.5">
-          <span className="text-xs font-medium text-muted-foreground/80">Projects</span>
+          <span className="text-xs font-medium text-muted-foreground/80">Workspaces</span>
           {connected ? (
             <span className="font-mono text-xs tabular-nums text-muted-foreground/70">
               {projectCount}
@@ -477,6 +518,8 @@ export function StudioSidebar({
         connected={connected}
         refreshing={state.refreshing}
         activePanel={activePanel}
+        discoveredChatCount={state.discoveredChatCounts.total}
+        discoveredChatsLoaded={state.discoveredChatsLoaded}
         projectCount={projectCount}
         activeAccount={activeAccount}
         quotaPct={quotaPct}

@@ -1,5 +1,13 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
+import { Exit, ManagedRuntime } from "effect";
 import { useSyncExternalStore } from "react";
+import {
+  type AppState,
+  type Event as AppEvent,
+  Machine,
+  initial as initialAppState,
+  machine as appMachineLayer,
+} from "../gen/app.effect.vibe";
 import { createHttpTransport, defaultHttpTransport } from "./transport.ts";
 import {
   AUTH_REQUIRED_REASON,
@@ -8,18 +16,28 @@ import {
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
   DEFAULT_TTS_MODEL,
+  type DiscoveredChatCounts,
+  type DiscoveredChatDetail,
+  type DiscoveredChatFilter,
+  type DiscoveredChatResumeOutcome,
+  type DiscoveredChatSource,
+  type DiscoveredChatSummary,
+  EMPTY_DISCOVERED_CHAT_COUNTS,
   type PairingCreateResult,
+  type PermissionMode,
   type SearchHit,
   type SendMode,
   type SessionCheckpointRecord,
   type SessionDiffResult,
   type SessionRecord,
+  type SshHostRecord,
+  type SshSessionOpenOutcome,
   type StreamChunkEvent,
   type VoiceHealthResponse,
-  type VoiceSessionStatus,
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
   hasPairFragmentParam,
+  makeDiscoveredChatKey,
   normalizeOscState,
   parsePairFragment,
   resolveActiveSession,
@@ -27,6 +45,8 @@ import {
 import { IDLE_VOICE_LEVELS, VoiceSessionController, extractSpokenReply } from "./voiceClient.ts";
 
 export { createHttpTransport, defaultHttpTransport };
+
+export type AppMachineRuntime = ManagedRuntime.ManagedRuntime<Machine, unknown>;
 
 export interface FeedbackMessage {
   readonly variant: "ok" | "warn" | "destructive" | "info";
@@ -48,6 +68,10 @@ export interface SpeakVoiceOverrides {
   readonly voiceId?: string;
   readonly modelId?: string;
   readonly speed?: number;
+}
+
+export interface ControlPlaneStoreOptions {
+  readonly runtime?: AppMachineRuntime;
 }
 
 export interface ControlPlaneState {
@@ -72,8 +96,8 @@ export interface ControlPlaneState {
   readonly feedback: FeedbackMessage | null;
   readonly voiceHealth: VoiceHealthResponse | null;
   readonly voiceHealthLoading: boolean;
-  readonly voiceOpen: boolean;
-  readonly voiceStatus: VoiceSessionStatus;
+  readonly liveVoiceOpen: boolean;
+  readonly dictateError: string | null;
   readonly voiceError: string | null;
   readonly voiceTranscript: string;
   readonly voiceEngineMeta: string;
@@ -82,18 +106,36 @@ export interface ControlPlaneState {
   readonly selectedTtsModel: string;
   readonly autoSendVoice: boolean;
   readonly autoSpeakReplies: boolean;
+  readonly discoveredChats: readonly DiscoveredChatSummary[];
+  readonly discoveredChatCounts: DiscoveredChatCounts;
+  readonly discoveredChatsScannedAt: number;
+  readonly discoveredChatsLoading: boolean;
+  readonly discoveredChatsLoaded: boolean;
+  readonly discoveredChatsError: string | null;
+  readonly discoveredChatFilter: DiscoveredChatFilter;
+  readonly selectedDiscoveredChatKey: string;
+  readonly discoveredChatDetailByKey: Readonly<Record<string, DiscoveredChatDetail | null>>;
+  readonly discoveredChatDetailLoading: boolean;
+  readonly discoveredChatDetailError: string | null;
+  readonly sshHosts: readonly SshHostRecord[];
+  readonly sshHostsLoading: boolean;
+  readonly sshHostsLoaded: boolean;
 }
 
 export interface VoiceStoreMethods {
   readonly fetchVoiceHealth: () => Promise<VoiceHealthResponse>;
-  readonly speakVoice: (text: string, overrides?: SpeakVoiceOverrides) => Promise<boolean>;
   readonly transcribeVoice: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
-  readonly openVoiceMode: () => void;
-  readonly closeVoiceMode: () => void;
-  readonly toggleVoiceMode: () => void;
-  readonly startVoiceListening: () => Promise<void>;
-  readonly stopVoiceListening: (options?: StopVoiceListeningOptions) => Promise<string | null>;
-  readonly cancelVoiceActivity: () => void;
+  readonly startDictation: () => Promise<boolean>;
+  readonly stopDictation: () => Promise<string | null>;
+  readonly clearDictateError: () => void;
+  readonly openLiveVoiceMode: () => void;
+  readonly closeLiveVoiceMode: () => void;
+  readonly toggleLiveVoiceMode: () => void;
+  readonly startLiveVoice: () => Promise<boolean>;
+  readonly submitLiveVoiceTurn: (options?: StopVoiceListeningOptions) => Promise<string | null>;
+  readonly bargeInLiveVoice: () => Promise<boolean>;
+  readonly stopVoice: () => Promise<void>;
+  readonly setHandsFree: (handsFree: boolean) => Promise<void>;
   readonly testVoice: () => Promise<boolean>;
   readonly setSelectedVoiceId: (voiceId: string) => void;
   readonly setSelectedTtsModel: (modelId: string) => void;
@@ -105,6 +147,7 @@ export interface VoiceStoreMethods {
 export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ControlPlaneState;
+  readonly getMachineState: () => Promise<AppState>;
   readonly refresh: () => Promise<void>;
   readonly selectSession: (sessionId: string) => void;
   readonly runAction: (
@@ -128,12 +171,51 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
   readonly clearFeedback: () => void;
+  readonly loadDiscoveredChats: (source?: DiscoveredChatFilter) => Promise<void>;
+  readonly setDiscoveredChatFilter: (source: DiscoveredChatFilter) => void;
+  readonly selectDiscoveredChat: (source: DiscoveredChatSource, id: string) => Promise<void>;
+  readonly clearSelectedDiscoveredChat: () => void;
+  readonly resumeDiscoveredChat: (
+    chat: DiscoveredChatSummary,
+    permissionMode?: PermissionMode,
+  ) => Promise<DiscoveredChatResumeOutcome>;
+  readonly loadSshHosts: () => Promise<void>;
+  readonly openSshSession: (
+    host: string,
+    options?: { readonly projectId?: string; readonly command?: string },
+  ) => Promise<SshSessionOpenOutcome>;
 }
 
 const MAX_STREAM_BUFFER_CHARS = 65536;
 const VOICE_ID_STORAGE_KEY = "vibemux_voice_id";
 const VOICE_MODEL_STORAGE_KEY = "vibemux_voice_model";
 const TEST_VOICE_PHRASE = "Vibemux voice mode is live.";
+
+interface MachineDriver {
+  readonly getState: () => Promise<AppState>;
+  readonly send: (event: AppEvent) => Promise<{ readonly accepted: boolean; readonly state: AppState }>;
+}
+
+function createMachineDriver(runtime: AppMachineRuntime): MachineDriver {
+  async function getState(): Promise<AppState> {
+    const exit = await runtime.runPromiseExit(Machine.use((m) => m.get()));
+    return Exit.isSuccess(exit) ? exit.value : initialAppState;
+  }
+
+  async function send(
+    event: AppEvent,
+  ): Promise<{ readonly accepted: boolean; readonly state: AppState }> {
+    const exit = await runtime.runPromiseExit(Machine.use((m) => m.send(event)));
+    if (Exit.isSuccess(exit)) {
+      return { accepted: true, state: exit.value };
+    }
+    return { accepted: false, state: await getState() };
+  }
+
+  return { getState, send };
+}
+
+type ActivePlaybackKind = "live-reply" | "test" | null;
 
 interface PendingVoiceReply {
   readonly sessionId: string;
@@ -144,6 +226,7 @@ interface PendingVoiceReply {
 
 interface VoiceSliceHost {
   readonly transport: ControlPlaneTransport;
+  readonly machine: MachineDriver;
   readonly getState: () => ControlPlaneState;
   readonly emit: (next: ControlPlaneState) => void;
   readonly getGeneration: () => number;
@@ -155,6 +238,7 @@ interface VoiceStoreSlice {
   readonly methods: VoiceStoreMethods;
   readonly maybeTriggerAutoSpeak: (nextState: ControlPlaneState) => void;
   readonly onSessionSelected: (sessionId: string) => void;
+  readonly onConnectionReset: () => void;
   readonly dispose: () => void;
 }
 
@@ -251,8 +335,8 @@ function createInitialState(paired: boolean): ControlPlaneState {
     feedback: null,
     voiceHealth: null,
     voiceHealthLoading: false,
-    voiceOpen: false,
-    voiceStatus: "idle",
+    liveVoiceOpen: false,
+    dictateError: null,
     voiceError: null,
     voiceTranscript: "",
     voiceEngineMeta: "",
@@ -261,6 +345,20 @@ function createInitialState(paired: boolean): ControlPlaneState {
     selectedTtsModel: readLocalPref(VOICE_MODEL_STORAGE_KEY) || DEFAULT_TTS_MODEL,
     autoSendVoice: true,
     autoSpeakReplies: true,
+    discoveredChats: [],
+    discoveredChatCounts: EMPTY_DISCOVERED_CHAT_COUNTS,
+    discoveredChatsScannedAt: 0,
+    discoveredChatsLoading: false,
+    discoveredChatsLoaded: false,
+    discoveredChatsError: null,
+    discoveredChatFilter: "all",
+    selectedDiscoveredChatKey: "",
+    discoveredChatDetailByKey: {},
+    discoveredChatDetailLoading: false,
+    discoveredChatDetailError: null,
+    sshHosts: [],
+    sshHostsLoading: false,
+    sshHostsLoaded: false,
   };
 }
 
@@ -448,9 +546,85 @@ function applyMutationFailure(state: ControlPlaneState, result: ActionResult): C
   };
 }
 
-function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
+async function ensureConnecting(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.connection === "ConnUnpaired" || current.connection === "ConnOffline") {
+    await machine.send({ type: "beginConnect" });
+  }
+}
+
+async function syncConnectionLive(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.connection === "ConnLive") return;
+  if (current.connection === "ConnUnpaired" || current.connection === "ConnOffline") {
+    await machine.send({ type: "beginConnect" });
+  }
+  await machine.send({ type: "pairSucceeded" });
+}
+
+async function syncConnectionOffline(
+  machine: MachineDriver,
+  authRequired: boolean,
+): Promise<void> {
+  const current = await machine.getState();
+  if (authRequired) {
+    if (current.connection !== "ConnUnpaired") {
+      await machine.send({ type: "unpair" });
+    }
+    return;
+  }
+  if (current.connection === "ConnConnecting" || current.connection === "ConnLive") {
+    await machine.send({ type: "connectionLost" });
+  }
+}
+
+interface VoiceRuntimeCore {
+  readonly controller: VoiceSessionController;
+  readonly fetchVoiceHealth: () => Promise<VoiceHealthResponse>;
+  readonly ensureVoiceHealthReady: () => Promise<VoiceHealthResponse>;
+  readonly transcribeVoice: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
+  readonly playSpeechInMachine: (
+    text: string,
+    kind: "live-reply" | "test",
+    overrides?: SpeakVoiceOverrides,
+  ) => Promise<boolean>;
+  readonly registerVoiceTurnForReply: (sessionId: string) => void;
+  readonly clearPendingReply: () => void;
+  readonly cancelPlaybackAndCapture: () => void;
+  readonly maybeTriggerAutoSpeak: (nextState: ControlPlaneState) => void;
+  readonly onSessionSelected: (sessionId: string) => void;
+  readonly dispose: () => void;
+}
+
+async function enterVoiceSpeakingPhase(machine: MachineDriver): Promise<boolean> {
+  const current = await machine.getState();
+  if (current.connection !== "ConnLive") return false;
+  if (current.voice === "VoiceLiveThinking") {
+    return (await machine.send({ type: "beginVoiceReply" })).accepted;
+  }
+  if (current.voice === "VoiceIdle") {
+    const listening = await machine.send({ type: "startLiveVoice" });
+    if (!listening.accepted) return false;
+    const thinking = await machine.send({ type: "submitVoiceTurn" });
+    if (!thinking.accepted) {
+      await machine.send({ type: "stopVoice" });
+      return false;
+    }
+    const speaking = await machine.send({ type: "beginVoiceReply" });
+    if (!speaking.accepted) {
+      await machine.send({ type: "stopVoice" });
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function createVoiceRuntimeCore(host: VoiceSliceHost): VoiceRuntimeCore {
   let voiceHealthSeq = 0;
   let pendingVoiceReply: PendingVoiceReply | null = null;
+  let activePlaybackKind: ActivePlaybackKind = null;
+  let playbackToken = 0;
 
   async function transcribeVoice(
     audioWav: Uint8Array,
@@ -460,41 +634,6 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
       return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
     }
     return host.transport.transcribeVoice(audioWav, mimeType);
-  }
-
-  const controller = new VoiceSessionController({
-    transcribe: (audioWav) => transcribeVoice(audioWav, "audio/wav"),
-    speak: async (request) => {
-      if (!host.transport.speakVoice) {
-        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
-      }
-      return host.transport.speakVoice(request);
-    },
-    onStateChange: (voiceSnap) => {
-      if (!host.hasListeners()) return;
-      host.emit({
-        ...host.getState(),
-        voiceStatus: voiceSnap.status,
-        voiceLevels: voiceSnap.levels,
-        voiceError: voiceSnap.error,
-        voiceTranscript: voiceSnap.transcript,
-        voiceEngineMeta: voiceSnap.engineMeta,
-      });
-    },
-  });
-
-  async function speakVoice(text: string, overrides?: SpeakVoiceOverrides): Promise<boolean> {
-    const trimmed = text.trim();
-    if (!trimmed) return false;
-    const current = host.getState();
-    const voiceId = overrides?.voiceId ?? (current.selectedVoiceId || current.voiceHealth?.defaultVoiceId);
-    const modelId = overrides?.modelId ?? (current.selectedTtsModel || current.voiceHealth?.defaultTtsModel);
-    return controller.speak({
-      text: trimmed,
-      ...(voiceId ? { voiceId } : {}),
-      ...(modelId ? { modelId } : {}),
-      ...(overrides?.speed !== undefined ? { speed: overrides.speed } : {}),
-    });
   }
 
   async function fetchVoiceHealth(): Promise<VoiceHealthResponse> {
@@ -514,6 +653,100 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
       selectedTtsModel: resolveSelectedTtsModel(current.selectedTtsModel, health),
     });
     return health;
+  }
+
+  async function ensureVoiceHealthReady(): Promise<VoiceHealthResponse> {
+    const current = host.getState();
+    return current.voiceHealth ?? fetchVoiceHealth();
+  }
+
+  async function completePlayback(
+    token: number,
+    kind: ActivePlaybackKind,
+    playbackError?: string,
+  ): Promise<void> {
+    if (token !== playbackToken || activePlaybackKind !== kind) return;
+    activePlaybackKind = null;
+    if (playbackError) {
+      host.emit({ ...host.getState(), voiceError: playbackError, voiceLevels: IDLE_VOICE_LEVELS });
+      await host.machine.send({ type: "stopVoice" });
+      return;
+    }
+    if (kind === "test") {
+      await host.machine.send({ type: "stopVoice" });
+      return;
+    }
+    const finished = await host.machine.send({ type: "finishVoiceReply" });
+    if (finished.accepted && finished.state.voice === "VoiceLiveListening") {
+      const capture = await controller.startCapture();
+      if (!capture.ok) {
+        if (!capture.cancelled) {
+          host.emit({ ...host.getState(), voiceError: capture.error, voiceLevels: IDLE_VOICE_LEVELS });
+        }
+        await host.machine.send({ type: "stopVoice" });
+      }
+    }
+  }
+
+  const controller = new VoiceSessionController({
+    transcribe: (audioWav) => transcribeVoice(audioWav, "audio/wav"),
+    speak: async (request) => {
+      if (!host.transport.speakVoice) {
+        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      }
+      return host.transport.speakVoice(request);
+    },
+    onLevels: (levels) => {
+      if (!host.hasListeners()) return;
+      host.emit({ ...host.getState(), voiceLevels: levels });
+    },
+    onEngineMeta: (engineMeta) => {
+      if (!host.hasListeners()) return;
+      host.emit({ ...host.getState(), voiceEngineMeta: engineMeta });
+    },
+    onPlaybackEnded: (playbackError) => {
+      const token = playbackToken;
+      const kind = activePlaybackKind;
+      if (kind !== null) void completePlayback(token, kind, playbackError);
+    },
+  });
+
+  async function playSpeechInMachine(
+    text: string,
+    kind: "live-reply" | "test",
+    overrides?: SpeakVoiceOverrides,
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      await host.machine.send({ type: "stopVoice" });
+      return false;
+    }
+    if (!(await enterVoiceSpeakingPhase(host.machine))) return false;
+    const current = host.getState();
+    const voiceId = overrides?.voiceId ?? (current.selectedVoiceId || current.voiceHealth?.defaultVoiceId);
+    const modelId = overrides?.modelId ?? (current.selectedTtsModel || current.voiceHealth?.defaultTtsModel);
+    playbackToken += 1;
+    const token = playbackToken;
+    activePlaybackKind = kind;
+    host.emit({ ...host.getState(), voiceError: null });
+
+    const res = await controller.speak({
+      text: trimmed,
+      ...(voiceId ? { voiceId } : {}),
+      ...(modelId ? { modelId } : {}),
+      ...(overrides?.speed !== undefined ? { speed: overrides.speed } : {}),
+    });
+    if (token !== playbackToken || activePlaybackKind !== kind) return false;
+    if (!res.ok) {
+      activePlaybackKind = null;
+      if (!res.cancelled) {
+        host.emit({ ...host.getState(), voiceError: res.error, voiceLevels: IDLE_VOICE_LEVELS });
+        await host.machine.send({ type: "stopVoice" });
+      }
+      return false;
+    }
+    if (res.completedSynchronously) await completePlayback(token, kind);
+    return true;
   }
 
   function registerVoiceTurnForReply(sessionId: string): void {
@@ -561,59 +794,131 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
     if (!turnFinished) return;
     const reply = extractSpokenReply(pending.baselineOutput, currentOut, session.oscMessage);
     pendingVoiceReply = null;
-    if (reply.length > 0) void speakVoice(reply);
+    if (reply.length > 0) void playSpeechInMachine(reply, "live-reply");
+    else void host.machine.send({ type: "stopVoice" });
   }
 
-  function openVoiceMode(): void {
+  return {
+    controller,
+    fetchVoiceHealth,
+    ensureVoiceHealthReady,
+    transcribeVoice,
+    playSpeechInMachine,
+    registerVoiceTurnForReply,
+    clearPendingReply: () => {
+      pendingVoiceReply = null;
+    },
+    cancelPlaybackAndCapture: () => {
+      pendingVoiceReply = null;
+      activePlaybackKind = null;
+      playbackToken += 1;
+      controller.cancel();
+    },
+    maybeTriggerAutoSpeak,
+    onSessionSelected: (sessionId) => {
+      if (pendingVoiceReply && pendingVoiceReply.sessionId !== sessionId) pendingVoiceReply = null;
+    },
+    dispose: () => {
+      pendingVoiceReply = null;
+      activePlaybackKind = null;
+      playbackToken += 1;
+      controller.dispose();
+    },
+  };
+}
+
+function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
+  const core = createVoiceRuntimeCore(host);
+
+  async function stopVoice(): Promise<void> {
+    core.cancelPlaybackAndCapture();
+    await host.machine.send({ type: "stopVoice" });
+    host.emit({ ...host.getState(), voiceLevels: IDLE_VOICE_LEVELS, voiceError: null });
+  }
+
+  function openLiveVoiceMode(): void {
     const current = host.getState();
-    if (!current.voiceOpen) host.emit({ ...current, voiceOpen: true, voiceError: null });
-    if (!current.voiceHealth || !current.voiceHealth.available) void fetchVoiceHealth();
+    if (!current.liveVoiceOpen) host.emit({ ...current, liveVoiceOpen: true, voiceError: null });
+    if (!current.voiceHealth || !current.voiceHealth.available) void core.fetchVoiceHealth();
   }
 
-  function closeVoiceMode(): void {
-    pendingVoiceReply = null;
-    controller.cancel();
+  function closeLiveVoiceMode(): void {
+    core.cancelPlaybackAndCapture();
+    void host.machine.send({ type: "stopVoice" });
     host.emit({
       ...host.getState(),
-      voiceOpen: false,
-      voiceStatus: "idle",
+      liveVoiceOpen: false,
       voiceLevels: IDLE_VOICE_LEVELS,
       voiceError: null,
     });
   }
 
   const methods: VoiceStoreMethods = {
-    fetchVoiceHealth,
-    speakVoice,
-    transcribeVoice,
-    openVoiceMode,
-    closeVoiceMode,
-    toggleVoiceMode: () => {
-      if (host.getState().voiceOpen) closeVoiceMode();
-      else openVoiceMode();
-    },
-    async startVoiceListening(): Promise<void> {
-      const current = host.getState();
-      if (!current.voiceOpen) host.emit({ ...current, voiceOpen: true, voiceError: null });
-      const latest = host.getState();
-      if (!latest.voiceHealth) {
-        const health = await fetchVoiceHealth();
-        if (!health.available) return;
-      } else if (!latest.voiceHealth.available) {
-        host.emit({
-          ...latest,
-          voiceStatus: "error",
-          voiceError: latest.voiceHealth.error ?? "Bluebox voice engine is offline.",
-        });
-        return;
+    fetchVoiceHealth: core.fetchVoiceHealth,
+    transcribeVoice: core.transcribeVoice,
+    async startDictation(): Promise<boolean> {
+      host.emit({ ...host.getState(), dictateError: null });
+      const health = await core.ensureVoiceHealthReady();
+      if (!health.available) {
+        host.emit({ ...host.getState(), dictateError: health.error ?? "Bluebox voice engine is offline." });
+        return false;
       }
-      await controller.startListening();
+      if (!(await host.machine.send({ type: "startDictate" })).accepted) return false;
+      const capture = await core.controller.startCapture();
+      if (!capture.ok) {
+        await host.machine.send({ type: "finishDictate" });
+        if (!capture.cancelled) host.emit({ ...host.getState(), dictateError: capture.error });
+        return false;
+      }
+      return true;
     },
-    async stopVoiceListening(options?: StopVoiceListeningOptions): Promise<string | null> {
-      const outcome = await controller.stopAndTranscribe();
-      if (!outcome || !outcome.ok) return null;
-      const transcript = outcome.text.trim();
-      if (!transcript) return null;
+    async stopDictation(): Promise<string | null> {
+      if ((await host.machine.getState()).voice !== "VoiceDictating") return null;
+      const result = await core.controller.stopCaptureAndTranscribe();
+      await host.machine.send({ type: "finishDictate" });
+      if (!result.ok) {
+        if (!result.cancelled) host.emit({ ...host.getState(), dictateError: result.error });
+        return null;
+      }
+      host.emit({ ...host.getState(), dictateError: null });
+      return result.text;
+    },
+    clearDictateError: () => {
+      if (host.getState().dictateError !== null) host.emit({ ...host.getState(), dictateError: null });
+    },
+    openLiveVoiceMode,
+    closeLiveVoiceMode,
+    toggleLiveVoiceMode: () => {
+      if (host.getState().liveVoiceOpen) closeLiveVoiceMode();
+      else openLiveVoiceMode();
+    },
+    async startLiveVoice(): Promise<boolean> {
+      const current = host.getState();
+      if (!current.liveVoiceOpen) host.emit({ ...current, liveVoiceOpen: true, voiceError: null });
+      const health = await core.ensureVoiceHealthReady();
+      if (!health.available) {
+        host.emit({ ...host.getState(), voiceError: health.error ?? "Bluebox voice engine is offline." });
+        return false;
+      }
+      if (!(await host.machine.send({ type: "startLiveVoice" })).accepted) return false;
+      const capture = await core.controller.startCapture();
+      if (!capture.ok) {
+        await host.machine.send({ type: "stopVoice" });
+        if (!capture.cancelled) host.emit({ ...host.getState(), voiceError: capture.error });
+        return false;
+      }
+      return true;
+    },
+    async submitLiveVoiceTurn(options?: StopVoiceListeningOptions): Promise<string | null> {
+      if (!(await host.machine.send({ type: "submitVoiceTurn" })).accepted) return null;
+      const result = await core.controller.stopCaptureAndTranscribe();
+      if (!result.ok) {
+        await host.machine.send({ type: "stopVoice" });
+        if (!result.cancelled) host.emit({ ...host.getState(), voiceError: result.error });
+        return null;
+      }
+      const transcript = result.text;
+      host.emit({ ...host.getState(), voiceTranscript: transcript, voiceEngineMeta: result.engineMeta, voiceError: null });
       const current = host.getState();
       if (current.autoSendVoice && current.snapshot.connected) {
         const targetSession =
@@ -622,10 +927,9 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
             : undefined) ?? resolveActiveSession(current.snapshot, current.selectedSessionId, "");
         if (targetSession) {
           const prefix = options?.targetPrefix?.trim() ?? "";
-          const payloadText =
-            prefix && !transcript.startsWith("@") ? `${prefix} ${transcript}` : transcript;
+          const payloadText = prefix && !transcript.startsWith("@") ? `${prefix} ${transcript}` : transcript;
           const mode: SendMode = options?.steerMode ? "immediate" : "auto";
-          if (current.autoSpeakReplies) registerVoiceTurnForReply(targetSession.id);
+          if (current.autoSpeakReplies) core.registerVoiceTurnForReply(targetSession.id);
           const sent = await host.runAction(
             `send:${targetSession.id}`,
             `/api/sessions/${encodeURIComponent(targetSession.id)}/send`,
@@ -634,26 +938,41 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
               ? `Steered voice prompt to ${targetSession.id}`
               : `Sent voice prompt to ${targetSession.id}`,
           );
-          if (!sent.ok) pendingVoiceReply = null;
+          if (!sent.ok) {
+            core.clearPendingReply();
+            await host.machine.send({ type: "stopVoice" });
+          } else if (!current.autoSpeakReplies) {
+            await host.machine.send({ type: "stopVoice" });
+          }
+          return transcript;
         }
       }
+      await host.machine.send({ type: "stopVoice" });
       return transcript;
     },
-    cancelVoiceActivity: () => {
-      pendingVoiceReply = null;
-      controller.cancel();
-    },
-    testVoice: async () => {
-      const current = host.getState();
-      if (current.voiceHealth && !current.voiceHealth.available) {
-        host.emit({
-          ...current,
-          voiceStatus: "error",
-          voiceError: current.voiceHealth.error ?? "Bluebox voice engine is offline.",
-        });
+    async bargeInLiveVoice(): Promise<boolean> {
+      core.cancelPlaybackAndCapture();
+      if (!(await host.machine.send({ type: "bargeInVoice" })).accepted) return false;
+      host.emit({ ...host.getState(), voiceError: null });
+      const capture = await core.controller.startCapture();
+      if (!capture.ok) {
+        await host.machine.send({ type: "stopVoice" });
+        if (!capture.cancelled) host.emit({ ...host.getState(), voiceError: capture.error });
         return false;
       }
-      return speakVoice(TEST_VOICE_PHRASE);
+      return true;
+    },
+    stopVoice,
+    setHandsFree: async (handsFree) => {
+      await host.machine.send({ type: "setHandsFree", handsFree });
+    },
+    testVoice: async () => {
+      const health = await core.ensureVoiceHealthReady();
+      if (!health.available) {
+        host.emit({ ...host.getState(), voiceError: health.error ?? "Bluebox voice engine is offline." });
+        return false;
+      }
+      return core.playSpeechInMachine(TEST_VOICE_PHRASE, "test");
     },
     setSelectedVoiceId: (voiceId) => {
       const trimmed = voiceId.trim();
@@ -673,28 +992,28 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
       if (current.autoSendVoice !== enabled) host.emit({ ...current, autoSendVoice: enabled });
     },
     setAutoSpeakReplies: (enabled) => {
-      if (!enabled) pendingVoiceReply = null;
+      if (!enabled) core.clearPendingReply();
       const current = host.getState();
       if (current.autoSpeakReplies !== enabled) host.emit({ ...current, autoSpeakReplies: enabled });
     },
-    registerVoiceTurnForReply,
+    registerVoiceTurnForReply: core.registerVoiceTurnForReply,
   };
 
   return {
     methods,
-    maybeTriggerAutoSpeak,
-    onSessionSelected: (sessionId) => {
-      if (pendingVoiceReply && pendingVoiceReply.sessionId !== sessionId) pendingVoiceReply = null;
+    maybeTriggerAutoSpeak: core.maybeTriggerAutoSpeak,
+    onSessionSelected: core.onSessionSelected,
+    onConnectionReset: () => {
+      core.cancelPlaybackAndCapture();
+      host.emit({ ...host.getState(), voiceLevels: IDLE_VOICE_LEVELS });
     },
-    dispose: () => {
-      pendingVoiceReply = null;
-      controller.dispose();
-    },
+    dispose: core.dispose,
   };
 }
 
 async function redeemInitialPairFragment(
   transport: ControlPlaneTransport,
+  machine: MachineDriver,
   token: number,
   getGeneration: () => number,
   getState: () => ControlPlaneState,
@@ -712,6 +1031,10 @@ async function redeemInitialPairFragment(
     return;
   }
   if (fragment.kind !== "valid" || !transport.redeemPairing) return;
+  const currentMachine = await machine.getState();
+  if (currentMachine.connection === "ConnUnpaired" || currentMachine.connection === "ConnOffline") {
+    await machine.send({ type: "beginConnect" });
+  }
   emit({ ...getState(), refreshing: true });
   const outcome = await transport.redeemPairing(fragment.code);
   if (getGeneration() !== token) return;
@@ -724,19 +1047,317 @@ async function redeemInitialPairFragment(
     });
     return;
   }
+  await syncConnectionOffline(machine, true);
   emit({
     ...getState(),
     feedback: { variant: "destructive", message: `Pairing failed: ${outcome.error}` },
   });
 }
 
-export function createControlPlaneStore(transport: ControlPlaneTransport): ControlPlaneStore {
-  const listeners = new Set<() => void>();
-  let generation = 0;
-  let refreshSeq = 0;
+interface DiscoverySliceHost {
+  readonly transport: ControlPlaneTransport;
+  readonly machine: MachineDriver;
+  readonly getState: () => ControlPlaneState;
+  readonly emit: (next: ControlPlaneState) => void;
+  readonly getGeneration: () => number;
+  readonly refresh: () => Promise<void>;
+  readonly onAuthCleared: () => void;
+}
+
+type DiscoveryStoreMethods = Pick<
+  ControlPlaneStore,
+  | "loadDiscoveredChats"
+  | "setDiscoveredChatFilter"
+  | "selectDiscoveredChat"
+  | "clearSelectedDiscoveredChat"
+  | "resumeDiscoveredChat"
+  | "loadSshHosts"
+  | "openSshSession"
+>;
+
+function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMethods {
+  let chatsSeq = 0;
+  let chatDetailSeq = 0;
+  let sshHostsSeq = 0;
+
+  async function loadDiscoveredChats(source?: DiscoveredChatFilter): Promise<void> {
+    if (!host.transport.fetchDiscoveredChats) return;
+    const token = host.getGeneration();
+    const seq = ++chatsSeq;
+    const activeSource = source ?? host.getState().discoveredChatFilter;
+    host.emit({
+      ...host.getState(),
+      discoveredChatFilter: activeSource,
+      discoveredChatsLoading: true,
+      discoveredChatsError: null,
+    });
+    const result = await host.transport.fetchDiscoveredChats({ limit: 40, source: activeSource });
+    if (host.getGeneration() !== token || seq !== chatsSeq) return;
+    if (!result) {
+      host.emit({
+        ...host.getState(),
+        discoveredChatsLoading: false,
+        discoveredChatsError: "Unable to load local chats from daemon.",
+      });
+      return;
+    }
+    host.emit({
+      ...host.getState(),
+      discoveredChats: result.chats,
+      discoveredChatCounts: result.counts,
+      discoveredChatsScannedAt: result.scannedAt,
+      discoveredChatsLoading: false,
+      discoveredChatsLoaded: true,
+      discoveredChatsError: null,
+    });
+  }
+
+  async function loadSshHosts(): Promise<void> {
+    if (!host.transport.fetchSshHosts) return;
+    const token = host.getGeneration();
+    const seq = ++sshHostsSeq;
+    host.emit({ ...host.getState(), sshHostsLoading: true });
+    const hosts = await host.transport.fetchSshHosts();
+    if (host.getGeneration() !== token || seq !== sshHostsSeq) return;
+    host.emit({ ...host.getState(), sshHosts: hosts, sshHostsLoading: false, sshHostsLoaded: true });
+  }
+
+  return {
+    loadDiscoveredChats,
+    setDiscoveredChatFilter: (source) => {
+      const current = host.getState();
+      if (current.discoveredChatFilter === source && current.discoveredChatsLoaded) return;
+      host.emit({ ...current, discoveredChatFilter: source });
+      void loadDiscoveredChats(source);
+    },
+    selectDiscoveredChat: async (source, id) => {
+      const key = makeDiscoveredChatKey(source, id);
+      const token = host.getGeneration();
+      const seq = ++chatDetailSeq;
+      host.emit({
+        ...host.getState(),
+        selectedDiscoveredChatKey: key,
+        discoveredChatDetailLoading: Boolean(host.transport.fetchDiscoveredChatDetail),
+        discoveredChatDetailError: null,
+      });
+      if (!host.transport.fetchDiscoveredChatDetail) return;
+      const detail = await host.transport.fetchDiscoveredChatDetail(source, id);
+      if (host.getGeneration() !== token || seq !== chatDetailSeq) return;
+      if (!detail) {
+        host.emit({
+          ...host.getState(),
+          discoveredChatDetailLoading: false,
+          discoveredChatDetailError: "Unable to load chat transcript.",
+        });
+        return;
+      }
+      const current = host.getState();
+      host.emit({
+        ...current,
+        discoveredChatDetailLoading: false,
+        discoveredChatDetailError: null,
+        discoveredChatDetailByKey: { ...current.discoveredChatDetailByKey, [key]: detail },
+      });
+    },
+    clearSelectedDiscoveredChat: () => {
+      const current = host.getState();
+      if (!current.selectedDiscoveredChatKey) return;
+      host.emit({
+        ...current,
+        selectedDiscoveredChatKey: "",
+        discoveredChatDetailLoading: false,
+        discoveredChatDetailError: null,
+      });
+    },
+    resumeDiscoveredChat: async (chat, permissionMode) => {
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: `resume-chat:${chat.source}:${chat.id}`, feedback: null });
+      const outcome: DiscoveredChatResumeOutcome = host.transport.resumeDiscoveredChat
+        ? await host.transport.resumeDiscoveredChat(chat.source, chat.id, {
+            ...(chat.cwd ? { cwd: chat.cwd } : {}),
+            ...(permissionMode ? { permissionMode } : {}),
+          })
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        if (outcome.status === 401 || outcome.status === 403) {
+          host.transport.setAuthToken?.(null);
+          await syncConnectionOffline(host.machine, true);
+          host.onAuthCleared();
+        }
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: {
+            variant: outcome.offline ? "warn" : "destructive",
+            message: outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error,
+          },
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        selectedSessionId: outcome.session.id,
+        feedback: { variant: "ok", message: `Resumed ${chat.title} in Vibemux` },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    loadSshHosts,
+    openSshSession: async (hostAlias, openOptions) => {
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: `ssh-session:${hostAlias}`, feedback: null });
+      const outcome: SshSessionOpenOutcome = host.transport.openSshSession
+        ? await host.transport.openSshSession({
+            host: hostAlias,
+            ...(openOptions?.projectId ? { projectId: openOptions.projectId } : {}),
+            ...(openOptions?.command ? { command: openOptions.command } : {}),
+          })
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        if (outcome.status === 401 || outcome.status === 403) {
+          host.transport.setAuthToken?.(null);
+          await syncConnectionOffline(host.machine, true);
+          host.onAuthCleared();
+        }
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: {
+            variant: outcome.offline ? "warn" : "destructive",
+            message: outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error,
+          },
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        selectedSessionId: outcome.session.id,
+        feedback: { variant: "ok", message: `Opened SSH terminal to ${outcome.host || hostAlias}` },
+      });
+      await host.refresh();
+      return outcome;
+    },
+  };
+}
+
+type UtilityStoreMethods = Pick<
+  ControlPlaneStore,
+  "loadDiffAndCheckpoints" | "rollbackSession" | "requestPairing" | "clearPairing" | "search"
+>;
+
+function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods {
   let searchSeq = 0;
   let diffSeq = 0;
   let pairSeq = 0;
+
+  async function loadDiffAndCheckpoints(
+    sessionId: string,
+    fromTurn?: number,
+    toTurn?: number,
+  ): Promise<void> {
+    if (!sessionId) return;
+    const token = host.getGeneration();
+    const seq = ++diffSeq;
+    host.emit({ ...host.getState(), diffLoading: true, rollbackError: null });
+    const [checkpoints, diff] = await Promise.all([
+      host.transport.fetchCheckpoints ? host.transport.fetchCheckpoints(sessionId) : Promise.resolve([]),
+      host.transport.fetchDiff ? host.transport.fetchDiff(sessionId, fromTurn, toTurn) : Promise.resolve(null),
+    ]);
+    if (host.getGeneration() !== token || seq !== diffSeq) return;
+    const current = host.getState();
+    host.emit({
+      ...current,
+      diffLoading: false,
+      checkpointsBySession: { ...current.checkpointsBySession, [sessionId]: checkpoints },
+      diffBySession: { ...current.diffBySession, [sessionId]: diff },
+    });
+  }
+
+  return {
+    loadDiffAndCheckpoints,
+    rollbackSession: async (sessionId, turn) => {
+      const token = host.getGeneration();
+      host.emit({
+        ...host.getState(),
+        busyAction: `rollback:${sessionId}:${turn}`,
+        rollbackError: null,
+        feedback: null,
+      });
+      const result = await host.transport.postAction(
+        `/api/sessions/${encodeURIComponent(sessionId)}/rollback`,
+        { turn },
+      );
+      if (host.getGeneration() !== token) return result;
+      if (!result.ok) {
+        const msg = formatActionError(result, "Rollback refused");
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          rollbackError: msg,
+          feedback: { variant: result.offline ? "warn" : "destructive", message: msg },
+        });
+        return result;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        rollbackError: null,
+        feedback: { variant: "ok", message: `Rolled back ${sessionId} to turn ${turn}` },
+      });
+      await Promise.all([host.refresh(), loadDiffAndCheckpoints(sessionId)]);
+      return result;
+    },
+    requestPairing: async (baseUrl) => {
+      const token = host.getGeneration();
+      const seq = ++pairSeq;
+      host.emit({ ...host.getState(), pairingLoading: true, pairingError: null });
+      if (!host.transport.createPairing) {
+        host.emit({ ...host.getState(), pairingLoading: false, pairingError: DEFAULT_OFFLINE_REASON });
+        return;
+      }
+      const outcome = await host.transport.createPairing(baseUrl?.trim() || undefined);
+      if (host.getGeneration() !== token || seq !== pairSeq) return;
+      host.emit(
+        outcome.ok
+          ? { ...host.getState(), pairingLoading: false, pairing: outcome.pairing, pairingError: null }
+          : { ...host.getState(), pairingLoading: false, pairing: null, pairingError: outcome.error },
+      );
+    },
+    clearPairing: () => {
+      pairSeq += 1;
+      const current = host.getState();
+      if (current.pairing === null && current.pairingError === null && !current.pairingLoading) return;
+      host.emit({ ...current, pairingLoading: false, pairing: null, pairingError: null });
+    },
+    search: async (query) => {
+      const token = host.getGeneration();
+      const seq = ++searchSeq;
+      const trimmed = query.trim();
+      if (!trimmed) {
+        host.emit({ ...host.getState(), searchQuery: query, searchLoading: false, searchResults: [] });
+        return;
+      }
+      host.emit({ ...host.getState(), searchQuery: query, searchLoading: true });
+      const results = await host.transport.searchArchive(trimmed);
+      if (host.getGeneration() !== token || seq !== searchSeq) return;
+      host.emit({ ...host.getState(), searchQuery: query, searchLoading: false, searchResults: results });
+    },
+  };
+}
+
+export function createControlPlaneStore(
+  transport: ControlPlaneTransport,
+  options?: ControlPlaneStoreOptions,
+): ControlPlaneStore {
+  const runtime = options?.runtime ?? ManagedRuntime.make(appMachineLayer());
+  const machine = createMachineDriver(runtime);
+  const listeners = new Set<() => void>();
+  let generation = 0;
+  let refreshSeq = 0;
   let refreshInFlight: Promise<void> | null = null;
   let refreshQueued = false;
   let state: ControlPlaneState = createInitialState(Boolean(transport.getAuthToken?.()));
@@ -754,7 +1375,11 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
   ): Promise<ActionResult> {
     if (generation !== token) return result;
     if (!result.ok) {
-      if (result.status === 401 || result.status === 403) transport.setAuthToken?.(null);
+      if (result.status === 401 || result.status === 403) {
+        transport.setAuthToken?.(null);
+        await syncConnectionOffline(machine, true);
+        voice.onConnectionReset();
+      }
       emit(applyMutationFailure(state, result));
       return result;
     }
@@ -776,12 +1401,25 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
 
   const voice = createVoiceStoreSlice({
     transport,
+    machine,
     getState: () => state,
     emit,
     getGeneration: () => generation,
     hasListeners: () => listeners.size > 0,
     runAction,
   });
+
+  const sharedHost: DiscoverySliceHost = {
+    transport,
+    machine,
+    getState: () => state,
+    emit,
+    getGeneration: () => generation,
+    refresh: () => refresh(),
+    onAuthCleared: () => voice.onConnectionReset(),
+  };
+  const discovery = createDiscoveryStoreSlice(sharedHost);
+  const utility = createUtilityStoreSlice(sharedHost);
 
   const streams = createStreamController(
     transport,
@@ -798,6 +1436,8 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
       if (generation !== token) return;
       streams.closeAll();
       transport.setAuthToken?.(null);
+      voice.onConnectionReset();
+      void syncConnectionOffline(machine, true);
       emit({
         ...state,
         paired: false,
@@ -811,17 +1451,28 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     const token = generation;
     const seq = ++refreshSeq;
     emit({ ...state, refreshing: true });
-    const snapshot = await transport.fetchSnapshot();
+    const snapshotPromise = transport.fetchSnapshot();
+    const [, snapshot] = await Promise.all([ensureConnecting(machine), snapshotPromise]);
     if (generation !== token || seq !== refreshSeq) return;
     if (!snapshot.connected) {
       streams.closeAll();
       if (snapshot.authRequired) transport.setAuthToken?.(null);
+      await syncConnectionOffline(machine, snapshot.authRequired === true);
+      voice.onConnectionReset();
+    } else {
+      await syncConnectionLive(machine);
     }
     const nextState = applySnapshotToState(state, snapshot, Date.now());
     emit(nextState);
     voice.maybeTriggerAutoSpeak(nextState);
     if (nextState.snapshot.connected && listeners.size > 0) {
       streams.ensureEvents(token, true, nextState.selectedSessionId);
+      if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
+        void discovery.loadDiscoveredChats(nextState.discoveredChatFilter);
+      }
+      if (!nextState.sshHostsLoaded && transport.fetchSshHosts) {
+        void discovery.loadSshHosts();
+      }
     }
   }
 
@@ -845,41 +1496,19 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     return run;
   }
 
-  async function bootstrap(): Promise<void> {
-    await redeemInitialPairFragment(transport, generation, () => generation, () => state, emit);
-    await refresh();
-  }
-
-  async function loadDiffAndCheckpoints(
-    sessionId: string,
-    fromTurn?: number,
-    toTurn?: number,
-  ): Promise<void> {
-    if (!sessionId) return;
-    const token = generation;
-    const seq = ++diffSeq;
-    emit({ ...state, diffLoading: true, rollbackError: null });
-    const [checkpoints, diff] = await Promise.all([
-      transport.fetchCheckpoints ? transport.fetchCheckpoints(sessionId) : Promise.resolve([]),
-      transport.fetchDiff ? transport.fetchDiff(sessionId, fromTurn, toTurn) : Promise.resolve(null),
-    ]);
-    if (generation !== token || seq !== diffSeq) return;
-    emit({
-      ...state,
-      diffLoading: false,
-      checkpointsBySession: { ...state.checkpointsBySession, [sessionId]: checkpoints },
-      diffBySession: { ...state.diffBySession, [sessionId]: diff },
-    });
-  }
-
   return {
     ...voice.methods,
+    ...discovery,
+    ...utility,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;
       listeners.add(listener);
       if (first) {
         generation += 1;
-        void bootstrap();
+        void (async () => {
+          await redeemInitialPairFragment(transport, machine, generation, () => generation, () => state, emit);
+          await refresh();
+        })();
       }
       return () => {
         listeners.delete(listener);
@@ -892,6 +1521,7 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
       };
     },
     getSnapshot: () => state,
+    getMachineState: () => machine.getState(),
     refresh,
     selectSession: (sessionId) => {
       if (state.selectedSessionId === sessionId) return;
@@ -908,68 +1538,6 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
         : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
       return settleMutation(token, result, successMessage);
     },
-    loadDiffAndCheckpoints,
-    rollbackSession: async (sessionId, turn) => {
-      const token = generation;
-      emit({ ...state, busyAction: `rollback:${sessionId}:${turn}`, rollbackError: null, feedback: null });
-      const result = await transport.postAction(
-        `/api/sessions/${encodeURIComponent(sessionId)}/rollback`,
-        { turn },
-      );
-      if (generation !== token) return result;
-      if (!result.ok) {
-        const msg = formatActionError(result, "Rollback refused");
-        emit({
-          ...state,
-          busyAction: null,
-          rollbackError: msg,
-          feedback: { variant: result.offline ? "warn" : "destructive", message: msg },
-        });
-        return result;
-      }
-      emit({
-        ...state,
-        busyAction: null,
-        rollbackError: null,
-        feedback: { variant: "ok", message: `Rolled back ${sessionId} to turn ${turn}` },
-      });
-      await Promise.all([refresh(), loadDiffAndCheckpoints(sessionId)]);
-      return result;
-    },
-    requestPairing: async (baseUrl) => {
-      const token = generation;
-      const seq = ++pairSeq;
-      emit({ ...state, pairingLoading: true, pairingError: null });
-      if (!transport.createPairing) {
-        emit({ ...state, pairingLoading: false, pairingError: DEFAULT_OFFLINE_REASON });
-        return;
-      }
-      const outcome = await transport.createPairing(baseUrl?.trim() || undefined);
-      if (generation !== token || seq !== pairSeq) return;
-      emit(
-        outcome.ok
-          ? { ...state, pairingLoading: false, pairing: outcome.pairing, pairingError: null }
-          : { ...state, pairingLoading: false, pairing: null, pairingError: outcome.error },
-      );
-    },
-    clearPairing: () => {
-      pairSeq += 1;
-      if (state.pairing === null && state.pairingError === null && !state.pairingLoading) return;
-      emit({ ...state, pairingLoading: false, pairing: null, pairingError: null });
-    },
-    search: async (query) => {
-      const token = generation;
-      const seq = ++searchSeq;
-      const trimmed = query.trim();
-      if (!trimmed) {
-        emit({ ...state, searchQuery: query, searchLoading: false, searchResults: [] });
-        return;
-      }
-      emit({ ...state, searchQuery: query, searchLoading: true });
-      const results = await transport.searchArchive(trimmed);
-      if (generation !== token || seq !== searchSeq) return;
-      emit({ ...state, searchQuery: query, searchLoading: false, searchResults: results });
-    },
     clearFeedback: () => {
       if (state.feedback !== null) emit({ ...state, feedback: null });
     },
@@ -977,10 +1545,24 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
 }
 
 const storesByTransport = new WeakMap<ControlPlaneTransport, ControlPlaneStore>();
+const storesByRuntime = new WeakMap<object, WeakMap<ControlPlaneTransport, ControlPlaneStore>>();
 
 export function getControlPlaneStore(
   transport: ControlPlaneTransport = defaultHttpTransport,
+  runtime?: AppMachineRuntime,
 ): ControlPlaneStore {
+  if (runtime) {
+    let byTransport = storesByRuntime.get(runtime);
+    if (!byTransport) {
+      byTransport = new WeakMap<ControlPlaneTransport, ControlPlaneStore>();
+      storesByRuntime.set(runtime, byTransport);
+    }
+    const existing = byTransport.get(transport);
+    if (existing) return existing;
+    const created = createControlPlaneStore(transport, { runtime });
+    byTransport.set(transport, created);
+    return created;
+  }
   const existing = storesByTransport.get(transport);
   if (existing) return existing;
   const created = createControlPlaneStore(transport);
@@ -988,11 +1570,14 @@ export function getControlPlaneStore(
   return created;
 }
 
-export function useControlPlane(transport: ControlPlaneTransport = defaultHttpTransport): {
+export function useControlPlane(
+  transport: ControlPlaneTransport = defaultHttpTransport,
+  runtime?: AppMachineRuntime,
+): {
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
 } {
-  const store = getControlPlaneStore(transport);
+  const store = getControlPlaneStore(transport, runtime);
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   return { state, store };
 }
