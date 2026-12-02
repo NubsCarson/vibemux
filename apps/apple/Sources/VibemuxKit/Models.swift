@@ -1211,3 +1211,160 @@ public struct DaemonErrorEnvelope: Codable, Sendable {
     public let error: String
     public let code: String?
 }
+
+// MARK: - Voice Mode (Bluebox Relay) DTOs
+
+public struct VoiceOption: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let language: String?
+    public let engine: String?
+    public let cloned: Bool?
+
+    public init(
+        id: String,
+        name: String,
+        description: String? = nil,
+        language: String? = nil,
+        engine: String? = nil,
+        cloned: Bool? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.language = language
+        self.engine = engine
+        self.cloned = cloned
+    }
+}
+
+public struct VoiceHealthResponse: Codable, Sendable, Hashable {
+    public let available: Bool
+    public let blueboxUrl: String
+    public let defaultTtsModel: String
+    public let defaultSttModel: String
+    public let defaultVoiceId: String
+    public let ttsModels: [String]
+    public let sttModels: [String]
+    public let voices: [VoiceOption]
+    public let error: String?
+
+    public init(
+        available: Bool,
+        blueboxUrl: String,
+        defaultTtsModel: String,
+        defaultSttModel: String,
+        defaultVoiceId: String,
+        ttsModels: [String],
+        sttModels: [String],
+        voices: [VoiceOption],
+        error: String? = nil
+    ) {
+        self.available = available
+        self.blueboxUrl = blueboxUrl
+        self.defaultTtsModel = defaultTtsModel
+        self.defaultSttModel = defaultSttModel
+        self.defaultVoiceId = defaultVoiceId
+        self.ttsModels = ttsModels
+        self.sttModels = sttModels
+        self.voices = voices
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case available
+        case blueboxUrl
+        case defaultTtsModel
+        case defaultSttModel
+        case defaultVoiceId
+        case ttsModels
+        case sttModels
+        case voices
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.available = try c.decode(Bool.self, forKey: .available)
+        self.blueboxUrl = try c.decodeIfPresent(String.self, forKey: .blueboxUrl) ?? ""
+        self.defaultTtsModel = try c.decodeIfPresent(String.self, forKey: .defaultTtsModel) ?? "paradee-8m"
+        self.defaultSttModel = try c.decodeIfPresent(String.self, forKey: .defaultSttModel) ?? "phonon-2"
+        self.defaultVoiceId = try c.decodeIfPresent(String.self, forKey: .defaultVoiceId) ?? "am_michael"
+        self.ttsModels = try c.decodeIfPresent([String].self, forKey: .ttsModels) ?? []
+        self.sttModels = try c.decodeIfPresent([String].self, forKey: .sttModels) ?? []
+        self.voices = try c.decodeIfPresent([VoiceOption].self, forKey: .voices) ?? []
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct VoiceTranscribeResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let text: String
+    public let duration: Double?
+    public let language: String?
+    public let engine: String?
+    public let latencyMs: Double?
+    public let isFinal: Bool?
+
+    public init(
+        ok: Bool = true,
+        text: String,
+        duration: Double? = nil,
+        language: String? = nil,
+        engine: String? = nil,
+        latencyMs: Double? = nil,
+        isFinal: Bool? = nil
+    ) {
+        self.ok = ok
+        self.text = text
+        self.duration = duration
+        self.language = language
+        self.engine = engine
+        self.latencyMs = latencyMs
+        self.isFinal = isFinal
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case text
+        case duration
+        case language
+        case engine
+        case latencyMs
+        case isFinal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language)
+        self.engine = try c.decodeIfPresent(String.self, forKey: .engine)
+        self.latencyMs = try c.decodeIfPresent(Double.self, forKey: .latencyMs)
+        self.isFinal = try c.decodeIfPresent(Bool.self, forKey: .isFinal)
+    }
+}
+
+public struct VoiceSpeakResult: Codable, Sendable, Hashable {
+    public let audioData: Data
+    public let engine: String?
+    public let voiceId: String?
+    public let latencyMs: Double?
+    public let contentType: String?
+
+    public init(
+        audioData: Data,
+        engine: String? = nil,
+        voiceId: String? = nil,
+        latencyMs: Double? = nil,
+        contentType: String? = nil
+    ) {
+        self.audioData = audioData
+        self.engine = engine
+        self.voiceId = voiceId
+        self.latencyMs = latencyMs
+        self.contentType = contentType
+    }
+}

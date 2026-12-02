@@ -305,6 +305,14 @@ public struct CommandPaletteView: View {
                 action: { store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id) }
             ),
             QuickCommand(
+                id: "toggle-voice",
+                title: "Toggle Bluebox Voice Mode",
+                subtitle: "Hands-free speech transcription and neural voice replies",
+                symbol: "waveform",
+                shortcut: "⇧⌘V",
+                action: { store.toggleVoiceMode() }
+            ),
+            QuickCommand(
                 id: "toggle-diff",
                 title: "Toggle Diff Inspector",
                 subtitle: "Show or hide git changes and turn checkpoints",

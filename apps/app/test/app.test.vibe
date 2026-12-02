@@ -7,6 +7,7 @@ import { createControlPlaneStore } from "../src/controlPlaneStore.ts"
 import {
   type ConnectedSnapshot,
   type StreamChunkEvent,
+  type VoiceSpeakRequest,
   hasPairFragmentParam,
   isSafeQrSvg,
   isWorktreeAutoMergeable,
@@ -22,7 +23,10 @@ import {
   parsePairingRedeem,
   parseSessionDiff,
   parseSnapshot,
+  parseVoiceHealth,
+  parseVoiceTranscribe,
 } from "../src/types.ts"
+import { MAX_SPOKEN_REPLY_CHARS, encodePcm16Wav, extractSpokenReply } from "../src/voiceClient.ts"
 
 const sampleConnectedSnapshot: ConnectedSnapshot = {
   connected: true,
@@ -159,6 +163,62 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const authState = authStore.getSnapshot()
       unsubAuth()
 
+      const spokenRequests: VoiceSpeakRequest[] = []
+      const voiceHooks: { pushChunk: ((chunk: StreamChunkEvent) => void) | null } = { pushChunk: null }
+      const voiceStore = createControlPlaneStore({
+        fetchSnapshot: () => Promise.resolve(sampleConnectedSnapshot),
+        postAction: () => Promise.resolve({ ok: true }),
+        searchArchive: () => Promise.resolve([]),
+        fetchVoiceHealth: () =>
+          Promise.resolve({
+            available: true,
+            blueboxUrl: "http://127.0.0.1:4290",
+            defaultTtsModel: "paradee-8m",
+            defaultSttModel: "phonon-2",
+            defaultVoiceId: "af_heart",
+            ttsModels: ["paradee-8m", "kokoro-82m"],
+            sttModels: ["phonon-2"],
+            voices: [
+              { id: "af_heart", name: "Heart", language: "en-US", engine: "EngineParadee" },
+              { id: "am_michael", name: "Michael", language: "en-US", engine: "EngineKokoro" },
+            ],
+          }),
+        speakVoice: (req) => {
+          spokenRequests.push(req)
+          return Promise.resolve({
+            ok: true,
+            audio: encodePcm16Wav(new Float32Array(160), 16000, 16000),
+            contentType: "audio/wav",
+            engine: "EngineParadee",
+            latencyMs: 95,
+          })
+        },
+        subscribeEvents: () => () => {},
+        subscribeSessionStream: (_id, onChunk) => {
+          voiceHooks.pushChunk = onChunk
+          return () => {
+            voiceHooks.pushChunk = null
+          }
+        },
+      })
+      const unsubVoice = voiceStore.subscribe(() => {})
+      await voiceStore.refresh()
+      await voiceStore.fetchVoiceHealth()
+      voiceStore.setSelectedVoiceId("am_michael")
+      voiceStore.setSelectedTtsModel("kokoro-82m")
+      voiceStore.registerVoiceTurnForReply("s1")
+      voiceHooks.pushChunk?.({
+        seq: 1,
+        text: "\u001b[32mBuild passed\u001b[0m cleanly.\n```ts\nconst hidden = 1;\n```\nReady for review.\n",
+        oscState: "done",
+        status: "done",
+        oscMessage: "",
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      const voiceStoreSnap = voiceStore.getSnapshot()
+      unsubVoice()
+
       return {
         eventsOpened,
         streamOpened,
@@ -172,6 +232,10 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         authClearedToken: tokenState === null,
         authPaired: authState.paired,
         authRequired: !authState.snapshot.connected && authState.snapshot.authRequired === true,
+        voiceLoadedCount: voiceStoreSnap.voiceHealth?.voices.length ?? 0,
+        voiceAutoSpokenText: spokenRequests[0]?.text ?? "",
+        voiceAutoSpokenVoiceId: spokenRequests[0]?.voiceId ?? "",
+        voiceAutoSpokenModelId: spokenRequests[0]?.modelId ?? "",
       }
     })
 
@@ -223,6 +287,40 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
         network: { preferredKind: "tailscale", baseUrl: "http://100.64.0.9:4390", loopbackUrl: "http://127.0.0.1:4390" },
       })
       const parsedRedeem = parsePairingRedeem({ token: "vbm_test_token", expiresAt: null, label: "mobile-pwa" })
+      const pcmInput48k = new Float32Array(480)
+      for (let i = 0; i < pcmInput48k.length; i += 1) {
+        pcmInput48k[i] = i < 120 ? 0.5 : i < 240 ? -1.0 : 2.5
+      }
+      const wav48To16 = encodePcm16Wav(pcmInput48k, 48000, 16000)
+      const wavView = new DataView(wav48To16.buffer, wav48To16.byteOffset, wav48To16.byteLength)
+      const wavAscii = (start: number, len: number) =>
+        String.fromCharCode(...Array.from(wav48To16.slice(start, start + len)))
+      const emptyWav = encodePcm16Wav(new Float32Array(0), 48000, 16000)
+
+      const beforeTerm = "init\n"
+      const afterTerm =
+        "init\nLast login: Mon Dec 1\nstty -echo\n\u001b]7501;done\u0007\u001b[32mAll checks passed.\u001b[0m\n```ts\nconst secretCode = 42;\n```\ndiff --git a/a.ts b/a.ts\n@@ -1,1 +1,1 @@\nSee [report](https://example.com) for details.\n"
+      const cleanedSpoken = extractSpokenReply(beforeTerm, afterTerm, "fallback")
+      const oscFallbackSpoken = extractSpokenReply("same\n", "same\n", "\u001b[33mNeeds approval on deploy\u001b[0m")
+      const longProse = Array.from({ length: 40 }, (_, idx) => `Sentence number ${idx + 1} completed cleanly.`).join(" ")
+      const cappedSpoken = extractSpokenReply("", longProse, "")
+
+      const parsedVoiceHealthLive = parseVoiceHealth({
+        available: true,
+        blueboxUrl: "http://127.0.0.1:4290",
+        defaultTtsModel: "paradee-8m",
+        defaultSttModel: "phonon-2",
+        defaultVoiceId: "af_heart",
+        ttsModels: ["paradee-8m", "kokoro-82m"],
+        sttModels: ["phonon-2"],
+        voices: [{ id: "af_heart", name: "Heart", language: "en-US" }],
+      })
+      const parsedVoiceHealthOffline = parseVoiceHealth({ ok: false, offline: true, error: "Daemon offline" })
+      const parsedTranscribeOk = parseVoiceTranscribe(
+        { ok: true, text: "run tests now", duration: 1.4, engine: "SttPhonon2", latencyMs: 120, isFinal: true },
+        true,
+        200,
+      )
       const baseWt = {
         id: "wt-1",
         repoRoot: "/repos/vibemux",
@@ -303,6 +401,40 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(parsedDiff?.files[0]?.additions, 12)
       assert.strictEqual(parsedPairing?.network.preferredKind, "tailscale")
       assert.strictEqual(parsedRedeem?.token, "vbm_test_token")
+      assert.strictEqual(wav48To16.byteLength, 44 + 160 * 2)
+      assert.strictEqual(wavAscii(0, 4), "RIFF")
+      assert.strictEqual(wavView.getUint32(4, true), 36 + 160 * 2)
+      assert.strictEqual(wavAscii(8, 4), "WAVE")
+      assert.strictEqual(wavAscii(12, 4), "fmt ")
+      assert.strictEqual(wavView.getUint32(16, true), 16)
+      assert.strictEqual(wavView.getUint16(20, true), 1)
+      assert.strictEqual(wavView.getUint16(22, true), 1)
+      assert.strictEqual(wavView.getUint32(24, true), 16000)
+      assert.strictEqual(wavView.getUint32(28, true), 32000)
+      assert.strictEqual(wavView.getUint16(32, true), 2)
+      assert.strictEqual(wavView.getUint16(34, true), 16)
+      assert.strictEqual(wavAscii(36, 4), "data")
+      assert.strictEqual(wavView.getUint32(40, true), 160 * 2)
+      assert.strictEqual(wavView.getInt16(44, true), 16384)
+      assert.strictEqual(wavView.getInt16(44 + 40 * 2, true), -32768)
+      assert.strictEqual(wavView.getInt16(44 + 100 * 2, true), 32767)
+      assert.strictEqual(emptyWav.byteLength, 44)
+      assert.strictEqual(cleanedSpoken, "All checks passed. See report for details.")
+      assert.strictEqual(cleanedSpoken.includes("secretCode"), false)
+      assert.strictEqual(cleanedSpoken.includes("Last login"), false)
+      assert.strictEqual(cleanedSpoken.includes("diff --git"), false)
+      assert.strictEqual(oscFallbackSpoken, "Needs approval on deploy")
+      assert.strictEqual(cappedSpoken.length <= MAX_SPOKEN_REPLY_CHARS, true)
+      assert.strictEqual(cappedSpoken.length > 100, true)
+      assert.strictEqual(parsedVoiceHealthLive.available, true)
+      assert.strictEqual(parsedVoiceHealthLive.voices[0]?.name, "Heart")
+      assert.strictEqual(parsedVoiceHealthOffline.available, false)
+      assert.strictEqual(parsedTranscribeOk.ok, true)
+      assert.strictEqual(parsedTranscribeOk.ok ? parsedTranscribeOk.text : "", "run tests now")
+      assert.strictEqual(storeCheck.voiceLoadedCount, 2)
+      assert.strictEqual(storeCheck.voiceAutoSpokenText, "Build passed cleanly. Ready for review.")
+      assert.strictEqual(storeCheck.voiceAutoSpokenVoiceId, "am_michael")
+      assert.strictEqual(storeCheck.voiceAutoSpokenModelId, "kokoro-82m")
     })
   }
 })

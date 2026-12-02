@@ -110,6 +110,7 @@ Run via `pnpm cli <command> --json` inside the repo (or `vibemux <command> --jso
 | `node` | `node <add --id <id> --name <name> [--kind Mac\|WindowsGpu\|LinuxVps\|RaspberryPi\|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] \| policy <nodeId> [--online true\|false] [--capabilities <csv\|*>] \| ls \| approve <taskId> \| reject <taskId>>` | Register remote mesh nodes, enforce capability allowlists, and approve/reject human-gated tasks. |
 | `pair` | `pair [--base-url <url>] [--url <daemonUrl>]` | Generate a single-use 5-minute QR & `#pair=` link (auto-detects Tailscale > LAN > loopback). |
 | `mcp` | `mcp <serve [--data-dir ~/.vibemux] \| attach --kind nubstack\|smthrs\|bluebox\|custom --name <name> --transport stdio\|http --target <cmdOrUrl> \| ls>` | Run the local stdio MCP server or attach external ecosystem MCP servers. |
+| `voice` | `voice <status \| voices \| speak --text "..." [--voice af_heart] [--model paradee-8m\|kokoro-82m] [--speed 1.0] [--out file.wav] \| transcribe --file audio.wav [--model phonon-2] [--language en]>` | Inspect the loopback-only Bluebox voice relay, list voices, synthesize secret-scrubbed WAV speech (≤400 chars), or transcribe audio (≤12 MB). |
 | `skill` | `skill <path \| print \| setup [--dry-run] [--targets claude,codex,agents] [--home <dir>]>` | Locate, print, or install `skills/vibemux/SKILL.md` into global agent skill folders. |
 | `status` | `status [--package <name\|path>]` | Inspect monorepo workspace packages, specs, and generated artifacts. |
 | `device` | `device [--app apps/app] [--port <n>] [--host <ipv4>]` | Serve the web studio on local Wi-Fi with hot reload and a scannable phone QR code. |
@@ -175,6 +176,23 @@ For Streamable HTTP Nubstack or stdio Bluebox:
 ```bash
 pnpm cli mcp attach --kind nubstack --name team-vault --transport http --target "http://127.0.0.1:4180/mcp" --json
 pnpm cli mcp attach --kind bluebox --name bluebox-stdio --transport stdio --target "bluebox mcp --stdio --data-dir ~/.bluebox" --json
+```
+
+### Hardened Loopback-Only Bluebox Voice Relay (`/api/voice/*`)
+
+`vibemux` mounts 4 authenticated voice routes on `:4390` behind its existing Bearer / loopback auth check so paired iOS `Vibemux.app`, local macOS `Vibemux.app`, Web Studio, and the CLI can use local neural TTS & STT while **Bluebox (`:4290`) stays strictly loopback-only and Airgap-protected**:
+
+- **Hard SSRF & Airgap Guard:** Resolves Bluebox from `options.blueboxUrl` → `VIBEMUX_BLUEBOX_URL` → attached `bluebox` HTTP MCP URL (stripped of `/mcp`) → `http://127.0.0.1:4290`. Strictly refuses any non-loopback host or non-`http:` URL (`127.0.0.1`, `localhost`, `[::1]` over `http:` ONLY; returns `403 BLUEBOX_LOOPBACK_ONLY`). Only proxies read-only Voice OS endpoints (`/health`, `/voices`, `/tts/bytes`, `/stt/transcribe`) — **never** `/call*`, `/allowlist*`, `/voices/clone`, `/oauth*`, or `/console`.
+- **`GET /api/voice/health`** — Returns `200` JSON readiness (`available`, `blueboxUrl`, `defaultTtsModel`, `defaultSttModel`, `defaultVoiceId`, `ttsModels`, `sttModels`, `voices`, and optional `error` when offline so UI degrades gracefully).
+- **`GET /api/voice/voices`** — Returns `200` JSON `{ ok, voices, available, blueboxUrl }`.
+- **`POST /api/voice/speak`** — Accepts JSON `{ text, voiceId?, modelId?, speed? }`, scrubs secrets, strips ANSI/OSC escapes and code fences, enforces the ≤400-character spoken cap (default 380), and returns `200` `audio/wav` with `X-Vibemux-Voice-Engine`, `X-Vibemux-Voice-Id`, `X-Vibemux-Voice-Latency-Ms`, and `Cache-Control: no-store` (or JSON `{ ok, audioBase64, mimeType, engine, voiceId, latencyMs, text }` when `?format=json` or `Accept: application/json`).
+- **`POST /api/voice/transcribe`** — Accepts raw `audio/*` binary bytes (≤12 MB; optional `?model=&language=`) or JSON `{ audioBase64, mimeType?, model?, language? }` (≤16 MB JSON body, ≤12 MB decoded audio) and returns `200` JSON `{ ok, text, duration, language, engine, latencyMs, isFinal }` with secret-scrubbed text.
+
+```bash
+pnpm cli voice status --json
+pnpm cli voice voices --json
+pnpm cli voice speak --text "All tests passed." --voice af_heart --model paradee-8m --out reply.wav --json
+pnpm cli voice transcribe --file reply.wav --model phonon-2 --json
 ```
 
 ---

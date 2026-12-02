@@ -326,3 +326,248 @@ export async function startMockHealthServer(
     },
   };
 }
+
+/** @throws {never} */
+export function makeEmptyBuffer(): Buffer {
+  return Buffer.alloc(0);
+}
+
+/** @throws {never} */
+export function bufferSliceAscii(buf: Buffer, start: number, end: number): string {
+  return buf.subarray(start, end).toString("ascii");
+}
+
+/** @throws {never} */
+export function decodeBase64SliceAscii(rawBase64: string, start: number, end: number): string {
+  return Buffer.from(rawBase64, "base64").subarray(start, end).toString("ascii");
+}
+
+/** @throws {never} */
+export function makeMinimalWavBuffer(sampleCount = 160): Buffer {
+  const dataSize = sampleCount * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24);
+  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+export async function fetchBinaryHttp(
+  url: string,
+  options?: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string | Buffer | Record<string, unknown>;
+  },
+): Promise<{
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly bytes: Buffer;
+  readonly text: string;
+  readonly json: unknown;
+}> {
+  const initHeaders: Record<string, string> = { ...(options?.headers ?? {}) };
+  let body: string | Uint8Array<ArrayBuffer> | undefined;
+  if (options?.body !== undefined) {
+    if (Buffer.isBuffer(options.body)) {
+      body = new Uint8Array(options.body);
+    } else if (typeof options.body === "string") {
+      body = options.body;
+    } else {
+      body = JSON.stringify(options.body);
+      if (!Object.keys(initHeaders).some((k) => k.toLowerCase() === "content-type")) {
+        initHeaders["content-type"] = "application/json";
+      }
+    }
+  }
+  const res = await fetch(url, {
+    method: options?.method ?? "GET",
+    headers: initHeaders,
+    ...(body !== undefined ? { body } : {}),
+  });
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const text = bytes.toString("utf8");
+  let json: unknown;
+  try {
+    json = text.length > 0 ? (JSON.parse(text) as unknown) : undefined;
+  } catch {
+    json = undefined;
+  }
+  const headers: Record<string, string> = {};
+  res.headers.forEach((val, key) => {
+    headers[key.toLowerCase()] = val;
+  });
+  return { status: res.status, headers, bytes, text, json };
+}
+
+export interface RecordedBlueboxVoiceRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly bodyBytes: number;
+  readonly jsonBody?: Record<string, unknown>;
+}
+
+export async function startMockBlueboxVoiceServer(options?: {
+  readonly transcriptText?: string;
+}): Promise<{
+  readonly url: string;
+  readonly port: number;
+  readonly wavBytes: Buffer;
+  readonly requests: readonly RecordedBlueboxVoiceRequest[];
+  readonly close: () => Promise<void>;
+}> {
+  const wavBytes = makeMinimalWavBuffer(240);
+  const requests: RecordedBlueboxVoiceRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+      const method = req.method ?? "GET";
+      let jsonBody: Record<string, unknown> | undefined;
+      if ((req.headers["content-type"] ?? "").includes("application/json") && body.length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(body.toString("utf8"));
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            jsonBody = parsed as Record<string, unknown>;
+          }
+        } catch {
+          jsonBody = undefined;
+        }
+      }
+      requests.push({
+        method,
+        url: req.url ?? "/",
+        headers: { ...req.headers },
+        bodyBytes: body.length,
+        ...(jsonBody !== undefined ? { jsonBody } : {}),
+      });
+
+      if (method === "GET" && pathname === "/health") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            service: "bluebox",
+            version: "0.1.0",
+            daemonStatus: "DaemonReady",
+            posture: "Supervised",
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname === "/voices") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "af_heart",
+                name: "Heart",
+                description: "Warm American English female voice",
+                language: "en-US",
+                engine: "EngineParadee",
+                cloned: false,
+              },
+              {
+                id: "am_michael",
+                name: "Michael",
+                description: "Crisp American English male voice",
+                language: "en-US",
+                engine: "EngineKokoro",
+                cloned: false,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && pathname === "/tts/bytes") {
+        const voiceObj =
+          jsonBody && typeof jsonBody.voice === "object" && jsonBody.voice !== null
+            ? (jsonBody.voice as Record<string, unknown>)
+            : {};
+        const voiceId = typeof voiceObj.id === "string" ? voiceObj.id : "af_heart";
+        const modelId = typeof jsonBody?.model_id === "string" ? jsonBody.model_id : "paradee-8m";
+        const engine = modelId === "kokoro-82m" ? "EngineKokoro" : "EngineParadee";
+        res.writeHead(200, {
+          "content-type": "audio/wav",
+          "content-length": String(wavBytes.length),
+          "x-bluebox-engine": engine,
+          "x-bluebox-voice-id": voiceId,
+          "x-bluebox-latency-ms": "42.5",
+        });
+        res.end(wavBytes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/stt/transcribe") {
+        const model = parsedUrl.searchParams.get("model") ?? "phonon-2";
+        const language = parsedUrl.searchParams.get("language") ?? "en";
+        const engine = model === "parakeet-v3" ? "SttParakeetV3" : "SttPhonon2";
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            text: options?.transcriptText ?? "Build succeeded sk-ant-secretvalue1234567890",
+            duration: 1.92,
+            language,
+            engine,
+            latencyMs: 161.67,
+            isFinal: true,
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${String(port)}`,
+    wavBytes,
+    requests,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+export async function reserveClosedLoopbackPort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolveReady) => {
+    probe.listen(0, "127.0.0.1", () => resolveReady());
+  });
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolveClosed) => {
+    probe.close(() => resolveClosed());
+  });
+  return port;
+}

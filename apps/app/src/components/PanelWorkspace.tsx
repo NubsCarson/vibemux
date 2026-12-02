@@ -1,15 +1,11 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Alert, Button, EmptyState, Textarea, cn, focusRing } from "@repo/ui";
-import { Suspense, lazy, useCallback, useRef, useState } from "react";
+import { Button, EmptyState, Textarea, cn, focusRing } from "@repo/ui";
+import { Suspense, lazy, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
-import {
-  type SpeechDictationHandle,
-  isSpeechRecognitionSupported,
-  startSpeechDictation,
-} from "../speech.ts";
 import {
   type QueuedPromptRecord,
   type SendMode,
+  type VoiceSessionStatus,
   formatProjectLabel,
   normalizeOscState,
   resolveActiveSession,
@@ -22,6 +18,7 @@ import {
 } from "./StatusPrimitives.tsx";
 import { SpawnSubAgentDialog } from "./SpawnSubAgentDialog.tsx";
 import { TerminalPane, type TerminalViewMode } from "./TerminalPane.tsx";
+import { VoiceModePanel } from "./VoiceModePanel.tsx";
 
 const LazyDiffCheckpointsDrawer = lazy(() =>
   import("./DiffCheckpointsDrawer.tsx").then((m) => ({ default: m.DiffCheckpointsDrawer })),
@@ -95,30 +92,66 @@ function PromptQueueStrip({
   );
 }
 
-interface SessionComposerProps {
+function resolveVoiceButtonClass(voiceOpen: boolean, voiceStatus: VoiceSessionStatus): string {
+  if (voiceStatus === "listening") {
+    return "border-ok/30 bg-ok/15 text-ok";
+  }
+  if (voiceStatus === "transcribing") {
+    return "border-info/30 bg-info/15 text-info";
+  }
+  if (voiceStatus === "speaking") {
+    return "border-primary/30 bg-primary/15 text-primary";
+  }
+  if (voiceStatus === "error") {
+    return "border-destructive/30 bg-destructive/12 text-destructive";
+  }
+  if (voiceOpen) {
+    return "border-foreground/15 bg-foreground/10 text-foreground";
+  }
+  return "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground";
+}
+
+function resolveVoiceIndicatorClass(voiceStatus: VoiceSessionStatus): string {
+  switch (voiceStatus) {
+    case "listening":
+      return "bg-ok motion-safe:animate-pulse";
+    case "transcribing":
+      return "bg-info motion-safe:animate-pulse";
+    case "speaking":
+      return "bg-primary motion-safe:animate-pulse";
+    case "error":
+      return "bg-destructive";
+    case "idle":
+      return "bg-ok";
+    default: {
+      const exhaustive: never = voiceStatus;
+      return exhaustive;
+    }
+  }
+}
+
+interface SessionComposerAreaProps {
   readonly sessionId: string;
   readonly mentionTargets: readonly string[];
   readonly busy: boolean;
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
   readonly onSend: (text: string, mode: SendMode) => Promise<boolean>;
 }
 
-function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionComposerProps) {
+function SessionComposerArea({
+  sessionId,
+  mentionTargets,
+  busy,
+  state,
+  store,
+  onSend,
+}: SessionComposerAreaProps) {
   const [prompt, setPrompt] = useState("");
   const [target, setTarget] = useState("");
   const [steerMode, setSteerMode] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [speechError, setSpeechError] = useState<string | null>(null);
-  const speechRef = useRef<SpeechDictationHandle | null>(null);
-  const speechSupported = isSpeechRecognitionSupported();
   const resolvedTarget = target && mentionTargets.includes(target) ? target : "";
-
-  const composerCleanupRef = useCallback((node: HTMLFormElement | null) => {
-    if (!node) return;
-    return () => {
-      speechRef.current?.stop();
-      speechRef.current = null;
-    };
-  }, []);
+  const voiceActive = state.voiceOpen || state.voiceStatus !== "idle";
 
   async function dispatch() {
     const trimmed = prompt.trim();
@@ -126,6 +159,9 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
     const mode: SendMode = steerMode ? "immediate" : "auto";
     const text =
       resolvedTarget && !trimmed.startsWith("@") ? `${resolvedTarget} ${trimmed}` : trimmed;
+    if (state.voiceOpen && state.autoSpeakReplies) {
+      store.registerVoiceTurnForReply(sessionId);
+    }
     const ok = await onSend(text, mode);
     if (ok) {
       setPrompt("");
@@ -133,168 +169,107 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
     }
   }
 
-  function handleToggleDictation() {
-    if (listening) {
-      speechRef.current?.stop();
-      speechRef.current = null;
-      setListening(false);
-      return;
-    }
-    setSpeechError(null);
-    const handle = startSpeechDictation({
-      onTranscript: (transcript) => {
-        setPrompt((prev) => (prev ? `${prev.trimEnd()} ${transcript}` : transcript));
-      },
-      onEnd: () => {
-        speechRef.current = null;
-        setListening(false);
-      },
-      onError: (reason) => {
-        speechRef.current = null;
-        setListening(false);
-        setSpeechError(`Voice dictation failed: ${reason}`);
-      },
-    });
-    if (handle) {
-      speechRef.current = handle;
-      setListening(true);
-    }
-  }
-
   return (
-    <form
-      ref={composerCleanupRef}
-      onSubmit={(event) => {
-        event.preventDefault();
-        void dispatch();
-      }}
-      className="flex flex-col gap-2 rounded-xl border border-foreground/10 bg-card/75 px-3 pt-2.5 pb-2 shadow-lg backdrop-blur-xl transition-all focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-ring/25"
-    >
-      {speechError ? (
-        <Alert variant="warn" className="py-1.5 text-xs">
-          {speechError}
-        </Alert>
+    <>
+      {state.voiceOpen ? (
+        <VoiceModePanel
+          health={state.voiceHealth}
+          healthLoading={state.voiceHealthLoading}
+          status={state.voiceStatus}
+          error={state.voiceError}
+          transcript={state.voiceTranscript}
+          engineMeta={state.voiceEngineMeta}
+          levels={state.voiceLevels}
+          selectedVoiceId={state.selectedVoiceId}
+          selectedTtsModel={state.selectedTtsModel}
+          autoSend={state.autoSendVoice}
+          autoSpeakReplies={state.autoSpeakReplies}
+          onStartListening={() => {
+            void store.startVoiceListening();
+          }}
+          onStopAndTranscribe={() => {
+            void (async () => {
+              const transcript = await store.stopVoiceListening({
+                sessionId,
+                targetPrefix: resolvedTarget,
+                steerMode,
+              });
+              if (transcript && !state.autoSendVoice) {
+                setPrompt((prev) => (prev ? `${prev.trimEnd()} ${transcript}` : transcript));
+              }
+            })();
+          }}
+          onCancelActivity={() => {
+            store.cancelVoiceActivity();
+          }}
+          onTestVoice={() => {
+            void store.testVoice();
+          }}
+          onRetryHealth={() => {
+            void store.fetchVoiceHealth();
+          }}
+          onSelectVoiceId={(voiceId) => {
+            store.setSelectedVoiceId(voiceId);
+          }}
+          onSelectTtsModel={(modelId) => {
+            store.setSelectedTtsModel(modelId);
+          }}
+          onToggleAutoSend={() => {
+            store.setAutoSendVoice(!state.autoSendVoice);
+          }}
+          onToggleAutoSpeakReplies={() => {
+            store.setAutoSpeakReplies(!state.autoSpeakReplies);
+          }}
+          onClose={() => {
+            store.closeVoiceMode();
+          }}
+        />
       ) : null}
 
-      <Textarea
-        aria-label="Send command or @mention prompt"
-        value={prompt}
-        onChange={(event) => setPrompt(event.target.value)}
-        onKeyDown={(event) => {
-          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-            event.preventDefault();
-            event.currentTarget.form?.requestSubmit();
-          }
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void dispatch();
         }}
-        placeholder={
-          resolvedTarget
-            ? `Message ${resolvedTarget}...`
-            : `Message ${sessionId} or @mention an agent...`
-        }
-        rows={2}
-        className="min-h-11 resize-none border-0 bg-transparent px-1 py-0.5 font-mono text-sm placeholder:text-muted-foreground/60 focus-visible:ring-0 focus-visible:ring-offset-0"
-      />
+        className="flex flex-col gap-2 rounded-xl border border-foreground/10 bg-card/75 px-3 pt-2.5 pb-2 shadow-lg backdrop-blur-xl transition-all focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-ring/25"
+      >
+        <Textarea
+          aria-label="Send command or @mention prompt"
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }}
+          placeholder={
+            resolvedTarget
+              ? `Message ${resolvedTarget}...`
+              : `Message ${sessionId} or @mention an agent...`
+          }
+          rows={2}
+          className="min-h-11 resize-none border-0 bg-transparent px-1 py-0.5 font-mono text-sm placeholder:text-muted-foreground/60 focus-visible:ring-0 focus-visible:ring-offset-0"
+        />
 
-      <div className="flex items-center justify-between gap-2 border-t border-foreground/8 pt-2">
-        <div className="relative inline-flex min-w-0 shrink items-center">
-          <select
-            aria-label="Mention target"
-            value={resolvedTarget}
-            onChange={(event) => setTarget(event.target.value)}
-            className={cn(
-              focusRing,
-              "h-11 max-w-28 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-7 pl-3 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:max-w-44",
-            )}
-          >
-            <option value="">Session</option>
-            {mentionTargets.map((mention) => (
-              <option key={mention} value={mention}>
-                {mention}
-              </option>
-            ))}
-          </select>
-          <svg
-            aria-hidden
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="pointer-events-none absolute right-2.5 size-3 text-muted-foreground"
-          >
-            <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
-          </svg>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {speechSupported ? (
-            <Button
-              type="button"
-              variant={listening ? "destructive" : "ghost"}
-              size="sm"
-              aria-label={listening ? "Stop voice dictation" : "Dictate"}
-              title={listening ? "Stop voice dictation" : "Dictate"}
+        <div className="flex items-center justify-between gap-2 border-t border-foreground/8 pt-2">
+          <div className="relative inline-flex min-w-0 shrink items-center">
+            <select
+              aria-label="Mention target"
+              value={resolvedTarget}
+              onChange={(event) => setTarget(event.target.value)}
               className={cn(
-                "h-11 min-w-11 shrink-0 whitespace-nowrap rounded-full px-2.5 text-xs sm:h-7 sm:min-w-0",
-                !listening && "text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+                focusRing,
+                "h-11 max-w-28 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-7 pl-3 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:max-w-44",
               )}
-              onClick={handleToggleDictation}
             >
-              <svg
-                aria-hidden
-                width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="size-3.5 shrink-0"
-              >
-                <rect x="6" y="2" width="4" height="7" rx="2" />
-                <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5" />
-              </svg>
-              <span className={cn(!listening && "hidden sm:inline")}>
-                {listening ? "Stop" : "Dictate"}
-              </span>
-            </Button>
-          ) : null}
-
-          <button
-            type="button"
-            aria-pressed={steerMode}
-            onClick={() => setSteerMode((prev) => !prev)}
-            className={cn(
-              focusRing,
-              "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
-              steerMode
-                ? "border-primary/30 bg-primary/15 text-primary"
-                : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
-            )}
-          >
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 shrink-0 rounded-full transition-colors",
-                steerMode ? "bg-primary" : "bg-muted-foreground/45",
-              )}
-            />
-            <span>Steer</span>
-          </button>
-
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7 sm:px-3.5"
-            disabled={!prompt.trim()}
-            loading={busy}
-          >
-            <span>Send</span>
+              <option value="">Session</option>
+              {mentionTargets.map((mention) => (
+                <option key={mention} value={mention}>
+                  {mention}
+                </option>
+              ))}
+            </select>
             <svg
               aria-hidden
               width="12"
@@ -302,17 +277,105 @@ function SessionComposer({ sessionId, mentionTargets, busy, onSend }: SessionCom
               viewBox="0 0 16 16"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2"
+              strokeWidth="1.6"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="size-3 shrink-0"
+              className="pointer-events-none absolute right-2.5 size-3 text-muted-foreground"
             >
-              <path d="M8 12.5V3.5M4 7.5 8 3.5l4 4" />
+              <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
             </svg>
-          </Button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Voice"
+              aria-pressed={state.voiceOpen}
+              title={state.voiceOpen ? "Hide Voice Mode" : "Open Voice Mode"}
+              onClick={() => store.toggleVoiceMode()}
+              className={cn(
+                focusRing,
+                "inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-w-0",
+                resolveVoiceButtonClass(state.voiceOpen, state.voiceStatus),
+              )}
+            >
+              {voiceActive ? (
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    resolveVoiceIndicatorClass(state.voiceStatus),
+                  )}
+                />
+              ) : (
+                <svg
+                  aria-hidden
+                  width="13"
+                  height="13"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-3.5 shrink-0"
+                >
+                  <path d="M2.5 6.5v3M5.25 4v8M8 2.5v11M10.75 4.5v7M13.5 6.5v3" />
+                </svg>
+              )}
+              <span className="hidden sm:inline">Voice</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={steerMode}
+              onClick={() => setSteerMode((prev) => !prev)}
+              className={cn(
+                focusRing,
+                "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
+                steerMode
+                  ? "border-primary/30 bg-primary/15 text-primary"
+                  : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+              )}
+            >
+              <span
+                aria-hidden
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full transition-colors",
+                  steerMode ? "bg-primary" : "bg-muted-foreground/45",
+                )}
+              />
+              <span>Steer</span>
+            </button>
+
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              className="h-11 shrink-0 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7 sm:px-3.5"
+              disabled={!prompt.trim()}
+              loading={busy}
+            >
+              <span>Send</span>
+              <svg
+                aria-hidden
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="size-3 shrink-0"
+              >
+                <path d="M8 12.5V3.5M4 7.5 8 3.5l4 4" />
+              </svg>
+            </Button>
+          </div>
         </div>
-      </div>
-    </form>
+      </form>
+    </>
   );
 }
 
@@ -613,11 +676,13 @@ export function PanelWorkspace({
                 }}
               />
 
-              <SessionComposer
+              <SessionComposerArea
                 key={activeSession.id}
                 sessionId={activeSession.id}
                 mentionTargets={mentionTargets}
                 busy={state.busyAction === `send:${activeSession.id}`}
+                state={state}
+                store={store}
                 onSend={async (text, mode) => {
                   const res = await store.runAction(
                     `send:${activeSession.id}`,

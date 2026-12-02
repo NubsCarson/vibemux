@@ -54,6 +54,12 @@ struct VibemuxMacApp: App {
                 }
                 .keyboardShortcut("d", modifiers: .command)
 
+                Button("Toggle Voice Mode") {
+                    store.toggleVoiceMode()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(store.selectedSession == nil)
+
                 Button("Toggle Clean / Raw Output") {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         store.terminalMode = store.terminalMode == .clean ? .raw : .clean

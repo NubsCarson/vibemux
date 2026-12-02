@@ -1,29 +1,32 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { useSyncExternalStore } from "react";
+import { createHttpTransport, defaultHttpTransport } from "./transport.ts";
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
   type ControlPlaneSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
-  type PairingCreateOutcome,
+  DEFAULT_TTS_MODEL,
   type PairingCreateResult,
-  type PairingRedeemOutcome,
   type SearchHit,
+  type SendMode,
   type SessionCheckpointRecord,
   type SessionDiffResult,
+  type SessionRecord,
   type StreamChunkEvent,
+  type VoiceHealthResponse,
+  type VoiceSessionStatus,
+  type VoiceTranscribeOutcome,
+  createOfflineVoiceHealth,
   hasPairFragmentParam,
-  parseActionResult,
-  parseCheckpoints,
-  parseChunkEvent,
+  normalizeOscState,
   parsePairFragment,
-  parsePairingCreate,
-  parsePairingRedeem,
-  parseSearchHits,
-  parseSessionDiff,
-  parseSnapshot,
+  resolveActiveSession,
 } from "./types.ts";
+import { IDLE_VOICE_LEVELS, VoiceSessionController, extractSpokenReply } from "./voiceClient.ts";
+
+export { createHttpTransport, defaultHttpTransport };
 
 export interface FeedbackMessage {
   readonly variant: "ok" | "warn" | "destructive" | "info";
@@ -33,6 +36,18 @@ export interface FeedbackMessage {
 export interface StreamBufferEntry {
   readonly text: string;
   readonly authoritative: boolean;
+}
+
+export interface StopVoiceListeningOptions {
+  readonly sessionId?: string;
+  readonly targetPrefix?: string;
+  readonly steerMode?: boolean;
+}
+
+export interface SpeakVoiceOverrides {
+  readonly voiceId?: string;
+  readonly modelId?: string;
+  readonly speed?: number;
 }
 
 export interface ControlPlaneState {
@@ -55,9 +70,39 @@ export interface ControlPlaneState {
   readonly pairingError: string | null;
   readonly busyAction: string | null;
   readonly feedback: FeedbackMessage | null;
+  readonly voiceHealth: VoiceHealthResponse | null;
+  readonly voiceHealthLoading: boolean;
+  readonly voiceOpen: boolean;
+  readonly voiceStatus: VoiceSessionStatus;
+  readonly voiceError: string | null;
+  readonly voiceTranscript: string;
+  readonly voiceEngineMeta: string;
+  readonly voiceLevels: readonly number[];
+  readonly selectedVoiceId: string;
+  readonly selectedTtsModel: string;
+  readonly autoSendVoice: boolean;
+  readonly autoSpeakReplies: boolean;
 }
 
-export interface ControlPlaneStore {
+export interface VoiceStoreMethods {
+  readonly fetchVoiceHealth: () => Promise<VoiceHealthResponse>;
+  readonly speakVoice: (text: string, overrides?: SpeakVoiceOverrides) => Promise<boolean>;
+  readonly transcribeVoice: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
+  readonly openVoiceMode: () => void;
+  readonly closeVoiceMode: () => void;
+  readonly toggleVoiceMode: () => void;
+  readonly startVoiceListening: () => Promise<void>;
+  readonly stopVoiceListening: (options?: StopVoiceListeningOptions) => Promise<string | null>;
+  readonly cancelVoiceActivity: () => void;
+  readonly testVoice: () => Promise<boolean>;
+  readonly setSelectedVoiceId: (voiceId: string) => void;
+  readonly setSelectedTtsModel: (modelId: string) => void;
+  readonly setAutoSendVoice: (enabled: boolean) => void;
+  readonly setAutoSpeakReplies: (enabled: boolean) => void;
+  readonly registerVoiceTurnForReply: (sessionId: string) => void;
+}
+
+export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ControlPlaneState;
   readonly refresh: () => Promise<void>;
@@ -86,347 +131,54 @@ export interface ControlPlaneStore {
 }
 
 const MAX_STREAM_BUFFER_CHARS = 65536;
-const PAIR_TOKEN_STORAGE_KEY = "vibemux_pair_token";
+const VOICE_ID_STORAGE_KEY = "vibemux_voice_id";
+const VOICE_MODEL_STORAGE_KEY = "vibemux_voice_model";
+const TEST_VOICE_PHRASE = "Vibemux voice mode is live.";
 
-function readStoredToken(): string | null {
-  if (typeof window === "undefined") return null;
+interface PendingVoiceReply {
+  readonly sessionId: string;
+  readonly baselineOutput: string;
+  readonly baselineOscMessage: string;
+  readonly sawWorking: boolean;
+}
+
+interface VoiceSliceHost {
+  readonly transport: ControlPlaneTransport;
+  readonly getState: () => ControlPlaneState;
+  readonly emit: (next: ControlPlaneState) => void;
+  readonly getGeneration: () => number;
+  readonly hasListeners: () => boolean;
+  readonly runAction: ControlPlaneStore["runAction"];
+}
+
+interface VoiceStoreSlice {
+  readonly methods: VoiceStoreMethods;
+  readonly maybeTriggerAutoSpeak: (nextState: ControlPlaneState) => void;
+  readonly onSessionSelected: (sessionId: string) => void;
+  readonly dispose: () => void;
+}
+
+function readLocalPref(key: string): string {
+  if (typeof window === "undefined") return "";
   try {
-    const value = window.sessionStorage.getItem(PAIR_TOKEN_STORAGE_KEY);
-    return value && value.length > 0 ? value : null;
+    return window.localStorage.getItem(key)?.trim() ?? "";
   } catch {
-    return null;
+    return "";
   }
 }
 
-function writeStoredToken(token: string | null): void {
+function writeLocalPref(key: string, value: string): void {
   if (typeof window === "undefined") return;
   try {
-    if (token && token.length > 0) {
-      window.sessionStorage.setItem(PAIR_TOKEN_STORAGE_KEY, token);
+    if (value.trim().length > 0) {
+      window.localStorage.setItem(key, value.trim());
     } else {
-      window.sessionStorage.removeItem(PAIR_TOKEN_STORAGE_KEY);
+      window.localStorage.removeItem(key);
     }
   } catch {
     return;
   }
 }
-
-function safeJsonParse(raw: string): unknown {
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return null;
-  }
-}
-
-async function readJsonSafely(response: Response): Promise<{ readonly isJson: boolean; readonly data: unknown }> {
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("json")) {
-    return { isJson: false, data: null };
-  }
-  try {
-    const data = (await response.json()) as unknown;
-    return { isJson: true, data };
-  } catch {
-    return { isJson: false, data: null };
-  }
-}
-
-function parseSseBlock(block: string): { readonly event: string; readonly data: string } | null {
-  const lines = block.split(/\r?\n/);
-  let event = "message";
-  const dataLines: string[] = [];
-  for (const line of lines) {
-    if (!line || line.startsWith(":")) continue;
-    if (line.startsWith("event:")) {
-      event = line.slice("event:".length).trim() || "message";
-    } else if (line.startsWith("data:")) {
-      const value = line.slice("data:".length);
-      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
-    }
-  }
-  if (dataLines.length === 0) return null;
-  return { event, data: dataLines.join("\n") };
-}
-
-function openFetchSseStream(
-  url: string,
-  headers: Record<string, string>,
-  onFrame: (event: string, data: string) => void,
-  onError?: (status?: number) => void,
-): () => void {
-  if (typeof fetch === "undefined") return () => {};
-  const controller = new AbortController();
-
-  void (async () => {
-    try {
-      const response = await fetch(url, {
-        method: "GET",
-        headers: { ...headers, accept: "text/event-stream" },
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) return;
-      if (!response.ok || !response.body) {
-        onError?.(response.status);
-        return;
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      while (!controller.signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) {
-          const parsed = parseSseBlock(block);
-          if (parsed) onFrame(parsed.event, parsed.data);
-        }
-      }
-      if (!controller.signal.aborted) onError?.();
-    } catch {
-      if (!controller.signal.aborted) onError?.();
-    }
-  })();
-
-  return () => {
-    controller.abort();
-  };
-}
-
-export function createHttpTransport(): ControlPlaneTransport {
-  let authToken: string | null = readStoredToken();
-
-  function buildHeaders(extra: Record<string, string>): Record<string, string> {
-    if (!authToken) return extra;
-    return { ...extra, authorization: `Bearer ${authToken}` };
-  }
-
-  function setAuthToken(token: string | null): void {
-    authToken = token && token.length > 0 ? token : null;
-    writeStoredToken(authToken);
-  }
-
-  return {
-    setAuthToken,
-    getAuthToken: () => authToken,
-
-    async fetchSnapshot(): Promise<ControlPlaneSnapshot> {
-      try {
-        const response = await fetch("/api/snapshot", {
-          method: "GET",
-          headers: buildHeaders({ accept: "application/json" }),
-          cache: "no-store",
-        });
-        if (response.status === 401 || response.status === 403) {
-          setAuthToken(null);
-          return { connected: false, authRequired: true, reason: AUTH_REQUIRED_REASON };
-        }
-        if (!response.ok) {
-          return { connected: false, reason: DEFAULT_OFFLINE_REASON };
-        }
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) {
-          return { connected: false, reason: DEFAULT_OFFLINE_REASON };
-        }
-        return parseSnapshot(parsed.data);
-      } catch {
-        return { connected: false, reason: DEFAULT_OFFLINE_REASON };
-      }
-    },
-
-    async postAction(path: string, body: Record<string, unknown>): Promise<ActionResult> {
-      try {
-        const response = await fetch(path, {
-          method: "POST",
-          headers: buildHeaders({
-            "content-type": "application/json",
-            accept: "application/json",
-          }),
-          body: JSON.stringify(body),
-        });
-        if (response.status === 401 || response.status === 403) {
-          setAuthToken(null);
-        }
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) {
-          return { ok: false, offline: response.status >= 500, status: response.status, error: DEFAULT_OFFLINE_REASON };
-        }
-        return parseActionResult(parsed.data, response.ok, response.status);
-      } catch {
-        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
-      }
-    },
-
-    async deleteAction(path: string): Promise<ActionResult> {
-      try {
-        const response = await fetch(path, {
-          method: "DELETE",
-          headers: buildHeaders({ accept: "application/json" }),
-        });
-        if (response.status === 401 || response.status === 403) {
-          setAuthToken(null);
-        }
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) {
-          return { ok: false, offline: response.status >= 500, status: response.status, error: DEFAULT_OFFLINE_REASON };
-        }
-        return parseActionResult(parsed.data, response.ok, response.status);
-      } catch {
-        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
-      }
-    },
-
-    async searchArchive(query: string): Promise<readonly SearchHit[]> {
-      const trimmed = query.trim();
-      if (!trimmed) return [];
-      try {
-        const response = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
-          method: "GET",
-          headers: buildHeaders({ accept: "application/json" }),
-          cache: "no-store",
-        });
-        if (!response.ok) return [];
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) return [];
-        return parseSearchHits(parsed.data);
-      } catch {
-        return [];
-      }
-    },
-
-    async fetchCheckpoints(sessionId: string): Promise<readonly SessionCheckpointRecord[]> {
-      if (!sessionId) return [];
-      try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`, {
-          method: "GET",
-          headers: buildHeaders({ accept: "application/json" }),
-          cache: "no-store",
-        });
-        if (!response.ok) return [];
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) return [];
-        return parseCheckpoints(parsed.data);
-      } catch {
-        return [];
-      }
-    },
-
-    async fetchDiff(sessionId: string, fromTurn?: number, toTurn?: number): Promise<SessionDiffResult | null> {
-      if (!sessionId) return null;
-      const params = new URLSearchParams();
-      if (fromTurn !== undefined) params.set("from", String(fromTurn));
-      if (toTurn !== undefined) params.set("to", String(toTurn));
-      const qs = params.toString();
-      const url = `/api/sessions/${encodeURIComponent(sessionId)}/diff${qs ? `?${qs}` : ""}`;
-      try {
-        const response = await fetch(url, {
-          method: "GET",
-          headers: buildHeaders({ accept: "application/json" }),
-          cache: "no-store",
-        });
-        if (!response.ok) return null;
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) return null;
-        return parseSessionDiff(parsed.data);
-      } catch {
-        return null;
-      }
-    },
-
-    async createPairing(baseUrl?: string): Promise<PairingCreateOutcome> {
-      const trimmedBaseUrl = baseUrl?.trim();
-      try {
-        const response = await fetch("/api/pair/create", {
-          method: "POST",
-          headers: buildHeaders({
-            "content-type": "application/json",
-            accept: "application/json",
-          }),
-          body: JSON.stringify(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
-        });
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) {
-          return { ok: false, error: DEFAULT_OFFLINE_REASON };
-        }
-        const action = parseActionResult(parsed.data, response.ok, response.status);
-        if (!action.ok) {
-          return { ok: false, error: action.error ?? "Pairing creation rejected" };
-        }
-        const pairing = parsePairingCreate(parsed.data);
-        if (!pairing) {
-          return { ok: false, error: "Invalid pairing QR payload" };
-        }
-        return { ok: true, pairing };
-      } catch {
-        return { ok: false, error: DEFAULT_OFFLINE_REASON };
-      }
-    },
-
-    async redeemPairing(code: string): Promise<PairingRedeemOutcome> {
-      try {
-        const response = await fetch("/api/pair/redeem", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json",
-          },
-          body: JSON.stringify({ code, label: "mobile-pwa" }),
-        });
-        const parsed = await readJsonSafely(response);
-        if (!parsed.isJson) {
-          return { ok: false, error: DEFAULT_OFFLINE_REASON };
-        }
-        const action = parseActionResult(parsed.data, response.ok, response.status);
-        if (!action.ok) {
-          return { ok: false, error: action.error ?? "Pairing code rejected" };
-        }
-        const redeemed = parsePairingRedeem(parsed.data);
-        if (!redeemed) {
-          return { ok: false, error: "Invalid pairing token response" };
-        }
-        return { ok: true, redeemed };
-      } catch {
-        return { ok: false, error: DEFAULT_OFFLINE_REASON };
-      }
-    },
-
-    subscribeEvents(onEvent: () => void, onError?: (status?: number) => void): () => void {
-      return openFetchSseStream(
-        "/api/events",
-        buildHeaders({}),
-        (event) => {
-          if (event === "change" || event === "snapshot" || event === "message") {
-            onEvent();
-          }
-        },
-        onError,
-      );
-    },
-
-    subscribeSessionStream(
-      sessionId: string,
-      onChunk: (chunk: StreamChunkEvent) => void,
-      onError?: (status?: number) => void,
-    ): () => void {
-      if (!sessionId) return () => {};
-      return openFetchSseStream(
-        `/api/sessions/${encodeURIComponent(sessionId)}/stream`,
-        buildHeaders({}),
-        (event, data) => {
-          if (event !== "chunk" && event !== "message") return;
-          const chunk = parseChunkEvent(safeJsonParse(data));
-          if (chunk) onChunk(chunk);
-        },
-        onError,
-      );
-    },
-  };
-}
-
-export const defaultHttpTransport: ControlPlaneTransport = createHttpTransport();
 
 function appendBounded(current: string, addition: string): string {
   if (!addition) return current;
@@ -434,6 +186,28 @@ function appendBounded(current: string, addition: string): string {
   return combined.length > MAX_STREAM_BUFFER_CHARS
     ? combined.slice(combined.length - MAX_STREAM_BUFFER_CHARS)
     : combined;
+}
+
+function resolveSessionTerminalOutput(state: ControlPlaneState, session: SessionRecord): string {
+  const entry = state.streamBuffers[session.id];
+  if (entry?.authoritative) return entry.text;
+  return `${session.recentOutput}${entry?.text ?? ""}`;
+}
+
+function resolveSelectedVoiceId(current: string, health: VoiceHealthResponse): string {
+  if (health.voices.length === 0) return current || health.defaultVoiceId;
+  if (current && health.voices.some((voice) => voice.id === current)) return current;
+  if (health.defaultVoiceId && health.voices.some((voice) => voice.id === health.defaultVoiceId)) {
+    return health.defaultVoiceId;
+  }
+  return health.voices[0]?.id ?? health.defaultVoiceId;
+}
+
+function resolveSelectedTtsModel(current: string, health: VoiceHealthResponse): string {
+  if (current && (health.ttsModels.length === 0 || health.ttsModels.includes(current))) {
+    return current;
+  }
+  return health.defaultTtsModel || health.ttsModels[0] || DEFAULT_TTS_MODEL;
 }
 
 type BrowserPairCheck =
@@ -475,6 +249,18 @@ function createInitialState(paired: boolean): ControlPlaneState {
     pairingError: null,
     busyAction: null,
     feedback: null,
+    voiceHealth: null,
+    voiceHealthLoading: false,
+    voiceOpen: false,
+    voiceStatus: "idle",
+    voiceError: null,
+    voiceTranscript: "",
+    voiceEngineMeta: "",
+    voiceLevels: IDLE_VOICE_LEVELS,
+    selectedVoiceId: readLocalPref(VOICE_ID_STORAGE_KEY),
+    selectedTtsModel: readLocalPref(VOICE_MODEL_STORAGE_KEY) || DEFAULT_TTS_MODEL,
+    autoSendVoice: true,
+    autoSpeakReplies: true,
   };
 }
 
@@ -590,9 +376,7 @@ function createStreamController(
     streamedSessionId = sessionId;
     streamUnsub = transport.subscribeSessionStream(
       sessionId,
-      (chunk) => {
-        onChunk(token, sessionId, chunk);
-      },
+      (chunk) => onChunk(token, sessionId, chunk),
       (status) => {
         streamUnsub = null;
         streamedSessionId = "";
@@ -608,9 +392,7 @@ function createStreamController(
     }
     if (!eventsUnsub) {
       eventsUnsub = transport.subscribeEvents(
-        () => {
-          onEvent(token);
-        },
+        () => onEvent(token),
         (status) => {
           eventsUnsub = null;
           if (status === 401 || status === 403) onAuthRejected(token);
@@ -666,6 +448,288 @@ function applyMutationFailure(state: ControlPlaneState, result: ActionResult): C
   };
 }
 
+function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
+  let voiceHealthSeq = 0;
+  let pendingVoiceReply: PendingVoiceReply | null = null;
+
+  async function transcribeVoice(
+    audioWav: Uint8Array,
+    mimeType = "audio/wav",
+  ): Promise<VoiceTranscribeOutcome> {
+    if (!host.transport.transcribeVoice) {
+      return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+    }
+    return host.transport.transcribeVoice(audioWav, mimeType);
+  }
+
+  const controller = new VoiceSessionController({
+    transcribe: (audioWav) => transcribeVoice(audioWav, "audio/wav"),
+    speak: async (request) => {
+      if (!host.transport.speakVoice) {
+        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      }
+      return host.transport.speakVoice(request);
+    },
+    onStateChange: (voiceSnap) => {
+      if (!host.hasListeners()) return;
+      host.emit({
+        ...host.getState(),
+        voiceStatus: voiceSnap.status,
+        voiceLevels: voiceSnap.levels,
+        voiceError: voiceSnap.error,
+        voiceTranscript: voiceSnap.transcript,
+        voiceEngineMeta: voiceSnap.engineMeta,
+      });
+    },
+  });
+
+  async function speakVoice(text: string, overrides?: SpeakVoiceOverrides): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const current = host.getState();
+    const voiceId = overrides?.voiceId ?? (current.selectedVoiceId || current.voiceHealth?.defaultVoiceId);
+    const modelId = overrides?.modelId ?? (current.selectedTtsModel || current.voiceHealth?.defaultTtsModel);
+    return controller.speak({
+      text: trimmed,
+      ...(voiceId ? { voiceId } : {}),
+      ...(modelId ? { modelId } : {}),
+      ...(overrides?.speed !== undefined ? { speed: overrides.speed } : {}),
+    });
+  }
+
+  async function fetchVoiceHealth(): Promise<VoiceHealthResponse> {
+    const token = host.getGeneration();
+    const seq = ++voiceHealthSeq;
+    host.emit({ ...host.getState(), voiceHealthLoading: true });
+    const health = host.transport.fetchVoiceHealth
+      ? await host.transport.fetchVoiceHealth()
+      : createOfflineVoiceHealth("Voice relay endpoint is unavailable on this transport.");
+    if (host.getGeneration() !== token || seq !== voiceHealthSeq) return health;
+    const current = host.getState();
+    host.emit({
+      ...current,
+      voiceHealth: health,
+      voiceHealthLoading: false,
+      selectedVoiceId: resolveSelectedVoiceId(current.selectedVoiceId, health),
+      selectedTtsModel: resolveSelectedTtsModel(current.selectedTtsModel, health),
+    });
+    return health;
+  }
+
+  function registerVoiceTurnForReply(sessionId: string): void {
+    const current = host.getState();
+    if (!current.autoSpeakReplies || !current.snapshot.connected || !sessionId) return;
+    const session = current.snapshot.sessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    pendingVoiceReply = {
+      sessionId: session.id,
+      baselineOutput: resolveSessionTerminalOutput(current, session),
+      baselineOscMessage: session.oscMessage,
+      sawWorking: false,
+    };
+  }
+
+  function maybeTriggerAutoSpeak(nextState: ControlPlaneState): void {
+    const pending = pendingVoiceReply;
+    if (!pending) return;
+    if (!nextState.autoSpeakReplies || !nextState.snapshot.connected) {
+      pendingVoiceReply = null;
+      return;
+    }
+    const session = nextState.snapshot.sessions.find((s) => s.id === pending.sessionId);
+    if (!session) {
+      pendingVoiceReply = null;
+      return;
+    }
+    const osc = normalizeOscState(session);
+    if (osc === "archived") {
+      pendingVoiceReply = null;
+      return;
+    }
+    if (osc === "working") {
+      if (!pending.sawWorking) pendingVoiceReply = { ...pending, sawWorking: true };
+      return;
+    }
+    const currentOut = resolveSessionTerminalOutput(nextState, session);
+    const hasDelta = currentOut !== pending.baselineOutput;
+    const hasNewOscMessage =
+      session.oscMessage.trim().length > 0 && session.oscMessage !== pending.baselineOscMessage;
+    const turnFinished =
+      osc === "idle"
+        ? pending.sawWorking || hasDelta
+        : hasDelta || pending.sawWorking || hasNewOscMessage;
+    if (!turnFinished) return;
+    const reply = extractSpokenReply(pending.baselineOutput, currentOut, session.oscMessage);
+    pendingVoiceReply = null;
+    if (reply.length > 0) void speakVoice(reply);
+  }
+
+  function openVoiceMode(): void {
+    const current = host.getState();
+    if (!current.voiceOpen) host.emit({ ...current, voiceOpen: true, voiceError: null });
+    if (!current.voiceHealth || !current.voiceHealth.available) void fetchVoiceHealth();
+  }
+
+  function closeVoiceMode(): void {
+    pendingVoiceReply = null;
+    controller.cancel();
+    host.emit({
+      ...host.getState(),
+      voiceOpen: false,
+      voiceStatus: "idle",
+      voiceLevels: IDLE_VOICE_LEVELS,
+      voiceError: null,
+    });
+  }
+
+  const methods: VoiceStoreMethods = {
+    fetchVoiceHealth,
+    speakVoice,
+    transcribeVoice,
+    openVoiceMode,
+    closeVoiceMode,
+    toggleVoiceMode: () => {
+      if (host.getState().voiceOpen) closeVoiceMode();
+      else openVoiceMode();
+    },
+    async startVoiceListening(): Promise<void> {
+      const current = host.getState();
+      if (!current.voiceOpen) host.emit({ ...current, voiceOpen: true, voiceError: null });
+      const latest = host.getState();
+      if (!latest.voiceHealth) {
+        const health = await fetchVoiceHealth();
+        if (!health.available) return;
+      } else if (!latest.voiceHealth.available) {
+        host.emit({
+          ...latest,
+          voiceStatus: "error",
+          voiceError: latest.voiceHealth.error ?? "Bluebox voice engine is offline.",
+        });
+        return;
+      }
+      await controller.startListening();
+    },
+    async stopVoiceListening(options?: StopVoiceListeningOptions): Promise<string | null> {
+      const outcome = await controller.stopAndTranscribe();
+      if (!outcome || !outcome.ok) return null;
+      const transcript = outcome.text.trim();
+      if (!transcript) return null;
+      const current = host.getState();
+      if (current.autoSendVoice && current.snapshot.connected) {
+        const targetSession =
+          (options?.sessionId
+            ? current.snapshot.sessions.find((s) => s.id === options.sessionId)
+            : undefined) ?? resolveActiveSession(current.snapshot, current.selectedSessionId, "");
+        if (targetSession) {
+          const prefix = options?.targetPrefix?.trim() ?? "";
+          const payloadText =
+            prefix && !transcript.startsWith("@") ? `${prefix} ${transcript}` : transcript;
+          const mode: SendMode = options?.steerMode ? "immediate" : "auto";
+          if (current.autoSpeakReplies) registerVoiceTurnForReply(targetSession.id);
+          const sent = await host.runAction(
+            `send:${targetSession.id}`,
+            `/api/sessions/${encodeURIComponent(targetSession.id)}/send`,
+            { text: payloadText, submit: true, mode },
+            mode === "immediate"
+              ? `Steered voice prompt to ${targetSession.id}`
+              : `Sent voice prompt to ${targetSession.id}`,
+          );
+          if (!sent.ok) pendingVoiceReply = null;
+        }
+      }
+      return transcript;
+    },
+    cancelVoiceActivity: () => {
+      pendingVoiceReply = null;
+      controller.cancel();
+    },
+    testVoice: async () => {
+      const current = host.getState();
+      if (current.voiceHealth && !current.voiceHealth.available) {
+        host.emit({
+          ...current,
+          voiceStatus: "error",
+          voiceError: current.voiceHealth.error ?? "Bluebox voice engine is offline.",
+        });
+        return false;
+      }
+      return speakVoice(TEST_VOICE_PHRASE);
+    },
+    setSelectedVoiceId: (voiceId) => {
+      const trimmed = voiceId.trim();
+      writeLocalPref(VOICE_ID_STORAGE_KEY, trimmed);
+      const current = host.getState();
+      if (current.selectedVoiceId !== trimmed) host.emit({ ...current, selectedVoiceId: trimmed });
+    },
+    setSelectedTtsModel: (modelId) => {
+      const trimmed = modelId.trim();
+      if (!trimmed) return;
+      writeLocalPref(VOICE_MODEL_STORAGE_KEY, trimmed);
+      const current = host.getState();
+      if (current.selectedTtsModel !== trimmed) host.emit({ ...current, selectedTtsModel: trimmed });
+    },
+    setAutoSendVoice: (enabled) => {
+      const current = host.getState();
+      if (current.autoSendVoice !== enabled) host.emit({ ...current, autoSendVoice: enabled });
+    },
+    setAutoSpeakReplies: (enabled) => {
+      if (!enabled) pendingVoiceReply = null;
+      const current = host.getState();
+      if (current.autoSpeakReplies !== enabled) host.emit({ ...current, autoSpeakReplies: enabled });
+    },
+    registerVoiceTurnForReply,
+  };
+
+  return {
+    methods,
+    maybeTriggerAutoSpeak,
+    onSessionSelected: (sessionId) => {
+      if (pendingVoiceReply && pendingVoiceReply.sessionId !== sessionId) pendingVoiceReply = null;
+    },
+    dispose: () => {
+      pendingVoiceReply = null;
+      controller.dispose();
+    },
+  };
+}
+
+async function redeemInitialPairFragment(
+  transport: ControlPlaneTransport,
+  token: number,
+  getGeneration: () => number,
+  getState: () => ControlPlaneState,
+  emit: (next: ControlPlaneState) => void,
+): Promise<void> {
+  const fragment = consumeBrowserPairFragment();
+  if (fragment.kind === "malformed") {
+    emit({
+      ...getState(),
+      feedback: {
+        variant: "destructive",
+        message: "Invalid mobile pairing link — please scan a fresh QR code.",
+      },
+    });
+    return;
+  }
+  if (fragment.kind !== "valid" || !transport.redeemPairing) return;
+  emit({ ...getState(), refreshing: true });
+  const outcome = await transport.redeemPairing(fragment.code);
+  if (getGeneration() !== token) return;
+  if (outcome.ok) {
+    transport.setAuthToken?.(outcome.redeemed.token);
+    emit({
+      ...getState(),
+      paired: true,
+      feedback: { variant: "ok", message: `Paired mobile session (${outcome.redeemed.label})` },
+    });
+    return;
+  }
+  emit({
+    ...getState(),
+    feedback: { variant: "destructive", message: `Pairing failed: ${outcome.error}` },
+  });
+}
+
 export function createControlPlaneStore(transport: ControlPlaneTransport): ControlPlaneStore {
   const listeners = new Set<() => void>();
   let generation = 0;
@@ -683,13 +747,52 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     for (const listener of listeners) listener();
   }
 
+  async function settleMutation(
+    token: number,
+    result: ActionResult,
+    successMessage: string,
+  ): Promise<ActionResult> {
+    if (generation !== token) return result;
+    if (!result.ok) {
+      if (result.status === 401 || result.status === 403) transport.setAuthToken?.(null);
+      emit(applyMutationFailure(state, result));
+      return result;
+    }
+    emit({ ...state, busyAction: null, feedback: { variant: "ok", message: successMessage } });
+    await refresh();
+    return result;
+  }
+
+  async function runAction(
+    actionKey: string,
+    path: string,
+    body: Record<string, unknown>,
+    successMessage: string,
+  ): Promise<ActionResult> {
+    const token = generation;
+    emit({ ...state, busyAction: actionKey, feedback: null });
+    return settleMutation(token, await transport.postAction(path, body), successMessage);
+  }
+
+  const voice = createVoiceStoreSlice({
+    transport,
+    getState: () => state,
+    emit,
+    getGeneration: () => generation,
+    hasListeners: () => listeners.size > 0,
+    runAction,
+  });
+
   const streams = createStreamController(
     transport,
     (token) => {
       if (generation === token) void refresh();
     },
     (token, sessionId, chunk) => {
-      if (generation === token) emit(applyStreamChunkToState(state, sessionId, chunk));
+      if (generation !== token) return;
+      const nextState = applyStreamChunkToState(state, sessionId, chunk);
+      emit(nextState);
+      voice.maybeTriggerAutoSpeak(nextState);
     },
     (token) => {
       if (generation !== token) return;
@@ -716,6 +819,7 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     }
     const nextState = applySnapshotToState(state, snapshot, Date.now());
     emit(nextState);
+    voice.maybeTriggerAutoSpeak(nextState);
     if (nextState.snapshot.connected && listeners.size > 0) {
       streams.ensureEvents(token, true, nextState.selectedSessionId);
     }
@@ -742,70 +846,15 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
   }
 
   async function bootstrap(): Promise<void> {
-    const token = generation;
-    const fragment = consumeBrowserPairFragment();
-    if (fragment.kind === "malformed") {
-      emit({
-        ...state,
-        feedback: { variant: "destructive", message: "Invalid mobile pairing link — please scan a fresh QR code." },
-      });
-    } else if (fragment.kind === "valid" && transport.redeemPairing) {
-      emit({ ...state, refreshing: true });
-      const outcome = await transport.redeemPairing(fragment.code);
-      if (generation !== token) return;
-      if (outcome.ok) {
-        transport.setAuthToken?.(outcome.redeemed.token);
-        emit({
-          ...state,
-          paired: true,
-          feedback: { variant: "ok", message: `Paired mobile session (${outcome.redeemed.label})` },
-        });
-      } else {
-        emit({ ...state, feedback: { variant: "destructive", message: `Pairing failed: ${outcome.error}` } });
-      }
-    }
+    await redeemInitialPairFragment(transport, generation, () => generation, () => state, emit);
     await refresh();
   }
 
-  function selectSession(sessionId: string): void {
-    if (state.selectedSessionId === sessionId) return;
-    emit({ ...state, selectedSessionId: sessionId, rollbackError: null });
-    if (listeners.size > 0) streams.syncSession(generation, state.snapshot.connected, sessionId);
-  }
-
-  async function settleMutation(token: number, result: ActionResult, successMessage: string): Promise<ActionResult> {
-    if (generation !== token) return result;
-    if (!result.ok) {
-      if (result.status === 401 || result.status === 403) transport.setAuthToken?.(null);
-      emit(applyMutationFailure(state, result));
-      return result;
-    }
-    emit({ ...state, busyAction: null, feedback: { variant: "ok", message: successMessage } });
-    await refresh();
-    return result;
-  }
-
-  async function runAction(
-    actionKey: string,
-    path: string,
-    body: Record<string, unknown>,
-    successMessage: string,
-  ): Promise<ActionResult> {
-    const token = generation;
-    emit({ ...state, busyAction: actionKey, feedback: null });
-    return settleMutation(token, await transport.postAction(path, body), successMessage);
-  }
-
-  async function deleteAction(actionKey: string, path: string, successMessage: string): Promise<ActionResult> {
-    const token = generation;
-    emit({ ...state, busyAction: actionKey, feedback: null });
-    const result = transport.deleteAction
-      ? await transport.deleteAction(path)
-      : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
-    return settleMutation(token, result, successMessage);
-  }
-
-  async function loadDiffAndCheckpoints(sessionId: string, fromTurn?: number, toTurn?: number): Promise<void> {
+  async function loadDiffAndCheckpoints(
+    sessionId: string,
+    fromTurn?: number,
+    toTurn?: number,
+  ): Promise<void> {
     if (!sessionId) return;
     const token = generation;
     const seq = ++diffSeq;
@@ -823,70 +872,8 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
     });
   }
 
-  async function rollbackSession(sessionId: string, turn: number): Promise<ActionResult> {
-    const token = generation;
-    emit({ ...state, busyAction: `rollback:${sessionId}:${turn}`, rollbackError: null, feedback: null });
-    const result = await transport.postAction(`/api/sessions/${encodeURIComponent(sessionId)}/rollback`, { turn });
-    if (generation !== token) return result;
-    if (!result.ok) {
-      const msg = formatActionError(result, "Rollback refused");
-      emit({
-        ...state,
-        busyAction: null,
-        rollbackError: msg,
-        feedback: { variant: result.offline ? "warn" : "destructive", message: msg },
-      });
-      return result;
-    }
-    emit({
-      ...state,
-      busyAction: null,
-      rollbackError: null,
-      feedback: { variant: "ok", message: `Rolled back ${sessionId} to turn ${turn}` },
-    });
-    await Promise.all([refresh(), loadDiffAndCheckpoints(sessionId)]);
-    return result;
-  }
-
-  async function requestPairing(baseUrl?: string): Promise<void> {
-    const token = generation;
-    const seq = ++pairSeq;
-    emit({ ...state, pairingLoading: true, pairingError: null });
-    if (!transport.createPairing) {
-      emit({ ...state, pairingLoading: false, pairingError: DEFAULT_OFFLINE_REASON });
-      return;
-    }
-    const trimmedBaseUrl = baseUrl?.trim();
-    const outcome = await transport.createPairing(trimmedBaseUrl || undefined);
-    if (generation !== token || seq !== pairSeq) return;
-    emit(
-      outcome.ok
-        ? { ...state, pairingLoading: false, pairing: outcome.pairing, pairingError: null }
-        : { ...state, pairingLoading: false, pairing: null, pairingError: outcome.error },
-    );
-  }
-
-  function clearPairing(): void {
-    pairSeq += 1;
-    if (state.pairing === null && state.pairingError === null && !state.pairingLoading) return;
-    emit({ ...state, pairingLoading: false, pairing: null, pairingError: null });
-  }
-
-  async function search(query: string): Promise<void> {
-    const token = generation;
-    const seq = ++searchSeq;
-    const trimmed = query.trim();
-    if (!trimmed) {
-      emit({ ...state, searchQuery: query, searchLoading: false, searchResults: [] });
-      return;
-    }
-    emit({ ...state, searchQuery: query, searchLoading: true });
-    const results = await transport.searchArchive(trimmed);
-    if (generation !== token || seq !== searchSeq) return;
-    emit({ ...state, searchQuery: query, searchLoading: false, searchResults: results });
-  }
-
   return {
+    ...voice.methods,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;
       listeners.add(listener);
@@ -899,20 +886,90 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
         if (listeners.size === 0) {
           generation += 1;
           refreshQueued = false;
+          voice.dispose();
           streams.closeAll();
         }
       };
     },
     getSnapshot: () => state,
     refresh,
-    selectSession,
+    selectSession: (sessionId) => {
+      if (state.selectedSessionId === sessionId) return;
+      voice.onSessionSelected(sessionId);
+      emit({ ...state, selectedSessionId: sessionId, rollbackError: null });
+      if (listeners.size > 0) streams.syncSession(generation, state.snapshot.connected, sessionId);
+    },
     runAction,
-    deleteAction,
+    deleteAction: async (actionKey, path, successMessage) => {
+      const token = generation;
+      emit({ ...state, busyAction: actionKey, feedback: null });
+      const result = transport.deleteAction
+        ? await transport.deleteAction(path)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      return settleMutation(token, result, successMessage);
+    },
     loadDiffAndCheckpoints,
-    rollbackSession,
-    requestPairing,
-    clearPairing,
-    search,
+    rollbackSession: async (sessionId, turn) => {
+      const token = generation;
+      emit({ ...state, busyAction: `rollback:${sessionId}:${turn}`, rollbackError: null, feedback: null });
+      const result = await transport.postAction(
+        `/api/sessions/${encodeURIComponent(sessionId)}/rollback`,
+        { turn },
+      );
+      if (generation !== token) return result;
+      if (!result.ok) {
+        const msg = formatActionError(result, "Rollback refused");
+        emit({
+          ...state,
+          busyAction: null,
+          rollbackError: msg,
+          feedback: { variant: result.offline ? "warn" : "destructive", message: msg },
+        });
+        return result;
+      }
+      emit({
+        ...state,
+        busyAction: null,
+        rollbackError: null,
+        feedback: { variant: "ok", message: `Rolled back ${sessionId} to turn ${turn}` },
+      });
+      await Promise.all([refresh(), loadDiffAndCheckpoints(sessionId)]);
+      return result;
+    },
+    requestPairing: async (baseUrl) => {
+      const token = generation;
+      const seq = ++pairSeq;
+      emit({ ...state, pairingLoading: true, pairingError: null });
+      if (!transport.createPairing) {
+        emit({ ...state, pairingLoading: false, pairingError: DEFAULT_OFFLINE_REASON });
+        return;
+      }
+      const outcome = await transport.createPairing(baseUrl?.trim() || undefined);
+      if (generation !== token || seq !== pairSeq) return;
+      emit(
+        outcome.ok
+          ? { ...state, pairingLoading: false, pairing: outcome.pairing, pairingError: null }
+          : { ...state, pairingLoading: false, pairing: null, pairingError: outcome.error },
+      );
+    },
+    clearPairing: () => {
+      pairSeq += 1;
+      if (state.pairing === null && state.pairingError === null && !state.pairingLoading) return;
+      emit({ ...state, pairingLoading: false, pairing: null, pairingError: null });
+    },
+    search: async (query) => {
+      const token = generation;
+      const seq = ++searchSeq;
+      const trimmed = query.trim();
+      if (!trimmed) {
+        emit({ ...state, searchQuery: query, searchLoading: false, searchResults: [] });
+        return;
+      }
+      emit({ ...state, searchQuery: query, searchLoading: true });
+      const results = await transport.searchArchive(trimmed);
+      if (generation !== token || seq !== searchSeq) return;
+      emit({ ...state, searchQuery: query, searchLoading: false, searchResults: results });
+    },
     clearFeedback: () => {
       if (state.feedback !== null) emit({ ...state, feedback: null });
     },
@@ -921,7 +978,9 @@ export function createControlPlaneStore(transport: ControlPlaneTransport): Contr
 
 const storesByTransport = new WeakMap<ControlPlaneTransport, ControlPlaneStore>();
 
-export function getControlPlaneStore(transport: ControlPlaneTransport = defaultHttpTransport): ControlPlaneStore {
+export function getControlPlaneStore(
+  transport: ControlPlaneTransport = defaultHttpTransport,
+): ControlPlaneStore {
   const existing = storesByTransport.get(transport);
   if (existing) return existing;
   const created = createControlPlaneStore(transport);

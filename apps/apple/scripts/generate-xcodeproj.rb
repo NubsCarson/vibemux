@@ -142,6 +142,7 @@ mac_app_file = mac_group.new_file('VibemuxMacApp.swift')
 ios_app_file = ios_group.new_file('VibemuxIOSApp.swift')
 config_group.new_file('VibemuxMac-Info.plist')
 config_group.new_file('VibemuxIOS-Info.plist')
+config_group.new_file('VibemuxMac.entitlements')
 assets_ref = resources_group.new_file('Assets.xcassets')
 
 def attach_vibemux_kit(project, target, pkg_ref)
@@ -180,6 +181,7 @@ mac_target.build_configurations.each do |cfg|
     'PRODUCT_NAME' => 'Vibemux',
     'PRODUCT_BUNDLE_IDENTIFIER' => 'dev.vibemux.mac',
     'INFOPLIST_FILE' => 'Config/VibemuxMac-Info.plist',
+    'CODE_SIGN_ENTITLEMENTS' => 'Config/VibemuxMac.entitlements',
     'MACOSX_DEPLOYMENT_TARGET' => '26.0',
     'SUPPORTED_PLATFORMS' => 'macosx',
     'COMBINE_HIDPI_IMAGES' => 'YES',

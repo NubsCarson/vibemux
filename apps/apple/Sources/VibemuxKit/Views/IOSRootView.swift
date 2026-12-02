@@ -675,6 +675,15 @@ private struct IOSSessionDetailView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         PlatformHaptics.lightImpact()
+                        store.voice.toggleOpen()
+                    } label: {
+                        Image(systemName: store.voice.isOpen ? "waveform.circle.fill" : "waveform")
+                            .foregroundStyle(store.voice.isOpen ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                    }
+                    .accessibilityLabel(store.voice.isOpen ? "Close Voice Mode" : "Open Voice Mode")
+
+                    Button {
+                        PlatformHaptics.lightImpact()
                         withAnimation(.easeInOut(duration: 0.16)) {
                             store.terminalMode = store.terminalMode == .clean ? .raw : .clean
                         }
@@ -734,6 +743,11 @@ private struct IOSSessionDetailView: View {
             }
             .onAppear {
                 store.selectSession(sessionId)
+            }
+            .onDisappear {
+                if store.voice.isOpen {
+                    store.voice.close()
+                }
             }
     }
 }

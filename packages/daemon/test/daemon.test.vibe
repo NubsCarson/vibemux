@@ -2,15 +2,19 @@
 import { afterEach, assert, describe, it } from "@effect/vitest"
 import {
   DecReplyDecoder,
+  MAX_VOICE_AUDIO_BYTES,
   VIBEMUX_MCP_TOOLS,
   VibemuxDaemon,
+  assertLoopbackBlueboxUrl,
   assertSafeDockerImage,
   assertSafeGitRef,
   assertSafeGitRemote,
   buildPermissionModeArgs,
   probeHarnesses,
+  resolveBlueboxVoiceBaseUrl,
   resolveTerminalKeyBytes,
   sanitizePtyEnv,
+  sanitizeSpokenText,
   serveMcpStdio,
   splitUtf8Chunks,
   startDaemonServer,
@@ -18,24 +22,31 @@ import {
 } from "../src/index.vibe"
 import { resolveSmartPairingNetwork } from "../src/platform.ts"
 import {
+  bufferSliceAscii,
   bufferToUtf8,
   cleanupTempDirs,
   concatBuffersToUtf8,
   corruptMachineStateInDb,
   createStdioStreams,
+  decodeBase64SliceAscii,
+  fetchBinaryHttp,
   fetchHttp,
   fileExists,
   fileMode,
   initGitRepo,
   joinPath,
   makeDir,
+  makeEmptyBuffer,
+  makeMinimalWavBuffer,
   makeOversizedPayload,
   makeTempDir,
   rawHttpRequest,
   readSseUntil,
   readTestFile,
   removeTestPath,
+  reserveClosedLoopbackPort,
   runGitCommand,
+  startMockBlueboxVoiceServer,
   startMockHealthServer,
   waitForCondition,
   withEnvVar,
@@ -1321,6 +1332,458 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
       },
       effect {
         Effect.tryPromise(() => remoteServer.close()) catch () => undefined
+      },
+    )
+  })
+})
+
+describe('Hardened loopback-only Bluebox voice relay over authenticated daemon routes (spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit")', () => {
+  it.live("enforces auth, SSRF loopback-only guard, secret scrubbing, 400-char TTS cap, raw/base64 STT, size caps, MCP resolution, and offline degradation", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-voice-relay-"))
+    const dataDir = joinPath(root, "data")
+    const mcpDataDir = joinPath(root, "mcp-data")
+    const offlineDataDir = joinPath(root, "offline-data")
+    const ssrfDataDir = joinPath(root, "ssrf-data")
+    const adminToken = "voice-relay-admin-secret-0123456789abcdef"
+
+    const sanitizedAnsiAndSecret = try Effect.try(() =>
+      sanitizeSpokenText(
+        `\u001b]7501;state=done:msg=b2s=\u001b\\\u001b[32mDeploy complete!\u001b[0m \`\`\`ts\nconst secret = "ignored";\n\`\`\` Key sk-ant-secretvalue1234567890 ${"word ".repeat(120)}`,
+        9999,
+      ),
+    )
+    const sanitizedDefault = try Effect.try(() => sanitizeSpokenText("hello ".repeat(120)))
+
+    const validLoopbackUrls = try Effect.try(() => [
+      assertLoopbackBlueboxUrl("http://127.0.0.1:4290"),
+      assertLoopbackBlueboxUrl("http://localhost:4290/"),
+      assertLoopbackBlueboxUrl("http://[::1]:4290/mcp"),
+      resolveBlueboxVoiceBaseUrl({
+        mcpAttachments: [
+          {
+            id: "bb-1",
+            kind: "bluebox",
+            name: "bluebox",
+            transport: "http",
+            commandOrUrl: "http://127.0.0.1:4290/mcp",
+            status: "attached",
+            toolsCount: 14,
+          },
+        ],
+        envBlueboxUrl: "",
+      }),
+    ])
+
+    const blockedUrls = [
+      "https://127.0.0.1:4290",
+      "http://10.0.0.5:4290",
+      "http://169.254.169.254",
+      "http://100.64.0.1:4290",
+      "http://evil.example.com:4290",
+      "http://localhost.evil.com:4290",
+      "http://0.0.0.0:4290",
+      "http://127.0.0.2:4290",
+      "http://[::ffff:127.0.0.1]:4290",
+      "http://user:pass@127.0.0.1:4290",
+      "http://127.0.0.1:4290/call/dial",
+      "http://127.0.0.1:4290/allowlist",
+      "http://127.0.0.1:4290/voices/clone",
+      "http://127.0.0.1:4290/oauth/token",
+      "http://127.0.0.1:4290/console",
+      "http://127.0.0.1:4290?foo=bar",
+    ]
+    const blockedCount = try Effect.try(() => {
+      let rejected = 0
+      for (const bad of blockedUrls) {
+        try {
+          assertLoopbackBlueboxUrl(bad)
+        } catch {
+          rejected += 1
+        }
+      }
+      return rejected
+    })
+
+    try Effect.try(() => {
+      assert.strictEqual(sanitizedAnsiAndSecret.includes("\u001b"), false)
+      assert.strictEqual(sanitizedAnsiAndSecret.includes("sk-ant-secretvalue1234567890"), false)
+      assert.strictEqual(sanitizedAnsiAndSecret.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+      assert.strictEqual(sanitizedAnsiAndSecret.includes("const secret"), false)
+      assert.strictEqual(sanitizedAnsiAndSecret.length <= 400, true)
+      assert.strictEqual(sanitizedDefault.length <= 380, true)
+      assert.deepStrictEqual(validLoopbackUrls, [
+        "http://127.0.0.1:4290",
+        "http://localhost:4290",
+        "http://[::1]:4290",
+        "http://127.0.0.1:4290",
+      ])
+      assert.strictEqual(blockedCount, blockedUrls.length)
+    })
+
+    const mockBluebox = try Effect.tryPromise(() => startMockBlueboxVoiceServer())
+    const remoteServer = try Effect.tryPromise(() =>
+      startDaemonServer({
+        dataDir,
+        host: "0.0.0.0",
+        port: 0,
+        token: adminToken,
+        blueboxUrl: mockBluebox.url,
+      }),
+    )
+
+    try Effect.ensuring(
+      effect {
+        const baseUrl = `http://127.0.0.1:${String(remoteServer.port)}`
+        const authHeaders = { authorization: `Bearer ${adminToken}` }
+        const wavInput = makeMinimalWavBuffer(320)
+
+        const unauthHealth = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/api/voice/health`))
+        const unauthVoices = try Effect.tryPromise(() => fetchHttp(`${baseUrl}/api/voice/voices`))
+        const unauthSpeak = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/speak`, { method: "POST", body: { text: "hi" } }),
+        )
+        const unauthTranscribe = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/voice/transcribe`, {
+            method: "POST",
+            headers: { "content-type": "audio/wav" },
+            body: wavInput,
+          }),
+        )
+
+        const pairCreate = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/create`, {
+            method: "POST",
+            headers: authHeaders,
+            body: { baseUrl },
+          }),
+        )
+        const pairCode = (pairCreate.json as { readonly code: string }).code
+        const pairRedeem = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/pair/redeem`, {
+            method: "POST",
+            body: { code: pairCode, label: "iphone-voice" },
+          }),
+        )
+        const pairedHeaders = { authorization: `Bearer ${(pairRedeem.json as { readonly token: string }).token}` }
+
+        const healthRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/health`, { headers: pairedHeaders }),
+        )
+        const healthJson = healthRes.json as {
+          readonly available: boolean
+          readonly blueboxUrl: string
+          readonly defaultTtsModel: string
+          readonly defaultSttModel: string
+          readonly defaultVoiceId: string
+          readonly ttsModels: readonly string[]
+          readonly sttModels: readonly string[]
+          readonly voices: readonly { readonly id: string; readonly name: string }[]
+        }
+
+        const voicesRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/voices`, { headers: pairedHeaders }),
+        )
+        const voicesJson = voicesRes.json as {
+          readonly ok: boolean
+          readonly available: boolean
+          readonly blueboxUrl: string
+          readonly voices: readonly { readonly id: string }[]
+        }
+
+        const dirtySpeakText = `\u001b[36mStatus:\u001b[0m Build green. \`\`\`bash\necho hidden\n\`\`\` Token sk-ant-secretvalue1234567890 ${"alpha ".repeat(110)}`
+        const speakWavRes = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/voice/speak`, {
+            method: "POST",
+            headers: pairedHeaders,
+            body: {
+              text: dirtySpeakText,
+              voiceId: "am_michael",
+              modelId: "kokoro-82m",
+              speed: 1.15,
+            },
+          }),
+        )
+
+        const speakJsonRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/speak?format=json`, {
+            method: "POST",
+            headers: authHeaders,
+            body: { text: "Voice check ok" },
+          }),
+        )
+        const speakJson = speakJsonRes.json as {
+          readonly ok: boolean
+          readonly audioBase64: string
+          readonly mimeType: string
+          readonly engine: string
+          readonly voiceId: string
+          readonly latencyMs: number
+          readonly text: string
+        }
+
+        const speakAcceptJsonRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/speak`, {
+            method: "POST",
+            headers: { ...authHeaders, accept: "application/json" },
+            body: { text: "Accept header json check" },
+          }),
+        )
+
+        const speakEmptyRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/speak`, {
+            method: "POST",
+            headers: authHeaders,
+            body: { text: "   " },
+          }),
+        )
+        const speakBadSpeedRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/speak`, {
+            method: "POST",
+            headers: authHeaders,
+            body: { text: "hello", speed: 4.5 },
+          }),
+        )
+
+        const rawTranscribeRes = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/voice/transcribe?model=phonon-2&language=en`, {
+            method: "POST",
+            headers: { ...pairedHeaders, "content-type": "audio/wav" },
+            body: wavInput,
+          }),
+        )
+        const rawTranscribeJson = rawTranscribeRes.json as {
+          readonly ok: boolean
+          readonly text: string
+          readonly duration: number
+          readonly language: string
+          readonly engine: string
+          readonly latencyMs: number
+          readonly isFinal: boolean
+        }
+
+        const jsonTranscribeRes = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/transcribe`, {
+            method: "POST",
+            headers: authHeaders,
+            body: {
+              audioBase64: wavInput.toString("base64"),
+              mimeType: "audio/wav",
+              model: "parakeet-v3",
+              language: "en",
+            },
+          }),
+        )
+        const jsonTranscribeJson = jsonTranscribeRes.json as {
+          readonly ok: boolean
+          readonly text: string
+          readonly engine: string
+        }
+
+        const emptyAudioRes = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/voice/transcribe`, {
+            method: "POST",
+            headers: { ...authHeaders, "content-type": "audio/wav" },
+            body: makeEmptyBuffer(),
+          }),
+        )
+        const badBase64Res = try Effect.tryPromise(() =>
+          fetchHttp(`${baseUrl}/api/voice/transcribe`, {
+            method: "POST",
+            headers: authHeaders,
+            body: { audioBase64: "not!valid@base64" },
+          }),
+        )
+        const oversizedRawAudio = try Effect.try(() => makeOversizedPayload(MAX_VOICE_AUDIO_BYTES + 64))
+        const oversizedRawRes = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/voice/transcribe`, {
+            method: "POST",
+            headers: { ...authHeaders, "content-type": "audio/wav" },
+            body: oversizedRawAudio,
+          }),
+        )
+        const oversizedRegularPayload = try Effect.try(() => makeOversizedPayload(10 * 1024 * 1024 + 64))
+        const oversizedRegularRoute = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${baseUrl}/api/projects`, {
+            method: "POST",
+            headers: { ...authHeaders, "content-type": "application/json" },
+            body: oversizedRegularPayload,
+          }),
+        )
+
+        const ttsReq = mockBluebox.requests.find((r) => r.url === "/tts/bytes")
+        const ttsTranscript = typeof ttsReq?.jsonBody?.transcript === "string" ? ttsReq.jsonBody.transcript : ""
+
+        try Effect.try(() => {
+          assert.strictEqual(unauthHealth.status, 401)
+          assert.strictEqual(unauthVoices.status, 401)
+          assert.strictEqual(unauthSpeak.status, 401)
+          assert.strictEqual(unauthTranscribe.status, 401)
+          assert.strictEqual(healthRes.status, 200)
+          assert.strictEqual(healthJson.available, true)
+          assert.strictEqual(healthJson.blueboxUrl, mockBluebox.url)
+          assert.strictEqual(healthJson.defaultTtsModel, "paradee-8m")
+          assert.strictEqual(healthJson.defaultSttModel, "phonon-2")
+          assert.strictEqual(healthJson.defaultVoiceId, "af_heart")
+          assert.deepStrictEqual(healthJson.ttsModels, ["paradee-8m", "kokoro-82m"])
+          assert.deepStrictEqual(healthJson.sttModels, ["phonon-2", "parakeet-v3", "faster-whisper"])
+          assert.strictEqual(healthJson.voices.length, 2)
+          assert.strictEqual(healthJson.voices[0]?.id, "af_heart")
+          assert.strictEqual(voicesRes.status, 200)
+          assert.strictEqual(voicesJson.ok, true)
+          assert.strictEqual(voicesJson.available, true)
+          assert.strictEqual(voicesJson.voices.length, 2)
+          assert.strictEqual(speakWavRes.status, 200)
+          assert.strictEqual(speakWavRes.headers["content-type"], "audio/wav")
+          assert.strictEqual(speakWavRes.headers["cache-control"], "no-store")
+          assert.strictEqual(speakWavRes.headers["x-content-type-options"], "nosniff")
+          assert.strictEqual(speakWavRes.headers["x-frame-options"], "DENY")
+          assert.strictEqual(speakWavRes.headers["x-vibemux-voice-engine"], "EngineKokoro")
+          assert.strictEqual(speakWavRes.headers["x-vibemux-voice-id"], "am_michael")
+          assert.strictEqual(speakWavRes.headers["x-vibemux-voice-latency-ms"], "42.5")
+          assert.strictEqual(bufferSliceAscii(speakWavRes.bytes, 0, 4), "RIFF")
+          assert.strictEqual(bufferSliceAscii(speakWavRes.bytes, 8, 12), "WAVE")
+          assert.strictEqual(ttsReq?.headers["cartesia-version"], "2026-08-14")
+          assert.strictEqual(ttsReq?.jsonBody?.model_id, "kokoro-82m")
+          assert.deepStrictEqual(ttsReq?.jsonBody?.generation_config, { speed: 1.15 })
+          assert.strictEqual(ttsTranscript.includes("sk-ant-secretvalue1234567890"), false)
+          assert.strictEqual(ttsTranscript.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+          assert.strictEqual(ttsTranscript.includes("\u001b"), false)
+          assert.strictEqual(ttsTranscript.includes("echo hidden"), false)
+          assert.strictEqual(ttsTranscript.length <= 380, true)
+          assert.strictEqual(speakJsonRes.status, 200)
+          assert.strictEqual(speakJson.ok, true)
+          assert.strictEqual(speakJson.mimeType, "audio/wav")
+          assert.strictEqual(decodeBase64SliceAscii(speakJson.audioBase64, 0, 4), "RIFF")
+          assert.strictEqual(speakAcceptJsonRes.status, 200)
+          assert.strictEqual(speakAcceptJsonRes.headers["content-type"]?.includes("application/json"), true)
+          assert.strictEqual(speakEmptyRes.status, 400)
+          assert.strictEqual(speakBadSpeedRes.status, 400)
+          assert.strictEqual(rawTranscribeRes.status, 200)
+          assert.strictEqual(rawTranscribeJson.ok, true)
+          assert.strictEqual(rawTranscribeJson.text.includes("sk-ant-secretvalue1234567890"), false)
+          assert.strictEqual(rawTranscribeJson.text.includes("[REDACTED:ANTHROPIC_KEY]"), true)
+          assert.strictEqual(rawTranscribeJson.duration, 1.92)
+          assert.strictEqual(rawTranscribeJson.language, "en")
+          assert.strictEqual(rawTranscribeJson.engine, "SttPhonon2")
+          assert.strictEqual(rawTranscribeJson.latencyMs, 161.67)
+          assert.strictEqual(rawTranscribeJson.isFinal, true)
+          assert.strictEqual(jsonTranscribeRes.status, 200)
+          assert.strictEqual(jsonTranscribeJson.ok, true)
+          assert.strictEqual(jsonTranscribeJson.engine, "SttParakeetV3")
+          assert.strictEqual(emptyAudioRes.status, 400)
+          assert.strictEqual(badBase64Res.status, 400)
+          assert.strictEqual(oversizedRawRes.status, 413)
+          assert.strictEqual((oversizedRawRes.json as { readonly code?: string } | undefined)?.code, "PAYLOAD_TOO_LARGE")
+          assert.strictEqual(oversizedRegularRoute.status, 413)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => remoteServer.close()) catch () => undefined
+      },
+    )
+
+    const mcpServer = try Effect.tryPromise(() =>
+      startDaemonServer({ dataDir: mcpDataDir, host: "127.0.0.1", port: 0 }),
+    )
+    try Effect.ensuring(
+      effect {
+        try Effect.tryPromise(() =>
+          mcpServer.daemon.attachMcpServer({
+            kind: "bluebox",
+            name: "local-bluebox",
+            transport: "http",
+            commandOrUrl: `${mockBluebox.url}/mcp`,
+          }),
+        )
+        const mcpHealthRes = try Effect.tryPromise(() =>
+          withEnvVar("VIBEMUX_BLUEBOX_URL", "", () => fetchHttp(`${mcpServer.url}/api/voice/health`)),
+        )
+        const mcpHealth = mcpHealthRes.json as { readonly available: boolean; readonly blueboxUrl: string }
+        try Effect.try(() => {
+          assert.strictEqual(mcpHealthRes.status, 200)
+          assert.strictEqual(mcpHealth.available, true)
+          assert.strictEqual(mcpHealth.blueboxUrl, mockBluebox.url)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => mcpServer.close()) catch () => undefined
+        Effect.tryPromise(() => mockBluebox.close()) catch () => undefined
+      },
+    )
+
+    const closedPort = try Effect.tryPromise(() => reserveClosedLoopbackPort())
+    const offlineServer = try Effect.tryPromise(() =>
+      startDaemonServer({
+        dataDir: offlineDataDir,
+        host: "127.0.0.1",
+        port: 0,
+        blueboxUrl: `http://127.0.0.1:${String(closedPort)}`,
+      }),
+    )
+    try Effect.ensuring(
+      effect {
+        const offlineHealthRes = try Effect.tryPromise(() => fetchHttp(`${offlineServer.url}/api/voice/health`))
+        const offlineHealth = offlineHealthRes.json as {
+          readonly available: boolean
+          readonly voices: readonly unknown[]
+          readonly error?: string
+        }
+        const offlineVoicesRes = try Effect.tryPromise(() => fetchHttp(`${offlineServer.url}/api/voice/voices`))
+        const offlineVoices = offlineVoicesRes.json as { readonly ok: boolean; readonly available: boolean }
+        const offlineSpeakRes = try Effect.tryPromise(() =>
+          fetchHttp(`${offlineServer.url}/api/voice/speak`, { method: "POST", body: { text: "offline test" } }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(offlineHealthRes.status, 200)
+          assert.strictEqual(offlineHealth.available, false)
+          assert.strictEqual(offlineHealth.voices.length, 0)
+          assert.strictEqual(Boolean(offlineHealth.error && offlineHealth.error.length > 0), true)
+          assert.strictEqual(offlineVoicesRes.status, 200)
+          assert.strictEqual(offlineVoices.ok, true)
+          assert.strictEqual(offlineVoices.available, false)
+          assert.strictEqual(offlineSpeakRes.status, 503)
+        })
+      },
+      effect {
+        Effect.tryPromise(() => offlineServer.close()) catch () => undefined
+      },
+    )
+
+    const ssrfServer = try Effect.tryPromise(() =>
+      startDaemonServer({
+        dataDir: ssrfDataDir,
+        host: "127.0.0.1",
+        port: 0,
+        blueboxUrl: "http://169.254.169.254",
+      }),
+    )
+    try Effect.ensuring(
+      effect {
+        const ssrfHealth = try Effect.tryPromise(() => fetchHttp(`${ssrfServer.url}/api/voice/health`))
+        const ssrfVoices = try Effect.tryPromise(() => fetchHttp(`${ssrfServer.url}/api/voice/voices`))
+        const ssrfSpeak = try Effect.tryPromise(() =>
+          fetchHttp(`${ssrfServer.url}/api/voice/speak`, { method: "POST", body: { text: "blocked" } }),
+        )
+        const ssrfTranscribe = try Effect.tryPromise(() =>
+          fetchBinaryHttp(`${ssrfServer.url}/api/voice/transcribe`, {
+            method: "POST",
+            headers: { "content-type": "audio/wav" },
+            body: makeMinimalWavBuffer(32),
+          }),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(ssrfHealth.status, 403)
+          assert.strictEqual((ssrfHealth.json as { readonly code?: string }).code, "BLUEBOX_LOOPBACK_ONLY")
+          assert.strictEqual(ssrfVoices.status, 403)
+          assert.strictEqual((ssrfVoices.json as { readonly code?: string }).code, "BLUEBOX_LOOPBACK_ONLY")
+          assert.strictEqual(ssrfSpeak.status, 403)
+          assert.strictEqual((ssrfSpeak.json as { readonly code?: string }).code, "BLUEBOX_LOOPBACK_ONLY")
+          assert.strictEqual(ssrfTranscribe.status, 403)
+          assert.strictEqual((ssrfTranscribe.json as { readonly code?: string }).code, "BLUEBOX_LOOPBACK_ONLY")
+        })
+      },
+      effect {
+        Effect.tryPromise(() => ssrfServer.close()) catch () => undefined
       },
     )
   })

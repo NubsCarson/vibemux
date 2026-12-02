@@ -265,6 +265,72 @@ export type PairingRedeemOutcome =
   | { readonly ok: true; readonly redeemed: PairingRedeemResult }
   | { readonly ok: false; readonly error: string };
 
+export interface VoiceOption {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly language?: string;
+  readonly engine?: string;
+}
+
+export interface VoiceHealthResponse {
+  readonly available: boolean;
+  readonly blueboxUrl: string;
+  readonly defaultTtsModel: string;
+  readonly defaultSttModel: string;
+  readonly defaultVoiceId: string;
+  readonly ttsModels: readonly string[];
+  readonly sttModels: readonly string[];
+  readonly voices: readonly VoiceOption[];
+  readonly error?: string;
+}
+
+export interface VoiceSpeakRequest {
+  readonly text: string;
+  readonly voiceId?: string;
+  readonly modelId?: string;
+  readonly speed?: number;
+}
+
+export interface VoiceSpeakSuccess {
+  readonly ok: true;
+  readonly audio: Uint8Array;
+  readonly contentType: string;
+  readonly engine?: string;
+  readonly voiceId?: string;
+  readonly latencyMs?: number;
+}
+
+export type VoiceSpeakOutcome =
+  | VoiceSpeakSuccess
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface VoiceTranscribeSuccess {
+  readonly ok: true;
+  readonly text: string;
+  readonly duration?: number;
+  readonly language?: string;
+  readonly engine?: string;
+  readonly latencyMs?: number;
+  readonly isFinal?: boolean;
+}
+
+export type VoiceTranscribeOutcome =
+  | VoiceTranscribeSuccess
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type VoiceSessionStatus = "idle" | "listening" | "transcribing" | "speaking" | "error";
+
 export interface ControlPlaneTransport {
   readonly fetchSnapshot: () => Promise<ControlPlaneSnapshot>;
   readonly postAction: (path: string, body: Record<string, unknown>) => Promise<ActionResult>;
@@ -274,6 +340,9 @@ export interface ControlPlaneTransport {
   readonly fetchDiff?: (sessionId: string, fromTurn?: number, toTurn?: number) => Promise<SessionDiffResult | null>;
   readonly createPairing?: (baseUrl?: string) => Promise<PairingCreateOutcome>;
   readonly redeemPairing?: (code: string) => Promise<PairingRedeemOutcome>;
+  readonly fetchVoiceHealth?: () => Promise<VoiceHealthResponse>;
+  readonly speakVoice?: (request: VoiceSpeakRequest) => Promise<VoiceSpeakOutcome>;
+  readonly transcribeVoice?: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
   readonly subscribeEvents: (onEvent: () => void, onError?: (status?: number) => void) => () => void;
@@ -288,6 +357,12 @@ export type NormalizedOscState = "working" | "idle" | "blocked" | "done" | "arch
 
 export const DEFAULT_OFFLINE_REASON = "Daemon offline on :4390 — start with: vibemux daemon start";
 export const AUTH_REQUIRED_REASON = "Authentication required — pair mobile or supply a valid Bearer token";
+export const DEFAULT_BLUEBOX_URL = "http://127.0.0.1:4290";
+export const DEFAULT_TTS_MODEL = "paradee-8m";
+export const DEFAULT_STT_MODEL = "phonon-2";
+export const DEFAULT_VOICE_ID = "af_heart";
+export const DEFAULT_TTS_MODELS: readonly string[] = ["paradee-8m", "kokoro-82m"];
+export const DEFAULT_STT_MODELS: readonly string[] = ["phonon-2", "parakeet-v3", "faster-whisper"];
 
 const VALID_WORKTREE_STATUSES: ReadonlySet<WorktreeStatus> = new Set([
   "WtActive",
@@ -733,6 +808,110 @@ export function parseActionResult(input: unknown, httpOk: boolean, status?: numb
     };
   }
   return { ok: true, ...(status !== undefined ? { status } : {}), data: input };
+}
+
+function parseVoiceOption(raw: Record<string, unknown>): VoiceOption {
+  const id = readString(raw, "id");
+  const name = readString(raw, "name", id);
+  const description = readString(raw, "description");
+  const language = readString(raw, "language");
+  const engine = readString(raw, "engine");
+  return {
+    id,
+    name,
+    ...(description ? { description } : {}),
+    ...(language ? { language } : {}),
+    ...(engine ? { engine } : {}),
+  };
+}
+
+export function parseVoiceList(input: unknown): readonly VoiceOption[] {
+  const rawList = Array.isArray(input)
+    ? input
+    : isRecord(input)
+      ? (input.voices ?? input.data)
+      : null;
+  return parseArray(rawList, parseVoiceOption).filter((voice) => voice.id.length > 0);
+}
+
+export function createOfflineVoiceHealth(error: string): VoiceHealthResponse {
+  return {
+    available: false,
+    blueboxUrl: DEFAULT_BLUEBOX_URL,
+    defaultTtsModel: DEFAULT_TTS_MODEL,
+    defaultSttModel: DEFAULT_STT_MODEL,
+    defaultVoiceId: DEFAULT_VOICE_ID,
+    ttsModels: DEFAULT_TTS_MODELS,
+    sttModels: DEFAULT_STT_MODELS,
+    voices: [],
+    error,
+  };
+}
+
+export function parseVoiceHealth(input: unknown): VoiceHealthResponse {
+  if (!isRecord(input)) {
+    return createOfflineVoiceHealth(DEFAULT_OFFLINE_REASON);
+  }
+  const offline = readBoolean(input, "offline");
+  const available = !offline && readBoolean(input, "available");
+  const blueboxUrl = readString(input, "blueboxUrl", DEFAULT_BLUEBOX_URL);
+  const defaultTtsModel = readString(input, "defaultTtsModel", DEFAULT_TTS_MODEL);
+  const defaultSttModel = readString(input, "defaultSttModel", DEFAULT_STT_MODEL);
+  const defaultVoiceId = readString(input, "defaultVoiceId", DEFAULT_VOICE_ID);
+  const parsedTtsModels = readStringArray(input, "ttsModels");
+  const parsedSttModels = readStringArray(input, "sttModels");
+  const voices = parseVoiceList(input.voices);
+  const error = readString(input, "error") || readString(input, "message");
+  return {
+    available,
+    blueboxUrl,
+    defaultTtsModel,
+    defaultSttModel,
+    defaultVoiceId,
+    ttsModels: parsedTtsModels.length > 0 ? parsedTtsModels : DEFAULT_TTS_MODELS,
+    sttModels: parsedSttModels.length > 0 ? parsedSttModels : DEFAULT_STT_MODELS,
+    voices,
+    ...(error ? { error } : !available ? { error: `Bluebox voice engine unavailable at ${blueboxUrl}` } : {}),
+  };
+}
+
+export function parseVoiceTranscribe(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): VoiceTranscribeOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected voice transcription response",
+    };
+  }
+  const offline = readBoolean(input, "offline");
+  const error = readString(input, "error") || readString(input, "message");
+  if (!httpOk || offline || input.ok === false) {
+    return {
+      ok: false,
+      ...(offline ? { offline: true } : {}),
+      ...(status !== undefined ? { status } : {}),
+      error: error || DEFAULT_OFFLINE_REASON,
+    };
+  }
+  const text = readString(input, "text");
+  const duration = readNullableNumber(input, "duration");
+  const language = readString(input, "language");
+  const engine = readString(input, "engine");
+  const latencyMs = readNullableNumber(input, "latencyMs");
+  const isFinal = typeof input.isFinal === "boolean" ? input.isFinal : undefined;
+  return {
+    ok: true,
+    text,
+    ...(duration !== null ? { duration } : {}),
+    ...(language ? { language } : {}),
+    ...(engine ? { engine } : {}),
+    ...(latencyMs !== null ? { latencyMs } : {}),
+    ...(isFinal !== undefined ? { isFinal } : {}),
+  };
 }
 
 export function normalizeOscState(session: Pick<SessionRecord, "archived" | "oscState" | "status">): NormalizedOscState {

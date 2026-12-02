@@ -149,6 +149,7 @@ describe("project CLI", () => {
       "mcp",
       "skill",
       "doctor",
+      "voice",
     ]);
 
     const single = createRecorder();

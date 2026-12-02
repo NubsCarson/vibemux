@@ -52,7 +52,7 @@ When connecting to `vibemux` for the first time (whether invoked locally or via 
 ## Hard Safety Rules (NEVER Violate)
 
 1. **NEVER attempt to bypass `ActorHuman` on `vibemux_bridge_approve`.** The formally proved `AgentBridge` state machine (`alwaysHumanOnlyDecisions`, `34/34` Dafny obligations) restricts task approval and rejection strictly to `ActorHuman`. MCP callers are authenticated as `ActorAgent` and are refused with `403 HUMAN_APPROVAL_REQUIRED`. When a cross-machine or approval-gated task enters `pending_approval` (note: agent dispatches to remote nodes default `requiresApproval: true`), pause and ask the human to approve it via `vibemux node approve <taskId>` or the macOS/iOS/Web Control Plane UI.
-2. **NEVER bypass Bluebox's Safety Airgap.** When `bluebox` (`:4290`) is attached via MCP, strictly obey Bluebox's Human Airgap: never self-approve live outbound calls, OAuth/pairing consent, allowlist edits, or safety posture transitions, and never drive UI automation against Bluebox's Airgap Console.
+2. **NEVER bypass Bluebox's Safety Airgap.** When `bluebox` (`:4290`) is attached via MCP or accessed through `vibemux`'s `/api/voice/*` relay, strictly obey Bluebox's Human Airgap: Bluebox stays strictly loopback-only (`http://127.0.0.1`, `http://localhost`, `http://[::1]` only; non-loopback targets fail closed with `403 BLUEBOX_LOOPBACK_ONLY`), `/api/voice/*` ONLY proxies read-only Voice OS endpoints (`/health`, `/voices`, `/tts/bytes`, `/stt/transcribe`) and NEVER proxies `/call*`, `/allowlist*`, `/voices/clone`, `/oauth*`, or `/console`, and agents must never self-approve live outbound calls, OAuth/pairing consent, allowlist edits, or safety posture transitions.
 3. **NEVER force-remove or push/prune dirty worktrees without an attic backup.** If `vibemux worktree prune <id>` returns HTTP `409 MACHINE_REJECTED`, **never** run `rm -rf` or `git worktree remove --force`. Run `vibemux worktree backup <id>` (which scans staged diffs for secrets and writes a verified git bundle + SHA-256 into `~/.vibemux/attic/*.bundle`) and retry `prune`. Only pass `--push <remote>` when the human explicitly asks to push.
 4. **NEVER force-reset a shared worktree.** If `vibemux rollback <sessionId> <turn>` returns HTTP `409 WORKTREE_SHARED`, stop or isolate peer live sessions sharing that worktree before retrying.
 5. **NEVER hardcode, log, print, or echo `VIBEMUX_TOKEN` or `~/.vibemux/admin.token`.** Never echo token contents in shell commands, chat messages, prompts, or URLs. SSE query-string `?token=` is blocked with `401 QUERY_TOKEN_FORBIDDEN`; `VIBEMUX_TOKEN` and `VIBEMUX_ADMIN_*` are automatically stripped from child PTYs.
@@ -69,6 +69,7 @@ Every `--json` command emits `{ "ok": true, "command": "<name>", "data": ... }` 
 - `VIBEMUX_URL` — explicit daemon base URL override (also injected into every spawned PTY)
 - `VIBEMUX_TOKEN` — Bearer token for non-loopback listeners (loopback auto-discovers `~/.vibemux/admin.token` when unset)
 - `VIBEMUX_HOME` — persistent data directory (default `~/.vibemux`)
+- `VIBEMUX_BLUEBOX_URL` — optional loopback-only `http:` Bluebox base URL override for `/api/voice/*` (defaults to attached `bluebox` HTTP MCP URL stripped of `/mcp`, or `http://127.0.0.1:4290`; non-loopback or non-`http:` URLs are refused with `403 BLUEBOX_LOOPBACK_ONLY`)
 - `VIBEMUX_SESSION` / `VIBEMUX_PROJECT` (and `VIBEMUX_SESSION_ID` / `VIBEMUX_PROJECT_ID`) — automatically injected into every spawned PTY
 
 ---
@@ -192,6 +193,16 @@ vibemux skill print
 vibemux skill setup [--dry-run] [--targets claude,codex,agents] [--home <dir>] --json
 ```
 
+### Local Bluebox Voice Relay (Loopback-Only TTS & STT)
+Backed by `vibemux`'s authenticated `/api/voice/*` relay while keeping Bluebox strictly loopback-only and Airgap-protected (secret-scrubbed, ANSI/OSC-stripped, ≤400-char TTS cap, ≤12 MB STT audio cap):
+
+```bash
+vibemux voice status --json
+vibemux voice voices --json
+vibemux voice speak --text "All tests passed." [--voice af_heart] [--model paradee-8m|kokoro-82m] [--speed 1.0] [--out reply.wav] --json
+vibemux voice transcribe --file audio.wav [--model phonon-2] [--language en] --json
+```
+
 ---
 
 ## 3. Exact 13 MCP Tools (`vibemux mcp serve` & `POST /mcp`)
@@ -240,3 +251,4 @@ Feature query `\x1b]7501;?\x1b\\` (or BEL `\x07`) receives `\x1b]7501;ok\x1b\\` 
 - **Health & State:** `GET /api/health`, `GET /api/snapshot`, `GET /api/events` (SSE), `GET /api/sessions`, `GET /api/search?q=...&limit=25`
 - **Sessions:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff}`, `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}`, `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
 - **Quotas, Worktrees, Mesh, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`
+- **Bluebox Voice Relay (Authenticated, Loopback-Only Bluebox, Airgap-Protected):** `GET /api/voice/health` (`200` graceful degradation when offline; `403 BLUEBOX_LOOPBACK_ONLY` on non-loopback target), `GET /api/voice/voices`, `POST /api/voice/speak` (`audio/wav` + `X-Vibemux-Voice-{Engine,Id,Latency-Ms}`, or JSON via `?format=json` / `Accept: application/json`), `POST /api/voice/transcribe` (raw `audio/*` ≤12 MB or JSON `{ audioBase64, mimeType?, model?, language? }` ≤16 MB JSON / ≤12 MB decoded)

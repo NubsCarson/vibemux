@@ -93,6 +93,8 @@ public enum VibemuxTheme {
     public static let emerald = Color(red: 0.22, green: 0.78, blue: 0.52)
     public static let workingBlue = Color(red: 0.26, green: 0.58, blue: 0.98)
     public static let cyan = Color(red: 0.20, green: 0.76, blue: 0.88)
+    public static let indigo = Color(red: 0.44, green: 0.46, blue: 0.96)
+    public static let violet = Color(red: 0.64, green: 0.44, blue: 0.96)
     public static let amber = Color(red: 0.95, green: 0.66, blue: 0.22)
     public static let rose = Color(red: 0.92, green: 0.36, blue: 0.42)
     public static let slate = Color(red: 0.54, green: 0.58, blue: 0.66)

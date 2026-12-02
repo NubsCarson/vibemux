@@ -80,10 +80,31 @@ public struct WorkspaceCanvasView: View {
         }
         .onChange(of: store.selectedSessionId) { _, _ in
             selectedRoute = .direct
+            store.voice.activeRoute = .direct
             showRoutePicker = false
             #if os(macOS)
-            composerFocused = true
+            if !store.voice.isOpen {
+                composerFocused = true
+            }
             #endif
+        }
+        .onChange(of: selectedRoute) { _, newRoute in
+            store.voice.activeRoute = newRoute
+        }
+        .onChange(of: store.voice.isOpen) { _, open in
+            if open {
+                composerFocused = false
+            }
+        }
+        .onChange(of: store.voice.pendingDraftTranscript) { _, nextTranscript in
+            guard let text = nextTranscript, !text.isEmpty else { return }
+            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                draft = text
+            } else {
+                draft += " \(text)"
+            }
+            store.voice.pendingDraftTranscript = nil
+            composerFocused = true
         }
     }
 
@@ -95,7 +116,8 @@ public struct WorkspaceCanvasView: View {
         let oscState = store.effectiveOscState(for: session)
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
-        let composerClearance: CGFloat = session.queuedPrompts.isEmpty ? 104 : 152
+        let baseClearance: CGFloat = session.queuedPrompts.isEmpty ? 104 : 152
+        let composerClearance: CGFloat = baseClearance + (store.voice.isOpen ? 156 : 0)
 
         return ZStack {
             outputStreamView(
@@ -139,6 +161,7 @@ public struct WorkspaceCanvasView: View {
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: oscState)
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: store.voice.isOpen)
     }
 
     // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
@@ -267,7 +290,7 @@ public struct WorkspaceCanvasView: View {
                     .vibemuxGlassCircle(interactive: true)
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     .padding(.trailing, 20)
-                    .padding(.bottom, session.queuedPrompts.isEmpty ? 74 : 122)
+                    .padding(.bottom, (session.queuedPrompts.isEmpty ? 74 : 122) + (store.voice.isOpen ? 152 : 0))
                     .help("Scroll to latest output")
                 }
             }
@@ -434,7 +457,18 @@ public struct WorkspaceCanvasView: View {
         let canSend = !trimmedDraft.isEmpty && !session.archived
 
         return LiquidGlassGroup(spacing: 8) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Floating Liquid Glass Voice Mode Studio panel directly above composer
+                if store.voice.isOpen && !session.archived {
+                    VoiceModeOverlayView(
+                        voice: store.voice,
+                        session: session,
+                        selectedRoute: selectedRoute,
+                        isComposerFocused: composerFocused
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 // Stacked whisper-thin translucent queued prompt pill(s) ONLY when queue is non-empty
                 if !session.queuedPrompts.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
@@ -522,19 +556,7 @@ public struct WorkspaceCanvasView: View {
                         .help("Send immediately without queuing")
                     }
 
-                    Button {
-                        triggerVoiceDictation()
-                    } label: {
-                        Image(systemName: hasBlueboxAttached ? "waveform" : "mic")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(hasBlueboxAttached ? VibemuxTheme.cyan : .secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .disabled(session.archived)
-                    .help(hasBlueboxAttached ? "Bluebox Voice / Dictation" : "Dictate Prompt")
+                    voiceModeComposerButton(disabled: session.archived)
 
                     Button {
                         PlatformHaptics.lightImpact()
@@ -757,20 +779,59 @@ public struct WorkspaceCanvasView: View {
     }
 
     private var hasBlueboxAttached: Bool {
-        store.mcpAttachments.contains(where: { $0.kind == .bluebox })
+        store.mcpAttachments.contains(where: { $0.kind == .bluebox }) || store.voice.health?.available == true
     }
 
-    private func triggerVoiceDictation() {
-        composerFocused = true
-        #if os(macOS)
-        let started = NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
-        if !started {
-            store.showBanner(.info, "Press Fn twice for macOS Dictation or attach Bluebox Voice MCP")
+    private var voiceButtonAccent: Color {
+        switch store.voice.state {
+        case .listening:
+            VibemuxTheme.emerald
+        case .transcribing, .waitingForAgent:
+            VibemuxTheme.indigo
+        case .speaking:
+            VibemuxTheme.violet
+        case .error:
+            VibemuxTheme.rose
+        case .idle:
+            VibemuxTheme.cyan
         }
-        #else
-        PlatformHaptics.lightImpact()
-        store.showBanner(.info, "Tap the keyboard microphone to dictate")
-        #endif
+    }
+
+    private func voiceModeComposerButton(disabled: Bool) -> some View {
+        let isActive = store.voice.isOpen
+        let accent = voiceButtonAccent
+
+        return Button {
+            composerFocused = false
+            store.voice.toggleOpen(route: selectedRoute)
+        } label: {
+            ZStack {
+                if isActive {
+                    Circle()
+                        .fill(accent.opacity(colorScheme == .dark ? 0.24 : 0.16))
+                        .frame(width: 28, height: 28)
+                    Circle()
+                        .strokeBorder(accent.opacity(store.voice.state.isBusy ? 0.72 : 0.42), lineWidth: 1)
+                        .frame(width: 28, height: 28)
+                }
+
+                Image(systemName: "waveform")
+                    .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(
+                        isActive
+                            ? accent
+                            : (hasBlueboxAttached ? VibemuxTheme.cyan : .secondary)
+                    )
+            }
+            .frame(width: 28, height: 28)
+            .shadow(color: isActive && store.voice.state.isBusy ? accent.opacity(0.45) : .clear, radius: 6)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .animation(.easeInOut(duration: 0.2), value: isActive)
+        .help(isActive ? "Close Bluebox Voice Mode (⇧⌘V)" : "Open Bluebox Voice Mode (⇧⌘V)")
     }
 
     private func submitDraft(mode: SendMode) {

@@ -14,7 +14,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "02E76C96E5891F44F0394D3B"
+               BlueprintIdentifier = "4FC7A885532BF1B7171AB5D4"
                BuildableName = "VibemuxMac.app"
                BlueprintName = "VibemuxMac"
                ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -30,7 +30,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "02E76C96E5891F44F0394D3B"
+            BlueprintIdentifier = "4FC7A885532BF1B7171AB5D4"
             BuildableName = "VibemuxMac.app"
             BlueprintName = "VibemuxMac"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -53,7 +53,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "02E76C96E5891F44F0394D3B"
+            BlueprintIdentifier = "4FC7A885532BF1B7171AB5D4"
             BuildableName = "VibemuxMac.app"
             BlueprintName = "VibemuxMac"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -70,7 +70,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "02E76C96E5891F44F0394D3B"
+            BlueprintIdentifier = "4FC7A885532BF1B7171AB5D4"
             BuildableName = "VibemuxMac.app"
             BlueprintName = "VibemuxMac"
             ReferencedContainer = "container:Vibemux.xcodeproj">

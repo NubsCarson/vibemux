@@ -730,6 +730,93 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Bluebox Voice Relay
+
+    public func fetchVoiceHealth() async throws -> VoiceHealthResponse {
+        try await send(method: "GET", path: "/api/voice/health", timeoutInterval: 30)
+    }
+
+    public func speakVoice(
+        text: String,
+        voiceId: String? = nil,
+        modelId: String? = nil,
+        speed: Double? = nil
+    ) async throws -> VoiceSpeakResult {
+        struct Body: Encodable {
+            let text: String
+            let voiceId: String?
+            let modelId: String?
+            let speed: Double?
+        }
+
+        let body = Body(
+            text: text,
+            voiceId: voiceId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            modelId: modelId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            speed: speed
+        )
+
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/voice/speak",
+            queryItems: [],
+            accept: "audio/wav",
+            includeAuthHeader: true,
+            timeoutInterval: 30
+        )
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(body)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw Self.mapError(error)
+        }
+
+        try Self.validateHTTPResponse(response: response, bodyData: data)
+
+        let http = response as? HTTPURLResponse
+        let engine = http?.value(forHTTPHeaderField: "X-Vibemux-Voice-Engine")?.nilIfEmpty
+        let resolvedVoiceId = http?.value(forHTTPHeaderField: "X-Vibemux-Voice-Id")?.nilIfEmpty
+        let latencyMs = http?.value(forHTTPHeaderField: "X-Vibemux-Voice-Latency-Ms").flatMap(Double.init)
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")?.nilIfEmpty
+
+        return VoiceSpeakResult(
+            audioData: data,
+            engine: engine,
+            voiceId: resolvedVoiceId,
+            latencyMs: latencyMs,
+            contentType: contentType
+        )
+    }
+
+    public func transcribeVoice(
+        wavData: Data,
+        model: String? = nil
+    ) async throws -> VoiceTranscribeResponse {
+        var items: [URLQueryItem] = []
+        if let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            items.append(URLQueryItem(name: "model", value: cleanModel))
+        }
+
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/voice/transcribe",
+            queryItems: items,
+            accept: "application/json",
+            includeAuthHeader: true,
+            timeoutInterval: 30
+        )
+        request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        request.httpBody = wavData
+
+        return try await execute(request)
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public func eventsStream() -> AsyncThrowingStream<DaemonSSEEvent, Error> {
@@ -839,7 +926,8 @@ public actor DaemonClient {
         path: String,
         queryItems: [URLQueryItem] = [],
         overrideBaseURL: String? = nil,
-        includeAuthHeader: Bool = true
+        includeAuthHeader: Bool = true,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
         let activeConfig: DaemonConnectionConfig
         if let overrideBaseURL {
@@ -853,7 +941,8 @@ public actor DaemonClient {
             path: path,
             queryItems: queryItems,
             accept: "application/json",
-            includeAuthHeader: includeAuthHeader
+            includeAuthHeader: includeAuthHeader,
+            timeoutInterval: timeoutInterval
         )
         return try await execute(request)
     }
@@ -864,7 +953,8 @@ public actor DaemonClient {
         queryItems: [URLQueryItem] = [],
         body: Body,
         overrideBaseURL: String? = nil,
-        includeAuthHeader: Bool = true
+        includeAuthHeader: Bool = true,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
         let activeConfig: DaemonConnectionConfig
         if let overrideBaseURL {
@@ -878,7 +968,8 @@ public actor DaemonClient {
             path: path,
             queryItems: queryItems,
             accept: "application/json",
-            includeAuthHeader: includeAuthHeader
+            includeAuthHeader: includeAuthHeader,
+            timeoutInterval: timeoutInterval
         )
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = try encoder.encode(body)
@@ -909,7 +1000,8 @@ public actor DaemonClient {
         path: String,
         queryItems: [URLQueryItem],
         accept: String,
-        includeAuthHeader: Bool
+        includeAuthHeader: Bool,
+        timeoutInterval: TimeInterval? = nil
     ) throws -> URLRequest {
         let base = DaemonConnectionConfig.normalizeBaseURL(config.baseURL)
         guard var components = URLComponents(string: base + path) else {
@@ -923,6 +1015,9 @@ public actor DaemonClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
         request.setValue(accept, forHTTPHeaderField: "Accept")
         if includeAuthHeader, !config.bearerToken.isEmpty {
             request.setValue("Bearer \(config.bearerToken)", forHTTPHeaderField: "Authorization")

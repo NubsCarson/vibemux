@@ -1508,4 +1508,221 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(emptyHome, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("voice status, voices, speak (--out and --json), and transcribe subcommands work end to end against daemon relay", async () => {
+    const dataDir = makeTempDir("vibemux-cli-voice-data-");
+    const workDir = makeTempDir("vibemux-cli-voice-files-");
+    const wavBytes = Buffer.alloc(44 + 320);
+    wavBytes.write("RIFF", 0, "ascii");
+    wavBytes.writeUInt32LE(36 + 320, 4);
+    wavBytes.write("WAVE", 8, "ascii");
+    wavBytes.write("fmt ", 12, "ascii");
+    wavBytes.writeUInt32LE(16, 16);
+    wavBytes.writeUInt16LE(1, 20);
+    wavBytes.writeUInt16LE(1, 22);
+    wavBytes.writeUInt32LE(16000, 24);
+    wavBytes.writeUInt32LE(32000, 28);
+    wavBytes.writeUInt16LE(2, 32);
+    wavBytes.writeUInt16LE(16, 34);
+    wavBytes.write("data", 36, "ascii");
+    wavBytes.writeUInt32LE(320, 40);
+
+    const mockBluebox = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (req.method === "GET" && parsed.pathname === "/health") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, service: "bluebox", version: "0.1.0" }));
+          return;
+        }
+        if (req.method === "GET" && parsed.pathname === "/voices") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: "af_heart",
+                  name: "Heart",
+                  description: "Warm English female voice",
+                  language: "en-US",
+                  engine: "EngineParadee",
+                  cloned: false,
+                },
+                {
+                  id: "am_michael",
+                  name: "Michael",
+                  description: "Crisp English male voice",
+                  language: "en-US",
+                  engine: "EngineKokoro",
+                  cloned: false,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.method === "POST" && parsed.pathname === "/tts/bytes") {
+          const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            readonly model_id?: string;
+            readonly voice?: { readonly id?: string };
+          };
+          res.writeHead(200, {
+            "content-type": "audio/wav",
+            "content-length": String(wavBytes.length),
+            "x-bluebox-engine": payload.model_id === "kokoro-82m" ? "EngineKokoro" : "EngineParadee",
+            "x-bluebox-voice-id": payload.voice?.id ?? "af_heart",
+            "x-bluebox-latency-ms": "29.4",
+          });
+          res.end(wavBytes);
+          return;
+        }
+        if (req.method === "POST" && parsed.pathname === "/stt/transcribe") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              text: "Run all voice relay tests now",
+              duration: 1.5,
+              language: parsed.searchParams.get("language") ?? "en",
+              engine: parsed.searchParams.get("model") === "phonon-2" ? "SttPhonon2" : "SttDefault",
+              latencyMs: 112.2,
+              isFinal: true,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolveReady) => {
+      mockBluebox.listen(0, "127.0.0.1", () => resolveReady());
+    });
+    const blueboxPort = (mockBluebox.address() as AddressInfo).port;
+    const blueboxUrl = `http://127.0.0.1:${String(blueboxPort)}`;
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+      blueboxUrl,
+    });
+
+    try {
+      const statusRes = await runJson<{
+        readonly available: boolean;
+        readonly blueboxUrl: string;
+        readonly defaultTtsModel: string;
+        readonly defaultSttModel: string;
+        readonly defaultVoiceId: string;
+        readonly voices: readonly { readonly id: string }[];
+      }>(["voice", "status", "--url", running.url]);
+      expect(statusRes.code).toBe(0);
+      expect(statusRes.payload.ok).toBe(true);
+      expect(statusRes.payload.command).toBe("voice");
+      expect(statusRes.payload.data?.available).toBe(true);
+      expect(statusRes.payload.data?.blueboxUrl).toBe(blueboxUrl);
+      expect(statusRes.payload.data?.defaultTtsModel).toBe("paradee-8m");
+      expect(statusRes.payload.data?.defaultSttModel).toBe("phonon-2");
+      expect(statusRes.payload.data?.defaultVoiceId).toBe("af_heart");
+      expect(statusRes.payload.data?.voices.length).toBe(2);
+
+      const voicesRes = await runJson<{
+        readonly ok: boolean;
+        readonly available: boolean;
+        readonly voices: readonly { readonly id: string; readonly name: string }[];
+      }>(["voice", "voices", "--url", running.url]);
+      expect(voicesRes.code).toBe(0);
+      expect(voicesRes.payload.ok).toBe(true);
+      expect(voicesRes.payload.data?.available).toBe(true);
+      expect(voicesRes.payload.data?.voices.map((v) => v.id)).toEqual(["af_heart", "am_michael"]);
+
+      const outWavPath = path.join(workDir, "spoken.wav");
+      const speakOutRes = await runJson<{
+        readonly ok: boolean;
+        readonly outputPath: string;
+        readonly bytes: number;
+        readonly engine: string;
+        readonly voiceId: string;
+        readonly latencyMs: number;
+      }>([
+        "voice",
+        "speak",
+        "--text",
+        "All checks are green.",
+        "--voice",
+        "am_michael",
+        "--model",
+        "kokoro-82m",
+        "--out",
+        outWavPath,
+        "--url",
+        running.url,
+      ]);
+      expect(speakOutRes.code).toBe(0);
+      expect(speakOutRes.payload.ok).toBe(true);
+      expect(speakOutRes.payload.data?.outputPath).toBe(outWavPath);
+      expect(speakOutRes.payload.data?.bytes).toBe(wavBytes.length);
+      expect(speakOutRes.payload.data?.engine).toBe("EngineKokoro");
+      expect(speakOutRes.payload.data?.voiceId).toBe("am_michael");
+      const savedBytes = fs.readFileSync(outWavPath);
+      expect(savedBytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
+      expect(savedBytes.subarray(8, 12).toString("ascii")).toBe("WAVE");
+
+      const speakJsonRes = await runJson<{
+        readonly ok: boolean;
+        readonly audioBase64: string;
+        readonly mimeType: string;
+        readonly text: string;
+      }>(["voice", "speak", "--text", "Inline audio check", "--url", running.url]);
+      expect(speakJsonRes.code).toBe(0);
+      expect(speakJsonRes.payload.data?.mimeType).toBe("audio/wav");
+      expect(Buffer.from(speakJsonRes.payload.data?.audioBase64 ?? "", "base64").subarray(0, 4).toString("ascii")).toBe(
+        "RIFF",
+      );
+
+      const transcribeRes = await runJson<{
+        readonly ok: boolean;
+        readonly text: string;
+        readonly duration: number;
+        readonly language: string;
+        readonly engine: string;
+        readonly latencyMs: number;
+        readonly isFinal: boolean;
+      }>(["voice", "transcribe", "--file", outWavPath, "--model", "phonon-2", "--url", running.url]);
+      expect(transcribeRes.code).toBe(0);
+      expect(transcribeRes.payload.ok).toBe(true);
+      expect(transcribeRes.payload.data?.text).toBe("Run all voice relay tests now");
+      expect(transcribeRes.payload.data?.engine).toBe("SttPhonon2");
+      expect(transcribeRes.payload.data?.isFinal).toBe(true);
+
+      const symlinkAudio = path.join(workDir, "link.wav");
+      fs.symlinkSync(outWavPath, symlinkAudio);
+      const symlinkTranscribe = await runJson(["voice", "transcribe", "--file", symlinkAudio, "--url", running.url]);
+      expect(symlinkTranscribe.code).toBe(1);
+      expect(symlinkTranscribe.payload.ok).toBe(false);
+
+      const symlinkOut = await runJson([
+        "voice",
+        "speak",
+        "--text",
+        "no overwrite",
+        "--out",
+        symlinkAudio,
+        "--url",
+        running.url,
+      ]);
+      expect(symlinkOut.code).toBe(1);
+      expect(symlinkOut.payload.ok).toBe(false);
+    } finally {
+      await running.close();
+      await new Promise<void>((resolveClosed) => {
+        mockBluebox.close(() => resolveClosed());
+      });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

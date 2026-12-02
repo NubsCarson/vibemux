@@ -20,6 +20,7 @@ import {
   waitCommand,
 } from "./sessions.ts";
 import { statusCommand } from "./status.ts";
+import { voiceCommand } from "./voice.ts";
 import { worktreeCommand } from "./worktree.ts";
 
 export const commands: readonly RegisteredCommand[] = [
@@ -48,4 +49,5 @@ export const commands: readonly RegisteredCommand[] = [
   mcpCommand,
   skillCommand,
   doctorCommand,
+  voiceCommand,
 ];

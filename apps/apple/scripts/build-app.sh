@@ -203,6 +203,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Vibemux connects to your local or Tailscale daemon to stream live agent sessions.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Vibemux uses your microphone for local Bluebox Voice Mode transcription and hands-free agent control.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

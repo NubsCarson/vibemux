@@ -684,4 +684,274 @@ struct VibemuxKitTests {
         #expect(redeemed.token == "vbm_new_mobile_token")
         #expect(redeemed.label == "vibemux-ios")
     }
+
+    // MARK: - Voice Mode Tests
+
+    @Test("Encodes byte-exact 16 kHz mono PCM16 RIFF/WAVE headers and resamples Float32 audio")
+    func pcm16WavEncodingByteExact() throws {
+        let samples: [Int16] = [0, 16_384, -16_384, Int16.max, Int16.min]
+        let wav = encodePcm16Wav(samples: samples, sampleRate: 16_000)
+
+        let expectedDataSize = samples.count * 2
+        #expect(wav.count == 44 + expectedDataSize)
+
+        func readASCII(_ offset: Int, _ length: Int) -> String {
+            String(decoding: wav[offset ..< (offset + length)], as: UTF8.self)
+        }
+        func readUInt16LE(_ offset: Int) -> UInt16 {
+            UInt16(wav[offset]) | (UInt16(wav[offset + 1]) << 8)
+        }
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            UInt32(wav[offset])
+                | (UInt32(wav[offset + 1]) << 8)
+                | (UInt32(wav[offset + 2]) << 16)
+                | (UInt32(wav[offset + 3]) << 24)
+        }
+        func readInt16LE(_ offset: Int) -> Int16 {
+            Int16(bitPattern: readUInt16LE(offset))
+        }
+
+        #expect(readASCII(0, 4) == "RIFF")
+        #expect(readUInt32LE(4) == UInt32(36 + expectedDataSize))
+        #expect(readASCII(8, 4) == "WAVE")
+        #expect(readASCII(12, 4) == "fmt ")
+        #expect(readUInt32LE(16) == 16) // PCM fmt chunk size
+        #expect(readUInt16LE(20) == 1)  // PCM format
+        #expect(readUInt16LE(22) == 1)  // Mono
+        #expect(readUInt32LE(24) == 16_000) // Sample rate
+        #expect(readUInt32LE(28) == 32_000) // Byte rate (16000 * 1 * 2)
+        #expect(readUInt16LE(32) == 2)  // Block align
+        #expect(readUInt16LE(34) == 16) // Bits per sample
+        #expect(readASCII(36, 4) == "data")
+        #expect(readUInt32LE(40) == UInt32(expectedDataSize))
+
+        for (idx, expected) in samples.enumerated() {
+            #expect(readInt16LE(44 + idx * 2) == expected)
+        }
+
+        // Verify 48 kHz -> 16 kHz Float32 downsampling (3:1 ratio)
+        let float48k = [Float](repeating: 0.5, count: 480)
+        let resampledWav = VoiceAudioCodec.encodePcm16Wav(floatSamples: float48k, inputSampleRate: 48_000)
+        #expect(resampledWav.count == 44 + 160 * 2)
+        #expect(String(decoding: resampledWav[0 ..< 4], as: UTF8.self) == "RIFF")
+        #expect(String(decoding: resampledWav[36 ..< 40], as: UTF8.self) == "data")
+    }
+
+    @Test("VoiceReplyFormatter strips ANSI, fenced code, diffs, and caps natural speech at 360 chars")
+    func voiceReplyFormatterStrippingAndCap() {
+        let before = "nubs@mac vibemux % \n$ pnpm test\n"
+        let delta = """
+        \u{1B}]7501;state=working;msg=Running tests\u{07}
+        \u{1B}[32m✓ All 42 tests passed\u{1B}[0m in [VibemuxKit](https://vibemux.dev/kit).
+        ```swift
+        func shouldNotBeSpoken() -> Int {
+            return 12345
+        }
+        ```
+        diff --git a/Sources/App.swift b/Sources/App.swift
+        @@ -1,2 +1,2 @@
+        +    let secretCode = 42
+        **Summary:** Updated `DaemonClient` and verified zero warnings.
+        nubs@mac vibemux %
+        """
+
+        let spoken = VoiceReplyFormatter.extractSpokenReply(before: before, after: before + delta, oscMessage: "Done")
+        #expect(!spoken.contains("\u{1B}"))
+        #expect(!spoken.contains("shouldNotBeSpoken"))
+        #expect(!spoken.contains("diff --git"))
+        #expect(!spoken.contains("secretCode"))
+        #expect(!spoken.contains("https://"))
+        #expect(!spoken.contains("**"))
+        #expect(!spoken.contains("`"))
+        #expect(spoken.contains("All 42 tests passed in VibemuxKit"))
+        #expect(spoken.contains("Summary: Updated DaemonClient and verified zero warnings."))
+        #expect(spoken.count <= 360)
+
+        // Falls back to OSC 7501 message when delta has no substantive prose
+        let oscFallback = VoiceReplyFormatter.extractSpokenReply(
+            before: before,
+            after: before + "\u{1B}]7501;state=blocked;msg=Apply edits to router.ts?\u{07}\n",
+            oscMessage: "Apply edits to router.ts?"
+        )
+        #expect(oscFallback == "Apply edits to router.ts?")
+
+        // Strictly enforces <= 360 char cap on long outputs
+        let longProse = (1 ... 12).map { idx in
+            "Sentence number \(idx) confirms the build pipeline completed cleanly with zero compiler errors."
+        }.joined(separator: " ")
+        let capped = VoiceReplyFormatter.extractSpokenReply(before: "", after: longProse, oscMessage: "")
+        #expect(!capped.isEmpty)
+        #expect(capped.count <= 360)
+        #expect(capped.hasSuffix(".") || capped.hasSuffix("…"))
+    }
+
+    @Test("Decodes VoiceHealthResponse and VoiceTranscribeResponse JSON payloads accurately")
+    func decodeVoiceHealthAndTranscribeResponses() throws {
+        let healthJSON = #"""
+        {
+          "available": true,
+          "blueboxUrl": "http://127.0.0.1:4290",
+          "defaultTtsModel": "paradee-8m",
+          "defaultSttModel": "phonon-2",
+          "defaultVoiceId": "af_heart",
+          "ttsModels": ["paradee-8m", "kokoro-82m"],
+          "sttModels": ["phonon-2", "parakeet-v3"],
+          "voices": [
+            { "id": "af_heart", "name": "Heart", "description": "Warm natural female", "language": "en", "engine": "kokoro", "cloned": false },
+            { "id": "am_michael", "name": "Michael", "description": "Studio male", "language": "en", "engine": "kokoro", "cloned": false }
+          ],
+          "error": null
+        }
+        """#
+        let health = try JSONDecoder().decode(VoiceHealthResponse.self, from: Data(healthJSON.utf8))
+        #expect(health.available == true)
+        #expect(health.blueboxUrl == "http://127.0.0.1:4290")
+        #expect(health.defaultTtsModel == "paradee-8m")
+        #expect(health.defaultSttModel == "phonon-2")
+        #expect(health.defaultVoiceId == "af_heart")
+        #expect(health.ttsModels == ["paradee-8m", "kokoro-82m"])
+        #expect(health.sttModels == ["phonon-2", "parakeet-v3"])
+        #expect(health.voices.count == 2)
+        #expect(health.voices[0].name == "Heart")
+        #expect(health.voices[1].id == "am_michael")
+        #expect(health.error == nil)
+
+        let transcribeJSON = #"""
+        {
+          "ok": true,
+          "text": "Run the Swift unit tests and report any warnings",
+          "duration": 2.45,
+          "language": "en",
+          "engine": "phonon-2",
+          "latencyMs": 118.4,
+          "isFinal": true
+        }
+        """#
+        let transcribed = try JSONDecoder().decode(VoiceTranscribeResponse.self, from: Data(transcribeJSON.utf8))
+        #expect(transcribed.ok == true)
+        #expect(transcribed.text == "Run the Swift unit tests and report any warnings")
+        #expect(transcribed.duration == 2.45)
+        #expect(transcribed.language == "en")
+        #expect(transcribed.engine == "phonon-2")
+        #expect(transcribed.latencyMs == 118.4)
+        #expect(transcribed.isFinal == true)
+    }
+
+    @Test("DaemonClient /api/voice/health, /api/voice/speak, and /api/voice/transcribe mock round-trip")
+    func daemonClientVoiceRoundTrip() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(
+                baseURL: "http://127.0.0.1:4390",
+                bearerToken: "vbm_voice_test_token"
+            ),
+            sessionConfiguration: sessionConfig
+        )
+
+        // 1. GET /api/voice/health
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/voice/health")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer vbm_voice_test_token")
+            #expect(request.timeoutInterval == 30)
+
+            let payload = #"""
+            {
+              "available": true,
+              "blueboxUrl": "http://127.0.0.1:4290",
+              "defaultTtsModel": "paradee-8m",
+              "defaultSttModel": "phonon-2",
+              "defaultVoiceId": "af_heart",
+              "ttsModels": ["paradee-8m", "kokoro-82m"],
+              "sttModels": ["phonon-2"],
+              "voices": [{ "id": "af_heart", "name": "Heart", "language": "en" }]
+            }
+            """#
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(payload.utf8))
+        }
+
+        let health = try await client.fetchVoiceHealth()
+        #expect(health.available == true)
+        #expect(health.defaultVoiceId == "af_heart")
+        #expect(health.voices.count == 1)
+
+        // 2. POST /api/voice/speak -> raw WAV + headers
+        let syntheticWav = encodePcm16Wav(samples: [0, 1000, -1000, 500], sampleRate: 16_000)
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/voice/speak")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer vbm_voice_test_token")
+            #expect(request.value(forHTTPHeaderField: "Accept") == "audio/wav")
+            #expect(request.timeoutInterval == 30)
+
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["text"] as? String == "Vibemux voice mode is live.")
+            #expect(obj["voiceId"] as? String == "af_heart")
+            #expect(obj["modelId"] as? String == "kokoro-82m")
+            #expect(obj["speed"] as? Double == 1.05)
+
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "audio/wav",
+                    "X-Vibemux-Voice-Engine": "kokoro-82m",
+                    "X-Vibemux-Voice-Id": "af_heart",
+                    "X-Vibemux-Voice-Latency-Ms": "164.5",
+                ]
+            )!
+            return (resp, syntheticWav)
+        }
+
+        let speakRes = try await client.speakVoice(
+            text: "Vibemux voice mode is live.",
+            voiceId: "af_heart",
+            modelId: "kokoro-82m",
+            speed: 1.05
+        )
+        #expect(speakRes.audioData == syntheticWav)
+        #expect(speakRes.engine == "kokoro-82m")
+        #expect(speakRes.voiceId == "af_heart")
+        #expect(speakRes.latencyMs == 164.5)
+        #expect(speakRes.contentType == "audio/wav")
+
+        // 3. POST /api/voice/transcribe -> raw audio/wav upload -> JSON response
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/voice/transcribe")
+            #expect(request.url?.query == "model=phonon-2")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer vbm_voice_test_token")
+            #expect(request.value(forHTTPHeaderField: "Content-Type") == "audio/wav")
+            #expect(request.timeoutInterval == 30)
+
+            let uploaded = try #require(readRequestBody(request))
+            #expect(uploaded == syntheticWav)
+
+            let payload = #"{"ok":true,"text":"Deploy to staging","duration":1.3,"language":"en","engine":"phonon-2","latencyMs":92.0,"isFinal":true}"#
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(payload.utf8))
+        }
+
+        let sttRes = try await client.transcribeVoice(wavData: syntheticWav, model: "phonon-2")
+        #expect(sttRes.ok == true)
+        #expect(sttRes.text == "Deploy to staging")
+        #expect(sttRes.engine == "phonon-2")
+        #expect(sttRes.latencyMs == 92.0)
+        #expect(sttRes.isFinal == true)
+    }
 }

@@ -16,6 +16,15 @@ import {
   type McpTransportKind,
   type PairingNetworkInfo,
 } from "./types.vibe";
+import {
+  MAX_VOICE_AUDIO_BYTES,
+  MAX_VOICE_TRANSCRIBE_JSON_BYTES,
+  decodeVoiceAudioBase64,
+  probeBlueboxVoice,
+  resolveBlueboxVoiceBaseUrl,
+  synthesizeBlueboxSpeech,
+  transcribeBlueboxAudio,
+} from "./voice.ts";
 import { assertRealpathContained } from "./worktrees.ts";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -154,19 +163,39 @@ function safeDecodeParam(raw: string): string {
   }
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const declared = req.headers["content-length"];
+  if (typeof declared === "string" && /^\d+$/.test(declared.trim())) {
+    const declaredBytes = Number.parseInt(declared.trim(), 10);
+    if (Number.isSafeInteger(declaredBytes) && declaredBytes > maxBytes) {
+      throw new DaemonError({
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+        message: `Request body exceeds ${String(maxBytes)} bytes`,
+      });
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const rawChunk of req) {
     const buf = typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : (rawChunk as Buffer);
     total += buf.length;
     if (total > maxBytes) {
-      throw new DaemonError({ status: 413, code: "PAYLOAD_TOO_LARGE", message: `Request body exceeds ${String(maxBytes)} bytes` });
+      throw new DaemonError({
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+        message: `Request body exceeds ${String(maxBytes)} bytes`,
+      });
     }
     chunks.push(buf);
   }
-  if (total === 0) return {};
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+  const raw = await readRawBody(req, maxBytes);
+  if (raw.length === 0) return {};
+  const text = raw.toString("utf8").trim();
   if (text.length === 0) return {};
   let parsed: unknown;
   try {
@@ -178,6 +207,12 @@ async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Pr
     throw new DaemonError({ status: 400, code: "INVALID_JSON", message: "JSON request body must be an object" });
   }
   return parsed as Record<string, unknown>;
+}
+
+function wantsJsonResponse(req: IncomingMessage, url: URL): boolean {
+  if (url.searchParams.get("format")?.trim().toLowerCase() === "json") return true;
+  const accept = (req.headers.accept ?? "").toLowerCase();
+  return accept.includes("application/json") && !accept.includes("audio/") && !accept.includes("*/*");
 }
 
 function asOptionalString(body: Record<string, unknown>, ...keys: string[]): string | undefined {
@@ -325,12 +360,145 @@ function serveStaticFile(staticDir: string, pathname: string, res: ServerRespons
   return true;
 }
 
+async function routeVoiceRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  blueboxUrlOverride?: string,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+  if (
+    path !== "/api/voice/health" &&
+    path !== "/api/voice/voices" &&
+    path !== "/api/voice/speak" &&
+    path !== "/api/voice/transcribe"
+  ) {
+    return false;
+  }
+
+  const resolveTarget = (): string =>
+    resolveBlueboxVoiceBaseUrl({
+      ...(blueboxUrlOverride !== undefined ? { blueboxUrl: blueboxUrlOverride } : {}),
+      mcpAttachments: daemon.store.listMcpAttachments(),
+    });
+
+  if (method === "GET" && path === "/api/voice/health") {
+    const blueboxUrl = resolveTarget();
+    sendJson(res, 200, await probeBlueboxVoice(blueboxUrl));
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/voice/voices") {
+    const blueboxUrl = resolveTarget();
+    const health = await probeBlueboxVoice(blueboxUrl);
+    sendJson(res, 200, {
+      ok: true,
+      voices: health.voices,
+      available: health.available,
+      blueboxUrl: health.blueboxUrl,
+      ...(health.error !== undefined ? { error: health.error } : {}),
+    });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/voice/speak") {
+    const blueboxUrl = resolveTarget();
+    const body = await readJsonBody(req);
+    const text = typeof body.text === "string" ? body.text : "";
+    const voiceId = asOptionalString(body, "voiceId", "voice");
+    const modelId = asOptionalString(body, "modelId", "model");
+    const hasSpeed = Object.hasOwn(body, "speed") && body.speed !== undefined;
+    const speed = hasSpeed ? (typeof body.speed === "number" ? body.speed : Number.NaN) : undefined;
+    const result = await synthesizeBlueboxSpeech(blueboxUrl, {
+      text,
+      ...(voiceId !== undefined ? { voiceId } : {}),
+      ...(modelId !== undefined ? { modelId } : {}),
+      ...(speed !== undefined ? { speed } : {}),
+    });
+    if (wantsJsonResponse(req, url)) {
+      sendJson(res, 200, {
+        ok: true,
+        audioBase64: result.audio.toString("base64"),
+        mimeType: result.contentType,
+        engine: result.engine,
+        voiceId: result.voiceId,
+        latencyMs: result.latencyMs,
+        text: result.sanitizedText,
+      });
+      return true;
+    }
+    res.writeHead(200, {
+      ...buildSecurityHeaders(true),
+      "content-type": result.contentType,
+      "content-length": String(result.audio.length),
+      "x-vibemux-voice-engine": result.engine,
+      "x-vibemux-voice-id": result.voiceId,
+      "x-vibemux-voice-latency-ms": String(result.latencyMs),
+    });
+    res.end(result.audio);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/voice/transcribe") {
+    const blueboxUrl = resolveTarget();
+    const rawContentType = (req.headers["content-type"] ?? "").trim();
+    const lowerContentType = rawContentType.toLowerCase();
+    const queryModel = url.searchParams.get("model")?.trim() || undefined;
+    const queryLanguage = url.searchParams.get("language")?.trim() || undefined;
+
+    if (lowerContentType.includes("application/json")) {
+      const body = await readJsonBody(req, MAX_VOICE_TRANSCRIBE_JSON_BYTES);
+      const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
+      const audio = decodeVoiceAudioBase64(audioBase64);
+      const mimeType = asOptionalString(body, "mimeType", "contentType");
+      const model = asOptionalString(body, "model") ?? queryModel;
+      const language = asOptionalString(body, "language") ?? queryLanguage;
+      const result = await transcribeBlueboxAudio(blueboxUrl, {
+        audio,
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(language !== undefined ? { language } : {}),
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (
+      lowerContentType.length === 0 ||
+      lowerContentType.startsWith("audio/") ||
+      lowerContentType.startsWith("application/octet-stream")
+    ) {
+      const audio = await readRawBody(req, MAX_VOICE_AUDIO_BYTES);
+      const mimeType = lowerContentType.startsWith("audio/") ? rawContentType : "audio/wav";
+      const result = await transcribeBlueboxAudio(blueboxUrl, {
+        audio,
+        mimeType,
+        ...(queryModel !== undefined ? { model: queryModel } : {}),
+        ...(queryLanguage !== undefined ? { language: queryLanguage } : {}),
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    throw new DaemonError({
+      status: 415,
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      message: "POST /api/voice/transcribe accepts audio/* binary bytes or application/json with audioBase64",
+    });
+  }
+
+  return false;
+}
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
   sseTracker: SseTracker,
+  blueboxUrl?: string,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
@@ -451,6 +619,10 @@ async function routeApiRequest(
       sessionMatch[2] ?? "",
       sseTracker,
     );
+  }
+
+  if (await routeVoiceRequest(daemon, req, res, url, blueboxUrl)) {
+    return true;
   }
 
   return routeControlSubsystems(daemon, req, res, method, path);
@@ -801,6 +973,7 @@ export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly token?: string;
   readonly staticDir?: string;
   readonly skillFilePath?: string;
+  readonly blueboxUrl?: string;
   readonly daemon?: VibemuxDaemon;
 }
 
@@ -934,7 +1107,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        const handled = await routeApiRequest(daemon, req, res, url, sseTracker);
+        const handled = await routeApiRequest(daemon, req, res, url, sseTracker, options.blueboxUrl);
         if (handled) return;
 
         sendJson(res, 404, { error: `Not found: ${url.pathname}` });

@@ -7,152 +7,154 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		155FDEA7417AC8E15EBE7F14 /* VibemuxIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED5F9D446BEB8F21FABDE050 /* VibemuxIOSApp.swift */; };
-		4A9AA44F25019D20FE16CADB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CB679DD56ED08D7AC0895FA0 /* Assets.xcassets */; };
-		82A8E5AC2D63788C410803A2 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 89575F709AA9F109952C675B /* Cocoa.framework */; };
-		98880A969EA91E85FC414EC7 /* VibemuxMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37EE5B9B7427460C88F23A6E /* VibemuxMacApp.swift */; };
-		9A88432358C3DCF0086BA60F /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FBD699F7D365F835325D1AB3 /* Foundation.framework */; };
-		9E9AF8225CB7ED5CE74B4AD9 /* VibemuxKit in Frameworks */ = {isa = PBXBuildFile; productRef = 439A134C91FEBF4E74BDB78A /* VibemuxKit */; };
-		ACCEA1246871D9EF66AEC934 /* VibemuxKit in Frameworks */ = {isa = PBXBuildFile; productRef = D2DB42BF43584865F383A900 /* VibemuxKit */; };
-		B13F708C04591951EB39B7B2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CB679DD56ED08D7AC0895FA0 /* Assets.xcassets */; };
+		207D9E7EAB94B9800F176D5C /* VibemuxIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8E950B4D88595F67BE4EC0 /* VibemuxIOSApp.swift */; };
+		397B124D02AF8F1D78658D17 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F80A4B59E21D60AD54BAF1B7 /* Cocoa.framework */; };
+		6052FF1774048A279C0D3C38 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 75D402483D6449887D64D909 /* Assets.xcassets */; };
+		7F2953C06B268A0EDC3C1456 /* VibemuxKit in Frameworks */ = {isa = PBXBuildFile; productRef = 974DF66D76F39F6C0CF1A835 /* VibemuxKit */; };
+		829521CC649F5D8ED68D8268 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EAF4254C96FBE1A0AFD7F3C4 /* Foundation.framework */; };
+		9709511DE8DFA17065EAA783 /* VibemuxMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD82C1F9362170F71F2DEF1B /* VibemuxMacApp.swift */; };
+		9D9B79D03816AF424319BCE9 /* VibemuxKit in Frameworks */ = {isa = PBXBuildFile; productRef = C1ACB5B73D81C489FE5D1F68 /* VibemuxKit */; };
+		D4CC81D3703F1DB74ABB0459 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 75D402483D6449887D64D909 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		19B0CD73BA0F4BEB8329C5CC /* VibemuxIOS-Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = "VibemuxIOS-Info.plist"; sourceTree = "<group>"; };
-		37EE5B9B7427460C88F23A6E /* VibemuxMacApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VibemuxMacApp.swift; sourceTree = "<group>"; };
-		508EBBDAF263B00236167233 /* VibemuxMac-Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = "VibemuxMac-Info.plist"; sourceTree = "<group>"; };
-		89575F709AA9F109952C675B /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
-		A192D2D5E947E4C376710D48 /* VibemuxIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VibemuxIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		CB679DD56ED08D7AC0895FA0 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		E27DE9A43E41019E47CC72B5 /* VibemuxMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VibemuxMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		ED5F9D446BEB8F21FABDE050 /* VibemuxIOSApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VibemuxIOSApp.swift; sourceTree = "<group>"; };
-		FBD699F7D365F835325D1AB3 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		44A0E579BD9A239CCD988E5E /* VibemuxMac-Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = "VibemuxMac-Info.plist"; sourceTree = "<group>"; };
+		4B8E950B4D88595F67BE4EC0 /* VibemuxIOSApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VibemuxIOSApp.swift; sourceTree = "<group>"; };
+		5476BC3134009194973DFBE7 /* VibemuxMac.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = VibemuxMac.entitlements; sourceTree = "<group>"; };
+		75D402483D6449887D64D909 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		76A29AB6DC7FB0F946D16A83 /* VibemuxIOS-Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = "VibemuxIOS-Info.plist"; sourceTree = "<group>"; };
+		A0DDE3E0E97E88E232C90FFD /* VibemuxMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VibemuxMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BD82C1F9362170F71F2DEF1B /* VibemuxMacApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VibemuxMacApp.swift; sourceTree = "<group>"; };
+		EAF4254C96FBE1A0AFD7F3C4 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		EF3053D7F9E2E1E29F971A59 /* VibemuxIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VibemuxIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F80A4B59E21D60AD54BAF1B7 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		0A7CE560769DF730222FF536 /* Frameworks */ = {
+		69AD80240855074F99E7731C /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				9A88432358C3DCF0086BA60F /* Foundation.framework in Frameworks */,
-				9E9AF8225CB7ED5CE74B4AD9 /* VibemuxKit in Frameworks */,
+				829521CC649F5D8ED68D8268 /* Foundation.framework in Frameworks */,
+				7F2953C06B268A0EDC3C1456 /* VibemuxKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		ECEE5D204ADD995593F43BE6 /* Frameworks */ = {
+		FA2DF886DA3AD40140A52B53 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				82A8E5AC2D63788C410803A2 /* Cocoa.framework in Frameworks */,
-				ACCEA1246871D9EF66AEC934 /* VibemuxKit in Frameworks */,
+				397B124D02AF8F1D78658D17 /* Cocoa.framework in Frameworks */,
+				9D9B79D03816AF424319BCE9 /* VibemuxKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		14B89920C41CFD6F5DE973BA /* OS X */ = {
+		0162A7723FDD461F12CDB43E = {
 			isa = PBXGroup;
 			children = (
-				89575F709AA9F109952C675B /* Cocoa.framework */,
+				AFAF0F855DA8E05EC6FCB658 /* Products */,
+				A960401B9BCFE8D2C4A12A90 /* Frameworks */,
+				4633DEA061A99EA5673DA413 /* Sources */,
+				5FCBDF3FD225963CDF966810 /* Config */,
+				E5B85C5F1B1DDFE68B7E2675 /* Resources */,
 			);
-			name = "OS X";
 			sourceTree = "<group>";
 		};
-		16C9F4D49F642F0D0FDF2AF6 /* Frameworks */ = {
+		07211B2CB9363FAF19498411 /* VibemuxMac */ = {
 			isa = PBXGroup;
 			children = (
-				14B89920C41CFD6F5DE973BA /* OS X */,
-				25B7B25F410F6168B4E1C0E5 /* iOS */,
-			);
-			name = Frameworks;
-			sourceTree = "<group>";
-		};
-		1E2B7C6338A9FAAE6AD2E08A /* VibemuxMac */ = {
-			isa = PBXGroup;
-			children = (
-				37EE5B9B7427460C88F23A6E /* VibemuxMacApp.swift */,
+				BD82C1F9362170F71F2DEF1B /* VibemuxMacApp.swift */,
 			);
 			name = VibemuxMac;
 			path = VibemuxMac;
 			sourceTree = "<group>";
 		};
-		25B7B25F410F6168B4E1C0E5 /* iOS */ = {
+		12A001DA038364FE7F8EA397 /* iOS */ = {
 			isa = PBXGroup;
 			children = (
-				FBD699F7D365F835325D1AB3 /* Foundation.framework */,
+				EAF4254C96FBE1A0AFD7F3C4 /* Foundation.framework */,
 			);
 			name = iOS;
 			sourceTree = "<group>";
 		};
-		9145888BA328CC745EBBFE29 /* Sources */ = {
+		4633DEA061A99EA5673DA413 /* Sources */ = {
 			isa = PBXGroup;
 			children = (
-				1E2B7C6338A9FAAE6AD2E08A /* VibemuxMac */,
-				E9930FB1FD250896AA0C7EFF /* VibemuxIOS */,
+				07211B2CB9363FAF19498411 /* VibemuxMac */,
+				8E6EA99A62168C66C361ACEC /* VibemuxIOS */,
 			);
 			name = Sources;
 			path = Sources;
 			sourceTree = "<group>";
 		};
-		934E339081220FD2B8957C4C /* Products */ = {
+		519C8915AF4621A9344A64DF /* OS X */ = {
 			isa = PBXGroup;
 			children = (
-				E27DE9A43E41019E47CC72B5 /* VibemuxMac.app */,
-				A192D2D5E947E4C376710D48 /* VibemuxIOS.app */,
+				F80A4B59E21D60AD54BAF1B7 /* Cocoa.framework */,
 			);
-			name = Products;
+			name = "OS X";
 			sourceTree = "<group>";
 		};
-		AF4C71E09FBB3A2DFA50D65F /* Resources */ = {
+		5FCBDF3FD225963CDF966810 /* Config */ = {
 			isa = PBXGroup;
 			children = (
-				CB679DD56ED08D7AC0895FA0 /* Assets.xcassets */,
-			);
-			name = Resources;
-			path = Resources;
-			sourceTree = "<group>";
-		};
-		C9E988FE8C6306A8BFC1DB90 = {
-			isa = PBXGroup;
-			children = (
-				934E339081220FD2B8957C4C /* Products */,
-				16C9F4D49F642F0D0FDF2AF6 /* Frameworks */,
-				9145888BA328CC745EBBFE29 /* Sources */,
-				F606BC09BC1BDDDC2F231068 /* Config */,
-				AF4C71E09FBB3A2DFA50D65F /* Resources */,
-			);
-			sourceTree = "<group>";
-		};
-		E9930FB1FD250896AA0C7EFF /* VibemuxIOS */ = {
-			isa = PBXGroup;
-			children = (
-				ED5F9D446BEB8F21FABDE050 /* VibemuxIOSApp.swift */,
-			);
-			name = VibemuxIOS;
-			path = VibemuxIOS;
-			sourceTree = "<group>";
-		};
-		F606BC09BC1BDDDC2F231068 /* Config */ = {
-			isa = PBXGroup;
-			children = (
-				508EBBDAF263B00236167233 /* VibemuxMac-Info.plist */,
-				19B0CD73BA0F4BEB8329C5CC /* VibemuxIOS-Info.plist */,
+				44A0E579BD9A239CCD988E5E /* VibemuxMac-Info.plist */,
+				76A29AB6DC7FB0F946D16A83 /* VibemuxIOS-Info.plist */,
+				5476BC3134009194973DFBE7 /* VibemuxMac.entitlements */,
 			);
 			name = Config;
 			path = Config;
 			sourceTree = "<group>";
 		};
+		8E6EA99A62168C66C361ACEC /* VibemuxIOS */ = {
+			isa = PBXGroup;
+			children = (
+				4B8E950B4D88595F67BE4EC0 /* VibemuxIOSApp.swift */,
+			);
+			name = VibemuxIOS;
+			path = VibemuxIOS;
+			sourceTree = "<group>";
+		};
+		A960401B9BCFE8D2C4A12A90 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				519C8915AF4621A9344A64DF /* OS X */,
+				12A001DA038364FE7F8EA397 /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		AFAF0F855DA8E05EC6FCB658 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A0DDE3E0E97E88E232C90FFD /* VibemuxMac.app */,
+				EF3053D7F9E2E1E29F971A59 /* VibemuxIOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		E5B85C5F1B1DDFE68B7E2675 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				75D402483D6449887D64D909 /* Assets.xcassets */,
+			);
+			name = Resources;
+			path = Resources;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		02E76C96E5891F44F0394D3B /* VibemuxMac */ = {
+		4FC7A885532BF1B7171AB5D4 /* VibemuxMac */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 3AE8D6444885D4BACB688230 /* Build configuration list for PBXNativeTarget "VibemuxMac" */;
+			buildConfigurationList = D679D8669BEED64516B0BF0D /* Build configuration list for PBXNativeTarget "VibemuxMac" */;
 			buildPhases = (
-				C42775395635FA99F4EF4047 /* Sources */,
-				ECEE5D204ADD995593F43BE6 /* Frameworks */,
-				8ADF1E281BAFE8D493C30928 /* Resources */,
+				5584B88F67A06A8A713D6702 /* Sources */,
+				FA2DF886DA3AD40140A52B53 /* Frameworks */,
+				7DE15B46DDCDB7BA36B666C7 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -160,19 +162,19 @@
 			);
 			name = VibemuxMac;
 			packageProductDependencies = (
-				D2DB42BF43584865F383A900 /* VibemuxKit */,
+				C1ACB5B73D81C489FE5D1F68 /* VibemuxKit */,
 			);
 			productName = VibemuxMac;
-			productReference = E27DE9A43E41019E47CC72B5 /* VibemuxMac.app */;
+			productReference = A0DDE3E0E97E88E232C90FFD /* VibemuxMac.app */;
 			productType = "com.apple.product-type.application";
 		};
-		84510627893687F65DE3F5D1 /* VibemuxIOS */ = {
+		818E9373496B2791017EAD41 /* VibemuxIOS */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 21E87349E6A51CA7ADF63691 /* Build configuration list for PBXNativeTarget "VibemuxIOS" */;
+			buildConfigurationList = EB997D999FE34B7F3229668B /* Build configuration list for PBXNativeTarget "VibemuxIOS" */;
 			buildPhases = (
-				F4AC3EB37FFF5C5E29D7E418 /* Sources */,
-				0A7CE560769DF730222FF536 /* Frameworks */,
-				F7A21175527244F09DB31B0A /* Resources */,
+				75FC02385D59DA8A6EB96F27 /* Sources */,
+				69AD80240855074F99E7731C /* Frameworks */,
+				9961BC6B0CBF61410A8067A8 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -180,22 +182,22 @@
 			);
 			name = VibemuxIOS;
 			packageProductDependencies = (
-				439A134C91FEBF4E74BDB78A /* VibemuxKit */,
+				974DF66D76F39F6C0CF1A835 /* VibemuxKit */,
 			);
 			productName = VibemuxIOS;
-			productReference = A192D2D5E947E4C376710D48 /* VibemuxIOS.app */;
+			productReference = EF3053D7F9E2E1E29F971A59 /* VibemuxIOS.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		1BEB8A73B649C549C5B1A697 /* Project object */ = {
+		F4419E4B62467EA167B19B73 /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
 				LastSwiftUpdateCheck = 1600;
 				LastUpgradeCheck = 2600;
 			};
-			buildConfigurationList = 312A8C1A1106E4F3B7B8A31B /* Build configuration list for PBXProject "Vibemux" */;
+			buildConfigurationList = 9B8F6EA2BB5A26FF052F69CA /* Build configuration list for PBXProject "Vibemux" */;
 			compatibilityVersion = "Xcode 3.2";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
@@ -203,90 +205,89 @@
 				en,
 				Base,
 			);
-			mainGroup = C9E988FE8C6306A8BFC1DB90;
+			mainGroup = 0162A7723FDD461F12CDB43E;
 			minimizedProjectReferenceProxies = 0;
 			packageReferences = (
-				95BAAA1521C9540D5AD34CC5 /* XCLocalSwiftPackageReference "." */,
+				6FA6DFD76EE2E248345BB606 /* XCLocalSwiftPackageReference "." */,
 			);
 			preferredProjectObjectVersion = 100;
-			productRefGroup = 934E339081220FD2B8957C4C /* Products */;
+			productRefGroup = AFAF0F855DA8E05EC6FCB658 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				02E76C96E5891F44F0394D3B /* VibemuxMac */,
-				84510627893687F65DE3F5D1 /* VibemuxIOS */,
+				4FC7A885532BF1B7171AB5D4 /* VibemuxMac */,
+				818E9373496B2791017EAD41 /* VibemuxIOS */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		8ADF1E281BAFE8D493C30928 /* Resources */ = {
+		7DE15B46DDCDB7BA36B666C7 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B13F708C04591951EB39B7B2 /* Assets.xcassets in Resources */,
+				D4CC81D3703F1DB74ABB0459 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		F7A21175527244F09DB31B0A /* Resources */ = {
+		9961BC6B0CBF61410A8067A8 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				4A9AA44F25019D20FE16CADB /* Assets.xcassets in Resources */,
+				6052FF1774048A279C0D3C38 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		C42775395635FA99F4EF4047 /* Sources */ = {
+		5584B88F67A06A8A713D6702 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				98880A969EA91E85FC414EC7 /* VibemuxMacApp.swift in Sources */,
+				9709511DE8DFA17065EAA783 /* VibemuxMacApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		F4AC3EB37FFF5C5E29D7E418 /* Sources */ = {
+		75FC02385D59DA8A6EB96F27 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				155FDEA7417AC8E15EBE7F14 /* VibemuxIOSApp.swift in Sources */,
+				207D9E7EAB94B9800F176D5C /* VibemuxIOSApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		1007873E71AD0265972035BC /* Debug */ = {
+		3324B47AA0B4407B3B9B16EB /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Config/VibemuxMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = K57Q6PJ395;
+				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Config/VibemuxIOS-Info.plist";
+				INFOPLIST_FILE = "Config/VibemuxMac-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Vibemux;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.nubs.vibemux.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.vibemux.mac;
 				PRODUCT_NAME = Vibemux;
-				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-				SUPPORTS_MACCATALYST = NO;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
 			};
-			name = Debug;
+			name = Release;
 		};
-		472D6C1894943943BBDDC60E /* Release */ = {
+		40C79E9B00340A35B579A56A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -315,37 +316,12 @@
 			};
 			name = Release;
 		};
-		7B2BDCF289D4B2FD17EC06FC /* Release */ = {
+		A152CE3098E3B779484C59D1 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				CODE_SIGN_STYLE = Automatic;
-				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = K57Q6PJ395;
-				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_PREVIEWS = YES;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Config/VibemuxMac-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = Vibemux;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.vibemux.mac;
-				PRODUCT_NAME = Vibemux;
-				SDKROOT = macosx;
-				SUPPORTED_PLATFORMS = macosx;
-				SWIFT_STRICT_CONCURRENCY = complete;
-				SWIFT_VERSION = 6.0;
-			};
-			name = Release;
-		};
-		9C688E9C2FA05D7E3DFAE156 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Config/VibemuxMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -367,7 +343,7 @@
 			};
 			name = Debug;
 		};
-		9E0EDBD26511DC5F9C8137F0 /* Release */ = {
+		E4BCCE2EE2384306D2DD9AF4 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -421,7 +397,7 @@
 			};
 			name = Release;
 		};
-		BC15374D7B2BC06506CD2A20 /* Debug */ = {
+		EDADA0FFCF03EFFF2FB88229 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -482,32 +458,60 @@
 			};
 			name = Debug;
 		};
+		F821ECFE872F2EE1954262AF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = K57Q6PJ395;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Config/VibemuxIOS-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = Vibemux;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nubs.vibemux.ios;
+				PRODUCT_NAME = Vibemux;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		21E87349E6A51CA7ADF63691 /* Build configuration list for PBXNativeTarget "VibemuxIOS" */ = {
+		9B8F6EA2BB5A26FF052F69CA /* Build configuration list for PBXProject "Vibemux" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				472D6C1894943943BBDDC60E /* Release */,
-				1007873E71AD0265972035BC /* Debug */,
+				EDADA0FFCF03EFFF2FB88229 /* Debug */,
+				E4BCCE2EE2384306D2DD9AF4 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		312A8C1A1106E4F3B7B8A31B /* Build configuration list for PBXProject "Vibemux" */ = {
+		D679D8669BEED64516B0BF0D /* Build configuration list for PBXNativeTarget "VibemuxMac" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				BC15374D7B2BC06506CD2A20 /* Debug */,
-				9E0EDBD26511DC5F9C8137F0 /* Release */,
+				3324B47AA0B4407B3B9B16EB /* Release */,
+				A152CE3098E3B779484C59D1 /* Debug */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		3AE8D6444885D4BACB688230 /* Build configuration list for PBXNativeTarget "VibemuxMac" */ = {
+		EB997D999FE34B7F3229668B /* Build configuration list for PBXNativeTarget "VibemuxIOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				7B2BDCF289D4B2FD17EC06FC /* Release */,
-				9C688E9C2FA05D7E3DFAE156 /* Debug */,
+				40C79E9B00340A35B579A56A /* Release */,
+				F821ECFE872F2EE1954262AF /* Debug */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -515,24 +519,24 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		95BAAA1521C9540D5AD34CC5 /* XCLocalSwiftPackageReference "." */ = {
+		6FA6DFD76EE2E248345BB606 /* XCLocalSwiftPackageReference "." */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = .;
 		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		439A134C91FEBF4E74BDB78A /* VibemuxKit */ = {
+		974DF66D76F39F6C0CF1A835 /* VibemuxKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 95BAAA1521C9540D5AD34CC5 /* XCLocalSwiftPackageReference "." */;
+			package = 6FA6DFD76EE2E248345BB606 /* XCLocalSwiftPackageReference "." */;
 			productName = VibemuxKit;
 		};
-		D2DB42BF43584865F383A900 /* VibemuxKit */ = {
+		C1ACB5B73D81C489FE5D1F68 /* VibemuxKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 95BAAA1521C9540D5AD34CC5 /* XCLocalSwiftPackageReference "." */;
+			package = 6FA6DFD76EE2E248345BB606 /* XCLocalSwiftPackageReference "." */;
 			productName = VibemuxKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
-	rootObject = 1BEB8A73B649C549C5B1A697 /* Project object */;
+	rootObject = F4419E4B62467EA167B19B73 /* Project object */;
 }

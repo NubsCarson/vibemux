@@ -62,6 +62,7 @@ public struct VibemuxBanner: Identifiable, Equatable, Sendable {
 @Observable
 public final class VibemuxStore {
     public let client: DaemonClient
+    public let voice: VoiceModeController
 
     // Connection & Snapshot
     public var config: DaemonConnectionConfig
@@ -109,6 +110,12 @@ public final class VibemuxStore {
     public init(config: DaemonConnectionConfig = .loadDefault(), client: DaemonClient? = nil) {
         self.config = config
         self.client = client ?? DaemonClient(config: config)
+        self.voice = VoiceModeController()
+        self.voice.store = self
+    }
+
+    public func toggleVoiceMode() {
+        voice.toggleOpen()
     }
 
     // MARK: - Lifecycle
@@ -124,6 +131,7 @@ public final class VibemuxStore {
 
     public func stop() {
         isStarted = false
+        voice.close()
         eventsTask?.cancel()
         eventsTask = nil
         sessionStreamTask?.cancel()
@@ -321,6 +329,15 @@ public final class VibemuxStore {
             if showDiffInspector, let sid = selectedSessionId, initial || currentDiff?.sessionId != sid {
                 await loadDiffAndCheckpoints()
             }
+            if let active = selectedSession {
+                voice.handleSessionUpdate(
+                    sessionId: active.id,
+                    text: effectiveText(for: active),
+                    status: effectiveStatus(for: active),
+                    oscState: effectiveOscState(for: active),
+                    oscMessage: effectiveOscMessage(for: active)
+                )
+            }
             return true
         } catch {
             let detail = error.localizedDescription
@@ -462,6 +479,14 @@ public final class VibemuxStore {
         liveOscStates[sessionId] = event.oscState
         liveOscMessages[sessionId] = event.oscMessage
         liveStatuses[sessionId] = event.status
+
+        voice.handleSessionUpdate(
+            sessionId: sessionId,
+            text: sessionBuffers[sessionId] ?? event.text,
+            status: event.status,
+            oscState: event.oscState,
+            oscMessage: event.oscMessage
+        )
     }
 
     // MARK: - Session Actions

@@ -1,0 +1,539 @@
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+import {
+  AUTH_REQUIRED_REASON,
+  type ActionResult,
+  type ControlPlaneSnapshot,
+  type ControlPlaneTransport,
+  DEFAULT_OFFLINE_REASON,
+  type PairingCreateOutcome,
+  type PairingRedeemOutcome,
+  type SearchHit,
+  type SessionCheckpointRecord,
+  type SessionDiffResult,
+  type StreamChunkEvent,
+  type VoiceHealthResponse,
+  type VoiceSpeakOutcome,
+  type VoiceSpeakRequest,
+  type VoiceTranscribeOutcome,
+  createOfflineVoiceHealth,
+  parseActionResult,
+  parseCheckpoints,
+  parseChunkEvent,
+  parsePairingCreate,
+  parsePairingRedeem,
+  parseSearchHits,
+  parseSessionDiff,
+  parseSnapshot,
+  parseVoiceHealth,
+  parseVoiceList,
+  parseVoiceTranscribe,
+} from "./types.ts";
+
+const PAIR_TOKEN_STORAGE_KEY = "vibemux_pair_token";
+
+interface HttpAuthContext {
+  readonly buildHeaders: (extra: Record<string, string>) => Record<string, string>;
+  readonly clearAuthToken: () => void;
+}
+
+function readStoredToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = window.sessionStorage.getItem(PAIR_TOKEN_STORAGE_KEY);
+    return value && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token && token.length > 0) {
+      window.sessionStorage.setItem(PAIR_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(PAIR_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    return;
+  }
+}
+
+function safeJsonParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonSafely(
+  response: Response,
+): Promise<{ readonly isJson: boolean; readonly data: unknown }> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("json")) {
+    return { isJson: false, data: null };
+  }
+  try {
+    const data = (await response.json()) as unknown;
+    return { isJson: true, data };
+  } catch {
+    return { isJson: false, data: null };
+  }
+}
+
+function isBlueboxLoopbackGuardError(data: unknown): boolean {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
+  return (data as Record<string, unknown>).code === "BLUEBOX_LOOPBACK_ONLY";
+}
+
+function readErrorFromJson(data: unknown, fallback: string): string {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return fallback;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.error === "string" && obj.error.trim().length > 0) return obj.error.trim();
+  if (typeof obj.message === "string" && obj.message.trim().length > 0) return obj.message.trim();
+  return fallback;
+}
+
+function parseOptionalHeaderNumber(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseSseBlock(block: string): { readonly event: string; readonly data: string } | null {
+  const lines = block.split(/\r?\n/);
+  let event = "message";
+  const dataLines: string[] = [];
+  for (const line of lines) {
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      event = line.slice("event:".length).trim() || "message";
+    } else if (line.startsWith("data:")) {
+      const value = line.slice("data:".length);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { event, data: dataLines.join("\n") };
+}
+
+function openFetchSseStream(
+  url: string,
+  headers: Record<string, string>,
+  onFrame: (event: string, data: string) => void,
+  onError?: (status?: number) => void,
+): () => void {
+  if (typeof fetch === "undefined") return () => {};
+  const controller = new AbortController();
+
+  void (async () => {
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { ...headers, accept: "text/event-stream" },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!response.ok || !response.body) {
+        onError?.(response.status);
+        return;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      while (!controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          const parsed = parseSseBlock(block);
+          if (parsed) onFrame(parsed.event, parsed.data);
+        }
+      }
+      if (!controller.signal.aborted) onError?.();
+    } catch {
+      if (!controller.signal.aborted) onError?.();
+    }
+  })();
+
+  return () => {
+    controller.abort();
+  };
+}
+
+async function fetchSnapshotHttp(auth: HttpAuthContext): Promise<ControlPlaneSnapshot> {
+  try {
+    const response = await fetch("/api/snapshot", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { connected: false, authRequired: true, reason: AUTH_REQUIRED_REASON };
+    }
+    if (!response.ok) return { connected: false, reason: DEFAULT_OFFLINE_REASON };
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseSnapshot(parsed.data) : { connected: false, reason: DEFAULT_OFFLINE_REASON };
+  } catch {
+    return { connected: false, reason: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function sendActionHttp(
+  auth: HttpAuthContext,
+  method: "POST" | "DELETE",
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<ActionResult> {
+  try {
+    const headers = body
+      ? auth.buildHeaders({ "content-type": "application/json", accept: "application/json" })
+      : auth.buildHeaders({ accept: "application/json" });
+    const response = await fetch(path, {
+      method,
+      headers,
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (response.status === 401 || response.status === 403) auth.clearAuthToken();
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseActionResult(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function searchArchiveHttp(auth: HttpAuthContext, query: string): Promise<readonly SearchHit[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  try {
+    const response = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (!response.ok) return [];
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseSearchHits(parsed.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchCheckpointsHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+): Promise<readonly SessionCheckpointRecord[]> {
+  if (!sessionId) return [];
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (!response.ok) return [];
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseCheckpoints(parsed.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDiffHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+  fromTurn?: number,
+  toTurn?: number,
+): Promise<SessionDiffResult | null> {
+  if (!sessionId) return null;
+  const params = new URLSearchParams();
+  if (fromTurn !== undefined) params.set("from", String(fromTurn));
+  if (toTurn !== undefined) params.set("to", String(toTurn));
+  const qs = params.toString();
+  const url = `/api/sessions/${encodeURIComponent(sessionId)}/diff${qs ? `?${qs}` : ""}`;
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseSessionDiff(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function createPairingHttp(
+  auth: HttpAuthContext,
+  baseUrl?: string,
+): Promise<PairingCreateOutcome> {
+  const trimmedBaseUrl = baseUrl?.trim();
+  try {
+    const response = await fetch("/api/pair/create", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+    });
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) return { ok: false, error: DEFAULT_OFFLINE_REASON };
+    const action = parseActionResult(parsed.data, response.ok, response.status);
+    if (!action.ok) return { ok: false, error: action.error ?? "Pairing creation rejected" };
+    const pairing = parsePairingCreate(parsed.data);
+    return pairing ? { ok: true, pairing } : { ok: false, error: "Invalid pairing QR payload" };
+  } catch {
+    return { ok: false, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function redeemPairingHttp(code: string): Promise<PairingRedeemOutcome> {
+  try {
+    const response = await fetch("/api/pair/redeem", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ code, label: "mobile-pwa" }),
+    });
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) return { ok: false, error: DEFAULT_OFFLINE_REASON };
+    const action = parseActionResult(parsed.data, response.ok, response.status);
+    if (!action.ok) return { ok: false, error: action.error ?? "Pairing code rejected" };
+    const redeemed = parsePairingRedeem(parsed.data);
+    return redeemed ? { ok: true, redeemed } : { ok: false, error: "Invalid pairing token response" };
+  } catch {
+    return { ok: false, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchVoiceHealthHttp(auth: HttpAuthContext): Promise<VoiceHealthResponse> {
+  try {
+    const response = await fetch("/api/voice/health", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    const parsed = await readJsonSafely(response);
+    if (response.status === 401) {
+      auth.clearAuthToken();
+      return createOfflineVoiceHealth(AUTH_REQUIRED_REASON);
+    }
+    if (response.status === 403) {
+      if (parsed.isJson && isBlueboxLoopbackGuardError(parsed.data)) {
+        return createOfflineVoiceHealth(
+          readErrorFromJson(parsed.data, "Bluebox URL must be loopback-only"),
+        );
+      }
+      auth.clearAuthToken();
+      return createOfflineVoiceHealth(AUTH_REQUIRED_REASON);
+    }
+    if (!response.ok || !parsed.isJson) return createOfflineVoiceHealth(DEFAULT_OFFLINE_REASON);
+    const health = parseVoiceHealth(parsed.data);
+    if (health.available && health.voices.length === 0) {
+      try {
+        const voicesRes = await fetch("/api/voice/voices", {
+          method: "GET",
+          headers: auth.buildHeaders({ accept: "application/json" }),
+          cache: "no-store",
+        });
+        if (voicesRes.ok) {
+          const voicesParsed = await readJsonSafely(voicesRes);
+          if (voicesParsed.isJson) {
+            const voices = parseVoiceList(voicesParsed.data);
+            if (voices.length > 0) return { ...health, voices };
+          }
+        }
+      } catch {
+        return health;
+      }
+    }
+    return health;
+  } catch {
+    return createOfflineVoiceHealth(DEFAULT_OFFLINE_REASON);
+  }
+}
+
+async function speakVoiceHttp(
+  auth: HttpAuthContext,
+  request: VoiceSpeakRequest,
+): Promise<VoiceSpeakOutcome> {
+  try {
+    const response = await fetch("/api/voice/speak", {
+      method: "POST",
+      headers: auth.buildHeaders({
+        "content-type": "application/json",
+        accept: "audio/wav, application/json",
+      }),
+      body: JSON.stringify({
+        text: request.text,
+        ...(request.voiceId ? { voiceId: request.voiceId } : {}),
+        ...(request.modelId ? { modelId: request.modelId } : {}),
+        ...(request.speed !== undefined ? { speed: request.speed } : {}),
+      }),
+    });
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.toLowerCase().includes("json")) {
+      const parsed = await readJsonSafely(response);
+      if (response.status === 401) {
+        auth.clearAuthToken();
+        return { ok: false, status: 401, error: AUTH_REQUIRED_REASON };
+      }
+      if (response.status === 403 && !isBlueboxLoopbackGuardError(parsed.data)) {
+        auth.clearAuthToken();
+        return { ok: false, status: 403, error: AUTH_REQUIRED_REASON };
+      }
+      const action = parseActionResult(parsed.data, response.ok, response.status);
+      return {
+        ok: false,
+        ...(action.offline ? { offline: true } : {}),
+        ...(action.status !== undefined ? { status: action.status } : {}),
+        error: action.error ?? "Voice synthesis failed",
+      };
+    }
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: `Voice synthesis failed (${response.status})`,
+      };
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength === 0) return { ok: false, error: "Voice engine returned empty audio" };
+    const engine = response.headers.get("x-vibemux-voice-engine")?.trim() || undefined;
+    const voiceId = response.headers.get("x-vibemux-voice-id")?.trim() || undefined;
+    const latencyMs = parseOptionalHeaderNumber(response.headers.get("x-vibemux-voice-latency-ms"));
+    return {
+      ok: true,
+      audio: bytes,
+      contentType: contentType || "audio/wav",
+      ...(engine ? { engine } : {}),
+      ...(voiceId ? { voiceId } : {}),
+      ...(latencyMs !== undefined ? { latencyMs } : {}),
+    };
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function transcribeVoiceHttp(
+  auth: HttpAuthContext,
+  audioWav: Uint8Array,
+  mimeType = "audio/wav",
+): Promise<VoiceTranscribeOutcome> {
+  try {
+    const wavCopy = new Uint8Array(audioWav.byteLength);
+    wavCopy.set(audioWav);
+    const response = await fetch("/api/voice/transcribe", {
+      method: "POST",
+      headers: auth.buildHeaders({
+        "content-type": mimeType,
+        accept: "application/json",
+      }),
+      body: new Blob([wavCopy], { type: mimeType }),
+    });
+    const parsed = await readJsonSafely(response);
+    if (response.status === 401) {
+      auth.clearAuthToken();
+      return { ok: false, status: 401, error: AUTH_REQUIRED_REASON };
+    }
+    if (response.status === 403) {
+      if (parsed.isJson && isBlueboxLoopbackGuardError(parsed.data)) {
+        return {
+          ok: false,
+          status: 403,
+          error: readErrorFromJson(parsed.data, "Bluebox URL must be loopback-only"),
+        };
+      }
+      auth.clearAuthToken();
+      return { ok: false, status: 403, error: AUTH_REQUIRED_REASON };
+    }
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseVoiceTranscribe(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+export function createHttpTransport(): ControlPlaneTransport {
+  let authToken: string | null = readStoredToken();
+
+  function setAuthToken(token: string | null): void {
+    authToken = token && token.length > 0 ? token : null;
+    writeStoredToken(authToken);
+  }
+
+  const auth: HttpAuthContext = {
+    buildHeaders: (extra) => (authToken ? { ...extra, authorization: `Bearer ${authToken}` } : extra),
+    clearAuthToken: () => setAuthToken(null),
+  };
+
+  return {
+    setAuthToken,
+    getAuthToken: () => authToken,
+    fetchSnapshot: () => fetchSnapshotHttp(auth),
+    postAction: (path, body) => sendActionHttp(auth, "POST", path, body),
+    deleteAction: (path) => sendActionHttp(auth, "DELETE", path),
+    searchArchive: (query) => searchArchiveHttp(auth, query),
+    fetchCheckpoints: (sessionId) => fetchCheckpointsHttp(auth, sessionId),
+    fetchDiff: (sessionId, fromTurn, toTurn) => fetchDiffHttp(auth, sessionId, fromTurn, toTurn),
+    createPairing: (baseUrl) => createPairingHttp(auth, baseUrl),
+    redeemPairing: (code) => redeemPairingHttp(code),
+    fetchVoiceHealth: () => fetchVoiceHealthHttp(auth),
+    speakVoice: (request) => speakVoiceHttp(auth, request),
+    transcribeVoice: (audioWav, mimeType) => transcribeVoiceHttp(auth, audioWav, mimeType),
+    subscribeEvents(onEvent: () => void, onError?: (status?: number) => void): () => void {
+      return openFetchSseStream(
+        "/api/events",
+        auth.buildHeaders({}),
+        (event) => {
+          if (event === "change" || event === "snapshot" || event === "message") {
+            onEvent();
+          }
+        },
+        onError,
+      );
+    },
+    subscribeSessionStream(
+      sessionId: string,
+      onChunk: (chunk: StreamChunkEvent) => void,
+      onError?: (status?: number) => void,
+    ): () => void {
+      if (!sessionId) return () => {};
+      return openFetchSseStream(
+        `/api/sessions/${encodeURIComponent(sessionId)}/stream`,
+        auth.buildHeaders({}),
+        (event, data) => {
+          if (event !== "chunk" && event !== "message") return;
+          const chunk = parseChunkEvent(safeJsonParse(data));
+          if (chunk) onChunk(chunk);
+        },
+        onError,
+      );
+    },
+  };
+}
+
+export const defaultHttpTransport: ControlPlaneTransport = createHttpTransport();

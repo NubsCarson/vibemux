@@ -10,7 +10,9 @@ import {
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
   type StreamChunkEvent,
+  type VoiceSpeakRequest,
 } from "../src/types.ts";
+import { encodePcm16Wav } from "../src/voiceClient.ts";
 
 const opened: { container: HTMLDivElement; root: Root; runtime: ManagedRuntime.ManagedRuntime<Machine, unknown> }[] = [];
 
@@ -335,6 +337,8 @@ afterEach(async () => {
   await closeOpened();
   await page.viewport(1280, 720);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  window.localStorage.removeItem("vibemux_voice_id");
+  window.localStorage.removeItem("vibemux_voice_model");
 });
 
 it("shows honest offline empty state with zero fake data and switches all UiNav panels", async () => {
@@ -782,5 +786,122 @@ it("keeps sidebar brand untruncated and aligns composer controls across 1440px d
   await expect.element(page.getByRole("status", { name: "Selected project" })).toHaveTextContent("alpha");
   await userEvent.click(page.getByRole("button", { name: "Mesh" }));
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("opens frosted-glass Voice Mode panel, loads Bluebox voices, calls /api/voice/speak on Test Voice, and handles Bluebox offline gracefully", async () => {
+  const speakCalls: VoiceSpeakRequest[] = [];
+  let voiceHealthCalls = 0;
+  let blueboxOnline = true;
+  const sampleWav = encodePcm16Wav(new Float32Array(160), 16000, 16000);
+
+  const voiceTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchVoiceHealth: () => {
+      voiceHealthCalls += 1;
+      if (!blueboxOnline) {
+        return Promise.resolve({
+          available: false,
+          blueboxUrl: "http://127.0.0.1:4290",
+          defaultTtsModel: "paradee-8m",
+          defaultSttModel: "phonon-2",
+          defaultVoiceId: "af_heart",
+          ttsModels: ["paradee-8m", "kokoro-82m"],
+          sttModels: ["phonon-2"],
+          voices: [],
+          error: "Bluebox voice engine offline on http://127.0.0.1:4290",
+        });
+      }
+      return Promise.resolve({
+        available: true,
+        blueboxUrl: "http://127.0.0.1:4290",
+        defaultTtsModel: "paradee-8m",
+        defaultSttModel: "phonon-2",
+        defaultVoiceId: "af_heart",
+        ttsModels: ["paradee-8m", "kokoro-82m"],
+        sttModels: ["phonon-2", "parakeet-v3"],
+        voices: [
+          { id: "af_heart", name: "Heart", language: "en-US", engine: "EngineParadee" },
+          { id: "am_michael", name: "Michael", language: "en-US", engine: "EngineKokoro" },
+          { id: "am_puck", name: "Puck", language: "en-US", engine: "EngineParadee" },
+        ],
+      });
+    },
+    speakVoice: (request) => {
+      speakCalls.push(request);
+      return Promise.resolve({
+        ok: true,
+        audio: sampleWav,
+        contentType: "audio/wav",
+        engine: "EngineKokoro",
+        voiceId: request.voiceId ?? "af_heart",
+        latencyMs: 112,
+      });
+    },
+    transcribeVoice: () =>
+      Promise.resolve({
+        ok: true,
+        text: "run typecheck",
+        engine: "SttPhonon2",
+        latencyMs: 140,
+        isFinal: true,
+      }),
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(voiceTransport);
+
+  const voiceToggle = page.getByRole("button", { name: "Voice", exact: true });
+  await expect.element(voiceToggle).toBeVisible();
+  await expect.element(voiceToggle).toHaveAttribute("aria-pressed", "false");
+
+  await userEvent.click(voiceToggle);
+  await expect.element(voiceToggle).toHaveAttribute("aria-pressed", "true");
+  await expect.element(page.getByRole("region", { name: "Voice mode controls" })).toBeVisible();
+  await expect.element(page.getByRole("img", { name: "Live voice audio level meter" })).toBeVisible();
+  await expect.element(page.getByText("Ready", { exact: true })).toBeVisible();
+  expect(voiceHealthCalls).toBe(1);
+
+  const voiceSelect = page.getByLabelText("Voice preset");
+  await expect.element(voiceSelect).toHaveValue("af_heart");
+  await userEvent.selectOptions(voiceSelect, "am_michael");
+  await expect.element(voiceSelect).toHaveValue("am_michael");
+
+  const kokoroBtn = page.getByRole("button", { name: "Kokoro-82M" });
+  await userEvent.click(kokoroBtn);
+  await expect.element(kokoroBtn).toHaveAttribute("aria-pressed", "true");
+
+  const autoSendBtn = page.getByRole("button", { name: "Auto-Send" });
+  await expect.element(autoSendBtn).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(autoSendBtn);
+  await expect.element(autoSendBtn).toHaveAttribute("aria-pressed", "false");
+
+  const speakRepliesBtn = page.getByRole("button", { name: "Speak Replies" });
+  await expect.element(speakRepliesBtn).toHaveAttribute("aria-pressed", "true");
+
+  await userEvent.click(page.getByRole("button", { name: "Test Voice" }));
+  await expect.poll(() => speakCalls.length).toBe(1);
+  expect(speakCalls[0]).toEqual({
+    text: "Vibemux voice mode is live.",
+    voiceId: "am_michael",
+    modelId: "kokoro-82m",
+  });
+
+  await userEvent.click(page.getByRole("button", { name: "Close voice mode" }));
+  await expect.element(page.getByRole("region", { name: "Voice mode controls" })).not.toBeInTheDocument();
+
+  blueboxOnline = false;
+  const offlineVoiceTransport: ControlPlaneTransport = {
+    ...voiceTransport,
+  };
+  await openWith(offlineVoiceTransport);
+  await userEvent.click(page.getByRole("button", { name: "Voice", exact: true }));
+  await expect.element(page.getByText("Bluebox voice engine offline on http://127.0.0.1:4290")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Listen" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "Test Voice" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
 });
