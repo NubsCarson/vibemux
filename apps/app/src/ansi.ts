@@ -401,3 +401,241 @@ export function filterCleanAnsiLines(lines: readonly AnsiLine[]): readonly AnsiL
 
   return filtered;
 }
+
+export type CleanCardKind = "tool" | "edit" | "test" | "command";
+
+export type CleanCardStatus = "ok" | "warn" | "destructive" | "info";
+
+export type CleanOutputBlock =
+  | {
+      readonly kind: "text";
+      readonly id: string;
+      readonly lines: readonly AnsiLine[];
+    }
+  | {
+      readonly kind: "card";
+      readonly id: string;
+      readonly cardKind: CleanCardKind;
+      readonly title: string;
+      readonly subtitle: string;
+      readonly status: CleanCardStatus;
+      readonly lines: readonly AnsiLine[];
+    };
+
+const TOOL_HEADER_RE =
+  /^(?:[●⏺▸▹▶•◆]\s*)?(Read|Edit|MultiEdit|Write|Update|Patch|Bash|Search|Grep|Glob|WebFetch|WebSearch|Task|Agent|Tool|MCP|NotebookEdit)\s*(?:\(|:|\s+\S)/i;
+const GENERIC_TOOL_RE = /^(?:Calling tool|Running tool|\[tool\])\s*[:(]?\s*(.+)$/i;
+const EDIT_TOOL_NAME_RE = /^(?:Edit|MultiEdit|Write|Update|Patch|NotebookEdit)$/i;
+const FILE_EDIT_HEADER_RE =
+  /^(?:diff --git\s+.+|\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*.+|(?:Edited|Modified|Created|Updated|Deleted)\s+(?:\S+\/\S+|\S+\.[a-zA-Z0-9]+))$/;
+const TEST_HEADER_RE =
+  /^(?:RUN\s+v\d|Test Files\s+|Tests\s+\d|(?:PASS|FAIL)\s+\S|(?:✓|✗|×)\s+\S|Test Suite\s+|running\s+\d+\s+tests?\b|test result:\s+)/;
+const TEST_CONTINUATION_RE =
+  /^(?:RUN\s+v\d|Test Files\s+|Tests\s+|Start at\s+|Duration\s+|Transform\s+|(?:PASS|FAIL)\s+|(?:✓|✗|×)\s+|test\s+\S+\s+\.\.\.|test result:\s+|Executed\s+\d+|AssertionError|Expected|Received|❯\s+|\s{2,}\S|\t)/;
+const COMMAND_HEADER_RE = /^(?:(?:\$|❯)\s+\S|(?:Command|Running):\s+\S)/;
+const TREE_OR_INDENT_RE = /^(?:[⎿└├│]|\s{2,}\S|\t)/;
+const DIFF_BODY_RE = /^(?:diff --git\s+|index\s+[0-9a-f]|---\s+|\+\+\+\s+|@@\s+|[+-]|\\ No newline|[⎿└├│]|\s{2,}\S|\t)/;
+const CODE_FENCE_RE = /^```([a-zA-Z0-9_-]*)\s*$/;
+
+function stripLeadingMarker(text: string): string {
+  return text.replace(/^[●⏺▸▹▶•◆]\s*/, "").trim();
+}
+
+function classifyCardStart(trimmed: string): {
+  readonly cardKind: CleanCardKind;
+  readonly title: string;
+} | null {
+  if (CODE_FENCE_RE.test(trimmed)) {
+    const lang = trimmed.slice(3).trim();
+    return {
+      cardKind: "command",
+      title: lang ? `Code (${lang})` : "Code Block",
+    };
+  }
+  if (FILE_EDIT_HEADER_RE.test(trimmed)) {
+    const gitMatch = /^diff --git\s+a\/(\S+)\s+b\/(\S+)/.exec(trimmed);
+    const title = gitMatch ? `Diff ${gitMatch[2]}` : trimmed;
+    return { cardKind: "edit", title };
+  }
+  const toolMatch = TOOL_HEADER_RE.exec(trimmed);
+  if (toolMatch) {
+    const toolName = toolMatch[1] ?? "Tool";
+    const cardKind: CleanCardKind = EDIT_TOOL_NAME_RE.test(toolName) ? "edit" : "tool";
+    return { cardKind, title: stripLeadingMarker(trimmed) };
+  }
+  const genericTool = GENERIC_TOOL_RE.exec(trimmed);
+  if (genericTool) {
+    return { cardKind: "tool", title: stripLeadingMarker(trimmed) };
+  }
+  if (TEST_HEADER_RE.test(trimmed)) {
+    return { cardKind: "test", title: trimmed };
+  }
+  if (COMMAND_HEADER_RE.test(trimmed)) {
+    return { cardKind: "command", title: trimmed };
+  }
+  return null;
+}
+
+function summarizeCard(
+  cardKind: CleanCardKind,
+  lines: readonly AnsiLine[],
+): { readonly subtitle: string; readonly status: CleanCardStatus } {
+  const plainLines = lines.map((line) => linePlainText(line).trim());
+  if (cardKind === "edit") {
+    let additions = 0;
+    let deletions = 0;
+    for (const text of plainLines) {
+      if (text.startsWith("+") && !text.startsWith("+++")) additions += 1;
+      else if (text.startsWith("-") && !text.startsWith("---")) deletions += 1;
+    }
+    const diffPart = additions > 0 || deletions > 0 ? `+${additions} -${deletions} · ` : "";
+    return {
+      subtitle: `${diffPart}${lines.length} ${lines.length === 1 ? "line" : "lines"}`,
+      status: "info",
+    };
+  }
+  if (cardKind === "test") {
+    let failed = 0;
+    let passed = 0;
+    for (const text of plainLines) {
+      if (/^(?:FAIL|✗|×)\b/.test(text) || /\b[1-9]\d*\s+failed\b/i.test(text)) failed += 1;
+      else if (/^(?:PASS|✓)\b/.test(text) || /\b\d+\s+passed\b/i.test(text)) passed += 1;
+    }
+    if (failed > 0) {
+      return {
+        subtitle: `${failed} failed · ${lines.length} lines`,
+        status: "destructive",
+      };
+    }
+    if (passed > 0) {
+      return {
+        subtitle: `${passed} passed · ${lines.length} lines`,
+        status: "ok",
+      };
+    }
+    return {
+      subtitle: `${lines.length} ${lines.length === 1 ? "line" : "lines"}`,
+      status: "info",
+    };
+  }
+  const hasError = plainLines.some((text) => /\b(?:error|failed|exception|exit code [1-9])\b/i.test(text));
+  return {
+    subtitle: `${lines.length} ${lines.length === 1 ? "line" : "lines"}`,
+    status: hasError ? "warn" : cardKind === "tool" ? "ok" : "info",
+  };
+}
+
+export function groupCleanAnsiBlocks(lines: readonly AnsiLine[]): readonly CleanOutputBlock[] {
+  if (lines.length === 0) return [];
+  const blocks: CleanOutputBlock[] = [];
+  let textBuffer: AnsiLine[] = [];
+
+  function flushText(): void {
+    if (textBuffer.length === 0) return;
+    const first = textBuffer[0];
+    blocks.push({
+      kind: "text",
+      id: `text:${first?.number ?? blocks.length}`,
+      lines: textBuffer,
+    });
+    textBuffer = [];
+  }
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line) {
+      i += 1;
+      continue;
+    }
+    const plain = linePlainText(line);
+    const trimmed = plain.trim();
+    const cardStart = trimmed.length > 0 ? classifyCardStart(trimmed) : null;
+
+    if (!cardStart) {
+      textBuffer.push(line);
+      i += 1;
+      continue;
+    }
+
+    flushText();
+    const cardLines: AnsiLine[] = [line];
+
+    if (CODE_FENCE_RE.test(trimmed)) {
+      i += 1;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (!next) break;
+        cardLines.push(next);
+        i += 1;
+        if (CODE_FENCE_RE.test(linePlainText(next).trim())) break;
+      }
+    } else if (cardStart.cardKind === "edit") {
+      i += 1;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (!next) break;
+        const nextPlain = linePlainText(next);
+        const nextTrimmed = nextPlain.trim();
+        if (nextTrimmed.length === 0) break;
+        if (
+          !nextTrimmed.startsWith("diff --git") &&
+          classifyCardStart(nextTrimmed) !== null &&
+          !DIFF_BODY_RE.test(nextPlain)
+        ) {
+          break;
+        }
+        if (!DIFF_BODY_RE.test(nextPlain)) break;
+        cardLines.push(next);
+        i += 1;
+      }
+    } else if (cardStart.cardKind === "test") {
+      i += 1;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (!next) break;
+        const nextPlain = linePlainText(next);
+        const nextTrimmed = nextPlain.trim();
+        if (nextTrimmed.length === 0) {
+          const afterBlank = lines[i + 1];
+          if (afterBlank && TEST_CONTINUATION_RE.test(linePlainText(afterBlank))) {
+            cardLines.push(next);
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        if (!TEST_CONTINUATION_RE.test(nextPlain)) break;
+        cardLines.push(next);
+        i += 1;
+      }
+    } else {
+      i += 1;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (!next) break;
+        const nextPlain = linePlainText(next);
+        const nextTrimmed = nextPlain.trim();
+        if (nextTrimmed.length === 0) break;
+        if (classifyCardStart(nextTrimmed) !== null) break;
+        if (cardStart.cardKind === "tool" && !TREE_OR_INDENT_RE.test(nextPlain)) break;
+        cardLines.push(next);
+        i += 1;
+      }
+    }
+
+    const summary = summarizeCard(cardStart.cardKind, cardLines);
+    blocks.push({
+      kind: "card",
+      id: `card:${line.number}:${cardStart.cardKind}`,
+      cardKind: cardStart.cardKind,
+      title: cardStart.title,
+      subtitle: summary.subtitle,
+      status: summary.status,
+      lines: cardLines,
+    });
+  }
+
+  flushText();
+  return blocks;
+}

@@ -41,7 +41,10 @@ lemma setNodeOnline_ensures(b: BridgeState, nodeId: string, online: bool)
   ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> alwaysApprovalAndAuditInvariant(setNodeOnline(b, nodeId, online)))
   ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> alwaysHumanOnlyDecisions(setNodeOnline(b, nodeId, online)))
   ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> alwaysUniqueTaskIds(setNodeOnline(b, nodeId, online)))
+  ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> alwaysPostureValid(setNodeOnline(b, nodeId, online)))
+  ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> alwaysParanoidTasksNeedApproval(setNodeOnline(b, nodeId, online)))
   ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> stepAuditAndTasksMonotonic(b, setNodeOnline(b, nodeId, online)))
+  ensures (inv(b) ==> canSetNodeOnline(b, nodeId, online) ==> stepAgentNeverChangesPosture(b, "setNodeOnline", setNodeOnline(b, nodeId, online)))
 {
   if inv(b) && canSetNodeOnline(b, nodeId, online) {
     var after := setNodeOnline(b, nodeId, online);
@@ -60,11 +63,17 @@ lemma requestTask_ensures(b: BridgeState, taskId: string, idempotencyKey: string
   ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> alwaysApprovalAndAuditInvariant(requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
   ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> alwaysHumanOnlyDecisions(requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
   ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> alwaysUniqueTaskIds(requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
+  ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> alwaysPostureValid(requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
+  ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> alwaysParanoidTasksNeedApproval(requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
   ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> stepAuditAndTasksMonotonic(b, requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
+  ensures (inv(b) ==> canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) ==> stepAgentNeverChangesPosture(b, "requestTask", requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval)))
 {
   if inv(b) && canRequestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval) {
     var after := requestTask(b, taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval);
-    var added := BridgeTask(taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval, !(requiresApproval), BridgeActor.ActorAgent, (if requiresApproval then BridgeTaskStatus.TaskPendingApproval else BridgeTaskStatus.TaskQueued), "");
+    var local_2 := (b.posture.PostureParanoid? || (if b.posture.PostureAutonomous? then false else requiresApproval));
+    var local_3 := (if b.posture.PostureParanoid? then false else (b.posture.PostureAutonomous? || !(requiresApproval)));
+    var local_4 := (if b.posture.PostureAutonomous? then BridgeActor.ActorHuman else BridgeActor.ActorAgent);
+    var added := BridgeTask(taskId, idempotencyKey, fromAgent, toAgent, targetNodeId, requiresApproval, local_3, local_4, (if local_2 then BridgeTaskStatus.TaskPendingApproval else BridgeTaskStatus.TaskQueued), b.posture, "");
     assert after.tasks == b.tasks + [added];
     UniqueTaskIdsBridge(b);
     UniqueTaskIdsBridge(after);
@@ -87,7 +96,10 @@ lemma approveTask_ensures(b: BridgeState, taskId: string, by_: BridgeActor)
   ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> alwaysApprovalAndAuditInvariant(approveTask(b, taskId, by_)))
   ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> alwaysHumanOnlyDecisions(approveTask(b, taskId, by_)))
   ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> alwaysUniqueTaskIds(approveTask(b, taskId, by_)))
+  ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> alwaysPostureValid(approveTask(b, taskId, by_)))
+  ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> alwaysParanoidTasksNeedApproval(approveTask(b, taskId, by_)))
   ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> stepAuditAndTasksMonotonic(b, approveTask(b, taskId, by_)))
+  ensures (inv(b) ==> canApproveTask(b, taskId, by_) ==> stepAgentNeverChangesPosture(b, "approveTask", approveTask(b, taskId, by_)))
 {
   if inv(b) && canApproveTask(b, taskId, by_) {
     var after := approveTask(b, taskId, by_);
@@ -99,7 +111,10 @@ lemma rejectTask_ensures(b: BridgeState, taskId: string, by_: BridgeActor)
   ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> alwaysApprovalAndAuditInvariant(rejectTask(b, taskId, by_)))
   ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> alwaysHumanOnlyDecisions(rejectTask(b, taskId, by_)))
   ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> alwaysUniqueTaskIds(rejectTask(b, taskId, by_)))
+  ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> alwaysPostureValid(rejectTask(b, taskId, by_)))
+  ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> alwaysParanoidTasksNeedApproval(rejectTask(b, taskId, by_)))
   ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> stepAuditAndTasksMonotonic(b, rejectTask(b, taskId, by_)))
+  ensures (inv(b) ==> canRejectTask(b, taskId, by_) ==> stepAgentNeverChangesPosture(b, "rejectTask", rejectTask(b, taskId, by_)))
 {
   if inv(b) && canRejectTask(b, taskId, by_) {
     var after := rejectTask(b, taskId, by_);
@@ -111,7 +126,10 @@ lemma startTask_ensures(b: BridgeState, taskId: string)
   ensures (inv(b) ==> canStartTask(b, taskId) ==> alwaysApprovalAndAuditInvariant(startTask(b, taskId)))
   ensures (inv(b) ==> canStartTask(b, taskId) ==> alwaysHumanOnlyDecisions(startTask(b, taskId)))
   ensures (inv(b) ==> canStartTask(b, taskId) ==> alwaysUniqueTaskIds(startTask(b, taskId)))
+  ensures (inv(b) ==> canStartTask(b, taskId) ==> alwaysPostureValid(startTask(b, taskId)))
+  ensures (inv(b) ==> canStartTask(b, taskId) ==> alwaysParanoidTasksNeedApproval(startTask(b, taskId)))
   ensures (inv(b) ==> canStartTask(b, taskId) ==> stepAuditAndTasksMonotonic(b, startTask(b, taskId)))
+  ensures (inv(b) ==> canStartTask(b, taskId) ==> stepAgentNeverChangesPosture(b, "startTask", startTask(b, taskId)))
 {
   if inv(b) && canStartTask(b, taskId) {
     var after := startTask(b, taskId);
@@ -119,6 +137,7 @@ lemma startTask_ensures(b: BridgeState, taskId: string)
     var matched :| matched in b.tasks && matched.taskId == taskId && matched.status.TaskQueued?;
     forall t | t in after.tasks
       ensures nodeExists(after.nodes, t.targetNodeId) && (!(((t.status.TaskQueued? || t.status.TaskRunning?) || t.status.TaskCompleted?)) || (!(t.requiresApproval) || t.approved))
+      ensures !(t.requestedPosture.PostureParanoid?) || ((!(((t.status.TaskQueued? || t.status.TaskRunning?) || t.status.TaskCompleted?)) || (t.approved && t.decidedBy.ActorHuman?)) && (!(t.approved) || t.decidedBy.ActorHuman?))
     {
       var i :| 0 <= i < |after.tasks| && after.tasks[i] == t;
       assert b.tasks[i] in b.tasks;
@@ -133,7 +152,10 @@ lemma completeTask_ensures(b: BridgeState, taskId: string, summary: string)
   ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> alwaysApprovalAndAuditInvariant(completeTask(b, taskId, summary)))
   ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> alwaysHumanOnlyDecisions(completeTask(b, taskId, summary)))
   ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> alwaysUniqueTaskIds(completeTask(b, taskId, summary)))
+  ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> alwaysPostureValid(completeTask(b, taskId, summary)))
+  ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> alwaysParanoidTasksNeedApproval(completeTask(b, taskId, summary)))
   ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> stepAuditAndTasksMonotonic(b, completeTask(b, taskId, summary)))
+  ensures (inv(b) ==> canCompleteTask(b, taskId, summary) ==> stepAgentNeverChangesPosture(b, "completeTask", completeTask(b, taskId, summary)))
 {
   if inv(b) && canCompleteTask(b, taskId, summary) {
     var after := completeTask(b, taskId, summary);
@@ -141,6 +163,7 @@ lemma completeTask_ensures(b: BridgeState, taskId: string, summary: string)
     var matched :| matched in b.tasks && matched.taskId == taskId && matched.status.TaskRunning?;
     forall t | t in after.tasks
       ensures nodeExists(after.nodes, t.targetNodeId) && (!(((t.status.TaskQueued? || t.status.TaskRunning?) || t.status.TaskCompleted?)) || (!(t.requiresApproval) || t.approved))
+      ensures !(t.requestedPosture.PostureParanoid?) || ((!(((t.status.TaskQueued? || t.status.TaskRunning?) || t.status.TaskCompleted?)) || (t.approved && t.decidedBy.ActorHuman?)) && (!(t.approved) || t.decidedBy.ActorHuman?))
     {
       var i :| 0 <= i < |after.tasks| && after.tasks[i] == t;
       assert b.tasks[i] in b.tasks;
@@ -155,7 +178,10 @@ lemma failTask_ensures(b: BridgeState, taskId: string, summary: string)
   ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> alwaysApprovalAndAuditInvariant(failTask(b, taskId, summary)))
   ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> alwaysHumanOnlyDecisions(failTask(b, taskId, summary)))
   ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> alwaysUniqueTaskIds(failTask(b, taskId, summary)))
+  ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> alwaysPostureValid(failTask(b, taskId, summary)))
+  ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> alwaysParanoidTasksNeedApproval(failTask(b, taskId, summary)))
   ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> stepAuditAndTasksMonotonic(b, failTask(b, taskId, summary)))
+  ensures (inv(b) ==> canFailTask(b, taskId, summary) ==> stepAgentNeverChangesPosture(b, "failTask", failTask(b, taskId, summary)))
 {
   if inv(b) && canFailTask(b, taskId, summary) {
     var after := failTask(b, taskId, summary);

@@ -135,20 +135,23 @@ project.root_object.package_references << pkg_ref
 sources_group = project.main_group.new_group('Sources', 'Sources')
 mac_group = sources_group.new_group('VibemuxMac', 'VibemuxMac')
 ios_group = sources_group.new_group('VibemuxIOS', 'VibemuxIOS')
+live_activity_group = sources_group.new_group('VibemuxLiveActivity', 'VibemuxLiveActivity')
 config_group = project.main_group.new_group('Config', 'Config')
 resources_group = project.main_group.new_group('Resources', 'Resources')
 
 mac_app_file = mac_group.new_file('VibemuxMacApp.swift')
 ios_app_file = ios_group.new_file('VibemuxIOSApp.swift')
+live_activity_file = live_activity_group.new_file('VibemuxLiveActivityBundle.swift')
 config_group.new_file('VibemuxMac-Info.plist')
 config_group.new_file('VibemuxIOS-Info.plist')
+config_group.new_file('VibemuxLiveActivity-Info.plist')
 config_group.new_file('VibemuxMac.entitlements')
 assets_ref = resources_group.new_file('Assets.xcassets')
 
-def attach_vibemux_kit(project, target, pkg_ref)
+def attach_package_product(project, target, pkg_ref, product_name)
   dep = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
   dep.package = pkg_ref
-  dep.product_name = 'VibemuxKit'
+  dep.product_name = product_name
   target.package_product_dependencies << dep
 
   build_file = project.new(Xcodeproj::Project::Object::PBXBuildFile)
@@ -173,7 +176,7 @@ common_settings = {
 mac_target = project.new_target(:application, 'VibemuxMac', :osx, '26.0')
 mac_target.add_file_references([mac_app_file])
 mac_target.resources_build_phase.add_file_reference(assets_ref)
-attach_vibemux_kit(project, mac_target, pkg_ref)
+attach_package_product(project, mac_target, pkg_ref, 'VibemuxKit')
 
 mac_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
@@ -189,11 +192,42 @@ mac_target.build_configurations.each do |cfg|
   )
 end
 
-# Target 2: VibemuxIOS (iOS 26 Liquid Glass Companion for iPhone 16 Pro & Simulator)
+# Target 2: VibemuxLiveActivity (iOS 26 Dynamic Island & Lock Screen Live Activity Widget Extension)
+live_activity_target = project.new_target(:app_extension, 'VibemuxLiveActivity', :ios, '26.0')
+live_activity_target.add_file_references([live_activity_file])
+attach_package_product(project, live_activity_target, pkg_ref, 'VibemuxLiveActivityKit')
+
+live_activity_target.build_configurations.each do |cfg|
+  cfg.build_settings.merge!(common_settings)
+  cfg.build_settings.delete('ASSETCATALOG_COMPILER_APPICON_NAME')
+  cfg.build_settings.merge!(
+    'PRODUCT_NAME' => 'VibemuxLiveActivity',
+    'PRODUCT_BUNDLE_IDENTIFIER' => 'com.nubs.vibemux.ios.LiveActivity',
+    'INFOPLIST_FILE' => 'Config/VibemuxLiveActivity-Info.plist',
+    'INFOPLIST_KEY_CFBundleDisplayName' => 'Vibemux Live Activity',
+    'IPHONEOS_DEPLOYMENT_TARGET' => '26.0',
+    'SDKROOT' => 'iphoneos',
+    'SUPPORTED_PLATFORMS' => 'iphoneos iphonesimulator',
+    'TARGETED_DEVICE_FAMILY' => '1,2',
+    'SUPPORTS_MACCATALYST' => 'NO',
+    'APPLICATION_EXTENSION_API_ONLY' => 'YES',
+    'SKIP_INSTALL' => 'YES',
+    'LD_RUNPATH_SEARCH_PATHS' => ['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']
+  )
+end
+
+# Target 3: VibemuxIOS (iOS 26 Liquid Glass Companion for iPhone 16 Pro & Simulator)
 ios_target = project.new_target(:application, 'VibemuxIOS', :ios, '26.0')
 ios_target.add_file_references([ios_app_file])
 ios_target.resources_build_phase.add_file_reference(assets_ref)
-attach_vibemux_kit(project, ios_target, pkg_ref)
+attach_package_product(project, ios_target, pkg_ref, 'VibemuxKit')
+
+# Embed VibemuxLiveActivity.appex into VibemuxIOS PlugIns
+ios_target.add_dependency(live_activity_target)
+embed_phase = ios_target.new_copy_files_build_phase('Embed Foundation Extensions')
+embed_phase.dst_subfolder_spec = '13' # PlugIns
+embed_build_file = embed_phase.add_file_reference(live_activity_target.product_reference)
+embed_build_file.settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
 
 ios_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
@@ -206,7 +240,8 @@ ios_target.build_configurations.each do |cfg|
     'SDKROOT' => 'iphoneos',
     'SUPPORTED_PLATFORMS' => 'iphoneos iphonesimulator',
     'TARGETED_DEVICE_FAMILY' => '1,2',
-    'SUPPORTS_MACCATALYST' => 'NO'
+    'SUPPORTS_MACCATALYST' => 'NO',
+    'ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES' => 'YES'
   )
 end
 
@@ -221,8 +256,11 @@ project.save
 [mac_target, ios_target].each do |target|
   scheme = Xcodeproj::XCScheme.new
   scheme.add_build_target(target)
+  if target == ios_target
+    scheme.add_build_target(live_activity_target)
+  end
   scheme.set_launch_target(target)
   scheme.save_as(PROJ_PATH, target.name, true)
 end
 
-puts "==> Generated #{PROJ_PATH} with targets: VibemuxMac, VibemuxIOS"
+puts "==> Generated #{PROJ_PATH} with targets: VibemuxMac, VibemuxIOS, VibemuxLiveActivity"

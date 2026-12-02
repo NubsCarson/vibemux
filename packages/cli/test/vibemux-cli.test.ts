@@ -1837,4 +1837,147 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(binDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("posture, config (show/set-webhook/init-lua), attach, and send --mode raw commands work end-to-end", async () => {
+    const dataDir = makeTempDir("vibemux-cli-waveb-data-");
+    const repoDir = makeTempDir("vibemux-cli-waveb-repo-");
+    const workDir = makeTempDir("vibemux-cli-waveb-work-");
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    try {
+      const postureInit = await runJson<{ readonly ok: true; readonly posture: string }>([
+        "posture",
+        "--url",
+        running.url,
+      ]);
+      expect(postureInit.code).toBe(0);
+      expect(postureInit.payload.data?.posture).toBe("supervised");
+
+      const postureParanoid = await runJson<{ readonly ok: true; readonly posture: string }>([
+        "posture",
+        "paranoid",
+        "--url",
+        running.url,
+      ]);
+      expect(postureParanoid.code).toBe(0);
+      expect(postureParanoid.payload.data?.posture).toBe("paranoid");
+
+      const postureAuto = await runJson<{ readonly ok: true; readonly posture: string }>([
+        "posture",
+        "autonomous",
+        "--url",
+        running.url,
+      ]);
+      expect(postureAuto.code).toBe(0);
+      expect(postureAuto.payload.data?.posture).toBe("autonomous");
+
+      const postureBad = await runJson(["posture", "invalid-mode", "--url", running.url]);
+      expect(postureBad.code).toBe(2);
+      expect(postureBad.payload.ok).toBe(false);
+
+      const cfgShow = await runJson<{
+        readonly ok: true;
+        readonly initLuaPresent: boolean;
+        readonly config: { readonly terminal: { readonly defaultMode: string } };
+      }>(["config", "show", "--url", running.url]);
+      expect(cfgShow.code).toBe(0);
+      expect(cfgShow.payload.data?.initLuaPresent).toBe(false);
+      expect(cfgShow.payload.data?.config.terminal.defaultMode).toBe("clean");
+
+      const cfgWebhook = await runJson<{
+        readonly ok: true;
+        readonly config: {
+          readonly notifications: {
+            readonly webhookUrl?: string;
+            readonly webhookBearer?: string;
+            readonly onBlocked: boolean;
+            readonly onApproval: boolean;
+            readonly onDone: boolean;
+          };
+        };
+      }>([
+        "config",
+        "set-webhook",
+        "https://ntfy.sh/vibemux-cli-test",
+        "--bearer",
+        "cli-secret-token-xyz",
+        "--on-done",
+        "true",
+        "--url",
+        running.url,
+      ]);
+      expect(cfgWebhook.code).toBe(0);
+      expect(cfgWebhook.payload.data?.config.notifications.webhookUrl).toBe("https://ntfy.sh/vibemux-cli-test");
+      expect(cfgWebhook.payload.data?.config.notifications.webhookBearer).toBe("***");
+      expect(cfgWebhook.payload.data?.config.notifications.onDone).toBe(true);
+
+      const cfgInitLua = await runJson<{
+        readonly ok: true;
+        readonly initLuaPresent: boolean;
+        readonly initLuaRaw?: string;
+      }>(["config", "init-lua", "--url", running.url]);
+      expect(cfgInitLua.code).toBe(0);
+      expect(cfgInitLua.payload.data?.initLuaPresent).toBe(true);
+      expect(cfgInitLua.payload.data?.initLuaRaw?.includes("vibemux.setup")).toBe(true);
+
+      const customLuaPath = path.join(workDir, "custom.lua");
+      fs.writeFileSync(customLuaPath, 'vibemux.setup { terminal = { defaultMode = "terminal", fontSize = 15 } }\n', "utf8");
+      const cfgCustomLua = await runJson<{
+        readonly ok: true;
+        readonly config: { readonly terminal: { readonly defaultMode: string; readonly fontSize?: number } };
+      }>(["config", "init-lua", "--file", customLuaPath, "--url", running.url]);
+      expect(cfgCustomLua.code).toBe(0);
+      expect(cfgCustomLua.payload.data?.config.terminal.defaultMode).toBe("terminal");
+      expect(cfgCustomLua.payload.data?.config.terminal.fontSize).toBe(15);
+
+      await running.daemon.registerProject({ id: "cli-waveb", name: "CLI Wave B", rootPath: repoDir, harness: "shell" });
+
+      const samplePng = path.join(workDir, "capture.png");
+      fs.writeFileSync(samplePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]));
+      const attachRes = await runJson<{
+        readonly ok: true;
+        readonly attachment: {
+          readonly id: string;
+          readonly sessionId: string;
+          readonly filename: string;
+          readonly mimeType: string;
+          readonly bytes: number;
+          readonly path: string;
+          readonly url: string;
+        };
+      }>(["attach", "cli-waveb", samplePng, "--url", running.url]);
+      expect(attachRes.code).toBe(0);
+      expect(attachRes.payload.data?.attachment.filename).toBe("capture.png");
+      expect(attachRes.payload.data?.attachment.mimeType).toBe("image/png");
+      expect(attachRes.payload.data?.attachment.bytes).toBe(10);
+      expect(fs.existsSync(attachRes.payload.data?.attachment.path ?? "")).toBe(true);
+
+      const symlinkPng = path.join(workDir, "link.png");
+      fs.symlinkSync(samplePng, symlinkPng);
+      const attachSymlink = await runJson(["attach", "cli-waveb", symlinkPng, "--url", running.url]);
+      expect(attachSymlink.code).toBe(1);
+      expect(attachSymlink.payload.ok).toBe(false);
+
+      const rawSend = await runJson<{ readonly sent: boolean; readonly routedToSessionId?: string }>([
+        "send",
+        "cli-waveb",
+        "echo CLI_RAW_OK\n",
+        "--mode",
+        "raw",
+        "--url",
+        running.url,
+      ]);
+      expect(rawSend.code).toBe(0);
+      expect(rawSend.payload.data?.sent).toBe(true);
+    } finally {
+      await running.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

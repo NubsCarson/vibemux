@@ -1,4 +1,5 @@
 import Foundation
+@_exported import VibemuxLiveActivityKit
 
 // MARK: - Core Enums (matching @vibemux/core & @vibemux/daemon)
 
@@ -72,6 +73,45 @@ public enum SendMode: String, Codable, Sendable, CaseIterable, Hashable {
     case auto
     case queue
     case immediate
+    case raw
+}
+
+public enum SafetyPosture: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case paranoid
+    case supervised
+    case autonomous
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .paranoid: "Paranoid"
+        case .supervised: "Supervised"
+        case .autonomous: "Autonomous"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .paranoid: "Every bridge task requires explicit human approval."
+        case .supervised: "Approves safe local work; prompts when approval is requested."
+        case .autonomous: "Auto-executes bridge tasks on online capable nodes (human-enabled)."
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .paranoid: "lock.shield.fill"
+        case .supervised: "checkmark.shield.fill"
+        case .autonomous: "bolt.shield.fill"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = SafetyPosture(rawValue: raw) ?? .supervised
+    }
 }
 
 public enum VerifyTarget: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
@@ -82,13 +122,6 @@ public enum VerifyTarget: String, Codable, Sendable, CaseIterable, Hashable, Ide
     case browser
 
     public var id: String { rawValue }
-}
-
-public enum Osc7501State: String, Codable, Sendable, CaseIterable, Hashable {
-    case idle
-    case working
-    case blocked
-    case done
 }
 
 public enum SessionDisplayStatus: String, Codable, Sendable, CaseIterable, Hashable {
@@ -193,8 +226,32 @@ public enum BridgeActor: String, Codable, Sendable, Hashable {
 public enum TerminalRenderMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
     case clean = "Clean"
     case raw = "Raw"
+    case terminal = "Terminal"
 
     public var id: String { rawValue }
+
+    public var wireValue: String {
+        rawValue.lowercased()
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .clean: "sparkles.rectangle.stack"
+        case .raw: "doc.plaintext"
+        case .terminal: "apple.terminal"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "clean": self = .clean
+        case "raw": self = .raw
+        case "terminal": self = .terminal
+        default: self = .clean
+        }
+    }
 }
 
 public enum McpAttachmentKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
@@ -734,6 +791,7 @@ public struct AuditRecord: Codable, Sendable, Hashable, Identifiable {
 public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
     public let connected: Bool
     public let version: String
+    public let posture: SafetyPosture
     public let daemon: DaemonRuntimeInfo
     public let projects: [ProjectRecord]
     public let sessions: [SessionRecord]
@@ -749,6 +807,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
     public init(
         connected: Bool,
         version: String,
+        posture: SafetyPosture = .supervised,
         daemon: DaemonRuntimeInfo,
         projects: [ProjectRecord],
         sessions: [SessionRecord],
@@ -763,6 +822,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
     ) {
         self.connected = connected
         self.version = version
+        self.posture = posture
         self.daemon = daemon
         self.projects = projects
         self.sessions = sessions
@@ -774,6 +834,41 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         self.tasks = tasks
         self.mcpAttachments = mcpAttachments
         self.audit = audit
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case connected
+        case version
+        case posture
+        case daemon
+        case projects
+        case sessions
+        case accounts
+        case quotaPolicy
+        case worktrees
+        case disk
+        case nodes
+        case tasks
+        case mcpAttachments
+        case audit
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.connected = try c.decode(Bool.self, forKey: .connected)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.posture = try c.decodeIfPresent(SafetyPosture.self, forKey: .posture) ?? .supervised
+        self.daemon = try c.decode(DaemonRuntimeInfo.self, forKey: .daemon)
+        self.projects = try c.decode([ProjectRecord].self, forKey: .projects)
+        self.sessions = try c.decode([SessionRecord].self, forKey: .sessions)
+        self.accounts = try c.decode([AccountRecord].self, forKey: .accounts)
+        self.quotaPolicy = try c.decode(QuotaPolicySnapshot.self, forKey: .quotaPolicy)
+        self.worktrees = try c.decode([WorktreeRecord].self, forKey: .worktrees)
+        self.disk = try c.decode(DiskSnapshot.self, forKey: .disk)
+        self.nodes = try c.decode([NodeRecord].self, forKey: .nodes)
+        self.tasks = try c.decode([BridgeTaskRecord].self, forKey: .tasks)
+        self.mcpAttachments = try c.decode([McpAttachmentRecord].self, forKey: .mcpAttachments)
+        self.audit = try c.decode([AuditRecord].self, forKey: .audit)
     }
 }
 
@@ -1601,4 +1696,632 @@ public struct SshSessionResponse: Codable, Sendable, Hashable {
     public let host: String
     public let session: SessionRecord
     public let project: ProjectRecord
+}
+
+// MARK: - Wave B: Safety Posture, Resize, Attachments & Config / init.lua DTOs
+
+public struct PostureResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let posture: SafetyPosture
+
+    public init(ok: Bool = true, posture: SafetyPosture) {
+        self.ok = ok
+        self.posture = posture
+    }
+}
+
+public struct SessionResizeResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let cols: Int
+    public let rows: Int
+
+    public init(ok: Bool = true, cols: Int, rows: Int) {
+        self.ok = ok
+        self.cols = cols
+        self.rows = rows
+    }
+}
+
+public struct AttachmentRecord: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let sessionId: String
+    public let filename: String
+    public let mimeType: String
+    public let bytes: Int
+    public let path: String
+    public let url: String
+    public let createdAt: Double
+
+    public var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+
+    public var formattedBytes: String {
+        if bytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+        }
+        if bytes >= 1024 {
+            return "\(max(1, bytes / 1024)) KB"
+        }
+        return "\(bytes) B"
+    }
+
+    public var promptTag: String {
+        "[Attached image: \(path)]"
+    }
+
+    public init(
+        id: String,
+        sessionId: String,
+        filename: String,
+        mimeType: String,
+        bytes: Int,
+        path: String,
+        url: String,
+        createdAt: Double
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.filename = filename
+        self.mimeType = mimeType
+        self.bytes = bytes
+        self.path = path
+        self.url = url
+        self.createdAt = createdAt
+    }
+}
+
+public struct AttachmentUploadResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let attachment: AttachmentRecord
+}
+
+public struct AttachmentsListResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let attachments: [AttachmentRecord]
+}
+
+public struct DaemonVoiceConfig: Codable, Sendable, Hashable {
+    public var defaultVoiceId: String?
+    public var defaultTtsModel: String?
+    public var defaultSttModel: String?
+    public var handsFreeDefault: Bool?
+
+    public init(
+        defaultVoiceId: String? = nil,
+        defaultTtsModel: String? = nil,
+        defaultSttModel: String? = nil,
+        handsFreeDefault: Bool? = nil
+    ) {
+        self.defaultVoiceId = defaultVoiceId
+        self.defaultTtsModel = defaultTtsModel
+        self.defaultSttModel = defaultSttModel
+        self.handsFreeDefault = handsFreeDefault
+    }
+}
+
+public struct DaemonNotificationsConfig: Codable, Sendable, Hashable {
+    public var webhookUrl: String?
+    public var webhookBearer: String?
+    public var onBlocked: Bool
+    public var onApproval: Bool
+    public var onDone: Bool
+
+    public init(
+        webhookUrl: String? = nil,
+        webhookBearer: String? = nil,
+        onBlocked: Bool = true,
+        onApproval: Bool = true,
+        onDone: Bool = false
+    ) {
+        self.webhookUrl = webhookUrl
+        self.webhookBearer = webhookBearer
+        self.onBlocked = onBlocked
+        self.onApproval = onApproval
+        self.onDone = onDone
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case webhookUrl
+        case webhookBearer
+        case onBlocked
+        case onApproval
+        case onDone
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.webhookUrl = try c.decodeIfPresent(String.self, forKey: .webhookUrl)
+        self.webhookBearer = try c.decodeIfPresent(String.self, forKey: .webhookBearer)
+        self.onBlocked = try c.decodeIfPresent(Bool.self, forKey: .onBlocked) ?? true
+        self.onApproval = try c.decodeIfPresent(Bool.self, forKey: .onApproval) ?? true
+        self.onDone = try c.decodeIfPresent(Bool.self, forKey: .onDone) ?? false
+    }
+}
+
+public struct DaemonTerminalConfig: Codable, Sendable, Hashable {
+    public var defaultMode: String
+    public var fontSize: Int?
+
+    public init(defaultMode: String = "clean", fontSize: Int? = nil) {
+        self.defaultMode = defaultMode
+        self.fontSize = fontSize
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case defaultMode
+        case fontSize
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.defaultMode = try c.decodeIfPresent(String.self, forKey: .defaultMode) ?? "clean"
+        self.fontSize = try c.decodeIfPresent(Int.self, forKey: .fontSize)
+    }
+}
+
+public struct DaemonConfigHook: Codable, Sendable, Hashable, Identifiable {
+    public var event: String
+    public var webhookUrl: String?
+    public var messageTemplate: String?
+
+    public var id: String { "\(event)-\(webhookUrl ?? "")-\(messageTemplate ?? "")" }
+
+    public init(event: String, webhookUrl: String? = nil, messageTemplate: String? = nil) {
+        self.event = event
+        self.webhookUrl = webhookUrl
+        self.messageTemplate = messageTemplate
+    }
+}
+
+public struct DaemonUserConfig: Codable, Sendable, Hashable {
+    public var voice: DaemonVoiceConfig
+    public var notifications: DaemonNotificationsConfig
+    public var terminal: DaemonTerminalConfig
+    public var keybindings: [String: String]
+    public var hooks: [DaemonConfigHook]
+
+    public init(
+        voice: DaemonVoiceConfig = DaemonVoiceConfig(),
+        notifications: DaemonNotificationsConfig = DaemonNotificationsConfig(),
+        terminal: DaemonTerminalConfig = DaemonTerminalConfig(),
+        keybindings: [String: String] = [:],
+        hooks: [DaemonConfigHook] = []
+    ) {
+        self.voice = voice
+        self.notifications = notifications
+        self.terminal = terminal
+        self.keybindings = keybindings
+        self.hooks = hooks
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case voice
+        case notifications
+        case terminal
+        case keybindings
+        case hooks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.voice = try c.decodeIfPresent(DaemonVoiceConfig.self, forKey: .voice) ?? DaemonVoiceConfig()
+        self.notifications = try c.decodeIfPresent(DaemonNotificationsConfig.self, forKey: .notifications) ?? DaemonNotificationsConfig()
+        self.terminal = try c.decodeIfPresent(DaemonTerminalConfig.self, forKey: .terminal) ?? DaemonTerminalConfig()
+        self.keybindings = try c.decodeIfPresent([String: String].self, forKey: .keybindings) ?? [:]
+        self.hooks = try c.decodeIfPresent([DaemonConfigHook].self, forKey: .hooks) ?? []
+    }
+}
+
+public struct DaemonConfigResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let config: DaemonUserConfig
+    public let configJsonPath: String
+    public let initLuaPath: String
+    public let initLuaPresent: Bool
+    public let initLuaRaw: String?
+
+    public init(
+        ok: Bool = true,
+        config: DaemonUserConfig,
+        configJsonPath: String,
+        initLuaPath: String,
+        initLuaPresent: Bool,
+        initLuaRaw: String? = nil
+    ) {
+        self.ok = ok
+        self.config = config
+        self.configJsonPath = configJsonPath
+        self.initLuaPath = initLuaPath
+        self.initLuaPresent = initLuaPresent
+        self.initLuaRaw = initLuaRaw
+    }
+}
+
+// MARK: - Multi-Pane Split Workspace State (macOS 2–4 Live Panes)
+
+public enum SplitAxis: String, Codable, Sendable, Hashable {
+    case horizontal
+    case vertical
+}
+
+public struct WorkspacePane: Identifiable, Sendable, Equatable, Hashable {
+    public let id: UUID
+    public var sessionId: String?
+    public var terminalMode: TerminalRenderMode
+
+    public init(
+        id: UUID = UUID(),
+        sessionId: String? = nil,
+        terminalMode: TerminalRenderMode = .clean
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.terminalMode = terminalMode
+    }
+}
+
+public struct WorkspaceSplitState: Sendable, Equatable {
+    public static let maxPanes = 4
+
+    public var panes: [WorkspacePane]
+    public var activePaneId: UUID
+    public var primaryAxis: SplitAxis
+    public var secondaryAxis: SplitAxis
+
+    public init(initialSessionId: String? = nil, initialMode: TerminalRenderMode = .clean) {
+        let first = WorkspacePane(sessionId: initialSessionId, terminalMode: initialMode)
+        self.panes = [first]
+        self.activePaneId = first.id
+        self.primaryAxis = .horizontal
+        self.secondaryAxis = .vertical
+    }
+
+    public var isSplit: Bool {
+        panes.count > 1
+    }
+
+    public var canSplitMore: Bool {
+        panes.count < Self.maxPanes
+    }
+
+    public var activePaneIndex: Int {
+        panes.firstIndex(where: { $0.id == activePaneId }) ?? 0
+    }
+
+    public var activePane: WorkspacePane {
+        panes[activePaneIndex]
+    }
+
+    public var allSessionIds: Set<String> {
+        Set(panes.compactMap(\.sessionId))
+    }
+
+    @discardableResult
+    public mutating func split(
+        axis: SplitAxis,
+        suggestedSessionId: String?,
+        defaultMode: TerminalRenderMode = .clean
+    ) -> WorkspacePane? {
+        guard canSplitMore else { return nil }
+        if panes.count == 1 {
+            primaryAxis = axis
+            secondaryAxis = axis == .horizontal ? .vertical : .horizontal
+        } else if panes.count == 2 {
+            secondaryAxis = axis
+        }
+        let currentIdx = activePaneIndex
+        let newPane = WorkspacePane(
+            sessionId: suggestedSessionId ?? panes[currentIdx].sessionId,
+            terminalMode: defaultMode
+        )
+        let insertIdx = min(currentIdx + 1, panes.count)
+        panes.insert(newPane, at: insertIdx)
+        activePaneId = newPane.id
+        return newPane
+    }
+
+    @discardableResult
+    public mutating func closeActivePane() -> Bool {
+        guard panes.count > 1 else { return false }
+        let idx = activePaneIndex
+        panes.remove(at: idx)
+        let nextIdx = max(0, min(idx - 1, panes.count - 1))
+        activePaneId = panes[nextIdx].id
+        return true
+    }
+
+    @discardableResult
+    public mutating func closePane(id: UUID) -> Bool {
+        guard panes.count > 1, let idx = panes.firstIndex(where: { $0.id == id }) else { return false }
+        panes.remove(at: idx)
+        if activePaneId == id {
+            let nextIdx = max(0, min(idx - 1, panes.count - 1))
+            activePaneId = panes[nextIdx].id
+        }
+        return true
+    }
+
+    public mutating func focusPane(id: UUID) {
+        guard panes.contains(where: { $0.id == id }) else { return }
+        activePaneId = id
+    }
+
+    public mutating func focusRelative(offset: Int) {
+        guard panes.count > 1 else { return }
+        let idx = activePaneIndex
+        let next = ((idx + offset) % panes.count + panes.count) % panes.count
+        activePaneId = panes[next].id
+    }
+
+    public mutating func setSession(_ sessionId: String?, for paneId: UUID? = nil) {
+        let targetId = paneId ?? activePaneId
+        guard let idx = panes.firstIndex(where: { $0.id == targetId }) else { return }
+        panes[idx].sessionId = sessionId
+    }
+
+    public mutating func setTerminalMode(_ mode: TerminalRenderMode, for paneId: UUID? = nil) {
+        let targetId = paneId ?? activePaneId
+        guard let idx = panes.firstIndex(where: { $0.id == targetId }) else { return }
+        panes[idx].terminalMode = mode
+    }
+}
+
+// MARK: - Inline Diff Review Comments (T3 Code Superpower)
+
+public enum DiffLineKind: String, Codable, Sendable, Equatable, Hashable {
+    case fileHeader
+    case hunkHeader
+    case addition
+    case deletion
+    case context
+}
+
+public struct ParsedDiffLine: Identifiable, Sendable, Equatable {
+    public let id: Int
+    public let filePath: String
+    public let oldLineNumber: Int?
+    public let newLineNumber: Int?
+    public let kind: DiffLineKind
+    public let rawText: String
+
+    public var anchorLineNumber: Int? {
+        switch kind {
+        case .addition, .context:
+            newLineNumber ?? oldLineNumber
+        case .deletion:
+            oldLineNumber ?? newLineNumber
+        case .fileHeader, .hunkHeader:
+            nil
+        }
+    }
+
+    public var isCommentable: Bool {
+        switch kind {
+        case .addition, .deletion, .context:
+            !filePath.isEmpty && anchorLineNumber != nil
+        case .fileHeader, .hunkHeader:
+            false
+        }
+    }
+
+    public init(
+        id: Int,
+        filePath: String,
+        oldLineNumber: Int?,
+        newLineNumber: Int?,
+        kind: DiffLineKind,
+        rawText: String
+    ) {
+        self.id = id
+        self.filePath = filePath
+        self.oldLineNumber = oldLineNumber
+        self.newLineNumber = newLineNumber
+        self.kind = kind
+        self.rawText = rawText
+    }
+}
+
+public struct DiffReviewComment: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: UUID
+    public let filePath: String
+    public let lineNumber: Int
+    public let lineKind: DiffLineKind
+    public let linePreview: String
+    public var body: String
+    public let createdAt: Date
+
+    public var locationLabel: String {
+        "\(filePath):\(lineNumber)"
+    }
+
+    public init(
+        id: UUID = UUID(),
+        filePath: String,
+        lineNumber: Int,
+        lineKind: DiffLineKind,
+        linePreview: String,
+        body: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.filePath = filePath
+        self.lineNumber = lineNumber
+        self.lineKind = lineKind
+        self.linePreview = linePreview
+        self.body = body
+        self.createdAt = createdAt
+    }
+}
+
+public enum DiffPatchParser {
+    /// Parses unified git diff patches into line-numbered `ParsedDiffLine` entries for inline commenting.
+    public static func parse(_ patch: String, fallbackFilePath: String? = nil) -> [ParsedDiffLine] {
+        guard !patch.isEmpty else { return [] }
+        let rawLines = patch.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var result: [ParsedDiffLine] = []
+        result.reserveCapacity(rawLines.count)
+
+        var currentFile = fallbackFilePath ?? ""
+        var oldLine = 0
+        var newLine = 0
+
+        for (index, line) in rawLines.enumerated() {
+            if line.hasPrefix("diff --git ") {
+                if let parsedPath = extractGitDiffPath(line) {
+                    currentFile = parsedPath
+                }
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: nil,
+                    kind: .fileHeader,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("+++ ") {
+                let candidate = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if candidate != "/dev/null" {
+                    currentFile = candidate.hasPrefix("b/") ? String(candidate.dropFirst(2)) : candidate
+                }
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: nil,
+                    kind: .fileHeader,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("--- ") || line.hasPrefix("index ") || line.hasPrefix("new file ") || line.hasPrefix("deleted file ") {
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: nil,
+                    kind: .fileHeader,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("@@ ") {
+                if let starts = parseHunkHeader(line) {
+                    oldLine = starts.oldStart
+                    newLine = starts.newStart
+                }
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: nil,
+                    kind: .hunkHeader,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("+") {
+                let assignedNew = newLine > 0 ? newLine : nil
+                if newLine > 0 { newLine += 1 }
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: assignedNew,
+                    kind: .addition,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("-") {
+                let assignedOld = oldLine > 0 ? oldLine : nil
+                if oldLine > 0 { oldLine += 1 }
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: assignedOld,
+                    newLineNumber: nil,
+                    kind: .deletion,
+                    rawText: line
+                ))
+                continue
+            }
+            if line.hasPrefix("\\ No newline") {
+                result.append(ParsedDiffLine(
+                    id: index,
+                    filePath: currentFile,
+                    oldLineNumber: nil,
+                    newLineNumber: nil,
+                    kind: .fileHeader,
+                    rawText: line
+                ))
+                continue
+            }
+            let assignedOld = oldLine > 0 ? oldLine : nil
+            let assignedNew = newLine > 0 ? newLine : nil
+            if oldLine > 0 { oldLine += 1 }
+            if newLine > 0 { newLine += 1 }
+            result.append(ParsedDiffLine(
+                id: index,
+                filePath: currentFile,
+                oldLineNumber: assignedOld,
+                newLineNumber: assignedNew,
+                kind: .context,
+                rawText: line
+            ))
+        }
+        return result
+    }
+
+    private static func extractGitDiffPath(_ line: String) -> String? {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 4 else { return nil }
+        let bPart = String(parts[3])
+        return bPart.hasPrefix("b/") ? String(bPart.dropFirst(2)) : bPart
+    }
+
+    private static func parseHunkHeader(_ line: String) -> (oldStart: Int, newStart: Int)? {
+        // Format: @@ -12,6 +14,8 @@ optional context
+        guard let minusRange = line.range(of: "-"),
+              let plusRange = line.range(of: "+", range: minusRange.upperBound ..< line.endIndex)
+        else { return nil }
+        let oldToken = line[minusRange.upperBound ..< plusRange.lowerBound]
+            .trimmingCharacters(in: .whitespaces)
+            .split(separator: ",")
+            .first
+            .flatMap { Int($0) }
+        let afterPlus = line[plusRange.upperBound...]
+        let newToken = afterPlus
+            .split(whereSeparator: { $0 == "," || $0 == " " })
+            .first
+            .flatMap { Int($0) }
+        guard let oldStart = oldToken, let newStart = newToken else { return nil }
+        return (oldStart, newStart)
+    }
+}
+
+public enum DiffReviewPromptFormatter {
+    /// Compiles inline diff comments into a crisp, line-pinned review prompt for the active coding agent.
+    public static func format(comments: [DiffReviewComment]) -> String {
+        let valid = comments.filter { !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !valid.isEmpty else { return "" }
+
+        let header = valid.count == 1
+            ? "Please address this inline diff review comment:"
+            : "Please address these \(valid.count) inline diff review comments:"
+
+        let bullets = valid.map { comment -> String in
+            let cleanBody = comment.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = comment.linePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            if preview.isEmpty {
+                return "- `\(comment.filePath):\(comment.lineNumber)`: \(cleanBody)"
+            }
+            let clipped = preview.count > 88 ? String(preview.prefix(88)) + "…" : preview
+            return "- `\(comment.filePath):\(comment.lineNumber)` (`\(clipped)`): \(cleanBody)"
+        }
+
+        return ([header] + bullets).joined(separator: "\n")
+    }
 }

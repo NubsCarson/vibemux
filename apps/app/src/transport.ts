@@ -2,6 +2,11 @@
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
+  type AttachmentUploadOutcome,
+  type AttachmentUploadRequest,
+  type ConfigResponse,
+  type ConfigUpdateOutcome,
+  type ConfigUpdateRequest,
   type ControlPlaneSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
@@ -13,9 +18,12 @@ import {
   type PairingCreateOutcome,
   type PairingRedeemOutcome,
   type PermissionMode,
+  type PostureUpdateOutcome,
+  type SafetyPosture,
   type SearchHit,
   type SessionCheckpointRecord,
   type SessionDiffResult,
+  type SessionResizeOutcome,
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
@@ -25,15 +33,21 @@ import {
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
   parseActionResult,
+  parseAttachmentUpload,
   parseCheckpoints,
   parseChunkEvent,
+  parseConfigResponse,
+  parseConfigUpdate,
   parseDiscoveredChatDetail,
   parseDiscoveredChatResume,
   parseDiscoveredChats,
   parsePairingCreate,
   parsePairingRedeem,
+  parsePostureResponse,
+  parsePostureUpdate,
   parseSearchHits,
   parseSessionDiff,
+  parseSessionResize,
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
@@ -633,6 +647,191 @@ async function openSshSessionHttp(
   }
 }
 
+async function fetchPostureHttp(auth: HttpAuthContext): Promise<SafetyPosture | null> {
+  try {
+    const response = await fetch("/api/posture", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parsePostureResponse(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function updatePostureHttp(
+  auth: HttpAuthContext,
+  posture: SafetyPosture,
+): Promise<PostureUpdateOutcome> {
+  try {
+    const response = await fetch("/api/posture", {
+      method: "PUT",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({ posture }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parsePostureUpdate(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchConfigHttp(auth: HttpAuthContext): Promise<ConfigResponse | null> {
+  try {
+    const response = await fetch("/api/config", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseConfigResponse(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function updateConfigHttp(
+  auth: HttpAuthContext,
+  request: ConfigUpdateRequest,
+): Promise<ConfigUpdateOutcome> {
+  try {
+    const response = await fetch("/api/config", {
+      method: "PUT",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify(request),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseConfigUpdate(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function uploadAttachmentHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+  request: AttachmentUploadRequest,
+): Promise<AttachmentUploadOutcome> {
+  if (!sessionId) return { ok: false, error: "No active session selected" };
+  try {
+    const copy = new Uint8Array(request.bytes.byteLength);
+    copy.set(request.bytes);
+    const encodedName = encodeURIComponent(request.filename);
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/attachments?filename=${encodedName}`,
+      {
+        method: "POST",
+        headers: auth.buildHeaders({
+          "content-type": request.mimeType,
+          "x-filename": request.filename,
+          accept: "application/json",
+        }),
+        body: new Blob([copy], { type: request.mimeType }),
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseAttachmentUpload(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function sendRawInputHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+  text: string,
+): Promise<ActionResult> {
+  if (!sessionId || text.length === 0) return { ok: true };
+  return sendActionHttp(
+    auth,
+    "POST",
+    `/api/sessions/${encodeURIComponent(sessionId)}/send`,
+    { text, mode: "raw" },
+  );
+}
+
+async function resizeSessionHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+  cols: number,
+  rows: number,
+): Promise<SessionResizeOutcome> {
+  if (!sessionId) return { ok: false, error: "No active session selected" };
+  const clampedCols = Math.max(20, Math.min(400, Math.round(cols)));
+  const clampedRows = Math.max(5, Math.min(200, Math.round(rows)));
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/resize`, {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({ cols: clampedCols, rows: clampedRows }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseSessionResize(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
 export function createHttpTransport(): ControlPlaneTransport {
   let authToken: string | null = readStoredToken();
 
@@ -667,12 +866,25 @@ export function createHttpTransport(): ControlPlaneTransport {
       resumeDiscoveredChatHttp(auth, source, id, options),
     fetchSshHosts: () => fetchSshHostsHttp(auth),
     openSshSession: (request) => openSshSessionHttp(auth, request),
+    fetchPosture: () => fetchPostureHttp(auth),
+    updatePosture: (posture) => updatePostureHttp(auth, posture),
+    fetchConfig: () => fetchConfigHttp(auth),
+    updateConfig: (request) => updateConfigHttp(auth, request),
+    uploadAttachment: (sessionId, request) => uploadAttachmentHttp(auth, sessionId, request),
+    sendRawInput: (sessionId, text) => sendRawInputHttp(auth, sessionId, text),
+    resizeSession: (sessionId, cols, rows) => resizeSessionHttp(auth, sessionId, cols, rows),
     subscribeEvents(onEvent: () => void, onError?: (status?: number) => void): () => void {
       return openFetchSseStream(
         "/api/events",
         auth.buildHeaders({}),
         (event) => {
-          if (event === "change" || event === "snapshot" || event === "message") {
+          if (
+            event === "change" ||
+            event === "snapshot" ||
+            event === "message" ||
+            event === "posture.update" ||
+            event === "config.update"
+          ) {
             onEvent();
           }
         },

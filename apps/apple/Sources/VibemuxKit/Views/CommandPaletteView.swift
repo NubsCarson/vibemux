@@ -315,10 +315,34 @@ public struct CommandPaletteView: View {
             QuickCommand(
                 id: "toggle-diff",
                 title: "Toggle Diff Inspector",
-                subtitle: "Show or hide git changes and turn checkpoints",
+                subtitle: "Show or hide git changes, inline comments, and turn checkpoints",
                 symbol: "doc.text.magnifyingglass",
                 shortcut: "⌘D",
                 action: { store.toggleDiffInspector() }
+            ),
+            QuickCommand(
+                id: "split-right",
+                title: "Split Pane Right",
+                subtitle: "Open a second live session pane side-by-side",
+                symbol: "rectangle.split.2x1",
+                shortcut: "⌘\\",
+                action: { _ = store.splitActivePane(axis: .horizontal) }
+            ),
+            QuickCommand(
+                id: "split-down",
+                title: "Split Pane Down",
+                subtitle: "Stack another live session pane vertically",
+                symbol: "rectangle.split.1x2",
+                shortcut: "⇧⌘\\",
+                action: { _ = store.splitActivePane(axis: .vertical) }
+            ),
+            QuickCommand(
+                id: "cycle-terminal",
+                title: "Cycle Clean / Raw / Terminal Mode",
+                subtitle: "Switch between collapsible cards, raw ANSI, and interactive VT100",
+                symbol: "apple.terminal",
+                shortcut: "⌥⌘R",
+                action: { store.cycleTerminalMode() }
             ),
             QuickCommand(
                 id: "refresh",

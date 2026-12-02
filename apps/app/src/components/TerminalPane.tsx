@@ -1,16 +1,53 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { Button, cn } from "@repo/ui";
 import { memo, useMemo } from "react";
-import { filterCleanAnsiLines, parseAnsiLines } from "../ansi.ts";
+import {
+  type AnsiLine,
+  type CleanCardKind,
+  type CleanCardStatus,
+  filterCleanAnsiLines,
+  groupCleanAnsiBlocks,
+  parseAnsiLines,
+} from "../ansi.ts";
+import { type TerminalViewMode } from "../types.ts";
 
-export type TerminalViewMode = "clean" | "raw";
+export type { TerminalViewMode };
 
 export interface TerminalPaneProps {
   readonly output: string;
   readonly lineCount: number;
   readonly alive: boolean;
-  readonly viewMode?: TerminalViewMode;
+  readonly viewMode?: Exclude<TerminalViewMode, "terminal">;
+  readonly ariaLabel?: string;
   readonly onChangeViewMode?: (mode: TerminalViewMode) => void;
+}
+
+const CARD_KIND_LABEL: Readonly<Record<CleanCardKind, string>> = {
+  tool: "Tool",
+  edit: "Edit",
+  test: "Tests",
+  command: "Command",
+};
+
+const CARD_STATUS_BADGE_CLASS: Readonly<Record<CleanCardStatus, string>> = {
+  ok: "border-ok/25 bg-ok/15 text-ok",
+  warn: "border-warn/25 bg-warn/15 text-warn",
+  destructive: "border-destructive/25 bg-destructive/15 text-destructive",
+  info: "border-info/25 bg-info/15 text-info",
+};
+
+function AnsiLineRow({ line }: { readonly line: AnsiLine }) {
+  return (
+    <div className="min-h-5">
+      {line.segments.length === 0
+        ? "\u00a0"
+        : line.segments.map((segment) => (
+            <span key={segment.id} className={cn(segment.className)}>
+              {segment.text}
+            </span>
+          ))}
+    </div>
+  );
 }
 
 export const TerminalPane = memo(function TerminalPane({
@@ -18,12 +55,17 @@ export const TerminalPane = memo(function TerminalPane({
   lineCount,
   alive,
   viewMode = "clean",
+  ariaLabel = "Session terminal output",
   onChangeViewMode,
 }: TerminalPaneProps) {
   const rawLines = useMemo(() => parseAnsiLines(output), [output]);
   const lines = useMemo(
     () => (viewMode === "clean" ? filterCleanAnsiLines(rawLines) : rawLines),
     [rawLines, viewMode],
+  );
+  const cleanBlocks = useMemo(
+    () => (viewMode === "clean" ? groupCleanAnsiBlocks(lines) : []),
+    [lines, viewMode],
   );
   const totalLines = Math.max(lineCount, rawLines.length);
   const hasRawContent = useMemo(
@@ -35,7 +77,7 @@ export const TerminalPane = memo(function TerminalPane({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         role="log"
-        aria-label="Session terminal output"
+        aria-label={ariaLabel}
         className="min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-xs leading-relaxed text-foreground sm:px-6 sm:py-4"
       >
         <div className={cn(viewMode === "clean" && "mx-auto w-full max-w-3xl")}>
@@ -59,19 +101,63 @@ export const TerminalPane = memo(function TerminalPane({
               <p className="py-6 text-muted-foreground/70">Waiting for PTY output...</p>
             )
           ) : viewMode === "clean" ? (
-            <pre className="m-0 whitespace-pre-wrap break-words font-mono leading-6">
-              {lines.map((line) => (
-                <div key={line.number} className="min-h-5">
-                  {line.segments.length === 0
-                    ? "\u00a0"
-                    : line.segments.map((segment) => (
-                        <span key={segment.id} className={cn(segment.className)}>
-                          {segment.text}
+            <div className="flex flex-col gap-1.5">
+              {cleanBlocks.map((block) =>
+                block.kind === "text" ? (
+                  <pre
+                    key={block.id}
+                    className="m-0 whitespace-pre-wrap break-words font-mono leading-6"
+                  >
+                    {block.lines.map((line) => (
+                      <AnsiLineRow key={line.number} line={line} />
+                    ))}
+                  </pre>
+                ) : (
+                  <details
+                    key={block.id}
+                    className="group overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-sm"
+                  >
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 select-none hover:bg-foreground/5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <svg
+                          aria-hidden
+                          width="12"
+                          height="12"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="size-3 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+                        >
+                          <path d="m6 4 4 4-4 4" />
+                        </svg>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+                            CARD_STATUS_BADGE_CLASS[block.status],
+                          )}
+                        >
+                          {CARD_KIND_LABEL[block.cardKind]}
                         </span>
+                        <span className="truncate font-mono text-xs font-medium text-foreground">
+                          {block.title}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                        {block.subtitle}
+                      </span>
+                    </summary>
+                    <pre className="m-0 overflow-x-auto border-t border-foreground/8 bg-background/50 px-3 py-2 whitespace-pre-wrap break-words font-mono text-xs leading-6">
+                      {block.lines.map((line) => (
+                        <AnsiLineRow key={line.number} line={line} />
                       ))}
-                </div>
-              ))}
-            </pre>
+                    </pre>
+                  </details>
+                ),
+              )}
+            </div>
           ) : (
             <pre className="m-0 whitespace-pre-wrap break-words font-mono">
               {lines.map((line) => (

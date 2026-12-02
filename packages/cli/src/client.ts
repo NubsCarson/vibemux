@@ -269,7 +269,7 @@ export function parseCsvList(raw: string | undefined): readonly string[] | undef
 }
 
 export async function daemonRequest<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   apiPath: string,
   options?: {
     readonly body?: unknown;

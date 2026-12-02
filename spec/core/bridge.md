@@ -6,11 +6,12 @@
 
 ### Mesh nodes and cross-agent tasks enforce idempotency and approval state
 
-Each approval or rejection is attributed to an authenticated `BridgeActor` (`ActorHuman` or `ActorAgent`) supplied outside the event payload, and every task records its deciding actor in `decidedBy`.
+Each approval, rejection, or safety posture change is attributed to an authenticated `BridgeActor` (`ActorHuman` or `ActorAgent`) supplied outside the event payload. The bridge starts in `PostureSupervised` with `lastPostureBy: ActorHuman`, and every task records its deciding actor in `decidedBy` and the active safety posture at request time in `requestedPosture`.
 
 ```quint
 type NodeKind = NodeMac | NodeWindowsGpu | NodeLinuxVps | NodeRaspberryPi | NodeDockerSwarm
 type BridgeActor = ActorHuman | ActorAgent
+type SafetyPosture = PostureParanoid | PostureSupervised | PostureAutonomous
 type BridgeTaskStatus = TaskPendingApproval | TaskQueued | TaskRunning | TaskCompleted | TaskFailed | TaskRejected
 type MeshNode = {
   nodeId: str,
@@ -28,18 +29,23 @@ type BridgeTask = {
   approved: bool,
   decidedBy: BridgeActor,
   status: BridgeTaskStatus,
+  requestedPosture: SafetyPosture,
   summary: str
 }
 type BridgeState = {
   nodes: List[MeshNode],
   tasks: List[BridgeTask],
-  auditCount: int
+  auditCount: int,
+  posture: SafetyPosture,
+  lastPostureBy: BridgeActor
 }
 
 pure val initial: BridgeState = {
   nodes: List(),
   tasks: List(),
-  auditCount: 0
+  auditCount: 0,
+  posture: PostureSupervised,
+  lastPostureBy: ActorHuman
 }
 
 pure val nodeIdValues = Set("", "mac-local", "pi-home")
@@ -90,7 +96,23 @@ pure def setNodeOnline(b: BridgeState, nodeId: str, online: bool): BridgeState =
 }
 ```
 
+### Only a human actor may change the bridge safety posture
+
+Only an authenticated human actor (`ActorHuman`) may switch `posture` between `PostureParanoid`, `PostureSupervised`, and `PostureAutonomous`, and only to a different posture. Requests from `ActorAgent` are always refused so agents can never self-escalate to `PostureAutonomous`.
+
+```quint
+pure def canSetPosture(b: BridgeState, by: BridgeActor, nextPosture: SafetyPosture): bool =
+  by == ActorHuman and b.posture != nextPosture
+
+pure def setPosture(b: BridgeState, by: BridgeActor, nextPosture: SafetyPosture): BridgeState =
+  { ...b, posture: nextPosture, lastPostureBy: by, auditCount: b.auditCount + 1 }
+
+pure val eval_refuse_canSetPosture = { by: ActorAgent, nextPosture: PostureAutonomous }
+```
+
 ### Requesting a cross-agent task requires an online target node and unique idempotency key
+
+Requesting a task requires non-empty identifiers, a unique `taskId` and `idempotencyKey`, and an online target node. Under `PostureParanoid`, every task enters `TaskPendingApproval` with `approved: false` regardless of `requiresApproval`. Under `PostureSupervised`, `requiresApproval` decides whether the task enters `TaskPendingApproval` or `TaskQueued`. Under `PostureAutonomous` (enabled only by a human), every task enters `TaskQueued` immediately with `approved: true` and `decidedBy: ActorHuman` reflecting standing human authorization.
 
 ```quint
 pure def canRequestTask(
@@ -119,6 +141,17 @@ pure def requestTask(
   targetNodeId: str,
   requiresApproval: bool
 ): BridgeState = {
+  val effectivePending =
+    if (b.posture == PostureParanoid) true
+    else if (b.posture == PostureAutonomous) false
+    else requiresApproval
+  val initialApproved =
+    if (b.posture == PostureParanoid) false
+    else if (b.posture == PostureAutonomous) true
+    else not(requiresApproval)
+  val initialDecidedBy =
+    if (b.posture == PostureAutonomous) ActorHuman
+    else ActorAgent
   val added: BridgeTask = {
     taskId: taskId,
     idempotencyKey: idempotencyKey,
@@ -126,9 +159,10 @@ pure def requestTask(
     toAgent: toAgent,
     targetNodeId: targetNodeId,
     requiresApproval: requiresApproval,
-    approved: not(requiresApproval),
-    decidedBy: ActorAgent,
-    status: if (requiresApproval) TaskPendingApproval else TaskQueued,
+    approved: initialApproved,
+    decidedBy: initialDecidedBy,
+    status: if (effectivePending) TaskPendingApproval else TaskQueued,
+    requestedPosture: b.posture,
     summary: ""
   }
   {
@@ -239,11 +273,45 @@ pure def alwaysUniqueTaskIds(b: BridgeState): bool =
   b.tasks.every(a => b.tasks.select(t => t.taskId == a.taskId).length() == 1)
 ```
 
+### Active safety posture is always valid and human-authorized
+
+The active safety posture is always one of `PostureParanoid`, `PostureSupervised`, or `PostureAutonomous`, and `lastPostureBy` is always `ActorHuman`.
+
+```quint
+pure def alwaysPostureValid(b: BridgeState): bool =
+  (b.posture == PostureParanoid or b.posture == PostureSupervised or b.posture == PostureAutonomous)
+    and b.lastPostureBy == ActorHuman
+```
+
+### Tasks requested under paranoid posture always require explicit human approval
+
+Every task requested while `posture` is `PostureParanoid` (`requestedPosture == PostureParanoid`) can never be approved, queued, running, or completed unless `approved` is true and `decidedBy` is `ActorHuman`, even when `requiresApproval` was false or the posture later changes.
+
+```quint
+pure def alwaysParanoidTasksNeedApproval(b: BridgeState): bool =
+  b.tasks.every(t =>
+    t.requestedPosture == PostureParanoid implies
+      (
+        ((t.status == TaskQueued or t.status == TaskRunning or t.status == TaskCompleted) implies (t.approved and t.decidedBy == ActorHuman))
+          and (t.approved implies t.decidedBy == ActorHuman)
+      )
+  )
+```
+
 ### Audit count and task ledger are append-only across steps
 
 ```quint
 pure def stepAuditAndTasksMonotonic(before: BridgeState, after: BridgeState): bool =
   after.auditCount >= before.auditCount and after.tasks.length() >= before.tasks.length()
+```
+
+### An agent can never change the bridge safety posture
+
+Across any transition, `posture` may change only via `setPosture` executed by an authenticated human (`after.lastPostureBy == ActorHuman`); no other transition and no `ActorAgent` can ever alter `posture`.
+
+```quint
+pure def stepAgentNeverChangesPosture(before: BridgeState, via: str, after: BridgeState): bool =
+  (before.posture != after.posture) implies (via == "setPosture" and after.lastPostureBy == ActorHuman)
 ```
 
 ### Approved completion and rejection are both reachable
@@ -254,4 +322,27 @@ pure def sometimesApprovedAndCompleted(b: BridgeState): bool =
 
 pure def sometimesTaskRejected(b: BridgeState): bool =
   b.tasks.some(t => t.status == TaskRejected)
+```
+
+### Autonomous auto-queuing and paranoid forced approval are both reachable
+
+Switching to `PostureAutonomous` can auto-queue an approval-flagged task with `decidedBy: ActorHuman`, and switching to `PostureParanoid` forces a task requested with `requiresApproval: false` into `TaskPendingApproval`.
+
+```quint
+pure def sometimesAutonomousAutoQueued(b: BridgeState): bool =
+  b.tasks.some(t =>
+    t.requestedPosture == PostureAutonomous
+      and t.requiresApproval
+      and t.approved
+      and t.decidedBy == ActorHuman
+      and t.status == TaskQueued
+  )
+
+pure def sometimesParanoidForcesApproval(b: BridgeState): bool =
+  b.tasks.some(t =>
+    t.requestedPosture == PostureParanoid
+      and not(t.requiresApproval)
+      and not(t.approved)
+      and t.status == TaskPendingApproval
+  )
 ```

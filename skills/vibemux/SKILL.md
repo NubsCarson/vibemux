@@ -51,7 +51,7 @@ When connecting to `vibemux` for the first time (whether invoked locally or via 
 
 ## Hard Safety Rules (NEVER Violate)
 
-1. **NEVER attempt to bypass `ActorHuman` on `vibemux_bridge_approve`.** The formally proved `AgentBridge` state machine (`alwaysHumanOnlyDecisions`, `34/34` Dafny obligations) restricts task approval and rejection strictly to `ActorHuman`. MCP callers are authenticated as `ActorAgent` and are refused with `403 HUMAN_APPROVAL_REQUIRED`. When a cross-machine or approval-gated task enters `pending_approval` (note: agent dispatches to remote nodes default `requiresApproval: true`), pause and ask the human to approve it via `vibemux node approve <taskId>` or the macOS/iOS/Web Control Plane UI.
+1. **NEVER attempt to bypass `ActorHuman` on `vibemux_bridge_approve` or escalate Safety Postures.** The formally proved `AgentBridge` state machine (`alwaysHumanOnlyDecisions`, `alwaysPostureValid`, `alwaysParanoidTasksNeedApproval`, `stepAgentNeverChangesPosture`, `65/65` Dafny obligations) restricts task approval/rejection and safety posture changes (`paranoid | supervised | autonomous`) strictly to `ActorHuman`. MCP callers are authenticated as `ActorAgent` and are refused with `403 HUMAN_APPROVAL_REQUIRED` (no MCP tool exposes posture mutation). Under `paranoid`, ALL bridge tasks enter `pending_approval`; under `supervised` (default), `requiresApproval` is honored; under `autonomous` (explicitly enabled ONLY by `ActorHuman`), tasks to online capable nodes auto-queue. When a task enters `pending_approval`, pause and ask the human to approve it via `vibemux node approve <taskId>` or the macOS/iOS/Web Control Plane UI.
 2. **NEVER bypass Bluebox's Safety Airgap.** When `bluebox` (`:4290`) is attached via MCP or accessed through `vibemux`'s `/api/voice/*` relay, strictly obey Bluebox's Human Airgap: Bluebox stays strictly loopback-only (`http://127.0.0.1`, `http://localhost`, `http://[::1]` only; non-loopback targets fail closed with `403 BLUEBOX_LOOPBACK_ONLY`), `/api/voice/*` ONLY proxies read-only Voice OS endpoints (`/health`, `/voices`, `/tts/bytes`, `/stt/transcribe`) and NEVER proxies `/call*`, `/allowlist*`, `/voices/clone`, `/oauth*`, or `/console`, and agents must never self-approve live outbound calls, OAuth/pairing consent, allowlist edits, or safety posture transitions.
 3. **NEVER force-remove or push/prune dirty worktrees without an attic backup.** If `vibemux worktree prune <id>` returns HTTP `409 MACHINE_REJECTED`, **never** run `rm -rf` or `git worktree remove --force`. Run `vibemux worktree backup <id>` (which scans staged diffs for secrets and writes a verified git bundle + SHA-256 into `~/.vibemux/attic/*.bundle`) and retry `prune`. Only pass `--push <remote>` when the human explicitly asks to push.
 4. **NEVER force-reset a shared worktree.** If `vibemux rollback <sessionId> <turn>` returns HTTP `409 WORKTREE_SHARED`, stop or isolate peer live sessions sharing that worktree before retrying.
@@ -108,12 +108,16 @@ vibemux spawn --project myapp --harness codex --permission-mode auto-edits \
 # Spawn a one-shot command, wait over /api/events SSE, and capture scrubbed output in one call
 vibemux run --project myapp --command "pnpm test" --wait --until done --timeout 120 --lines 200 --json
 
-# Send a prompt (--mode: auto | queue | immediate) or steer/cancel queued prompts
+# Send a prompt (--mode: auto | queue | immediate | raw) or steer/cancel queued prompts
 vibemux send <sessionId> "Implement token rotation tests" --mode auto --json
 vibemux send <sessionId> "Add negative PKCE cases" --mode queue --json
 vibemux send <sessionId> --steer <queueId> --json
 vibemux send <sessionId> --cancel <queueId> --json
 vibemux send <sessionId> "partial text" --no-submit --paste --json
+vibemux send <sessionId> "q" --mode raw --json
+
+# Upload an image/PDF/text attachment (<=12 MB) into a session for prompt context
+vibemux attach <sessionId> /path/to/screenshot.png [--mime image/png] [--filename shot.png] --json
 
 # Send raw terminal control or navigation keys:
 # Enter | Escape | Tab | C-c | C-d | C-z | Up | Down | Left | Right | Backspace | Space
@@ -185,9 +189,16 @@ vibemux node ssh elizavps [--project <id>] [--command "uname -a"] --json
 vibemux ask "Audit auth middleware" --target codex --project myapp --json
 vibemux ask "Run CUDA eval suite" --target win-gpu --harness codex --approval --idempotency-key eval-01 --json
 
-# Human-only approval / rejection (ActorHuman — never self-approved over MCP)
+# Human-only approval / rejection & Safety Postures (ActorHuman — never self-approved or escalated over MCP)
 vibemux node approve <taskId> --json
 vibemux node reject <taskId> --json
+vibemux posture --json
+vibemux posture paranoid|supervised|autonomous --json
+
+# Declarative ~/.vibemux/init.lua, ~/.vibemux/config.json & ntfy/Webhook push notifications
+vibemux config show --json
+vibemux config set-webhook https://ntfy.sh/my-vibemux [--bearer <tok>] [--on-blocked true] [--on-approval true] [--on-done false] --json
+vibemux config init-lua [--file /path/to/init.lua] [--force] --json
 
 # Single-use 5-minute QR pairing (auto-detects Tailscale > physical LAN IPv4 > loopback)
 # Works with both mobile Web PWA (#pair=) and native iOS 26 app (vibemux://pair)
@@ -262,9 +273,9 @@ Feature query `\x1b]7501;?\x1b\\` (or BEL `\x07`) receives `\x1b]7501;ok\x1b\\` 
 
 - **Agent Skill Discovery:** `GET`/`HEAD` `/SKILL.md`, `/.well-known/agent-skills/vibemux/SKILL.md` (`text/markdown; charset=utf-8`, security headers, loopback-guarded when bound loopback)
 - **MCP:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0)
-- **Health & State:** `GET /api/health`, `GET /api/snapshot`, `GET /api/events` (SSE), `GET /api/sessions`, `GET /api/search?q=...&limit=25`
+- **Health, State, Postures & Config:** `GET /api/health`, `GET /api/snapshot` (includes `posture`), `GET /api/events` (SSE), `GET /api/sessions`, `GET /api/search?q=...&limit=25`, `GET/PUT /api/posture` (human-only `paranoid|supervised|autonomous`), `GET/PUT /api/config` (`config.json` + safe declarative `init.lua`, `webhookBearer` redacted as `"***"`)
 - **Real Local Chats Discovery & Resume:** `GET /api/chats/discovered?limit=40&source=all|antigravity|claude|codex`, `GET /api/chats/discovered/:source/:id`, `POST /api/chats/discovered/:source/:id/resume`
-- **Sessions:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff}`, `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}`, `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
+- **Sessions & Attachments:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff,attachments}`, `POST /api/sessions/:id/attachments` (raw `image/png|image/jpeg|image/webp|image/gif|application/pdf|text/plain` ≤12 MB or JSON `{ filename?, mimeType, dataBase64 }` ≤16 MB), `GET /api/sessions/:id/attachments/:attachmentId` (`nosniff`, `private, no-store`), `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}` (`send` supports `mode: "raw"` direct VT100 stdin; `resize` clamps `20..400` × `5..200` and returns `{ ok, cols, rows }`), `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
 - **Devices, SSH & Mesh Dispatch (with Bonjour `_vibemux._tcp` LAN discovery on non-loopback macOS listeners):** `GET /api/devices/ssh-hosts`, `POST /api/devices/ssh-session`, `POST /api/ask`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`
 - **Quotas, Worktrees, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`
 - **Bluebox Voice Relay (Authenticated, Loopback-Only Bluebox, Airgap-Protected):** `GET /api/voice/health` (`200` graceful degradation when offline; `403 BLUEBOX_LOOPBACK_ONLY` on non-loopback target), `GET /api/voice/voices`, `POST /api/voice/speak` (`audio/wav` + `X-Vibemux-Voice-{Engine,Id,Latency-Ms}`, or JSON via `?format=json` / `Accept: application/json`), `POST /api/voice/transcribe` (raw `audio/*` ≤12 MB or JSON `{ audioBase64, mimeType?, model?, language? }` ≤16 MB JSON / ≤12 MB decoded)

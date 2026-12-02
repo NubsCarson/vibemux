@@ -12,6 +12,9 @@ export default {
     "**/.wrangler/**",
     "**/generated/**",
     "**/storybook-static/**",
+    "apps/apple/.build/**",
+    "apps/apple/build/**",
+    "apps/apple/.swiftpm/**",
   ],
   rules: {
     "at-rule-no-unknown": [true, { ignoreAtRules: ["source"] }],

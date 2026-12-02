@@ -304,6 +304,8 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
       const m = try Bridge.Machine
       const human = authenticateHumanBridgeActor()
       const agent = authenticateAgentBridgeActor()
+      const initialBridge = try m.get()
+      const setPostureAdmits: readonly ["ActorHuman"] = Bridge.admits.setPosture
       try m.send({ type: "registerNode", nodeId: "pi-home", label: "Raspberry Pi", kind: "NodeRaspberryPi" }, human)
       try m.send(
         {
@@ -320,6 +322,9 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
       const unapprovedStartTag = m.send({ type: "startTask", taskId: "task-1" }, agent) catch (error) => error._tag
       const agentApproveTag = m.receive({ type: "approveTask", taskId: "task-1" }, agent) catch (error) => error._tag
       const agentRejectTag = m.receive({ type: "rejectTask", taskId: "task-1" }, agent) catch (error) => error._tag
+      const agentEscalateTag = m.receive({ type: "setPosture", nextPosture: "PostureAutonomous" }, agent) catch (error) => error._tag
+      const agentParanoidTag = m.receive({ type: "setPosture", nextPosture: "PostureParanoid" }, agent) catch (error) => error._tag
+      const sameSupervisedTag = m.send({ type: "setPosture", nextPosture: "PostureSupervised" }, human) catch (error) => error._tag
       try m.send({ type: "approveTask", taskId: "task-1" }, human)
       try m.send({ type: "startTask", taskId: "task-1" }, agent)
       const completed = try m.send({ type: "completeTask", taskId: "task-1", summary: safeSummary }, agent)
@@ -338,17 +343,111 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
       )
       const rejected = try m.send({ type: "rejectTask", taskId: "task-2" }, authenticateBridgeActor("ActorHuman"))
 
+      const supervisedAuto = try m.send(
+        {
+          type: "requestTask",
+          taskId: "task-3",
+          idempotencyKey: "idem-3",
+          fromAgent: "phone-chatgpt",
+          toAgent: "claude-pi",
+          targetNodeId: "pi-home",
+          requiresApproval: false,
+        },
+        agent,
+      )
+
+      const paranoidState = try m.send({ type: "setPosture", nextPosture: "PostureParanoid" }, human)
+      const paranoidRequested = try m.send(
+        {
+          type: "requestTask",
+          taskId: "task-4",
+          idempotencyKey: "idem-4",
+          fromAgent: "phone-chatgpt",
+          toAgent: "claude-pi",
+          targetNodeId: "pi-home",
+          requiresApproval: false,
+        },
+        agent,
+      )
+      const paranoidUnapprovedStartTag = m.send({ type: "startTask", taskId: "task-4" }, agent) catch (error) => error._tag
+      const paranoidAgentApproveTag = m.receive({ type: "approveTask", taskId: "task-4" }, agent) catch (error) => error._tag
+
+      const autonomousState = try m.send({ type: "setPosture", nextPosture: "PostureAutonomous" }, human)
+      const paranoidStillBlockedTag = m.send({ type: "startTask", taskId: "task-4" }, agent) catch (error) => error._tag
+      const paranoidHumanApproved = try m.send({ type: "approveTask", taskId: "task-4" }, human)
+
+      const autonomousAutoQueued = try m.send(
+        {
+          type: "requestTask",
+          taskId: "task-5",
+          idempotencyKey: "idem-5",
+          fromAgent: "phone-chatgpt",
+          toAgent: "claude-pi",
+          targetNodeId: "pi-home",
+          requiresApproval: true,
+        },
+        agent,
+      )
+      try m.send({ type: "startTask", taskId: "task-5" }, agent)
+      const autonomousCompleted = try m.send({ type: "completeTask", taskId: "task-5", summary: "Auto-queued ok" }, agent)
+
+      const forgedPostureState = Bridge.parseState({
+        ...autonomousCompleted,
+        lastPostureBy: "ActorAgent",
+      })
+      const agentCanEscalate = Bridge.canSetPosture(paranoidState, "ActorAgent", "PostureAutonomous")
+      const agentEnabledEscalate = Bridge.enabled(paranoidState, { type: "setPosture", nextPosture: "PostureAutonomous" }, "ActorAgent")
+
       try Effect.try(() => {
+        assert.strictEqual(initialBridge.posture, "PostureSupervised")
+        assert.strictEqual(initialBridge.lastPostureBy, "ActorHuman")
+        assert.deepStrictEqual(setPostureAdmits, ["ActorHuman"])
         assert.strictEqual(unapprovedStartTag, "Rejected")
         assert.strictEqual(agentApproveTag, "Rejected")
         assert.strictEqual(agentRejectTag, "Rejected")
+        assert.strictEqual(agentEscalateTag, "Rejected")
+        assert.strictEqual(agentParanoidTag, "Rejected")
+        assert.strictEqual(sameSupervisedTag, "Rejected")
         assert.strictEqual(completed.auditCount, 4)
         const task1 = completed.tasks.find((t) => t.taskId === "task-1")
         assert.strictEqual(task1?.status, "TaskCompleted")
         assert.strictEqual(task1?.decidedBy, "ActorHuman")
+        assert.strictEqual(task1?.requestedPosture, "PostureSupervised")
         const task2 = rejected.tasks.find((t) => t.taskId === "task-2")
         assert.strictEqual(task2?.status, "TaskRejected")
         assert.strictEqual(task2?.decidedBy, "ActorHuman")
+        const task3 = supervisedAuto.tasks.find((t) => t.taskId === "task-3")
+        assert.strictEqual(task3?.status, "TaskQueued")
+        assert.strictEqual(task3?.approved, true)
+        assert.strictEqual(task3?.decidedBy, "ActorAgent")
+        assert.strictEqual(task3?.requestedPosture, "PostureSupervised")
+        assert.strictEqual(paranoidState.posture, "PostureParanoid")
+        assert.strictEqual(paranoidState.lastPostureBy, "ActorHuman")
+        const task4Pending = paranoidRequested.tasks.find((t) => t.taskId === "task-4")
+        assert.strictEqual(task4Pending?.requiresApproval, false)
+        assert.strictEqual(task4Pending?.approved, false)
+        assert.strictEqual(task4Pending?.status, "TaskPendingApproval")
+        assert.strictEqual(task4Pending?.requestedPosture, "PostureParanoid")
+        assert.strictEqual(paranoidUnapprovedStartTag, "Rejected")
+        assert.strictEqual(paranoidAgentApproveTag, "Rejected")
+        assert.strictEqual(autonomousState.posture, "PostureAutonomous")
+        assert.strictEqual(autonomousState.lastPostureBy, "ActorHuman")
+        assert.strictEqual(paranoidStillBlockedTag, "Rejected")
+        const task4Approved = paranoidHumanApproved.tasks.find((t) => t.taskId === "task-4")
+        assert.strictEqual(task4Approved?.status, "TaskQueued")
+        assert.strictEqual(task4Approved?.approved, true)
+        assert.strictEqual(task4Approved?.decidedBy, "ActorHuman")
+        const task5Queued = autonomousAutoQueued.tasks.find((t) => t.taskId === "task-5")
+        assert.strictEqual(task5Queued?.requiresApproval, true)
+        assert.strictEqual(task5Queued?.approved, true)
+        assert.strictEqual(task5Queued?.decidedBy, "ActorHuman")
+        assert.strictEqual(task5Queued?.status, "TaskQueued")
+        assert.strictEqual(task5Queued?.requestedPosture, "PostureAutonomous")
+        const task5Done = autonomousCompleted.tasks.find((t) => t.taskId === "task-5")
+        assert.strictEqual(task5Done?.status, "TaskCompleted")
+        assert.strictEqual(forgedPostureState, undefined)
+        assert.strictEqual(agentCanEscalate, false)
+        assert.strictEqual(agentEnabledEscalate, false)
       })
     }
   })

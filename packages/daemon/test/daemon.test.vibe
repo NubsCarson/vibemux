@@ -2,6 +2,7 @@
 import { afterEach, assert, describe, it } from "@effect/vitest"
 import {
   DecReplyDecoder,
+  MAX_ATTACHMENT_BYTES,
   MAX_VOICE_AUDIO_BYTES,
   VIBEMUX_MCP_TOOLS,
   VibemuxDaemon,
@@ -12,6 +13,7 @@ import {
   buildPermissionModeArgs,
   discoverLocalChats,
   listSshConfigHosts,
+  parseInitLua,
   parseSshTarget,
   probeHarnesses,
   resolveBlueboxVoiceBaseUrl,
@@ -27,7 +29,9 @@ import {
 import { resolveSmartPairingNetwork } from "../src/platform.ts"
 import {
   bufferSliceAscii,
+  bufferToBase64,
   bufferToUtf8,
+  buffersEqual,
   cleanupTempDirs,
   concatBuffersToUtf8,
   corruptMachineStateInDb,
@@ -42,9 +46,11 @@ import {
   joinPath,
   makeDir,
   makeEmptyBuffer,
+  makeMinimalPngBuffer,
   makeMinimalWavBuffer,
   makeOversizedPayload,
   makeTempDir,
+  nodeExecPath,
   rawHttpRequest,
   readSseUntil,
   readTestFile,
@@ -55,6 +61,8 @@ import {
   startMockBlueboxVoiceServer,
   startMockHealthServer,
   startMockRemoteAskServer,
+  startMockWebhookServer,
+  utf8ToBase64,
   waitForCondition,
   withEnvVar,
   withPrependedPath,
@@ -2380,5 +2388,564 @@ describe('SSH config discovery, injection guards, real SSH/HTTP remote bridge ex
         Effect.tryPromise(() => mockAskFail.close()) catch () => undefined
       },
     )
+  })
+})
+
+describe('Human-only 3 Safety Postures, SQLite persistence, and MCP escalation refusal (spec/core/bridge.md, "Only a human actor may change the bridge safety posture")', () => {
+  it.live("enforces Paranoid/Supervised/Autonomous dispatch semantics, persists across restart, migrates legacy bridge rows, and refuses MCP/agent escalation with 403", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-postures-"))
+    const dataDir = joinPath(root, "data")
+
+    try Effect.tryPromise(async () => {
+      const server1 = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 })
+      try {
+        const initPosture = await fetchHttp(`${server1.url}/api/posture`)
+        assert.strictEqual(initPosture.status, 200)
+        assert.deepStrictEqual(initPosture.json, { ok: true, posture: "supervised" })
+        const initSnap = await fetchHttp(`${server1.url}/api/snapshot`)
+        assert.strictEqual((initSnap.json as { readonly posture: string }).posture, "supervised")
+
+        const badPosture = await fetchHttp(`${server1.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "yolo" },
+        })
+        assert.strictEqual(badPosture.status, 400)
+        assert.strictEqual((badPosture.json as { readonly code?: string }).code, "INVALID_POSTURE")
+
+        const agentHeaderEsc = await fetchHttp(`${server1.url}/api/posture`, {
+          method: "PUT",
+          headers: { "x-vibemux-actor": "agent" },
+          body: { posture: "autonomous" },
+        })
+        assert.strictEqual(agentHeaderEsc.status, 403)
+        assert.strictEqual((agentHeaderEsc.json as { readonly code?: string }).code, "HUMAN_APPROVAL_REQUIRED")
+
+        const agentBodyEsc = await fetchHttp(`${server1.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "autonomous", actor: "ActorAgent" },
+        })
+        assert.strictEqual(agentBodyEsc.status, 403)
+        assert.strictEqual((agentBodyEsc.json as { readonly code?: string }).code, "HUMAN_APPROVAL_REQUIRED")
+
+        assert.strictEqual(VIBEMUX_MCP_TOOLS.some((t) => t.name.includes("posture")), false)
+        const mcpSetPosture = await fetchHttp(`${server1.url}/mcp`, {
+          method: "POST",
+          body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "vibemux_set_posture", arguments: { posture: "autonomous" } } },
+        })
+        const mcpSetResult = (mcpSetPosture.json as { readonly result: { readonly isError: boolean; readonly content: readonly { readonly text: string }[] } }).result
+        assert.strictEqual(mcpSetResult.isError, true)
+        assert.strictEqual(mcpSetResult.content[0]?.text.includes("HUMAN_APPROVAL_REQUIRED"), true)
+
+        const mcpDispatchEsc = await fetchHttp(`${server1.url}/mcp`, {
+          method: "POST",
+          body: {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "vibemux_bridge_dispatch",
+              arguments: { targetNodeId: "local", prompt: "hi", posture: "autonomous" },
+            },
+          },
+        })
+        const mcpDispResult = (mcpDispatchEsc.json as { readonly result: { readonly isError: boolean; readonly content: readonly { readonly text: string }[] } }).result
+        assert.strictEqual(mcpDispResult.isError, true)
+        assert.strictEqual(mcpDispResult.content[0]?.text.includes("HUMAN_APPROVAL_REQUIRED"), true)
+
+        let directAgentStatus = 0
+        try {
+          await server1.daemon.setSafetyPosture("autonomous", "ActorAgent")
+        } catch (error: unknown) {
+          directAgentStatus = typeof error === "object" && error !== null && "status" in error ? Number((error as { readonly status: unknown }).status) : 0
+        }
+        assert.strictEqual(directAgentStatus, 403)
+
+        const setParanoid = await fetchHttp(`${server1.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "paranoid" },
+        })
+        assert.strictEqual(setParanoid.status, 200)
+        assert.deepStrictEqual(setParanoid.json, { ok: true, posture: "paranoid" })
+
+        const sameParanoid = await fetchHttp(`${server1.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "paranoid" },
+        })
+        assert.strictEqual(sameParanoid.status, 200)
+        assert.deepStrictEqual(sameParanoid.json, { ok: true, posture: "paranoid" })
+
+        const paranoidTaskRes = await fetchHttp(`${server1.url}/api/bridge/dispatch`, {
+          method: "POST",
+          body: { targetNodeId: "local", targetHarness: "shell", prompt: "paranoid ping", requiresApproval: false },
+        })
+        const paranoidTask = (paranoidTaskRes.json as { readonly task: { readonly id: string; readonly status: string; readonly approved: boolean } }).task
+        assert.strictEqual(paranoidTaskRes.status, 201)
+        assert.strictEqual(paranoidTask.status, "pending_approval")
+        assert.strictEqual(paranoidTask.approved, false)
+
+        const approvedParanoid = await fetchHttp(`${server1.url}/api/bridge/tasks/${paranoidTask.id}/approve`, {
+          method: "POST",
+          body: {},
+        })
+        assert.strictEqual(approvedParanoid.status, 200)
+        assert.strictEqual((approvedParanoid.json as { readonly task: { readonly status: string } }).task.status, "completed")
+      } finally {
+        await server1.close()
+      }
+
+      const server2 = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 })
+      try {
+        const persisted = await fetchHttp(`${server2.url}/api/posture`)
+        assert.deepStrictEqual(persisted.json, { ok: true, posture: "paranoid" })
+
+        const setAutonomous = await fetchHttp(`${server2.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "autonomous" },
+        })
+        assert.strictEqual(setAutonomous.status, 200)
+        assert.deepStrictEqual(setAutonomous.json, { ok: true, posture: "autonomous" })
+
+        const autoTaskRes = await fetchHttp(`${server2.url}/api/bridge/dispatch`, {
+          method: "POST",
+          body: { targetNodeId: "local", targetHarness: "shell", prompt: "auto ping", requiresApproval: true },
+        })
+        const autoTask = (autoTaskRes.json as { readonly task: { readonly status: string; readonly approved: boolean; readonly decidedBy: string } }).task
+        assert.strictEqual(autoTaskRes.status, 201)
+        assert.strictEqual(autoTask.status, "completed")
+        assert.strictEqual(autoTask.approved, true)
+        assert.strictEqual(autoTask.decidedBy, "ActorHuman")
+
+        const setSupervised = await fetchHttp(`${server2.url}/api/posture`, {
+          method: "PUT",
+          body: { posture: "supervised" },
+        })
+        assert.deepStrictEqual(setSupervised.json, { ok: true, posture: "supervised" })
+        const supPending = await fetchHttp(`${server2.url}/api/bridge/dispatch`, {
+          method: "POST",
+          body: { targetNodeId: "local", targetHarness: "shell", prompt: "needs human", requiresApproval: true },
+        })
+        assert.strictEqual((supPending.json as { readonly task: { readonly status: string } }).task.status, "pending_approval")
+      } finally {
+        await server2.close()
+      }
+
+      corruptMachineStateInDb(
+        joinPath(dataDir, "vibemux.db"),
+        "bridge",
+        JSON.stringify({
+          nodes: [{ nodeId: "local", label: "Legacy Mac", kind: "NodeMac", online: true }],
+          tasks: [],
+          auditCount: 1,
+        }),
+      )
+      const server3 = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 })
+      try {
+        const migrated = await fetchHttp(`${server3.url}/api/posture`)
+        assert.deepStrictEqual(migrated.json, { ok: true, posture: "supervised" })
+      } finally {
+        await server3.close()
+      }
+    })
+  })
+})
+
+describe('Composer image and file attachments with strict MIME, size, and containment guards (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("uploads/downloads raw binary and JSON attachments behind Bearer auth, enforces 0o700/0o600, MIME/size caps, and blocks traversal/symlinks", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-attach-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    const outsideSecret = joinPath(root, "outside.txt")
+    try Effect.try(() => {
+      makeDir(repoDir)
+      writeTestFile(outsideSecret, "TOP_SECRET_OUTSIDE")
+    })
+
+    const pngBytes = try Effect.try(() => makeMinimalPngBuffer())
+    const token = "attach-test-bearer-token-99"
+
+    try Effect.tryPromise(async () => {
+      const running = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0, token })
+      try {
+        await running.daemon.registerProject({ id: "att-proj", name: "Attach Proj", rootPath: repoDir, harness: "shell" })
+
+        const binUpload = await fetchBinaryHttp(`${running.url}/api/sessions/att-proj/attachments?filename=../../evil/shot.png`, {
+          method: "POST",
+          headers: { "content-type": "image/png", authorization: `Bearer ${token}` },
+          body: pngBytes,
+        })
+        assert.strictEqual(binUpload.status, 201)
+        const uploadedBin = binUpload.json as {
+          readonly ok: true
+          readonly attachment: {
+            readonly id: string
+            readonly sessionId: string
+            readonly filename: string
+            readonly mimeType: string
+            readonly bytes: number
+            readonly path: string
+            readonly url: string
+          }
+        }
+        assert.strictEqual(uploadedBin.ok, true)
+        assert.strictEqual(uploadedBin.attachment.sessionId, "att-proj")
+        assert.strictEqual(uploadedBin.attachment.filename, "shot.png")
+        assert.strictEqual(uploadedBin.attachment.mimeType, "image/png")
+        assert.strictEqual(uploadedBin.attachment.bytes, pngBytes.length)
+        assert.strictEqual(fileMode(joinPath(dataDir, "attachments")), 0o700)
+        assert.strictEqual(fileMode(joinPath(dataDir, "attachments", "att-proj")), 0o700)
+        assert.strictEqual(fileMode(uploadedBin.attachment.path), 0o600)
+
+        const downloaded = await fetchBinaryHttp(`${running.url}${uploadedBin.attachment.url}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${token}` },
+        })
+        assert.strictEqual(downloaded.status, 200)
+        assert.strictEqual(downloaded.headers["content-type"], "image/png")
+        assert.strictEqual(downloaded.headers["x-content-type-options"], "nosniff")
+        assert.strictEqual(downloaded.headers["cache-control"], "private, no-store")
+        assert.strictEqual(buffersEqual(downloaded.bytes, pngBytes), true)
+
+        const badAuthDownload = await fetchBinaryHttp(`${running.url}${uploadedBin.attachment.url}`, {
+          method: "GET",
+          headers: { authorization: "Bearer wrong-token" },
+        })
+        assert.strictEqual(badAuthDownload.status, 401)
+
+        const jsonText = "hello attachment world"
+        const jsonUpload = await fetchHttp(`${running.url}/api/sessions/att-proj/attachments`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: {
+            filename: "notes.txt",
+            mimeType: "text/plain",
+            dataBase64: utf8ToBase64(jsonText),
+          },
+        })
+        assert.strictEqual(jsonUpload.status, 201)
+        const uploadedJson = jsonUpload.json as { readonly ok: true; readonly attachment: { readonly id: string; readonly url: string } }
+        const downloadedTxt = await fetchBinaryHttp(`${running.url}${uploadedJson.attachment.url}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${token}` },
+        })
+        assert.strictEqual(downloadedTxt.status, 200)
+        assert.strictEqual(bufferToUtf8(downloadedTxt.bytes), jsonText)
+
+        const listed = await fetchHttp(`${running.url}/api/sessions/att-proj/attachments`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+        assert.strictEqual((listed.json as { readonly attachments: readonly unknown[] }).attachments.length, 2)
+
+        const badMime = await fetchBinaryHttp(`${running.url}/api/sessions/att-proj/attachments?filename=x.html`, {
+          method: "POST",
+          headers: { "content-type": "text/html", authorization: `Bearer ${token}` },
+          body: makeOversizedPayload(16),
+        })
+        assert.strictEqual(badMime.status, 415)
+
+        const badJsonMime = await fetchHttp(`${running.url}/api/sessions/att-proj/attachments`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: { filename: "x.sh", mimeType: "application/x-sh", dataBase64: bufferToBase64(makeOversizedPayload(8)) },
+        })
+        assert.strictEqual(badJsonMime.status, 415)
+
+        const emptyBin = await fetchBinaryHttp(`${running.url}/api/sessions/att-proj/attachments`, {
+          method: "POST",
+          headers: { "content-type": "image/png", authorization: `Bearer ${token}` },
+          body: makeEmptyBuffer(),
+        })
+        assert.strictEqual(emptyBin.status, 400)
+
+        const oversizedBin = await fetchBinaryHttp(`${running.url}/api/sessions/att-proj/attachments`, {
+          method: "POST",
+          headers: { "content-type": "image/png", authorization: `Bearer ${token}` },
+          body: makeOversizedPayload(MAX_ATTACHMENT_BYTES + 16),
+        })
+        assert.strictEqual(oversizedBin.status, 413)
+
+        const traversalGet = await fetchHttp(`${running.url}/api/sessions/att-proj/attachments/..%2F..%2Fetc%2Fpasswd`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+        assert.strictEqual(traversalGet.status, 400)
+
+        removeTestPath(uploadedBin.attachment.path)
+        createTestSymlink(outsideSecret, uploadedBin.attachment.path)
+        const symlinkGet = await fetchHttp(`${running.url}${uploadedBin.attachment.url}`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+        assert.strictEqual(symlinkGet.status === 400 || symlinkGet.status === 403, true)
+      } finally {
+        await running.close()
+      }
+    })
+  })
+})
+
+describe('Rex-style declarative init.lua, config.json redaction, and closed-app ntfy/webhook push delivery (spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit")', () => {
+  it.live("parses declarative init.lua, rejects executable Lua, redacts webhookBearer, and delivers secret-scrubbed JSON and ntfy webhooks without crashing on unreachable endpoints", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-config-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    try Effect.try(() => makeDir(repoDir))
+
+    try Effect.try(() => {
+      const parsed = parseInitLua([
+        "-- Rex style declarative config",
+        "vibemux.setup {",
+        "  voice = { defaultVoiceId = 'af_heart', handsFreeDefault = true },",
+        "  terminal = { defaultMode = 'terminal', fontSize = 15 },",
+        '  keybindings = { splitVertical = "cmd+\\\\", ["focus-next"] = "cmd+]" },',
+        '  hooks = { { event = "osc.blocked", messageTemplate = "[{{event}}] {{sessionId}}: {{message}}" } },',
+        "}",
+      ].join("\n"))
+      assert.strictEqual(parsed.voice?.defaultVoiceId, "af_heart")
+      assert.strictEqual(parsed.voice?.handsFreeDefault, true)
+      assert.strictEqual(parsed.terminal?.defaultMode, "terminal")
+      assert.strictEqual(parsed.terminal?.fontSize, 15)
+      assert.strictEqual(parsed.keybindings?.splitVertical, "cmd+\\")
+      assert.strictEqual(parsed.keybindings?.["focus-next"], "cmd+]")
+      assert.strictEqual(parsed.hooks?.length, 1)
+
+      for (const dangerous of [
+        'vibemux.setup { x = os.execute("id") }',
+        'os.execute("rm -rf /")',
+        'vibemux.setup { fn = function() return 1 end }',
+        'local x = require("io")',
+      ]) {
+        assert.throws(() => parseInitLua(dangerous))
+      }
+    })
+
+    const webhookServer = try Effect.tryPromise(() => startMockWebhookServer())
+    const closedPort = try Effect.tryPromise(() => reserveClosedLoopbackPort())
+
+    try Effect.ensuring(
+      effect {
+        try Effect.tryPromise(async () => {
+          const running = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 })
+          try {
+            const initCfg = await fetchHttp(`${running.url}/api/config`)
+            assert.strictEqual(initCfg.status, 200)
+            const initBody = initCfg.json as { readonly ok: boolean; readonly initLuaPresent: boolean; readonly config: { readonly terminal: { readonly defaultMode: string } } }
+            assert.strictEqual(initBody.ok, true)
+            assert.strictEqual(initBody.initLuaPresent, false)
+            assert.strictEqual(initBody.config.terminal.defaultMode, "clean")
+
+            const badLuaRes = await fetchHttp(`${running.url}/api/config`, {
+              method: "PUT",
+              body: { initLuaRaw: 'vibemux.setup { bad = io.popen("whoami") }' },
+            })
+            assert.strictEqual(badLuaRes.status, 400)
+            assert.strictEqual((badLuaRes.json as { readonly code?: string }).code, "INVALID_INIT_LUA")
+
+            const putCfg = await fetchHttp(`${running.url}/api/config`, {
+              method: "PUT",
+              body: {
+                initLuaRaw: [
+                  "vibemux.setup {",
+                  '  terminal = { defaultMode = "terminal", fontSize = 14 },',
+                  '  notifications = { webhookBearer = "lua-secret-token" },',
+                  "}",
+                ].join("\n"),
+                notifications: {
+                  webhookUrl: `${webhookServer.url}/webhook`,
+                  webhookBearer: "super-secret-hook-bearer",
+                  onBlocked: true,
+                  onApproval: true,
+                  onDone: true,
+                },
+              },
+            })
+            assert.strictEqual(putCfg.status, 200)
+            const putBody = putCfg.json as {
+              readonly initLuaPresent: boolean
+              readonly initLuaRaw?: string
+              readonly config: {
+                readonly terminal: { readonly defaultMode: string; readonly fontSize?: number }
+                readonly notifications: { readonly webhookUrl?: string; readonly webhookBearer?: string; readonly onDone: boolean }
+              }
+            }
+            assert.strictEqual(putBody.initLuaPresent, true)
+            assert.strictEqual(putBody.config.terminal.defaultMode, "terminal")
+            assert.strictEqual(putBody.config.notifications.webhookBearer, "***")
+            assert.strictEqual(putBody.initLuaRaw?.includes("lua-secret-token"), false)
+            assert.strictEqual(fileMode(joinPath(dataDir, "config.json")), 0o600)
+            assert.strictEqual(fileMode(joinPath(dataDir, "init.lua")), 0o600)
+
+            const preserveBearer = await fetchHttp(`${running.url}/api/config`, {
+              method: "PUT",
+              body: {
+                notifications: {
+                  webhookUrl: `${webhookServer.url}/webhook`,
+                  webhookBearer: "***",
+                  onBlocked: true,
+                  onApproval: true,
+                  onDone: true,
+                },
+              },
+            })
+            assert.strictEqual(preserveBearer.status, 200)
+            assert.strictEqual((preserveBearer.json as { readonly config: { readonly notifications: { readonly webhookBearer?: string } } }).config.notifications.webhookBearer, "***")
+
+            await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+              method: "POST",
+              body: {
+                targetNodeId: "local",
+                targetHarness: "shell",
+                prompt: "Deploy key sk-ant-secretvalue1234567890",
+                requiresApproval: true,
+              },
+            })
+            await waitForCondition(async () => webhookServer.requests.length >= 1)
+            const pendingHook = webhookServer.requests[0]
+            assert.strictEqual(pendingHook?.path, "/webhook")
+            assert.strictEqual(pendingHook?.headers.authorization, "Bearer super-secret-hook-bearer")
+            assert.strictEqual(pendingHook?.jsonBody?.event, "bridge.pending")
+            assert.strictEqual(String(pendingHook?.jsonBody?.message ?? "").includes("sk-ant-secretvalue1234567890"), false)
+            assert.strictEqual(String(pendingHook?.jsonBody?.message ?? "").includes("[REDACTED:ANTHROPIC_KEY]"), true)
+
+            await running.daemon.registerProject({ id: "hook-proj", name: "Hook Proj", rootPath: repoDir, harness: "shell" })
+            const oscScript = [
+              "process.stdout.write('\\x1b]7501;blocked;Need key sk-ant-secretvalue1234567890\\x07');",
+              "setTimeout(() => { process.stdout.write('\\x1b]7501;done;All done\\x07'); process.exit(0); }, 120);",
+            ].join("")
+            await running.daemon.spawnSession({
+              projectId: "hook-proj",
+              harness: "shell",
+              command: nodeExecPath(),
+              args: ["-e", oscScript],
+              usePty: false,
+            })
+            await waitForCondition(
+              async () =>
+                webhookServer.requests.some((r) => r.jsonBody?.event === "osc.blocked") &&
+                webhookServer.requests.some((r) => r.jsonBody?.event === "session.done"),
+            )
+            const blockedReq = webhookServer.requests.find((r) => r.jsonBody?.event === "osc.blocked")
+            assert.strictEqual(String(blockedReq?.jsonBody?.message ?? "").includes("sk-ant-secretvalue1234567890"), false)
+
+            await fetchHttp(`${running.url}/api/config`, {
+              method: "PUT",
+              body: {
+                notifications: {
+                  webhookUrl: `${webhookServer.url}/ntfy/vibemux`,
+                  onBlocked: true,
+                  onApproval: true,
+                  onDone: false,
+                },
+              },
+            })
+            const beforeNtfy = webhookServer.requests.length
+            await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+              method: "POST",
+              body: { targetNodeId: "local", targetHarness: "shell", prompt: "ntfy check", requiresApproval: true },
+            })
+            await waitForCondition(async () => webhookServer.requests.length > beforeNtfy)
+            const ntfyReq = webhookServer.requests[webhookServer.requests.length - 1]
+            assert.strictEqual(ntfyReq?.path, "/ntfy/vibemux")
+            assert.strictEqual(Boolean(ntfyReq?.headers.title), true)
+            assert.strictEqual(ntfyReq?.headers.priority, "urgent")
+            assert.strictEqual(ntfyReq?.headers.tags, "lock,bell")
+            assert.strictEqual(ntfyReq?.rawBody.includes("ntfy check"), true)
+
+            await fetchHttp(`${running.url}/api/config`, {
+              method: "PUT",
+              body: {
+                notifications: {
+                  webhookUrl: `http://127.0.0.1:${String(closedPort)}/dead`,
+                  onApproval: true,
+                },
+              },
+            })
+            await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+              method: "POST",
+              body: { targetNodeId: "local", targetHarness: "shell", prompt: "dead hook check", requiresApproval: true },
+            })
+            const health = await fetchHttp(`${running.url}/api/health`)
+            assert.strictEqual(health.status, 200)
+          } finally {
+            await running.close()
+          }
+        })
+      },
+      effect {
+        Effect.tryPromise(() => webhookServer.close()) catch () => undefined
+      },
+    )
+  })
+})
+
+describe('Raw VT100 PTY input mode and clamped resize (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("writes raw VT100 bytes without newline or @mention interception, auto-spawns idle sessions, and clamps resize 20..400 x 5..200", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-raw-pty-"))
+    const dataDir = joinPath(root, "data")
+    const repoDir = joinPath(root, "repo")
+    try Effect.try(() => makeDir(repoDir))
+
+    try Effect.tryPromise(async () => {
+      const running = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0 })
+      try {
+        await running.daemon.registerProject({ id: "raw-proj", name: "Raw Proj", rootPath: repoDir, harness: "shell" })
+
+        const rawScript = "process.stdin.on('data', (d) => { process.stdout.write('HEX:' + d.toString('hex') + '\\n'); });"
+        const spawned = await running.daemon.spawnSession({
+          id: "raw-term",
+          projectId: "raw-proj",
+          harness: "shell",
+          command: nodeExecPath(),
+          args: ["-e", rawScript],
+          usePty: false,
+        })
+        assert.strictEqual(spawned.id, "raw-term")
+
+        const sendRaw = await fetchHttp(`${running.url}/api/sessions/raw-term/send`, {
+          method: "POST",
+          body: { text: "@claude", mode: "raw" },
+        })
+        assert.strictEqual(sendRaw.status, 200)
+        assert.deepStrictEqual(sendRaw.json, { routedToSessionId: "raw-term", sent: true })
+
+        await waitForCondition(async () =>
+          (await running.daemon.captureSession("raw-term")).text.includes("HEX:40636c61756465"),
+        )
+        const captured = await running.daemon.captureSession("raw-term")
+        assert.strictEqual(captured.text.includes("HEX:40636c617564650a"), false)
+        assert.strictEqual(captured.text.includes("HEX:40636c617564650d"), false)
+        const snapAfterRaw = await running.daemon.getSnapshot()
+        assert.strictEqual(snapAfterRaw.sessions.length, 2)
+
+        const rawIdleSpawn = await fetchHttp(`${running.url}/api/sessions/raw-proj/send`, {
+          method: "POST",
+          body: { text: "echo RAW_IDLE_OK\n", mode: "raw" },
+        })
+        assert.strictEqual(rawIdleSpawn.status, 200)
+        await waitForCondition(async () =>
+          (await running.daemon.captureSession("raw-proj")).text.includes("RAW_IDLE_OK"),
+        )
+
+        const clampedLow = await fetchHttp(`${running.url}/api/sessions/raw-term/resize`, {
+          method: "POST",
+          body: { cols: 5, rows: 1 },
+        })
+        assert.strictEqual(clampedLow.status, 200)
+        assert.deepStrictEqual(clampedLow.json, { ok: true, cols: 20, rows: 5 })
+
+        const clampedHigh = await fetchHttp(`${running.url}/api/sessions/raw-term/resize`, {
+          method: "POST",
+          body: { cols: 999, rows: 500 },
+        })
+        assert.strictEqual(clampedHigh.status, 200)
+        assert.deepStrictEqual(clampedHigh.json, { ok: true, cols: 400, rows: 200 })
+
+        const normalResize = await fetchHttp(`${running.url}/api/sessions/raw-term/resize`, {
+          method: "POST",
+          body: { cols: 132, rows: 42 },
+        })
+        assert.strictEqual(normalResize.status, 200)
+        assert.deepStrictEqual(normalResize.json, { ok: true, cols: 132, rows: 42 })
+      } finally {
+        await running.close()
+      }
+    })
   })
 })

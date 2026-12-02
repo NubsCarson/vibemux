@@ -373,6 +373,13 @@ effect function executeMcpToolEffect(
     return { worktrees: snap.worktrees, disk: snap.disk }
   }
   if (name === "vibemux_bridge_dispatch") {
+    if (args.posture !== undefined) {
+      throw new DaemonError({
+        status: 403,
+        code: "HUMAN_APPROVAL_REQUIRED",
+        message: "Agents cannot change or escalate the bridge safety posture via MCP",
+      })
+    }
     const targetNodeId = readStr(args, "targetNodeId") ?? ""
     const explicitApproval = readBool(args, "requiresApproval")
     return try daemon.dispatchBridgeTaskEffect({
@@ -383,6 +390,13 @@ effect function executeMcpToolEffect(
       idempotencyKey: readStr(args, "idempotencyKey"),
       requiresApproval: explicitApproval ?? (targetNodeId !== daemon.localNodeId),
       actor: "ActorAgent",
+    })
+  }
+  if (name === "vibemux_set_posture" || name === "vibemux_posture") {
+    throw new DaemonError({
+      status: 403,
+      code: "HUMAN_APPROVAL_REQUIRED",
+      message: "Agents cannot change or escalate the bridge safety posture via MCP",
     })
   }
   if (name === "vibemux_bridge_approve") {

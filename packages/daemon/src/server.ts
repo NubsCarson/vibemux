@@ -6,6 +6,12 @@ import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { Duration, Effect, Fiber, Schedule } from "effect";
 import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_JSON_BYTES,
+  decodeAttachmentBase64,
+  parseAttachmentMimeType,
+} from "./attachments.ts";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { IpRateLimiter } from "./pairing.ts";
@@ -492,6 +498,130 @@ async function routeVoiceRequest(
   return false;
 }
 
+async function routePostureConfigAndAttachmentRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+
+  if (path === "/api/posture") {
+    if (method === "GET") {
+      sendJson(res, 200, { ok: true, posture: await daemon.getSafetyPosture() });
+      return true;
+    }
+    if (method === "PUT") {
+      const body = await readJsonBody(req);
+      const actorHeader = (req.headers["x-vibemux-actor"] ?? "").toString().trim().toLowerCase();
+      const bodyActor = asOptionalString(body, "actor")?.trim().toLowerCase();
+      const actor =
+        actorHeader === "agent" || actorHeader === "actoragent" || bodyActor === "agent" || bodyActor === "actoragent"
+          ? "ActorAgent"
+          : "ActorHuman";
+      const posture = await daemon.setSafetyPosture(asOptionalString(body, "posture") ?? "", actor);
+      sendJson(res, 200, { ok: true, posture });
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use GET or PUT /api/posture" }, { allow: "GET, PUT" });
+    return true;
+  }
+
+  if (path === "/api/config") {
+    if (method === "GET") {
+      sendJson(res, 200, await daemon.getConfig());
+      return true;
+    }
+    if (method === "PUT") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await daemon.updateConfig(body));
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use GET or PUT /api/config" }, { allow: "GET, PUT" });
+    return true;
+  }
+
+  const attachmentItemMatch = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
+  if (method === "GET" && attachmentItemMatch) {
+    const sessionId = safeDecodeParam(attachmentItemMatch[1] ?? "");
+    const attachmentId = safeDecodeParam(attachmentItemMatch[2] ?? "");
+    const { attachment, data } = await daemon.readSessionAttachment(sessionId, attachmentId);
+    res.writeHead(200, {
+      ...buildSecurityHeaders(false),
+      "content-type": attachment.mimeType,
+      "content-length": String(data.length),
+      "content-disposition": `inline; filename="${attachment.filename}"`,
+      "cache-control": "private, no-store",
+    });
+    res.end(data);
+    return true;
+  }
+
+  const attachmentsCollectionMatch = /^\/api\/sessions\/([^/]+)\/attachments$/.exec(path);
+  if (attachmentsCollectionMatch) {
+    const sessionId = safeDecodeParam(attachmentsCollectionMatch[1] ?? "");
+    if (method === "GET") {
+      sendJson(res, 200, { ok: true, attachments: await daemon.listSessionAttachments(sessionId) });
+      return true;
+    }
+    if (method === "POST") {
+      const rawContentType = (req.headers["content-type"] ?? "").trim();
+      const lowerContentType = rawContentType.toLowerCase();
+      if (lowerContentType.includes("application/json")) {
+        const body = await readJsonBody(req, MAX_ATTACHMENT_JSON_BYTES);
+        const rawMime = asOptionalString(body, "mimeType", "contentType") ?? "";
+        const mimeType = parseAttachmentMimeType(rawMime);
+        if (mimeType === undefined) {
+          throw new DaemonError({
+            status: 415,
+            code: "UNSUPPORTED_MEDIA_TYPE",
+            message: `Unsupported attachment MIME type: ${JSON.stringify(rawMime)}`,
+          });
+        }
+        const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64 : "";
+        const data = decodeAttachmentBase64(dataBase64);
+        const filename = asOptionalString(body, "filename");
+        const attachment = await daemon.saveSessionAttachment(sessionId, {
+          ...(filename !== undefined ? { filename } : {}),
+          mimeType,
+          data,
+        });
+        sendJson(res, 201, { ok: true, attachment });
+        return true;
+      }
+
+      const parsedMime = parseAttachmentMimeType(rawContentType);
+      if (parsedMime === undefined) {
+        throw new DaemonError({
+          status: 415,
+          code: "UNSUPPORTED_MEDIA_TYPE",
+          message:
+            "POST /api/sessions/:id/attachments accepts image/png, image/jpeg, image/webp, image/gif, application/pdf, text/plain, or application/json",
+        });
+      }
+      const data = await readRawBody(req, MAX_ATTACHMENT_BYTES);
+      const queryFilename = url.searchParams.get("filename")?.trim() || undefined;
+      const headerFilename =
+        typeof req.headers["x-filename"] === "string" && req.headers["x-filename"].trim().length > 0
+          ? req.headers["x-filename"].trim()
+          : undefined;
+      const filename = queryFilename ?? headerFilename;
+      const attachment = await daemon.saveSessionAttachment(sessionId, {
+        ...(filename !== undefined ? { filename } : {}),
+        mimeType: parsedMime,
+        data,
+      });
+      sendJson(res, 201, { ok: true, attachment });
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use GET or POST" }, { allow: "GET, POST" });
+    return true;
+  }
+
+  return false;
+}
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -532,6 +662,10 @@ async function routeApiRequest(
 
   if (method === "GET" && path === "/api/snapshot") {
     sendJson(res, 200, await daemon.getSnapshot());
+    return true;
+  }
+
+  if (await routePostureConfigAndAttachmentRequest(daemon, req, res, url)) {
     return true;
   }
 
@@ -778,8 +912,12 @@ async function routeSessionAction(
   }
   if (method === "POST" && action === "resize") {
     const body = await readJsonBody(req);
-    await daemon.resizeSession(sessionId, asOptionalNumber(body, "cols") ?? 120, asOptionalNumber(body, "rows") ?? 30);
-    sendJson(res, 200, { ok: true });
+    const resized = await daemon.resizeSession(
+      sessionId,
+      asOptionalNumber(body, "cols") ?? 120,
+      asOptionalNumber(body, "rows") ?? 30,
+    );
+    sendJson(res, 200, resized);
     return true;
   }
   if (method === "POST" && action === "archive") {

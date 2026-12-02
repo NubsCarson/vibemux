@@ -22,6 +22,21 @@ import {
   type RateLimitWindow,
 } from "@vibemux/core"
 import {
+  isValidAttachmentId,
+  parseAttachmentMimeType,
+  readSessionAttachmentFile,
+  saveSessionAttachmentFile,
+  type AttachmentRecord,
+} from "./attachments.ts"
+import {
+  dispatchNotificationWebhook,
+  getVibemuxConfigResponse,
+  loadVibemuxConfig,
+  updateVibemuxConfig,
+  type NotificationWebhookEvent,
+  type VibemuxConfigResponse,
+} from "./config.ts"
+import {
   discoverLocalChats,
   isValidDiscoveredChatId,
   parseDiscoveredChatSource,
@@ -53,6 +68,7 @@ import {
   PtySessionHandle,
   assertSafeDockerImage,
   buildPermissionModeArgs,
+  clampTerminalDimensions,
   findExecutable,
   isValidTerminalKey,
   probeHarnessesAsync,
@@ -73,14 +89,18 @@ import {
   coreBridgeStatusToDisplay,
   coreNodeKindToDisplay,
   coreProviderToId,
+  coreSafetyPostureToId,
   coreSessionStatusToDisplay,
   displayStatusToOscState,
   harnessIdToCoreKind,
   harnessIdToProviderId,
   normalizeNodeKind,
+  parseSafetyPostureId,
   providerIdToCore,
   providerIdToHarnessId,
+  safetyPostureIdToCore,
   type AccountRecord,
+  type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
   type DaemonChangeEvent,
@@ -95,6 +115,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type QueuedPromptRecord,
+  type SafetyPostureId,
   type SearchHit,
   type SessionCheckpointRecord,
   type SessionDiffResult,
@@ -281,6 +302,34 @@ function buildDefaultWorktreeState(dataDir: string, minFreeOverride?: number, ma
   return Worktree.parseState(candidate) ?? Worktree.initial
 }
 
+function parseBridgeStateWithMigration(raw: unknown): Bridge.BridgeState | undefined {
+  const direct = Bridge.parseState(raw)
+  if (direct !== undefined) return direct
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (!Array.isArray(record.nodes) || !Array.isArray(record.tasks) || typeof record.auditCount !== "number") {
+    return undefined
+  }
+  const hasLegacyShape =
+    record.posture === undefined ||
+    record.lastPostureBy === undefined ||
+    record.tasks.some(
+      (item) => typeof item === "object" && item !== null && !Array.isArray(item) && (item as Record<string, unknown>).requestedPosture === undefined,
+    )
+  if (!hasLegacyShape) return undefined
+  const migratedTasks = record.tasks.map((item) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return item
+    const task = item as Record<string, unknown>
+    return task.requestedPosture === undefined ? { ...task, requestedPosture: "PostureSupervised" } : task
+  })
+  return Bridge.parseState({
+    ...record,
+    posture: record.posture ?? "PostureSupervised",
+    lastPostureBy: record.lastPostureBy ?? "ActorHuman",
+    tasks: migratedTasks,
+  })
+}
+
 effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId: string, port: number): DaemonBootState!DaemonError {
   const store = try runSyncStep(() => new DaemonStore(options.dataDir))
   const checkpointsDir = joinPaths(store.dataDir, "checkpoints")
@@ -289,6 +338,7 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
   })
   const initialHarnesses = probeHarnessesFast()
 
+  const hadBridgeMachineState = try runSyncStep(() => store.loadMachineState("bridge") !== undefined)
   const initialQuota = try runSyncStep(() => store.loadValidatedMachineState("quota", Quota.parseState, () => Quota.initial))
   const initialSession = try runSyncStep(() => store.loadValidatedMachineState("session", Session.parseState, () => Session.initial))
   const initialWorktree = try runSyncStep(() =>
@@ -296,7 +346,9 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
       buildDefaultWorktreeState(store.dataDir, options.minFreeDiskMb, options.maxActiveWorktrees),
     ),
   )
-  const initialBridge = try runSyncStep(() => store.loadValidatedMachineState("bridge", Bridge.parseState, () => Bridge.initial))
+  const initialBridge = try runSyncStep(() =>
+    store.loadValidatedMachineState("bridge", parseBridgeStateWithMigration, () => Bridge.initial),
+  )
 
   const quotaMachine = try Quota.machineOver(
     () => runSyncStep(() => store.loadValidatedMachineState("quota", Quota.parseState, () => initialQuota)),
@@ -314,11 +366,28 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
     (next) => sync(() => store.saveMachineState("worktree", next)),
   )
   const bridgeMachine = try Bridge.machineOver(
-    () => runSyncStep(() => store.loadValidatedMachineState("bridge", Bridge.parseState, () => initialBridge)),
+    () => runSyncStep(() => store.loadValidatedMachineState("bridge", parseBridgeStateWithMigration, () => initialBridge)),
     (next) => sync(() => store.saveMachineState("bridge", next)),
   )
 
-  const bridgeState = try bridgeMachine.get()
+  let bridgeState = try bridgeMachine.get()
+  if (!hadBridgeMachineState) {
+    const storedPosture = try runSyncStep(() => store.getSafetyPosture())
+    const targetCorePosture = safetyPostureIdToCore(storedPosture)
+    if (Bridge.canSetPosture(bridgeState, "ActorHuman", targetCorePosture)) {
+      const postureExit = try exit(
+        bridgeMachine.send({ type: "setPosture", nextPosture: targetCorePosture }, authenticateHumanBridgeActor()),
+      )
+      if (Exit.isSuccess(postureExit)) {
+        bridgeState = postureExit.value
+      }
+    }
+  } else {
+    const machinePosture = coreSafetyPostureToId(bridgeState.posture)
+    try runSyncStep(() => {
+      store.setSafetyPosture(machinePosture)
+    })
+  }
   if (!Bridge.nodeExists(bridgeState.nodes, localNodeId)) {
     const kind = defaultLocalNodeKind()
     const label = hostName()
@@ -413,6 +482,7 @@ export class VibemuxDaemon {
   private readonly bridgeLock = Semaphore.makeUnsafe(1)
   private readonly remoteTaskFibers = new Set<Fiber.Fiber<void, never>>()
   private readonly remoteTaskAborts = new Set<AbortController>()
+  private readonly notificationFibers = new Set<Fiber.Fiber<void, never>>()
   private readonly worktreeBackupHashes = new Map<string, string>()
   private readonly changeListeners = new Set<(event: DaemonChangeEvent) => void>()
   private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
@@ -523,6 +593,32 @@ export class VibemuxDaemon {
     const event: DaemonChangeEvent = sessionId !== undefined ? { kind, ts: Date.now(), sessionId } : { kind, ts: Date.now() }
     for (const listener of this.changeListeners) {
       listener(event)
+    }
+  }
+
+  private triggerNotification(event: NotificationWebhookEvent): void {
+    if (this.shuttingDown || this.store.isClosed()) return
+    let trackedFiber: Fiber.Fiber<void, never> | null = null
+    let finished = false
+    const fiber = runFork(
+      Effect.ensuring(
+        effect {
+          if (this.shuttingDown || this.store.isClosed()) return
+          const cfg = Effect.try(() => loadVibemuxConfig(this.store.dataDir)) catch () => undefined
+          if (cfg === undefined) return
+          Effect.tryPromise(() => dispatchNotificationWebhook(cfg, event)) catch () => undefined
+        },
+        Effect.sync(() => {
+          finished = true
+          if (trackedFiber !== null) {
+            this.notificationFibers.delete(trackedFiber)
+          }
+        }),
+      ),
+    )
+    trackedFiber = fiber
+    if (!finished) {
+      this.notificationFibers.add(fiber)
     }
   }
 
@@ -714,6 +810,7 @@ export class VibemuxDaemon {
   effect getSnapshotEffect(): ControlPlaneSnapshot!DaemonError {
     const quotaState = try this.syncQuotaClockEffect()
     const worktreeState = try this.worktreeMachine.get()
+    const bridgeState = try this.bridgeMachine.get()
     const projects = try runSyncStep(() => this.store.listProjects())
     const sessions = try this.listSessionRecordsEffect()
     const accounts = try this.buildAccountsSnapshotEffect(quotaState)
@@ -752,6 +849,7 @@ export class VibemuxDaemon {
         totalUsedMb,
         reclaimedMb: worktreeState.reclaimedMb,
       },
+      posture: coreSafetyPostureToId(bridgeState.posture),
       nodes,
       tasks,
       mcpAttachments,
@@ -1142,6 +1240,23 @@ export class VibemuxDaemon {
 
     if (oscChanged) {
       this.emitChange("session.status", sessionId)
+      if (nextOscState === "blocked" && prevStatus !== "blocked") {
+        this.triggerNotification({
+          event: "osc.blocked",
+          title: `Session blocked: ${sessionId}`,
+          message: nextOscMessage || "Session requires human input",
+          sessionId,
+          projectId,
+        })
+      } else if (nextOscState === "done" && prevStatus !== "done") {
+        this.triggerNotification({
+          event: "session.done",
+          title: `Session finished: ${sessionId}`,
+          message: nextOscMessage || "Session completed",
+          sessionId,
+          projectId,
+        })
+      }
     }
 
     if (oscChanged && prevStatus === "working" && (nextStatus === "idle" || nextStatus === "done")) {
@@ -1180,6 +1295,15 @@ export class VibemuxDaemon {
             updatedAt: Date.now(),
           })
         })
+        if (display === "done" && current.status !== "done") {
+          this.triggerNotification({
+            event: "session.done",
+            title: `Session finished: ${sessionId}`,
+            message: "Session process exited",
+            sessionId,
+            projectId: current.projectId,
+          })
+        }
       } else {
         try runSyncStep(() => {
           this.store.upsertSession({ ...current, pid: null, updatedAt: Date.now() })
@@ -1209,6 +1333,33 @@ export class VibemuxDaemon {
     return Exit.isSuccess(res)
   }
 
+  private effect ensureLivePtyForSessionEffect(
+    session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">,
+  ): PtySessionHandle!DaemonError {
+    let handle = this.ptys.get(session.id)
+    if (!handle || !handle.isAlive()) {
+      const account = session.accountId
+        ? try this.getAccountByIdEffect(session.accountId)
+        : try this.pickAccountForHarnessEffect(session.harness)
+      const spec = this.spawnSpecs.get(session.id) ?? { permissionMode: session.permissionMode }
+      handle = try this.attachLivePtyEffect(session.id, session.projectId, session.harness, session.worktreePath, account, spec)
+      const accepted = try this.tryReportSessionStatusEffect(session.id, "SessionWorking", "")
+      if (accepted) {
+        try runSyncStep(() => {
+          this.store.upsertSession({
+            ...session,
+            pid: handle!.pid,
+            status: "working",
+            oscState: "working",
+            oscMessage: "",
+            updatedAt: Date.now(),
+          })
+        })
+      }
+    }
+    return handle
+  }
+
   effect sendToSessionEffect(
     sessionId: string,
     input: {
@@ -1232,6 +1383,13 @@ export class VibemuxDaemon {
     }
     if (session.archived) {
       throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived; reopen it before sending` })
+    }
+
+    const isRawMode = typeof input.mode === "string" && input.mode.trim().toLowerCase() === "raw"
+    if (isRawMode) {
+      const liveHandle = try this.ensureLivePtyForSessionEffect(session)
+      liveHandle.writeRawText(input.text)
+      return { routedToSessionId: sessionId, sent: true }
     }
 
     const mode = normalizeSendMode(input.mode ?? "auto")
@@ -1362,29 +1520,8 @@ export class VibemuxDaemon {
       }
     }
 
-    let handle = this.ptys.get(sessionId)
-    if (!handle || !handle.isAlive()) {
-      const account = session.accountId
-        ? try this.getAccountByIdEffect(session.accountId)
-        : try this.pickAccountForHarnessEffect(session.harness)
-      const spec = this.spawnSpecs.get(sessionId) ?? { permissionMode: session.permissionMode }
-      handle = try this.attachLivePtyEffect(sessionId, session.projectId, session.harness, session.worktreePath, account, spec)
-      const accepted = try this.tryReportSessionStatusEffect(sessionId, "SessionWorking", "")
-      if (accepted) {
-        try runSyncStep(() => {
-          this.store.upsertSession({
-            ...session,
-            pid: handle!.pid,
-            status: "working",
-            oscState: "working",
-            oscMessage: "",
-            updatedAt: Date.now(),
-          })
-        })
-      }
-    }
+    const liveHandle = try this.ensureLivePtyForSessionEffect(session)
     try this.captureSessionCheckpointEffect(sessionId, "pre-prompt")
-    const liveHandle = handle
     try runAsyncStep(() => liveHandle.sendText(input.text, input.submit ?? true, input.paste))
     this.emitChange("session.send", sessionId)
     return { routedToSessionId: sessionId, sent: true }
@@ -1654,20 +1791,193 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.rollbackSessionEffect(sessionId, turn))
   }
 
-  effect resizeSessionEffect(sessionId: string, cols: number, rows: number): void!DaemonError {
-    const handle = this.ptys.get(sessionId)
-    if (!handle) {
-      const existing = try runSyncStep(() => this.store.getSession(sessionId))
-      if (!existing) {
-        throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
-      }
-      return
+  effect resizeSessionEffect(
+    sessionId: string,
+    cols: number,
+    rows: number,
+  ): { readonly ok: true; readonly cols: number; readonly rows: number }!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
     }
-    handle.resize(cols, rows)
+    const clamped = try runSyncStep(() => clampTerminalDimensions(cols, rows))
+    const prevSpec = this.spawnSpecs.get(sessionId) ?? { permissionMode: existing.permissionMode }
+    this.spawnSpecs.set(sessionId, { ...prevSpec, cols: clamped.cols, rows: clamped.rows })
+    const handle = this.ptys.get(sessionId)
+    if (handle) {
+      handle.resize(clamped.cols, clamped.rows)
+    }
+    return { ok: true, cols: clamped.cols, rows: clamped.rows }
   }
 
-  async resizeSession(sessionId: string, cols: number, rows: number): Promise<void> {
+  async resizeSession(sessionId: string, cols: number, rows: number): Promise<{ readonly ok: true; readonly cols: number; readonly rows: number }> {
     return runDaemonPromise(this.resizeSessionEffect(sessionId, cols, rows))
+  }
+
+  effect saveSessionAttachmentEffect(
+    sessionId: string,
+    input: { readonly filename?: string; readonly mimeType: string; readonly data: Buffer },
+  ): AttachmentRecord!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const mimeType = try runSyncStep(() => parseAttachmentMimeType(input.mimeType))
+    if (mimeType === undefined) {
+      throw new DaemonError({
+        status: 415,
+        code: "UNSUPPORTED_MEDIA_TYPE",
+        message: `Unsupported attachment MIME type: ${JSON.stringify(input.mimeType)}`,
+      })
+    }
+    const record = try runSyncStep(() =>
+      saveSessionAttachmentFile({
+        dataDir: this.store.dataDir,
+        sessionId: existing.id,
+        filename: input.filename,
+        mimeType,
+        data: input.data,
+      }),
+    )
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.insertSessionAttachment(record)
+        this.store.appendAudit(
+          "session.attachment",
+          `Attached ${record.filename} (${record.mimeType}, ${String(record.bytes)} B) to session ${existing.id}`,
+        )
+      })
+    })
+    this.emitChange("session.attachment", existing.id)
+    return record
+  }
+
+  async saveSessionAttachment(
+    sessionId: string,
+    input: { readonly filename?: string; readonly mimeType: string; readonly data: Buffer },
+  ): Promise<AttachmentRecord> {
+    return runDaemonPromise(this.saveSessionAttachmentEffect(sessionId, input))
+  }
+
+  effect listSessionAttachmentsEffect(sessionId: string): AttachmentRecord[]!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    return try runSyncStep(() => this.store.listSessionAttachments(existing.id))
+  }
+
+  async listSessionAttachments(sessionId: string): Promise<AttachmentRecord[]> {
+    return runDaemonPromise(this.listSessionAttachmentsEffect(sessionId))
+  }
+
+  effect readSessionAttachmentEffect(
+    sessionId: string,
+    attachmentId: string,
+  ): { readonly attachment: AttachmentRecord; readonly data: Buffer }!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const validAttachmentId = try runSyncStep(() => isValidAttachmentId(attachmentId))
+    if (!validAttachmentId) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_ATTACHMENT_ID",
+        message: `Invalid attachment ID: ${JSON.stringify(attachmentId)}`,
+      })
+    }
+    const attachment = try runSyncStep(() => this.store.getSessionAttachment(existing.id, attachmentId))
+    if (!attachment) {
+      throw new DaemonError({
+        status: 404,
+        code: "ATTACHMENT_NOT_FOUND",
+        message: `Attachment "${attachmentId}" not found for session "${existing.id}"`,
+      })
+    }
+    const data = try runSyncStep(() => readSessionAttachmentFile(this.store.dataDir, attachment))
+    return { attachment, data }
+  }
+
+  async readSessionAttachment(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<{ readonly attachment: AttachmentRecord; readonly data: Buffer }> {
+    return runDaemonPromise(this.readSessionAttachmentEffect(sessionId, attachmentId))
+  }
+
+  effect getConfigEffect(): VibemuxConfigResponse!DaemonError {
+    return try runSyncStep(() => getVibemuxConfigResponse(this.store.dataDir))
+  }
+
+  async getConfig(): Promise<VibemuxConfigResponse> {
+    return runDaemonPromise(this.getConfigEffect())
+  }
+
+  effect updateConfigEffect(payload: Record<string, unknown>): VibemuxConfigResponse!DaemonError {
+    const updated = try runSyncStep(() => updateVibemuxConfig(this.store.dataDir, payload))
+    try runSyncStep(() => {
+      this.store.appendAudit("config.update", "Updated daemon configuration")
+    })
+    this.emitChange("config.update")
+    return updated
+  }
+
+  async updateConfig(payload: Record<string, unknown>): Promise<VibemuxConfigResponse> {
+    return runDaemonPromise(this.updateConfigEffect(payload))
+  }
+
+  effect getSafetyPostureEffect(): SafetyPostureId!DaemonError {
+    const bridgeState = try this.bridgeMachine.get()
+    return coreSafetyPostureToId(bridgeState.posture)
+  }
+
+  async getSafetyPosture(): Promise<SafetyPostureId> {
+    return runDaemonPromise(this.getSafetyPostureEffect())
+  }
+
+  effect setSafetyPostureEffect(rawPosture: string, by: Bridge.BridgeActor = "ActorHuman"): SafetyPostureId!DaemonError {
+    const parsed = parseSafetyPostureId(rawPosture)
+    if (parsed === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_POSTURE",
+        message: `Unsupported safety posture ${JSON.stringify(rawPosture)}; expected paranoid, supervised, or autonomous`,
+      })
+    }
+    const nextCore = safetyPostureIdToCore(parsed)
+    const current = try this.bridgeMachine.get()
+    if (by === "ActorHuman" && current.posture === nextCore) {
+      try runSyncStep(() => {
+        this.store.setSafetyPosture(parsed)
+      })
+      return parsed
+    }
+    const nextState =
+      by === "ActorHuman"
+        ? try sendMachine(
+            this.bridgeMachine.send({ type: "setPosture", nextPosture: nextCore }, authenticateHumanBridgeActor()),
+            `Cannot change safety posture to "${parsed}"`,
+          )
+        : try sendMachine(
+            this.bridgeMachine.receive({ type: "setPosture", nextPosture: nextCore }, authenticateAgentBridgeActor()),
+            "Only a human operator may change the bridge safety posture",
+            403,
+            "HUMAN_APPROVAL_REQUIRED",
+          )
+    const finalPosture = coreSafetyPostureToId(nextState.posture)
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.setSafetyPosture(finalPosture)
+        this.store.appendAudit("posture.update", `Bridge safety posture set to ${finalPosture} by ${by}`)
+      })
+    })
+    this.emitChange("posture.update")
+    return finalPosture
+  }
+
+  async setSafetyPosture(rawPosture: string, by: Bridge.BridgeActor = "ActorHuman"): Promise<SafetyPostureId> {
+    return runDaemonPromise(this.setSafetyPostureEffect(rawPosture, by))
   }
 
   effect sendKeyToSessionEffect(
@@ -2254,6 +2564,15 @@ export class VibemuxDaemon {
       })
     })
     this.emitChange("quota.exhausted", sessionId)
+    if (accepted && session.status !== "blocked") {
+      this.triggerNotification({
+        event: "osc.blocked",
+        title: `Session blocked: ${sessionId}`,
+        message: safeReason,
+        sessionId,
+        projectId: session.projectId,
+      })
+    }
   }
 
   effect createManagedWorktreeEffect(input: {
@@ -2889,6 +3208,17 @@ export class VibemuxDaemon {
 
     const now = Date.now()
     const machineTask = nextState.tasks.find((t) => t.taskId === taskId)
+    const status: BridgeTaskDisplayStatus = machineTask
+      ? coreBridgeStatusToDisplay(machineTask.status)
+      : requiresApproval
+        ? "pending_approval"
+        : "queued"
+    const effectiveRequiresApproval =
+      status === "pending_approval"
+        ? true
+        : nextState.posture === "PostureAutonomous"
+          ? false
+          : requiresApproval
     const record: BridgeTaskRecord = {
       id: taskId,
       idempotencyKey,
@@ -2896,9 +3226,9 @@ export class VibemuxDaemon {
       targetNodeId,
       targetHarness,
       prompt: scrubSecrets(prompt),
-      requiresApproval,
-      status: machineTask ? coreBridgeStatusToDisplay(machineTask.status) : requiresApproval ? "pending_approval" : "queued",
-      approved: machineTask?.approved ?? !requiresApproval,
+      requiresApproval: effectiveRequiresApproval,
+      status,
+      approved: machineTask?.approved ?? status === "queued",
       decidedBy: machineTask?.decidedBy ?? "ActorAgent",
       response: "",
       createdAt: now,
@@ -2912,8 +3242,17 @@ export class VibemuxDaemon {
     })
     this.emitChange("bridge.dispatch")
 
-    if (!requiresApproval) {
+    if (record.status === "queued") {
       return try this.executeQueuedBridgeTaskEffect(taskId)
+    }
+    if (record.status === "pending_approval") {
+      this.triggerNotification({
+        event: "bridge.pending",
+        title: `Approval required: ${targetHarness}@${targetNodeId}`,
+        message: `${sourceHarness} -> ${targetHarness}@${targetNodeId}: ${record.prompt.slice(0, 240)}`,
+        taskId: record.id,
+        nodeId: targetNodeId,
+      })
     }
     return record
   }
@@ -3599,6 +3938,10 @@ export class VibemuxDaemon {
     }
     for (const fiber of [...this.remoteTaskFibers]) {
       this.remoteTaskFibers.delete(fiber)
+      try Fiber.interrupt(fiber)
+    }
+    for (const fiber of [...this.notificationFibers]) {
+      this.notificationFibers.delete(fiber)
       try Fiber.interrupt(fiber)
     }
     if (this.harnessProbeFiber !== null) {

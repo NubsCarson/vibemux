@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VibemuxKit
 
@@ -5,8 +6,16 @@ import VibemuxKit
 struct VibemuxMacApp: App {
     @State private var store = VibemuxStore()
 
+    private var needsAttentionBadge: Bool {
+        let hasPending = !store.pendingApprovals.isEmpty
+        let hasBlocked = store.sessions.contains {
+            !$0.archived && (store.effectiveStatus(for: $0) == .blocked || store.effectiveOscState(for: $0) == .blocked)
+        }
+        return hasPending || hasBlocked
+    }
+
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("Vibemux", id: "main") {
             MacWorkspaceRootView(store: store)
                 .frame(minWidth: 960, minHeight: 620)
                 .onOpenURL { url in
@@ -37,7 +46,7 @@ struct VibemuxMacApp: App {
             }
 
             CommandGroup(replacing: .appSettings) {
-                Button("Connection Settings…") {
+                Button("Connection & Config Settings…") {
                     store.activeSheet = .settings
                 }
                 .keyboardShortcut(",", modifiers: .command)
@@ -60,12 +69,46 @@ struct VibemuxMacApp: App {
                 .keyboardShortcut("v", modifiers: [.command, .shift])
                 .disabled(store.selectedSession == nil)
 
-                Button("Toggle Clean / Raw Output") {
+                Button("Cycle Clean / Raw / Terminal") {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        store.terminalMode = store.terminalMode == .clean ? .raw : .clean
+                        store.cycleTerminalMode()
                     }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .option])
+
+                Divider()
+
+                Button("Split Right") {
+                    _ = store.splitActivePane(axis: .horizontal)
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+                .disabled(!store.splitState.canSplitMore || store.selectedSession == nil)
+
+                Button("Split Down") {
+                    _ = store.splitActivePane(axis: .vertical)
+                }
+                .keyboardShortcut("\\", modifiers: [.command, .shift])
+                .disabled(!store.splitState.canSplitMore || store.selectedSession == nil)
+
+                Button("Close Active Pane") {
+                    _ = store.closeActivePane()
+                }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .disabled(!store.splitState.isSplit)
+
+                Button("Focus Previous Pane") {
+                    store.focusPreviousPane()
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                .disabled(!store.splitState.isSplit)
+
+                Button("Focus Next Pane") {
+                    store.focusNextPane()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .disabled(!store.splitState.isSplit)
+
+                Divider()
 
                 Button("Refresh Snapshot") {
                     Task { await store.refreshSnapshot() }
@@ -80,7 +123,7 @@ struct VibemuxMacApp: App {
                 Button("Worktrees & Disk…") {
                     store.activeSheet = .worktrees
                 }
-                Button("Mesh, Approvals & MCP…") {
+                Button("Mesh, Approvals & Posture…") {
                     store.activeSheet = .mesh
                 }
                 Button("Pair Mobile QR…") {
@@ -121,6 +164,40 @@ struct VibemuxMacApp: App {
                     .disabled(target == nil)
                 }
             }
+        }
+
+        MenuBarExtra {
+            MacMenuBarHUDView(store: store) {
+                activateMainWindow()
+            }
+        } label: {
+            menuBarLabel
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    @ViewBuilder
+    private var menuBarLabel: some View {
+        let count = store.pendingApprovals.count
+        HStack(spacing: 4) {
+            Image(systemName: needsAttentionBadge ? "exclamationmark.triangle.fill" : "terminal.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(
+                    !store.connectionState.isOnline
+                        ? VibemuxTheme.rose
+                        : (needsAttentionBadge ? VibemuxTheme.amber : VibemuxTheme.emerald)
+                )
+            if count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+            }
+        }
+    }
+
+    private func activateMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            window.makeKeyAndOrderFront(nil)
         }
     }
 

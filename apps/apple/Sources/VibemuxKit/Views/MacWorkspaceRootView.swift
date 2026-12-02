@@ -31,7 +31,7 @@ public struct MacWorkspaceRootView: View {
                     if let chat = store.selectedDiscoveredChat {
                         DiscoveredChatView(store: store, chat: chat)
                     } else {
-                        WorkspaceCanvasView(store: store, showInlineHeader: false)
+                        workspacePaneGrid
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -47,13 +47,56 @@ public struct MacWorkspaceRootView: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
-                            .frame(width: 126)
-                            .help("Switch between Clean scannable view and Raw terminal stream (⌥⌘R)")
+                            .frame(width: 204)
+                            .help("Switch between Clean cards, Raw ANSI stream, and Interactive VT100 Terminal (⌥⌘R)")
                         }
                     }
 
                     ToolbarItemGroup(placement: .primaryAction) {
                         if store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                            Menu {
+                                Button {
+                                    _ = store.splitActivePane(axis: .horizontal)
+                                } label: {
+                                    Label("Split Right", systemImage: "rectangle.split.2x1")
+                                }
+                                .disabled(!store.splitState.canSplitMore)
+
+                                Button {
+                                    _ = store.splitActivePane(axis: .vertical)
+                                } label: {
+                                    Label("Split Down", systemImage: "rectangle.split.1x2")
+                                }
+                                .disabled(!store.splitState.canSplitMore)
+
+                                if store.splitState.isSplit {
+                                    Divider()
+                                    Button {
+                                        store.focusPreviousPane()
+                                    } label: {
+                                        Label("Focus Previous Pane", systemImage: "arrow.left.square")
+                                    }
+                                    Button {
+                                        store.focusNextPane()
+                                    } label: {
+                                        Label("Focus Next Pane", systemImage: "arrow.right.square")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        _ = store.closeActivePane()
+                                    } label: {
+                                        Label("Close Active Pane", systemImage: "xmark.rectangle")
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    store.splitState.isSplit ? "Split (\(store.splitState.panes.count))" : "Split",
+                                    systemImage: store.splitState.isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
+                                )
+                            }
+                            .tint(store.splitState.isSplit ? .accentColor : nil)
+                            .help("Split Workspace Panes (⌘\\ Split Right, ⇧⌘\\ Split Down, ⇧⌘W Close)")
+
                             Button {
                                 store.toggleDiffInspector()
                             } label: {
@@ -197,6 +240,76 @@ public struct MacWorkspaceRootView: View {
         .onAppear {
             store.start()
         }
+    }
+
+    @ViewBuilder
+    private var workspacePaneGrid: some View {
+        let panes = store.splitState.panes
+        if panes.count <= 1 {
+            let first = panes.first
+            WorkspaceCanvasView(
+                store: store,
+                showInlineHeader: false,
+                paneId: first?.id,
+                paneSessionId: first?.sessionId,
+                paneTerminalMode: first?.terminalMode,
+                isActivePane: true
+            )
+        } else if panes.count == 2 {
+            splitContainer(axis: store.splitState.primaryAxis) {
+                paneCell(panes[0])
+                paneCell(panes[1])
+            }
+            .padding(6)
+        } else if panes.count == 3 {
+            splitContainer(axis: store.splitState.primaryAxis) {
+                paneCell(panes[0])
+                splitContainer(axis: store.splitState.secondaryAxis) {
+                    paneCell(panes[1])
+                    paneCell(panes[2])
+                }
+            }
+            .padding(6)
+        } else {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    paneCell(panes[0])
+                    paneCell(panes[1])
+                }
+                HStack(spacing: 6) {
+                    paneCell(panes[2])
+                    paneCell(panes[3])
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    @ViewBuilder
+    private func splitContainer<Content: View>(
+        axis: SplitAxis,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        switch axis {
+        case .horizontal:
+            HStack(spacing: 6) { content() }
+        case .vertical:
+            VStack(spacing: 6) { content() }
+        }
+    }
+
+    private func paneCell(_ pane: WorkspacePane) -> some View {
+        WorkspaceCanvasView(
+            store: store,
+            showInlineHeader: false,
+            paneId: pane.id,
+            paneSessionId: pane.sessionId,
+            paneTerminalMode: pane.terminalMode,
+            isActivePane: store.splitState.activePaneId == pane.id
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .id(pane.id)
     }
 
     private var detailTitle: String {

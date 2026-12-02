@@ -12,6 +12,12 @@ import { createHttpTransport, defaultHttpTransport } from "./transport.ts";
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
+  type AttachmentRecord,
+  type AttachmentUploadOutcome,
+  type AttachmentUploadRequest,
+  type ConfigResponse,
+  type ConfigUpdateOutcome,
+  type ConfigUpdateRequest,
   type ControlPlaneSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
@@ -23,13 +29,17 @@ import {
   type DiscoveredChatSource,
   type DiscoveredChatSummary,
   EMPTY_DISCOVERED_CHAT_COUNTS,
+  MAX_ATTACHMENT_BYTES,
   type PairingCreateResult,
   type PermissionMode,
+  type PostureUpdateOutcome,
+  type SafetyPosture,
   type SearchHit,
   type SendMode,
   type SessionCheckpointRecord,
   type SessionDiffResult,
   type SessionRecord,
+  type SessionResizeOutcome,
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
@@ -37,6 +47,7 @@ import {
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
   hasPairFragmentParam,
+  isAllowedAttachmentMimeType,
   makeDiscoveredChatKey,
   normalizeOscState,
   parsePairFragment,
@@ -56,6 +67,9 @@ export interface FeedbackMessage {
 export interface StreamBufferEntry {
   readonly text: string;
   readonly authoritative: boolean;
+  readonly version: number;
+  readonly lastDelta: string;
+  readonly replaced: boolean;
 }
 
 export interface StopVoiceListeningOptions {
@@ -81,7 +95,19 @@ export interface ControlPlaneState {
   readonly snapshotReceivedAt: number;
   readonly snapshot: ControlPlaneSnapshot;
   readonly selectedSessionId: string;
+  readonly splitOpen: boolean;
+  readonly splitSessionId: string;
   readonly streamBuffers: Readonly<Record<string, StreamBufferEntry>>;
+  readonly pendingAttachmentsBySession: Readonly<Record<string, readonly AttachmentRecord[]>>;
+  readonly attachmentUploadingBySession: Readonly<Record<string, boolean>>;
+  readonly attachmentErrorBySession: Readonly<Record<string, string | null>>;
+  readonly posture: SafetyPosture;
+  readonly postureLoading: boolean;
+  readonly configData: ConfigResponse | null;
+  readonly configRevision: number;
+  readonly configLoading: boolean;
+  readonly configLoaded: boolean;
+  readonly configError: string | null;
   readonly searchQuery: string;
   readonly searchLoading: boolean;
   readonly searchResults: readonly SearchHit[];
@@ -150,6 +176,26 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly getMachineState: () => Promise<AppState>;
   readonly refresh: () => Promise<void>;
   readonly selectSession: (sessionId: string) => void;
+  readonly openSplit: (sessionId?: string) => void;
+  readonly setSplitSession: (sessionId: string) => void;
+  readonly closeSplit: () => void;
+  readonly loadPosture: () => Promise<SafetyPosture | null>;
+  readonly setSafetyPosture: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
+  readonly loadConfig: () => Promise<ConfigResponse | null>;
+  readonly saveConfig: (request: ConfigUpdateRequest) => Promise<ConfigUpdateOutcome>;
+  readonly uploadAttachment: (
+    sessionId: string,
+    request: AttachmentUploadRequest,
+  ) => Promise<AttachmentUploadOutcome>;
+  readonly removePendingAttachment: (sessionId: string, attachmentId: string) => void;
+  readonly clearPendingAttachments: (sessionId: string) => void;
+  readonly clearAttachmentError: (sessionId: string) => void;
+  readonly sendRawInput: (sessionId: string, text: string) => Promise<ActionResult>;
+  readonly resizeSession: (
+    sessionId: string,
+    cols: number,
+    rows: number,
+  ) => Promise<SessionResizeOutcome>;
   readonly runAction: (
     actionKey: string,
     path: string,
@@ -272,7 +318,7 @@ function appendBounded(current: string, addition: string): string {
     : combined;
 }
 
-function resolveSessionTerminalOutput(state: ControlPlaneState, session: SessionRecord): string {
+export function resolveSessionTerminalOutput(state: ControlPlaneState, session: SessionRecord): string {
   const entry = state.streamBuffers[session.id];
   if (entry?.authoritative) return entry.text;
   return `${session.recentOutput}${entry?.text ?? ""}`;
@@ -320,7 +366,19 @@ function createInitialState(paired: boolean): ControlPlaneState {
     snapshotReceivedAt: 0,
     snapshot: { connected: false, reason: DEFAULT_OFFLINE_REASON },
     selectedSessionId: "",
+    splitOpen: false,
+    splitSessionId: "",
     streamBuffers: {},
+    pendingAttachmentsBySession: {},
+    attachmentUploadingBySession: {},
+    attachmentErrorBySession: {},
+    posture: "supervised",
+    postureLoading: false,
+    configData: null,
+    configRevision: 0,
+    configLoading: false,
+    configLoaded: false,
+    configError: null,
     searchQuery: "",
     searchLoading: false,
     searchResults: [],
@@ -385,11 +443,21 @@ function applyStreamChunkToState(
 ): ControlPlaneState {
   if (!state.snapshot.connected) return state;
   const previous = state.streamBuffers[targetId];
+  const version = (previous?.version ?? 0) + 1;
   const nextEntry: StreamBufferEntry = chunk.seq === 0
-    ? { text: appendBounded("", chunk.text), authoritative: true }
+    ? {
+        text: appendBounded("", chunk.text),
+        authoritative: true,
+        version,
+        lastDelta: chunk.text,
+        replaced: true,
+      }
     : {
         text: appendBounded(previous?.text ?? "", chunk.text),
         authoritative: previous?.authoritative ?? false,
+        version,
+        lastDelta: chunk.text,
+        replaced: false,
       };
   const existing = state.snapshot.sessions.find((session) => session.id === targetId);
   const metaChanged = existing !== undefined && (
@@ -433,9 +501,33 @@ function formatActionError(result: ActionResult, fallback: string): string {
   return result.code ? `${result.code}: ${detail}` : detail;
 }
 
+function pickSplitSessionId(
+  snapshot: ControlPlaneSnapshot,
+  primaryId: string,
+  preferredId: string,
+): string {
+  if (!snapshot.connected) return preferredId;
+  if (preferredId && snapshot.sessions.some((s) => s.id === preferredId)) return preferredId;
+  const other =
+    snapshot.sessions.find((s) => !s.archived && s.id !== primaryId) ??
+    snapshot.sessions.find((s) => s.id !== primaryId) ??
+    snapshot.sessions.find((s) => s.id === primaryId) ??
+    snapshot.sessions[0];
+  return other?.id ?? "";
+}
+
+function collectActiveStreamSessionIds(state: ControlPlaneState): readonly string[] {
+  const ids: string[] = [];
+  if (state.selectedSessionId) ids.push(state.selectedSessionId);
+  if (state.splitOpen && state.splitSessionId && state.splitSessionId !== state.selectedSessionId) {
+    ids.push(state.splitSessionId);
+  }
+  return ids;
+}
+
 interface StreamController {
-  readonly syncSession: (token: number, connected: boolean, sessionId: string) => void;
-  readonly ensureEvents: (token: number, connected: boolean, sessionId: string) => void;
+  readonly syncSessions: (token: number, connected: boolean, sessionIds: readonly string[]) => void;
+  readonly ensureEvents: (token: number, connected: boolean, sessionIds: readonly string[]) => void;
   readonly closeAll: () => void;
 }
 
@@ -446,14 +538,13 @@ function createStreamController(
   onAuthRejected: (token: number) => void,
 ): StreamController {
   let eventsUnsub: (() => void) | null = null;
-  let streamUnsub: (() => void) | null = null;
-  let streamedSessionId = "";
+  const sessionUnsubs = new Map<string, () => void>();
 
-  function closeSession(): void {
-    if (!streamUnsub) return;
-    streamUnsub();
-    streamUnsub = null;
-    streamedSessionId = "";
+  function closeAllSessions(): void {
+    for (const unsub of sessionUnsubs.values()) {
+      unsub();
+    }
+    sessionUnsubs.clear();
   }
 
   function closeAll(): void {
@@ -461,29 +552,36 @@ function createStreamController(
       eventsUnsub();
       eventsUnsub = null;
     }
-    closeSession();
+    closeAllSessions();
   }
 
-  function syncSession(token: number, connected: boolean, sessionId: string): void {
-    if (!connected || !sessionId) {
-      closeSession();
+  function syncSessions(token: number, connected: boolean, sessionIds: readonly string[]): void {
+    if (!connected) {
+      closeAllSessions();
       return;
     }
-    if (streamedSessionId === sessionId && streamUnsub) return;
-    closeSession();
-    streamedSessionId = sessionId;
-    streamUnsub = transport.subscribeSessionStream(
-      sessionId,
-      (chunk) => onChunk(token, sessionId, chunk),
-      (status) => {
-        streamUnsub = null;
-        streamedSessionId = "";
-        if (status === 401 || status === 403) onAuthRejected(token);
-      },
-    );
+    const desired = new Set(sessionIds.filter((id) => id.length > 0));
+    for (const [existingId, unsub] of Array.from(sessionUnsubs.entries())) {
+      if (!desired.has(existingId)) {
+        unsub();
+        sessionUnsubs.delete(existingId);
+      }
+    }
+    for (const sessionId of desired) {
+      if (sessionUnsubs.has(sessionId)) continue;
+      const unsub = transport.subscribeSessionStream(
+        sessionId,
+        (chunk) => onChunk(token, sessionId, chunk),
+        (status) => {
+          sessionUnsubs.delete(sessionId);
+          if (status === 401 || status === 403) onAuthRejected(token);
+        },
+      );
+      sessionUnsubs.set(sessionId, unsub);
+    }
   }
 
-  function ensureEvents(token: number, connected: boolean, sessionId: string): void {
+  function ensureEvents(token: number, connected: boolean, sessionIds: readonly string[]): void {
     if (!connected) {
       closeAll();
       return;
@@ -497,10 +595,10 @@ function createStreamController(
         },
       );
     }
-    syncSession(token, connected, sessionId);
+    syncSessions(token, connected, sessionIds);
   }
 
-  return { syncSession, ensureEvents, closeAll };
+  return { syncSessions, ensureEvents, closeAll };
 }
 
 function applySnapshotToState(
@@ -520,14 +618,22 @@ function applySnapshotToState(
   }
   const validIds = new Set(snapshot.sessions.map((s) => s.id));
   const nextSessionId = pickNextSessionId(snapshot, state.selectedSessionId);
+  const nextSplitSessionId = state.splitOpen
+    ? pickSplitSessionId(snapshot, nextSessionId, state.splitSessionId)
+    : "";
   return {
     ...state,
     loading: false,
     refreshing: false,
     snapshotReceivedAt: now,
     snapshot,
+    posture: snapshot.posture ?? state.posture,
     selectedSessionId: nextSessionId,
+    splitSessionId: nextSplitSessionId,
     streamBuffers: pruneRecordByIds(state.streamBuffers, validIds),
+    pendingAttachmentsBySession: pruneRecordByIds(state.pendingAttachmentsBySession, validIds),
+    attachmentUploadingBySession: pruneRecordByIds(state.attachmentUploadingBySession, validIds),
+    attachmentErrorBySession: pruneRecordByIds(state.attachmentErrorBySession, validIds),
     checkpointsBySession: pruneRecordByIds(state.checkpointsBySession, validIds),
     diffBySession: pruneRecordByIds(state.diffBySession, validIds),
   };
@@ -1349,6 +1455,288 @@ function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods 
   };
 }
 
+async function handleSliceAuthRejection(
+  host: DiscoverySliceHost,
+  status: number | undefined,
+): Promise<void> {
+  if (status !== 401 && status !== 403) return;
+  host.transport.setAuthToken?.(null);
+  await syncConnectionOffline(host.machine, true);
+  host.onAuthCleared();
+}
+
+type PostureConfigStoreMethods = Pick<
+  ControlPlaneStore,
+  "loadPosture" | "setSafetyPosture" | "loadConfig" | "saveConfig"
+>;
+
+function createPostureConfigSlice(host: DiscoverySliceHost): PostureConfigStoreMethods {
+  let postureSeq = 0;
+  let configSeq = 0;
+
+  return {
+    loadPosture: async () => {
+      if (!host.transport.fetchPosture) return host.getState().posture;
+      const token = host.getGeneration();
+      const seq = ++postureSeq;
+      host.emit({ ...host.getState(), postureLoading: true });
+      const posture = await host.transport.fetchPosture();
+      if (host.getGeneration() !== token || seq !== postureSeq) return posture;
+      const current = host.getState();
+      host.emit({ ...current, postureLoading: false, ...(posture ? { posture } : {}) });
+      return posture;
+    },
+    setSafetyPosture: async (posture) => {
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: `posture:${posture}`, feedback: null });
+      const outcome: PostureUpdateOutcome = host.transport.updatePosture
+        ? await host.transport.updatePosture(posture)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: {
+            variant: outcome.offline ? "warn" : "destructive",
+            message: outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error,
+          },
+        });
+        return outcome;
+      }
+      const current = host.getState();
+      host.emit({
+        ...current,
+        busyAction: null,
+        posture: outcome.posture,
+        snapshot: current.snapshot.connected
+          ? { ...current.snapshot, posture: outcome.posture }
+          : current.snapshot,
+        feedback: { variant: "ok", message: `Safety posture set to ${outcome.posture}` },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    loadConfig: async () => {
+      if (!host.transport.fetchConfig) return host.getState().configData;
+      const token = host.getGeneration();
+      const seq = ++configSeq;
+      host.emit({ ...host.getState(), configLoading: true, configError: null });
+      const data = await host.transport.fetchConfig();
+      if (host.getGeneration() !== token || seq !== configSeq) return data;
+      const current = host.getState();
+      if (!data) {
+        host.emit({
+          ...current,
+          configLoading: false,
+          configError: "Unable to load daemon configuration.",
+        });
+        return null;
+      }
+      host.emit({
+        ...current,
+        configData: data,
+        configRevision: current.configRevision + 1,
+        configLoading: false,
+        configLoaded: true,
+        configError: null,
+      });
+      return data;
+    },
+    saveConfig: async (request) => {
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: "save-config", configError: null, feedback: null });
+      const outcome: ConfigUpdateOutcome = host.transport.updateConfig
+        ? await host.transport.updateConfig(request)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          configError: message,
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      const current = host.getState();
+      host.emit({
+        ...current,
+        busyAction: null,
+        configData: outcome.data,
+        configRevision: current.configRevision + 1,
+        configLoaded: true,
+        configError: null,
+        feedback: { variant: "ok", message: "Saved daemon config and notifications" },
+      });
+      return outcome;
+    },
+  };
+}
+
+type AttachmentsTerminalStoreMethods = Pick<
+  ControlPlaneStore,
+  | "uploadAttachment"
+  | "removePendingAttachment"
+  | "clearPendingAttachments"
+  | "clearAttachmentError"
+  | "sendRawInput"
+  | "resizeSession"
+>;
+
+function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTerminalStoreMethods {
+  const rawInputTailBySession = new Map<string, Promise<ActionResult>>();
+
+  return {
+    uploadAttachment: async (sessionId, request) => {
+      if (!sessionId) return { ok: false, error: "No active session selected" };
+      if (!isAllowedAttachmentMimeType(request.mimeType)) {
+        const error = `Unsupported file type: ${request.mimeType || "unknown"}`;
+        const current = host.getState();
+        host.emit({
+          ...current,
+          attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: error },
+        });
+        return { ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error };
+      }
+      if (request.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        const error = "Attachment exceeds 12 MB limit";
+        const current = host.getState();
+        host.emit({
+          ...current,
+          attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: error },
+        });
+        return { ok: false, code: "PAYLOAD_TOO_LARGE", error };
+      }
+      const token = host.getGeneration();
+      const startState = host.getState();
+      host.emit({
+        ...startState,
+        attachmentUploadingBySession: { ...startState.attachmentUploadingBySession, [sessionId]: true },
+        attachmentErrorBySession: { ...startState.attachmentErrorBySession, [sessionId]: null },
+      });
+      const outcome: AttachmentUploadOutcome = host.transport.uploadAttachment
+        ? await host.transport.uploadAttachment(sessionId, request)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      const current = host.getState();
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...current,
+          attachmentUploadingBySession: { ...current.attachmentUploadingBySession, [sessionId]: false },
+          attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: message },
+        });
+        return outcome;
+      }
+      const existing = current.pendingAttachmentsBySession[sessionId] ?? [];
+      host.emit({
+        ...current,
+        attachmentUploadingBySession: { ...current.attachmentUploadingBySession, [sessionId]: false },
+        attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: null },
+        pendingAttachmentsBySession: {
+          ...current.pendingAttachmentsBySession,
+          [sessionId]: [...existing, outcome.attachment],
+        },
+      });
+      return outcome;
+    },
+    removePendingAttachment: (sessionId, attachmentId) => {
+      const current = host.getState();
+      const existing = current.pendingAttachmentsBySession[sessionId];
+      if (!existing || existing.length === 0) return;
+      const next = existing.filter((att) => att.id !== attachmentId);
+      if (next.length === existing.length) return;
+      host.emit({
+        ...current,
+        pendingAttachmentsBySession: { ...current.pendingAttachmentsBySession, [sessionId]: next },
+      });
+    },
+    clearPendingAttachments: (sessionId) => {
+      const current = host.getState();
+      const existing = current.pendingAttachmentsBySession[sessionId];
+      if (!existing || existing.length === 0) return;
+      host.emit({
+        ...current,
+        pendingAttachmentsBySession: { ...current.pendingAttachmentsBySession, [sessionId]: [] },
+      });
+    },
+    clearAttachmentError: (sessionId) => {
+      const current = host.getState();
+      if (!current.attachmentErrorBySession[sessionId]) return;
+      host.emit({
+        ...current,
+        attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: null },
+      });
+    },
+    sendRawInput: (sessionId, text) => {
+      if (!sessionId || text.length === 0) return Promise.resolve({ ok: true });
+      const token = host.getGeneration();
+      const previous = rawInputTailBySession.get(sessionId) ?? Promise.resolve({ ok: true });
+      const nextPromise = previous
+        .catch(() => ({ ok: false }))
+        .then(async (): Promise<ActionResult> => {
+          if (host.getGeneration() !== token) return { ok: false };
+          const result = host.transport.sendRawInput
+            ? await host.transport.sendRawInput(sessionId, text)
+            : await host.transport.postAction(
+                `/api/sessions/${encodeURIComponent(sessionId)}/send`,
+                { text, mode: "raw" },
+              );
+          if (host.getGeneration() !== token) return result;
+          if (!result.ok && (result.status === 401 || result.status === 403)) {
+            await handleSliceAuthRejection(host, result.status);
+            host.emit(applyMutationFailure(host.getState(), result));
+          }
+          return result;
+        });
+      rawInputTailBySession.set(sessionId, nextPromise);
+      return nextPromise;
+    },
+    resizeSession: async (sessionId, cols, rows) => {
+      if (!sessionId) return { ok: false, error: "No active session selected" };
+      const clampedCols = Math.max(20, Math.min(400, Math.round(cols)));
+      const clampedRows = Math.max(5, Math.min(200, Math.round(rows)));
+      const token = host.getGeneration();
+      let outcome: SessionResizeOutcome;
+      if (host.transport.resizeSession) {
+        outcome = await host.transport.resizeSession(sessionId, clampedCols, clampedRows);
+      } else {
+        const res = await host.transport.postAction(
+          `/api/sessions/${encodeURIComponent(sessionId)}/resize`,
+          { cols: clampedCols, rows: clampedRows },
+        );
+        outcome = res.ok
+          ? { ok: true, cols: clampedCols, rows: clampedRows }
+          : {
+              ok: false,
+              ...(res.offline ? { offline: true } : {}),
+              ...(res.status !== undefined ? { status: res.status } : {}),
+              error: res.error ?? "Resize rejected",
+            };
+      }
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok && (outcome.status === 401 || outcome.status === 403)) {
+        await handleSliceAuthRejection(host, outcome.status);
+      }
+      return outcome;
+    },
+  };
+}
+
+function createSuperpowersStoreSlice(
+  host: DiscoverySliceHost,
+): PostureConfigStoreMethods & AttachmentsTerminalStoreMethods {
+  return {
+    ...createPostureConfigSlice(host),
+    ...createAttachmentsTerminalSlice(host),
+  };
+}
+
 export function createControlPlaneStore(
   transport: ControlPlaneTransport,
   options?: ControlPlaneStoreOptions,
@@ -1420,6 +1808,7 @@ export function createControlPlaneStore(
   };
   const discovery = createDiscoveryStoreSlice(sharedHost);
   const utility = createUtilityStoreSlice(sharedHost);
+  const superpowers = createSuperpowersStoreSlice(sharedHost);
 
   const streams = createStreamController(
     transport,
@@ -1466,12 +1855,15 @@ export function createControlPlaneStore(
     emit(nextState);
     voice.maybeTriggerAutoSpeak(nextState);
     if (nextState.snapshot.connected && listeners.size > 0) {
-      streams.ensureEvents(token, true, nextState.selectedSessionId);
+      streams.ensureEvents(token, true, collectActiveStreamSessionIds(nextState));
       if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
         void discovery.loadDiscoveredChats(nextState.discoveredChatFilter);
       }
       if (!nextState.sshHostsLoaded && transport.fetchSshHosts) {
         void discovery.loadSshHosts();
+      }
+      if (!nextState.configLoaded && transport.fetchConfig) {
+        void superpowers.loadConfig();
       }
     }
   }
@@ -1500,6 +1892,7 @@ export function createControlPlaneStore(
     ...voice.methods,
     ...discovery,
     ...utility,
+    ...superpowers,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;
       listeners.add(listener);
@@ -1526,8 +1919,39 @@ export function createControlPlaneStore(
     selectSession: (sessionId) => {
       if (state.selectedSessionId === sessionId) return;
       voice.onSessionSelected(sessionId);
-      emit({ ...state, selectedSessionId: sessionId, rollbackError: null });
-      if (listeners.size > 0) streams.syncSession(generation, state.snapshot.connected, sessionId);
+      const next = { ...state, selectedSessionId: sessionId, rollbackError: null };
+      emit(next);
+      if (listeners.size > 0) {
+        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
+      }
+    },
+    openSplit: (sessionId) => {
+      const targetId = pickSplitSessionId(
+        state.snapshot,
+        state.selectedSessionId,
+        sessionId ?? state.splitSessionId,
+      );
+      const next = { ...state, splitOpen: true, splitSessionId: targetId };
+      emit(next);
+      if (listeners.size > 0) {
+        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
+      }
+    },
+    setSplitSession: (sessionId) => {
+      if (!sessionId || (state.splitOpen && state.splitSessionId === sessionId)) return;
+      const next = { ...state, splitOpen: true, splitSessionId: sessionId };
+      emit(next);
+      if (listeners.size > 0) {
+        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
+      }
+    },
+    closeSplit: () => {
+      if (!state.splitOpen && !state.splitSessionId) return;
+      const next = { ...state, splitOpen: false, splitSessionId: "" };
+      emit(next);
+      if (listeners.size > 0) {
+        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
+      }
     },
     runAction,
     deleteAction: async (actionKey, path, successMessage) => {

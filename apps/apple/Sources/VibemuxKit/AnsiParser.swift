@@ -136,6 +136,65 @@ public struct AnsiCleanBlock: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct AnsiCleanCard: Identifiable, Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case toolCall
+        case fileEdit
+        case testSummary
+        case commandOutput
+
+        public var sfSymbol: String {
+            switch self {
+            case .toolCall: "wrench.and.screwdriver"
+            case .fileEdit: "doc.badge.gearshape"
+            case .testSummary: "checkmark.seal"
+            case .commandOutput: "terminal"
+            }
+        }
+    }
+
+    public let id: Int
+    public let kind: Kind
+    public let title: String
+    public let badge: String?
+    public let subtitle: String?
+    public let startLine: Int
+    public let lines: [AnsiTerminalLine]
+    public let defaultExpanded: Bool
+
+    public init(
+        id: Int,
+        kind: Kind,
+        title: String,
+        badge: String? = nil,
+        subtitle: String? = nil,
+        startLine: Int,
+        lines: [AnsiTerminalLine],
+        defaultExpanded: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.badge = badge
+        self.subtitle = subtitle
+        self.startLine = startLine
+        self.lines = lines
+        self.defaultExpanded = defaultExpanded
+    }
+}
+
+public enum AnsiCleanItem: Identifiable, Sendable, Equatable {
+    case block(AnsiCleanBlock)
+    case card(AnsiCleanCard)
+
+    public var id: String {
+        switch self {
+        case .block(let block): "block-\(block.id)-\(block.startLine)"
+        case .card(let card): "card-\(card.id)-\(card.startLine)"
+        }
+    }
+}
+
 // MARK: - Fast ANSI SGR + OSC 7501 Parser
 
 public enum AnsiParser {
@@ -348,6 +407,355 @@ public enum AnsiParser {
         }
         flushBuffer()
         return blocks
+    }
+
+    /// Parses raw PTY output into T3 Code-style structured items: collapsible tool-call, file-edit, test-summary, and command-output cards alongside crisp prose/status blocks.
+    public static func parseCleanItems(
+        _ raw: String,
+        palette: AnsiTerminalPalette = .dark,
+        fontSize: CGFloat = 13,
+        maxLines: Int = 2000
+    ) -> [AnsiCleanItem] {
+        let blocks = parseCleanBlocks(raw, palette: palette, fontSize: fontSize, maxLines: maxLines)
+        guard !blocks.isEmpty else { return [] }
+
+        var items: [AnsiCleanItem] = []
+        var nextCardId = 0
+        var idx = 0
+
+        while idx < blocks.count {
+            let block = blocks[idx]
+
+            // 1. Command + immediately following output / test block -> grouped collapsible card
+            if block.kind == .command, let cmdLine = block.lines.first {
+                let cmdText = cleanedCommandTitle(cmdLine.plainText)
+                if idx + 1 < blocks.count {
+                    let next = blocks[idx + 1]
+                    if next.kind == .output || next.kind == .statusSuccess || next.kind == .statusWarning || next.kind == .statusError {
+                        let combined = [cmdLine] + next.lines
+                        if isTestSummaryLines(next.lines) {
+                            let badge = extractTestSummaryBadge(next.lines)
+                            items.append(.card(AnsiCleanCard(
+                                id: nextCardId,
+                                kind: .testSummary,
+                                title: cmdText,
+                                badge: badge,
+                                subtitle: next.lines.first?.plainText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                startLine: cmdLine.lineNumber,
+                                lines: combined,
+                                defaultExpanded: hasFailureMarker(next.lines) || next.lines.count <= 2
+                            )))
+                            nextCardId += 1
+                            idx += 2
+                            continue
+                        }
+                        if isFileEditLines(next.lines) {
+                            items.append(.card(AnsiCleanCard(
+                                id: nextCardId,
+                                kind: .fileEdit,
+                                title: cmdText,
+                                badge: extractDiffCountBadge(next.lines) ?? "Diff",
+                                subtitle: "\(next.lines.count) line\(next.lines.count == 1 ? "" : "s")",
+                                startLine: cmdLine.lineNumber,
+                                lines: combined,
+                                defaultExpanded: next.lines.count <= 3
+                            )))
+                            nextCardId += 1
+                            idx += 2
+                            continue
+                        }
+                        if next.lines.count >= 2 {
+                            items.append(.card(AnsiCleanCard(
+                                id: nextCardId,
+                                kind: .commandOutput,
+                                title: cmdText,
+                                badge: "\(next.lines.count) lines",
+                                subtitle: next.lines.first?.plainText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                startLine: cmdLine.lineNumber,
+                                lines: combined,
+                                defaultExpanded: next.lines.count <= 3
+                            )))
+                            nextCardId += 1
+                            idx += 2
+                            continue
+                        }
+                    }
+                }
+                items.append(.block(block))
+                idx += 1
+                continue
+            }
+
+            // 2. Output / status blocks may contain tool calls, file edits, or test summaries
+            if let structured = splitStructuredOutputBlock(block, startingCardId: &nextCardId) {
+                items.append(contentsOf: structured)
+            } else {
+                items.append(.block(block))
+            }
+            idx += 1
+        }
+
+        return items
+    }
+
+    private static func splitStructuredOutputBlock(
+        _ block: AnsiCleanBlock,
+        startingCardId: inout Int
+    ) -> [AnsiCleanItem]? {
+        let lines = block.lines
+        guard !lines.isEmpty else { return nil }
+
+        // Whole block is a file edit / diff
+        if isFileEditLines(lines) {
+            let first = lines[0].plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = extractFileEditTitle(from: lines) ?? first
+            let badge = extractDiffCountBadge(lines) ?? "Edit"
+            let card = AnsiCleanCard(
+                id: startingCardId,
+                kind: .fileEdit,
+                title: title,
+                badge: badge,
+                subtitle: "\(lines.count) line\(lines.count == 1 ? "" : "s")",
+                startLine: block.startLine,
+                lines: lines,
+                defaultExpanded: lines.count <= 3
+            )
+            startingCardId += 1
+            return [.card(card)]
+        }
+
+        // Whole block is a test summary
+        if isTestSummaryLines(lines) && (lines.count >= 2 || block.kind == .output) {
+            let first = lines[0].plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let card = AnsiCleanCard(
+                id: startingCardId,
+                kind: .testSummary,
+                title: first,
+                badge: extractTestSummaryBadge(lines),
+                subtitle: lines.count > 1 ? "\(lines.count) lines" : nil,
+                startLine: block.startLine,
+                lines: lines,
+                defaultExpanded: hasFailureMarker(lines) || lines.count <= 2
+            )
+            startingCardId += 1
+            return [.card(card)]
+        }
+
+        // Scan line-by-line for embedded tool calls (e.g. "● Read(Models.swift)\n  ⎿ Read 120 lines")
+        guard lines.contains(where: { parseToolCallHeader($0.plainText) != nil }) else {
+            return nil
+        }
+
+        var result: [AnsiCleanItem] = []
+        var looseLines: [AnsiTerminalLine] = []
+        var subBlockOffset = 0
+
+        func flushLoose() {
+            guard !looseLines.isEmpty else { return }
+            result.append(.block(AnsiCleanBlock(
+                id: block.id * 1000 + subBlockOffset,
+                kind: classifyBlock(looseLines),
+                startLine: looseLines[0].lineNumber,
+                lines: looseLines
+            )))
+            subBlockOffset += 1
+            looseLines.removeAll(keepingCapacity: true)
+        }
+
+        var i = 0
+        while i < lines.count {
+            if let tool = parseToolCallHeader(lines[i].plainText) {
+                flushLoose()
+                var cardLines: [AnsiTerminalLine] = [lines[i]]
+                var j = i + 1
+                while j < lines.count {
+                    let candidate = lines[j].plainText
+                    if parseToolCallHeader(candidate) != nil {
+                        break
+                    }
+                    if isToolContinuationLine(candidate) {
+                        cardLines.append(lines[j])
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                let subtitle: String? = cardLines.count > 1
+                    ? cardLines[1].plainText
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "⎿│├└ "))
+                    : nil
+                let card = AnsiCleanCard(
+                    id: startingCardId,
+                    kind: tool.isFileEdit ? .fileEdit : .toolCall,
+                    title: tool.title,
+                    badge: tool.badge,
+                    subtitle: subtitle?.isEmpty == true ? nil : subtitle,
+                    startLine: lines[i].lineNumber,
+                    lines: cardLines,
+                    defaultExpanded: false
+                )
+                startingCardId += 1
+                result.append(.card(card))
+                i = j
+            } else {
+                looseLines.append(lines[i])
+                i += 1
+            }
+        }
+        flushLoose()
+        return result
+    }
+
+    private struct ParsedToolHeader {
+        let title: String
+        let badge: String
+        let isFileEdit: Bool
+    }
+
+    private static let knownToolNames: Set<String> = [
+        "read", "edit", "write", "multiedit", "update", "bash", "run",
+        "grep", "glob", "search", "find", "list", "webfetch", "websearch",
+        "notebookedit", "task", "todowrite", "apply_patch", "exec_command",
+    ]
+
+    private static func parseToolCallHeader(_ rawLine: String) -> ParsedToolHeader? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var candidate = trimmed
+        var hadMarker = false
+        for prefix in ["● ", "⏺ ", "▸ ", "⚡ ", "⚙ ", "[tool] ", "Tool: ", "Calling "] {
+            if candidate.hasPrefix(prefix) {
+                candidate = String(candidate.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                hadMarker = true
+                break
+            }
+        }
+
+        // Match ToolName(...) or mcp__server__tool(...)
+        if let openParen = candidate.firstIndex(of: "("), openParen > candidate.startIndex {
+            let toolName = String(candidate[..<openParen]).trimmingCharacters(in: .whitespaces)
+            let lower = toolName.lowercased()
+            if knownToolNames.contains(lower) || lower.hasPrefix("mcp__") || (hadMarker && toolName.count <= 32 && !toolName.contains(" ")) {
+                let badge: String = lower.hasPrefix("mcp__") ? "MCP" : toolName
+                let isEdit = lower == "edit" || lower == "write" || lower == "multiedit" || lower == "update" || lower == "apply_patch"
+                return ParsedToolHeader(title: candidate, badge: badge, isFileEdit: isEdit)
+            }
+        }
+
+        if hadMarker {
+            let firstWord = candidate.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            let lower = firstWord.lowercased()
+            if knownToolNames.contains(lower) || lower.hasPrefix("mcp__") {
+                let isEdit = lower == "edit" || lower == "write" || lower == "update"
+                return ParsedToolHeader(title: candidate, badge: firstWord, isFileEdit: isEdit)
+            }
+        }
+
+        return nil
+    }
+
+    private static func isToolContinuationLine(_ rawLine: String) -> Bool {
+        if rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t") {
+            return true
+        }
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        return trimmed.hasPrefix("⎿") || trimmed.hasPrefix("│") || trimmed.hasPrefix("├") || trimmed.hasPrefix("└")
+    }
+
+    private static func isFileEditLines(_ lines: [AnsiTerminalLine]) -> Bool {
+        guard !lines.isEmpty else { return false }
+        let first = lines[0].plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if first.hasPrefix("diff --git ") || first.hasPrefix("+++ b/") || first.hasPrefix("@@ -") {
+            return true
+        }
+        if first.hasPrefix("Updated ") || first.hasPrefix("Modified ") || first.hasPrefix("Created ") || first.hasPrefix("Patched ") {
+            if first.contains("/") || first.contains(".") {
+                return true
+            }
+        }
+        let diffMarkerCount = lines.filter { line in
+            let p = line.plainText
+            return p.hasPrefix("+") || p.hasPrefix("-") || p.hasPrefix("@@ ")
+        }.count
+        return lines.count >= 3 && diffMarkerCount >= 2 && lines.contains(where: { $0.plainText.hasPrefix("@@ ") })
+    }
+
+    private static func extractFileEditTitle(from lines: [AnsiTerminalLine]) -> String? {
+        for line in lines {
+            let t = line.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("diff --git ") {
+                let parts = t.split(separator: " ")
+                if parts.count >= 4 {
+                    let b = String(parts[3])
+                    return b.hasPrefix("b/") ? String(b.dropFirst(2)) : b
+                }
+            }
+            if t.hasPrefix("+++ b/") {
+                return String(t.dropFirst("+++ b/".count))
+            }
+            if t.hasPrefix("Updated ") || t.hasPrefix("Modified ") || t.hasPrefix("Created ") {
+                return t
+            }
+        }
+        return nil
+    }
+
+    private static func extractDiffCountBadge(_ lines: [AnsiTerminalLine]) -> String? {
+        var adds = 0
+        var dels = 0
+        for line in lines {
+            let p = line.plainText
+            if p.hasPrefix("+") && !p.hasPrefix("+++") {
+                adds += 1
+            } else if p.hasPrefix("-") && !p.hasPrefix("---") {
+                dels += 1
+            }
+        }
+        guard adds > 0 || dels > 0 else { return nil }
+        return "+\(adds) -\(dels)"
+    }
+
+    private static func isTestSummaryLines(_ lines: [AnsiTerminalLine]) -> Bool {
+        guard !lines.isEmpty else { return false }
+        for line in lines {
+            let trimmed = line.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if trimmed.hasPrefix("Test Suite ")
+                || trimmed.hasPrefix("✓ Suite ")
+                || trimmed.hasPrefix("✓ Test run ")
+                || trimmed.hasPrefix("PASS ")
+                || trimmed.hasPrefix("FAIL ")
+                || lower.hasPrefix("test files ")
+                || lower.hasPrefix("tests ")
+                || (lower.contains("tests passed") && (trimmed.hasPrefix("✓") || trimmed.hasPrefix("✔")))
+                || (lower.contains("passed") && lower.contains("failed"))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasFailureMarker(_ lines: [AnsiTerminalLine]) -> Bool {
+        lines.contains { line in
+            let t = line.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = t.lowercased()
+            return t.hasPrefix("✗") || t.hasPrefix("✖") || t.hasPrefix("FAIL ") || (lower.contains("failed") && !lower.contains("0 failed") && !lower.contains("0 failures"))
+        }
+    }
+
+    private static func extractTestSummaryBadge(_ lines: [AnsiTerminalLine]) -> String {
+        hasFailureMarker(lines) ? "Failed" : "Passed"
+    }
+
+    private static func cleanedCommandTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let after = stripShellPromptPrefix(trimmed), !after.isEmpty {
+            return "$ \(after)"
+        }
+        return trimmed
     }
 
     /// Returns `true` if a plain terminal line is shell init/bootstrap/escape noise that Clean mode should omit.

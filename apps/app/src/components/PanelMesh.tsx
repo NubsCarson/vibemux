@@ -1,5 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import {
+  Alert,
   Button,
   Checkbox,
   Dialog,
@@ -11,19 +12,26 @@ import {
   Label,
   Spinner,
   Textarea,
+  cn,
+  focusRing,
 } from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
   type AuditEntry,
   type BridgeTaskRecord,
+  type ConfigResponse,
+  type ConfigUpdateRequest,
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type MeshNodeRecord,
+  type SafetyPosture,
   type SshHostRecord,
+  type TerminalViewMode,
   formatShortTime,
   isTaskPendingApproval,
   normalizeMcpAttachmentKind,
+  parseTerminalViewMode,
 } from "../types.ts";
 import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
 
@@ -770,6 +778,349 @@ function SshMachinesSection({
   );
 }
 
+const SAFETY_POSTURE_OPTIONS: readonly {
+  readonly id: SafetyPosture;
+  readonly label: string;
+  readonly summary: string;
+}[] = [
+  {
+    id: "paranoid",
+    label: "Paranoid",
+    summary: "Every cross-agent task requires explicit human approval.",
+  },
+  {
+    id: "supervised",
+    label: "Supervised",
+    summary: "Honors per-task approval policy before remote execution.",
+  },
+  {
+    id: "autonomous",
+    label: "Autonomous",
+    summary: "Auto-approves and executes on online capable mesh nodes.",
+  },
+];
+
+interface SafetyPostureSectionProps {
+  readonly posture: SafetyPosture;
+  readonly loading: boolean;
+  readonly busyAction: string | null;
+  readonly onSelectPosture: (posture: SafetyPosture) => void;
+}
+
+function SafetyPostureSection({
+  posture,
+  loading,
+  busyAction,
+  onSelectPosture,
+}: SafetyPostureSectionProps) {
+  const activeMeta =
+    SAFETY_POSTURE_OPTIONS.find((item) => item.id === posture) ?? SAFETY_POSTURE_OPTIONS[1];
+  const isUpdating = busyAction?.startsWith("posture:") ?? false;
+
+  return (
+    <section
+      aria-label="Safety Posture"
+      className="flex flex-col gap-2.5 rounded-xl border border-foreground/10 bg-card/60 p-4 shadow-sm backdrop-blur-md"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-medium text-muted-foreground">Safety Posture</h2>
+          <span
+            className={cn(
+              "rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+              posture === "autonomous"
+                ? "border-warn/35 bg-warn/15 text-warn"
+                : posture === "paranoid"
+                  ? "border-info/30 bg-info/15 text-info"
+                  : "border-ok/30 bg-ok/15 text-ok",
+            )}
+          >
+            {activeMeta?.label ?? posture}
+          </span>
+        </div>
+        {loading || isUpdating ? <Spinner size="sm" label="Updating safety posture" /> : null}
+      </div>
+
+      <div
+        role="group"
+        aria-label="Safety posture"
+        className="grid grid-cols-3 gap-1 rounded-lg border border-foreground/10 bg-foreground/5 p-1"
+      >
+        {SAFETY_POSTURE_OPTIONS.map((option) => {
+          const active = posture === option.id;
+          return (
+            <button
+              key={option.id}
+              type="button"
+              aria-pressed={active}
+              disabled={isUpdating}
+              onClick={() => {
+                if (!active) onSelectPosture(option.id);
+              }}
+              className={cn(
+                focusRing,
+                "min-h-11 rounded-md px-2 text-xs font-medium transition-colors disabled:opacity-60 sm:h-8 sm:min-h-0",
+                active
+                  ? option.id === "autonomous"
+                    ? "bg-warn/20 text-warn shadow-sm"
+                    : "bg-card/95 text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeMeta ? (
+        <p
+          className={cn(
+            "text-xs",
+            posture === "autonomous" ? "text-warn" : "text-muted-foreground",
+          )}
+        >
+          {activeMeta.summary}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+interface ConfigNotificationsFormProps {
+  readonly data: ConfigResponse | null;
+  readonly saving: boolean;
+  readonly onSave: (request: ConfigUpdateRequest) => void;
+}
+
+function ConfigNotificationsForm({ data, saving, onSave }: ConfigNotificationsFormProps) {
+  const initialNotif = data?.config.notifications;
+  const hasStoredBearer = initialNotif?.webhookBearer === "***";
+  const [webhookUrl, setWebhookUrl] = useState(initialNotif?.webhookUrl ?? "");
+  const [bearerInput, setBearerInput] = useState("");
+  const [clearBearer, setClearBearer] = useState(false);
+  const [onBlocked, setOnBlocked] = useState(initialNotif?.onBlocked ?? true);
+  const [onApproval, setOnApproval] = useState(initialNotif?.onApproval ?? true);
+  const [onDone, setOnDone] = useState(initialNotif?.onDone ?? false);
+  const [defaultMode, setDefaultMode] = useState<TerminalViewMode>(
+    data?.config.terminal.defaultMode ?? "clean",
+  );
+  const [initLuaRaw, setInitLuaRaw] = useState(data?.initLuaRaw ?? "");
+  const [initLuaDirty, setInitLuaDirty] = useState(false);
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedBearer = bearerInput.trim();
+    const resolvedBearer = clearBearer
+      ? ""
+      : trimmedBearer.length > 0
+        ? trimmedBearer
+        : hasStoredBearer
+          ? "***"
+          : "";
+    onSave({
+      config: {
+        notifications: {
+          webhookUrl: webhookUrl.trim(),
+          webhookBearer: resolvedBearer,
+          onBlocked,
+          onApproval,
+          onDone,
+        },
+        terminal: {
+          defaultMode,
+        },
+      },
+      ...(initLuaDirty ? { initLuaRaw } : {}),
+    });
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="config-webhook-url">Push Webhook / ntfy URL</Label>
+          <Input
+            id="config-webhook-url"
+            value={webhookUrl}
+            onChange={(event) => setWebhookUrl(event.target.value)}
+            placeholder="https://ntfy.sh/my-vibemux-alerts"
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="config-webhook-bearer">Webhook Bearer Token</Label>
+            {hasStoredBearer && !clearBearer ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setClearBearer(true);
+                  setBearerInput("");
+                }}
+                className={cn(
+                  focusRing,
+                  "rounded-sm font-mono text-xs text-muted-foreground hover:text-destructive",
+                )}
+              >
+                Clear secret
+              </button>
+            ) : null}
+          </div>
+          <Input
+            id="config-webhook-bearer"
+            type="password"
+            value={bearerInput}
+            onChange={(event) => {
+              setBearerInput(event.target.value);
+              if (clearBearer) setClearBearer(false);
+            }}
+            placeholder={
+              hasStoredBearer && !clearBearer
+                ? "Configured (***) — leave blank to keep"
+                : "Optional Bearer token"
+            }
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-4">
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="config-on-blocked"
+            checked={onBlocked}
+            onCheckedChange={(checked) => setOnBlocked(checked === true)}
+          />
+          <Label htmlFor="config-on-blocked" className="text-xs font-normal">
+            On Blocked
+          </Label>
+        </div>
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="config-on-approval"
+            checked={onApproval}
+            onCheckedChange={(checked) => setOnApproval(checked === true)}
+          />
+          <Label htmlFor="config-on-approval" className="text-xs font-normal">
+            On Approval
+          </Label>
+        </div>
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="config-on-done"
+            checked={onDone}
+            onCheckedChange={(checked) => setOnDone(checked === true)}
+          />
+          <Label htmlFor="config-on-done" className="text-xs font-normal">
+            On Done
+          </Label>
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <Label htmlFor="config-terminal-mode" className="text-xs text-muted-foreground">
+            Default Terminal
+          </Label>
+          <Select
+            id="config-terminal-mode"
+            value={defaultMode}
+            onChange={(event) => setDefaultMode(parseTerminalViewMode(event.target.value))}
+            className="h-8 min-h-11 w-auto px-2 font-mono text-xs sm:min-h-8"
+          >
+            <option value="clean">clean</option>
+            <option value="raw">raw</option>
+            <option value="terminal">terminal</option>
+          </Select>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label htmlFor="config-init-lua">init.lua Configuration</Label>
+          <span className="truncate font-mono text-xs text-muted-foreground">
+            {data?.initLuaPath || "~/.vibemux/init.lua"} ·{" "}
+            {data?.initLuaPresent ? "present" : "not created"}
+          </span>
+        </div>
+        <Textarea
+          id="config-init-lua"
+          value={initLuaRaw}
+          onChange={(event) => {
+            setInitLuaRaw(event.target.value);
+            setInitLuaDirty(true);
+          }}
+          placeholder={'vibemux.setup {\n  notifications = { onBlocked = true, onApproval = true },\n  terminal = { defaultMode = "clean" },\n}'}
+          rows={4}
+          className="font-mono text-xs"
+        />
+      </div>
+
+      <div className="flex items-center justify-end gap-2">
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          className="min-h-11 rounded-full px-4 text-xs sm:min-h-8"
+          loading={saving}
+        >
+          Save Config
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+interface ConfigNotificationsSectionProps {
+  readonly data: ConfigResponse | null;
+  readonly revision: number;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly saving: boolean;
+  readonly onReload: () => void;
+  readonly onSave: (request: ConfigUpdateRequest) => void;
+}
+
+function ConfigNotificationsSection({
+  data,
+  revision,
+  loading,
+  error,
+  saving,
+  onReload,
+  onSave,
+}: ConfigNotificationsSectionProps) {
+  return (
+    <section
+      aria-label="Notifications and Config"
+      className="flex flex-col gap-3 rounded-xl border border-foreground/10 bg-card/60 p-4 shadow-sm backdrop-blur-md"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-xs font-medium text-muted-foreground">
+            Notifications &amp; init.lua Config
+          </h2>
+          {loading ? <Spinner size="sm" label="Loading daemon config" /> : null}
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Reload config"
+          className="min-h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
+          onClick={onReload}
+        >
+          Reload
+        </Button>
+      </div>
+
+      {error ? (
+        <Alert variant="destructive" className="py-2 text-xs">
+          {error}
+        </Alert>
+      ) : null}
+
+      <ConfigNotificationsForm key={revision} data={data} saving={saving} onSave={onSave} />
+    </section>
+  );
+}
+
 export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
@@ -857,6 +1208,15 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
           </div>
         </div>
 
+        <SafetyPostureSection
+          posture={state.posture}
+          loading={state.postureLoading}
+          busyAction={state.busyAction}
+          onSelectPosture={(nextPosture) => {
+            void store.setSafetyPosture(nextPosture);
+          }}
+        />
+
         {pendingTasks.length > 0 ? (
           <section className="flex flex-col gap-2">
             <div className="flex items-center justify-between px-1">
@@ -939,6 +1299,20 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
             </ul>
           </section>
         ) : null}
+
+        <ConfigNotificationsSection
+          data={state.configData}
+          revision={state.configRevision}
+          loading={state.configLoading}
+          error={state.configError}
+          saving={state.busyAction === "save-config"}
+          onReload={() => {
+            void store.loadConfig();
+          }}
+          onSave={(request) => {
+            void store.saveConfig(request);
+          }}
+        />
 
         <McpAndAuditSection
           attachments={mcpAttachments}

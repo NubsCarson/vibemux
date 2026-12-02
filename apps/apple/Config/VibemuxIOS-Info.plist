@@ -32,6 +32,8 @@
 	<string>Vibemux connects to your Mac daemon over Wi-Fi or Tailscale to stream agent sessions and approve remote tasks.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Vibemux uses your microphone for local Bluebox Voice Mode transcription and hands-free agent control.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

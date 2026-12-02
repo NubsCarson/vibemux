@@ -1,0 +1,506 @@
+import Foundation
+import SwiftTerm
+import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
+
+// MARK: - Future-Proof Terminal Surface Protocol (SwiftTerm now, libghostty drop-in ready)
+
+@MainActor
+public protocol TerminalSurfaceProtocol: AnyObject {
+    func feedTerminalText(_ text: String)
+    func resetTerminalSurface()
+    func applyTerminalTheme(colorScheme: ColorScheme, fontSize: CGFloat)
+    func focusTerminalSurface()
+}
+
+public enum TerminalDeltaUpdate: Equatable, Sendable {
+    case none
+    case resetAndFeed(String)
+    case feedDelta(String)
+}
+
+/// Computes exact incremental PTY deltas for VT100 terminal feeding without double-printing or drops.
+public struct TerminalDeltaTracker: Sendable {
+    public private(set) var lastSessionId: String?
+    public private(set) var lastEpoch: Int = -1
+    public private(set) var lastText: String = ""
+
+    public init() {}
+
+    public mutating func computeUpdate(
+        sessionId: String,
+        epoch: Int,
+        fullText: String
+    ) -> TerminalDeltaUpdate {
+        if lastSessionId != sessionId || lastEpoch != epoch {
+            lastSessionId = sessionId
+            lastEpoch = epoch
+            lastText = fullText
+            return .resetAndFeed(fullText)
+        }
+        if fullText == lastText {
+            return .none
+        }
+        if lastText.isEmpty {
+            lastText = fullText
+            return .feedDelta(fullText)
+        }
+        if fullText.hasPrefix(lastText) {
+            let delta = String(fullText.dropFirst(lastText.count))
+            lastText = fullText
+            return delta.isEmpty ? .none : .feedDelta(delta)
+        }
+
+        // Rolling buffer truncation fallback: anchor on trailing suffix of last delivered text
+        for anchorLen in [256, 128, 64, 24] where lastText.count >= anchorLen {
+            let anchor = String(lastText.suffix(anchorLen))
+            if let range = fullText.range(of: anchor, options: .backwards) {
+                let delta = String(fullText[range.upperBound...])
+                lastText = fullText
+                return delta.isEmpty ? .none : .feedDelta(delta)
+            }
+        }
+
+        lastText = fullText
+        return .resetAndFeed(fullText)
+    }
+}
+
+// MARK: - SwiftTerm Palette Adapter
+
+private enum SwiftTermPaletteBuilder {
+    static func ansiColors(for colorScheme: ColorScheme) -> [SwiftTerm.Color] {
+        let hexList: [(UInt16, UInt16, UInt16)] = colorScheme == .dark
+            ? [
+                (0x3F, 0x47, 0x57), // 0 black
+                (0xF0, 0x70, 0x75), // 1 red
+                (0x73, 0xD6, 0x9E), // 2 green
+                (0xF2, 0xC4, 0x6B), // 3 yellow
+                (0x78, 0xB0, 0xFA), // 4 blue
+                (0xC7, 0x94, 0xF5), // 5 magenta
+                (0x6B, 0xD6, 0xE0), // 6 cyan
+                (0xD6, 0xDB, 0xE6), // 7 white
+                (0x75, 0x80, 0x94), // 8 bright black
+                (0xFC, 0x91, 0x94), // 9 bright red
+                (0x94, 0xEB, 0xB8), // 10 bright green
+                (0xFA, 0xD9, 0x8C), // 11 bright yellow
+                (0x99, 0xC9, 0xFF), // 12 bright blue
+                (0xDB, 0xB3, 0xFC), // 13 bright magenta
+                (0x8F, 0xEB, 0xF2), // 14 bright cyan
+                (0xF5, 0xF7, 0xFC), // 15 bright white
+            ]
+            : [
+                (0x26, 0x2B, 0x36), // 0 black
+                (0xC7, 0x2B, 0x36), // 1 red
+                (0x1C, 0x85, 0x4A), // 2 green
+                (0xA6, 0x70, 0x0A), // 3 yellow
+                (0x24, 0x63, 0xD1), // 4 blue
+                (0x87, 0x38, 0xBF), // 5 magenta
+                (0x0F, 0x7A, 0x8F), // 6 cyan
+                (0x6E, 0x78, 0x87), // 7 white
+                (0x6B, 0x73, 0x82), // 8 bright black
+                (0xDB, 0x3D, 0x45), // 9 bright red
+                (0x24, 0x9E, 0x59), // 10 bright green
+                (0xBD, 0x82, 0x0F), // 11 bright yellow
+                (0x33, 0x78, 0xE6), // 12 bright blue
+                (0x9E, 0x4A, 0xD6), // 13 bright magenta
+                (0x17, 0x8F, 0xA6), // 14 bright cyan
+                (0x38, 0x40, 0x4D), // 15 bright white
+            ]
+        return hexList.map { SwiftTerm.Color(red8: $0.0, green8: $0.1, blue8: $0.2) }
+    }
+}
+
+// MARK: - SwiftTerm Surface Adapter Conforming to TerminalSurfaceProtocol
+
+@MainActor
+private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
+    weak var terminalView: SwiftTerm.TerminalView?
+    private var appliedScheme: ColorScheme?
+    private var appliedFontSize: CGFloat = 0
+
+    init(terminalView: SwiftTerm.TerminalView) {
+        self.terminalView = terminalView
+    }
+
+    func feedTerminalText(_ text: String) {
+        guard !text.isEmpty, let terminalView else { return }
+        // Normalize bare LF -> CRLF when daemon snapshots store Unix newlines without CR
+        let normalized = Self.normalizeForVT100(text)
+        terminalView.feed(text: normalized)
+    }
+
+    func resetTerminalSurface() {
+        // VT100 RIS (Reset to Initial State) + clear scrollback & home cursor
+        terminalView?.feed(text: "\u{1B}c\u{1B}[3J\u{1B}[H")
+    }
+
+    func applyTerminalTheme(colorScheme: ColorScheme, fontSize: CGFloat) {
+        guard let terminalView else { return }
+        if appliedScheme == colorScheme && abs(appliedFontSize - fontSize) < 0.1 {
+            return
+        }
+        appliedScheme = colorScheme
+        appliedFontSize = fontSize
+
+        #if os(macOS)
+        let bg = colorScheme == .dark
+            ? NSColor(red: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+            : NSColor(red: 0.973, green: 0.978, blue: 0.988, alpha: 1.0)
+        let fg = colorScheme == .dark
+            ? NSColor(red: 0.875, green: 0.895, blue: 0.935, alpha: 1.0)
+            : NSColor(red: 0.118, green: 0.137, blue: 0.176, alpha: 1.0)
+        let caret = colorScheme == .dark
+            ? NSColor(red: 0.28, green: 0.84, blue: 0.62, alpha: 1.0)
+            : NSColor(red: 0.14, green: 0.45, blue: 0.88, alpha: 1.0)
+        terminalView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        terminalView.nativeBackgroundColor = bg
+        terminalView.nativeForegroundColor = fg
+        terminalView.caretColor = caret
+        terminalView.selectedTextBackgroundColor = colorScheme == .dark
+            ? NSColor(red: 0.24, green: 0.44, blue: 0.72, alpha: 0.42)
+            : NSColor(red: 0.24, green: 0.52, blue: 0.92, alpha: 0.26)
+        #elseif os(iOS)
+        let bg = colorScheme == .dark
+            ? UIColor(red: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+            : UIColor(red: 0.973, green: 0.978, blue: 0.988, alpha: 1.0)
+        let fg = colorScheme == .dark
+            ? UIColor(red: 0.875, green: 0.895, blue: 0.935, alpha: 1.0)
+            : UIColor(red: 0.118, green: 0.137, blue: 0.176, alpha: 1.0)
+        let caret = colorScheme == .dark
+            ? UIColor(red: 0.28, green: 0.84, blue: 0.62, alpha: 1.0)
+            : UIColor(red: 0.14, green: 0.45, blue: 0.88, alpha: 1.0)
+        terminalView.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        terminalView.nativeBackgroundColor = bg
+        terminalView.nativeForegroundColor = fg
+        terminalView.caretColor = caret
+        terminalView.selectedTextBackgroundColor = colorScheme == .dark
+            ? UIColor(red: 0.24, green: 0.44, blue: 0.72, alpha: 0.42)
+            : UIColor(red: 0.24, green: 0.52, blue: 0.92, alpha: 0.26)
+        #endif
+
+        terminalView.installColors(SwiftTermPaletteBuilder.ansiColors(for: colorScheme))
+    }
+
+    func focusTerminalSurface() {
+        #if os(macOS)
+        terminalView?.window?.makeFirstResponder(terminalView)
+        #elseif os(iOS)
+        _ = terminalView?.becomeFirstResponder()
+        #endif
+    }
+
+    private static func normalizeForVT100(_ input: String) -> String {
+        guard input.contains("\n") else { return input }
+        // Only insert CR before bare LF (never double-CR an existing CRLF)
+        var result = String()
+        result.reserveCapacity(input.count + 32)
+        var prevWasCR = false
+        for scalar in input.unicodeScalars {
+            if scalar == "\n" && !prevWasCR {
+                result.append("\r")
+            }
+            result.unicodeScalars.append(scalar)
+            prevWasCR = (scalar == "\r")
+        }
+        return result
+    }
+}
+
+// MARK: - Shared Coordinator for SwiftTerm.TerminalViewDelegate
+
+@MainActor
+public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegate {
+    var sessionId: String
+    var onSendRaw: (String) -> Void
+    var onResize: (Int, Int) -> Void
+    var deltaTracker = TerminalDeltaTracker()
+    fileprivate var surface: SwiftTermSurfaceAdapter?
+    private var lastReportedCols = 0
+    private var lastReportedRows = 0
+
+    init(
+        sessionId: String,
+        onSendRaw: @escaping (String) -> Void,
+        onResize: @escaping (Int, Int) -> Void
+    ) {
+        self.sessionId = sessionId
+        self.onSendRaw = onSendRaw
+        self.onResize = onResize
+    }
+
+    func sync(
+        sessionId: String,
+        epoch: Int,
+        fullText: String,
+        colorScheme: ColorScheme,
+        fontSize: CGFloat,
+        onSendRaw: @escaping (String) -> Void,
+        onResize: @escaping (Int, Int) -> Void
+    ) {
+        self.sessionId = sessionId
+        self.onSendRaw = onSendRaw
+        self.onResize = onResize
+
+        surface?.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
+
+        let update = deltaTracker.computeUpdate(
+            sessionId: sessionId,
+            epoch: epoch,
+            fullText: fullText
+        )
+        switch update {
+        case .none:
+            break
+        case .resetAndFeed(let text):
+            surface?.resetTerminalSurface()
+            surface?.feedTerminalText(text)
+        case .feedDelta(let delta):
+            surface?.feedTerminalText(delta)
+        }
+    }
+
+    // MARK: - TerminalViewDelegate
+
+    public func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+        guard newCols >= 20, newRows >= 5 else { return }
+        guard newCols != lastReportedCols || newRows != lastReportedRows else { return }
+        lastReportedCols = newCols
+        lastReportedRows = newRows
+        onResize(newCols, newRows)
+    }
+
+    public func setTerminalTitle(source: SwiftTerm.TerminalView, title: String) {}
+
+    public func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
+
+    public func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
+        guard !data.isEmpty else { return }
+        let bytes = Array(data)
+        let text = String(decoding: bytes, as: UTF8.self)
+        if !text.isEmpty {
+            onSendRaw(text)
+        }
+    }
+
+    public func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
+
+    public func rangeChanged(source: SwiftTerm.TerminalView, startY: Int, endY: Int) {}
+
+    public func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {
+        if let str = String(data: content, encoding: .utf8), !str.isEmpty {
+            PlatformClipboard.copy(str)
+        }
+    }
+}
+
+// MARK: - Platform SwiftUI Representable Wrappers
+
+#if os(macOS)
+private struct SwiftTermPlatformView: NSViewRepresentable {
+    let sessionId: String
+    let bufferEpoch: Int
+    let fullText: String
+    let colorScheme: ColorScheme
+    let fontSize: CGFloat
+    let isFocusedPane: Bool
+    let onSendRaw: (String) -> Void
+    let onResize: (Int, Int) -> Void
+
+    func makeCoordinator() -> InteractiveTerminalCoordinator {
+        InteractiveTerminalCoordinator(
+            sessionId: sessionId,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+    }
+
+    func makeNSView(context: Context) -> SwiftTerm.TerminalView {
+        let view = SwiftTerm.TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        view.terminalDelegate = context.coordinator
+        view.optionAsMetaKey = true
+        view.allowMouseReporting = true
+        let adapter = SwiftTermSurfaceAdapter(terminalView: view)
+        context.coordinator.surface = adapter
+        context.coordinator.sync(
+            sessionId: sessionId,
+            epoch: bufferEpoch,
+            fullText: fullText,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: SwiftTerm.TerminalView, context: Context) {
+        context.coordinator.sync(
+            sessionId: sessionId,
+            epoch: bufferEpoch,
+            fullText: fullText,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+        if isFocusedPane, nsView.window?.firstResponder == nil {
+            context.coordinator.surface?.focusTerminalSurface()
+        }
+    }
+}
+#elseif os(iOS)
+private struct SwiftTermPlatformView: UIViewRepresentable {
+    let sessionId: String
+    let bufferEpoch: Int
+    let fullText: String
+    let colorScheme: ColorScheme
+    let fontSize: CGFloat
+    let isFocusedPane: Bool
+    let onSendRaw: (String) -> Void
+    let onResize: (Int, Int) -> Void
+
+    func makeCoordinator() -> InteractiveTerminalCoordinator {
+        InteractiveTerminalCoordinator(
+            sessionId: sessionId,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+    }
+
+    func makeUIView(context: Context) -> SwiftTerm.TerminalView {
+        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        view.terminalDelegate = context.coordinator
+        view.optionAsMetaKey = true
+        let adapter = SwiftTermSurfaceAdapter(terminalView: view)
+        context.coordinator.surface = adapter
+        context.coordinator.sync(
+            sessionId: sessionId,
+            epoch: bufferEpoch,
+            fullText: fullText,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: SwiftTerm.TerminalView, context: Context) {
+        context.coordinator.sync(
+            sessionId: sessionId,
+            epoch: bufferEpoch,
+            fullText: fullText,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+    }
+}
+#endif
+
+// MARK: - Public Cross-Platform Interactive VT100/XTerm Terminal View
+
+public struct InteractiveTerminalView: View {
+    public let sessionId: String
+    public let bufferEpoch: Int
+    public let fullText: String
+    public let fontSize: CGFloat
+    public let isFocusedPane: Bool
+    public let onSendRaw: (String) -> Void
+    public let onResize: (Int, Int) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        sessionId: String,
+        bufferEpoch: Int = 0,
+        fullText: String,
+        fontSize: CGFloat = 12.5,
+        isFocusedPane: Bool = true,
+        onSendRaw: @escaping (String) -> Void,
+        onResize: @escaping (Int, Int) -> Void
+    ) {
+        self.sessionId = sessionId
+        self.bufferEpoch = bufferEpoch
+        self.fullText = fullText
+        self.fontSize = fontSize
+        self.isFocusedPane = isFocusedPane
+        self.onSendRaw = onSendRaw
+        self.onResize = onResize
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            SwiftTermPlatformView(
+                sessionId: sessionId,
+                bufferEpoch: bufferEpoch,
+                fullText: fullText,
+                colorScheme: colorScheme,
+                fontSize: fontSize,
+                isFocusedPane: isFocusedPane,
+                onSendRaw: onSendRaw,
+                onResize: onResize
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                colorScheme == .dark
+                    ? SwiftUI.Color(red: 0.055, green: 0.067, blue: 0.090)
+                    : SwiftUI.Color(red: 0.973, green: 0.978, blue: 0.988)
+            )
+
+            #if os(iOS)
+            iosTerminalQuickKeysBar
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    private var iosTerminalQuickKeysBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                quickKeyButton("ESC", raw: "\u{1B}")
+                quickKeyButton("TAB", raw: "\t")
+                quickKeyButton("CTRL-C", raw: "\u{03}", tint: VibemuxTheme.rose)
+                quickKeyButton("CTRL-D", raw: "\u{04}")
+                quickKeyButton("CTRL-Z", raw: "\u{1A}")
+                quickKeyButton("↑", raw: "\u{1B}[A")
+                quickKeyButton("↓", raw: "\u{1B}[B")
+                quickKeyButton("←", raw: "\u{1B}[D")
+                quickKeyButton("→", raw: "\u{1B}[C")
+                quickKeyButton("ENTER", raw: "\r", tint: VibemuxTheme.emerald)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().opacity(0.3)
+        }
+    }
+
+    private func quickKeyButton(_ title: String, raw: String, tint: SwiftUI.Color? = nil) -> some View {
+        Button {
+            PlatformHaptics.lightImpact()
+            onSendRaw(raw)
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(tint ?? .primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    (tint ?? SwiftUI.Color.primary).opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+    #endif
+}

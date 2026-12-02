@@ -6,11 +6,15 @@ import { page, userEvent } from "vitest/browser";
 import { machine, type Machine } from "../gen/app.effect.vibe";
 import { App } from "../src/App.tsx";
 import {
+  type AttachmentUploadRequest,
+  type ConfigResponse,
+  type ConfigUpdateRequest,
   type ConnectedSnapshot,
   type ControlPlaneTransport,
   DEFAULT_OFFLINE_REASON,
   type DiscoveredChatFilter,
   type DiscoveredChatSummary,
+  type SafetyPosture,
   type StreamChunkEvent,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
@@ -1181,4 +1185,372 @@ it("lists SSH Machines from ~/.ssh/config in PanelMesh with 1-click Register Dev
   await expect.element(page.getByRole("log", { name: "Session terminal output" })).toHaveTextContent(
     "Connected to root@elizavps",
   );
+});
+
+it("switches Clean | Raw | Terminal with real xterm.js VT100 input/resize, collapsible Clean tool cards, and multi-pane Split workspace", async () => {
+  const base = makeLiveSnapshot();
+  const structuredOutput = [
+    "Last login: Mon Dec 1 on ttys001",
+    "READY vibemux root session",
+    "● Bash(pnpm --filter @repo/app test)",
+    "  ⎿ 13 passed",
+    "",
+    "diff --git a/src/demo.ts b/src/demo.ts",
+    "@@ -1,1 +1,2 @@",
+    "-const oldVal = 1;",
+    "+const newVal = 2;",
+    "",
+    "RUN v5.1.0",
+    "✓ test/app.test.vibe",
+    "Tests  13 passed",
+    "",
+    "$ git status",
+    "  On branch develop",
+    "",
+  ].join("\n");
+  const snapshot: ConnectedSnapshot = {
+    ...base,
+    sessions: base.sessions.map((s) =>
+      s.id === "vibemux" ? { ...s, recentOutput: structuredOutput } : s,
+    ),
+  };
+
+  const streamCallbacks = new Map<string, (chunk: StreamChunkEvent) => void>();
+  const rawInputs: { readonly sessionId: string; readonly text: string }[] = [];
+  const resizeCalls: { readonly sessionId: string; readonly cols: number; readonly rows: number }[] = [];
+  const posted: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: (path, body) => {
+      posted.push({ path, body });
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    sendRawInput: (sessionId, text) => {
+      rawInputs.push({ sessionId, text });
+      return Promise.resolve({ ok: true });
+    },
+    resizeSession: (sessionId, cols, rows) => {
+      resizeCalls.push({ sessionId, cols, rows });
+      return Promise.resolve({ ok: true, cols, rows });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: (sessionId, onChunk) => {
+      streamCallbacks.set(sessionId, onChunk);
+      return () => {
+        streamCallbacks.delete(sessionId);
+      };
+    },
+  };
+
+  await openWith(transport);
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
+
+  const terminalLog = page.getByRole("log", { name: "Session terminal output" });
+  await expect.element(terminalLog.getByText(/READY vibemux root session/)).toBeVisible();
+  const detailsEls = document.querySelectorAll('div[role="log"] details');
+  expect(detailsEls.length).toBe(4);
+  const bashSummary = terminalLog.getByText("Bash(pnpm --filter @repo/app test)");
+  await expect.element(bashSummary).toBeVisible();
+  await userEvent.click(bashSummary);
+  await expect.element(terminalLog.getByText(/13 passed/).first()).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Terminal", exact: true }));
+  await expect.element(page.getByRole("region", { name: "Interactive VT100 terminal" })).toBeVisible();
+  await expect.poll(() => document.querySelector(".xterm") !== null).toBe(true);
+  await expect.poll(() => resizeCalls.length).toBeGreaterThan(0);
+  expect(resizeCalls[0]?.sessionId).toBe("vibemux");
+
+  const xtermInput = document.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
+  expect(xtermInput).toBeTruthy();
+  if (xtermInput) {
+    xtermInput.focus();
+    await userEvent.keyboard("ls");
+  }
+  await expect.poll(() => rawInputs.map((item) => item.text).join("")).toContain("ls");
+
+  streamCallbacks.get("vibemux")?.({
+    seq: 2,
+    text: "VT100 live delta\r\n",
+    oscState: "working",
+    status: "working",
+  });
+
+  await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
+  await expect.element(page.getByRole("log", { name: "Session terminal output" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Split", exact: true }));
+  await expect.element(page.getByRole("region", { name: "Primary workspace pane" })).toBeVisible();
+  await expect.element(page.getByRole("region", { name: "Split workspace pane" })).toBeVisible();
+  await expect.poll(() => streamCallbacks.has("vibemux") && streamCallbacks.has("child-codex-1")).toBe(true);
+
+  streamCallbacks.get("child-codex-1")?.({
+    seq: 1,
+    text: "Secondary pane live output\n",
+    oscState: "working",
+    status: "working",
+  });
+  await expect
+    .element(
+      page
+        .getByRole("log", { name: "Split session terminal output" })
+        .getByText(/Secondary pane live output/),
+    )
+    .toBeVisible();
+
+  await userEvent.selectOptions(page.getByLabelText("Split pane session"), "alpha");
+  await expect.poll(() => streamCallbacks.has("alpha")).toBe(true);
+  await userEvent.type(page.getByLabelText("Send command to split session"), "check alpha");
+  await userEvent.click(
+    page.getByRole("region", { name: "Split workspace pane" }).getByRole("button", { name: "Send", exact: true }),
+  );
+  expect(
+    posted.some(
+      (call) => call.path === "/api/sessions/alpha/send" && call.body.text === "check alpha",
+    ),
+  ).toBe(true);
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await userEvent.click(page.getByRole("button", { name: "Close Split" }));
+  await expect.element(page.getByRole("region", { name: "Split workspace pane" })).not.toBeInTheDocument();
+});
+
+it("adds inline diff review comments to send one prompt and attaches pasted/picked images as removable chips", async () => {
+  const posted: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+  const uploads: { readonly sessionId: string; readonly request: AttachmentUploadRequest }[] = [];
+  let uploadSeq = 0;
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(makeLiveSnapshot()),
+    postAction: (path, body) => {
+      posted.push({ path, body });
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    fetchCheckpoints: () => Promise.resolve([]),
+    fetchDiff: () =>
+      Promise.resolve({
+        sessionId: "vibemux",
+        fromTurn: 1,
+        toTurn: null,
+        files: [{ path: "src/App.tsx", additions: 1, deletions: 1 }],
+        patch:
+          "diff --git a/src/App.tsx b/src/App.tsx\n--- a/src/App.tsx\n+++ b/src/App.tsx\n@@ -10,2 +10,2 @@\n-export const old = false;\n+export const ok = true;\n",
+        truncated: false,
+      }),
+    uploadAttachment: (sessionId, request) => {
+      uploadSeq += 1;
+      uploads.push({ sessionId, request });
+      const id = `att-${uploadSeq}`;
+      return Promise.resolve({
+        ok: true,
+        attachment: {
+          id,
+          sessionId,
+          filename: request.filename,
+          mimeType: request.mimeType,
+          bytes: request.bytes.byteLength,
+          path: `/tmp/vibemux/attachments/${sessionId}/${id}-${request.filename}`,
+          url: `/api/sessions/${sessionId}/attachments/${id}`,
+          createdAt: 1700000000000 + uploadSeq,
+        },
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
+
+  await userEvent.click(page.getByRole("button", { name: "Diff" }));
+  await userEvent.click(page.getByRole("button", { name: /\+export const ok = true;/ }));
+  await userEvent.type(page.getByLabelText("Inline diff comment"), "Add strict runtime guard");
+  await userEvent.click(page.getByRole("button", { name: "Add Comment" }));
+  await expect.element(page.getByText("Add strict runtime guard")).toBeVisible();
+  await expect.element(page.getByText("src/App.tsx:10").first()).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: /-export const old = false;/ }));
+  await userEvent.type(page.getByLabelText("Inline diff comment"), "Keep backward export");
+  await userEvent.click(page.getByRole("button", { name: "Add Comment" }));
+
+  const sendReviewBtn = page.getByRole("button", { name: "Send 2 Comments to Agent" });
+  await expect.element(sendReviewBtn).toBeVisible();
+  await userEvent.click(sendReviewBtn);
+
+  const reviewCall = posted.find(
+    (call) =>
+      call.path === "/api/sessions/vibemux/send" &&
+      typeof call.body.text === "string" &&
+      call.body.text.includes("Add strict runtime guard") &&
+      call.body.text.includes("Keep backward export") &&
+      call.body.text.includes("src/App.tsx:10"),
+  );
+  expect(reviewCall).toBeTruthy();
+  await expect.element(sendReviewBtn).not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("button", { name: "Close diff inspector" }));
+
+  const fileInput = document.querySelector<HTMLInputElement>(
+    'input[aria-label="Upload image or file attachment"]',
+  );
+  expect(fileInput).toBeTruthy();
+  if (fileInput) {
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "layout.png", {
+      type: "image/png",
+    });
+    const dt = new DataTransfer();
+    dt.items.add(pngFile);
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  await expect.poll(() => uploads.length).toBe(1);
+  await expect.element(page.getByText("layout.png")).toBeVisible();
+
+  const secondFile = new File([new Uint8Array([137, 80, 78, 71, 0])], "extra.png", {
+    type: "image/png",
+  });
+  const textarea = document.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label="Send command or @mention prompt"]',
+  );
+  expect(textarea).toBeTruthy();
+  if (textarea) {
+    const pasteData = new DataTransfer();
+    pasteData.items.add(secondFile);
+    textarea.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: pasteData, bubbles: true, cancelable: true }),
+    );
+  }
+  await expect.poll(() => uploads.length).toBe(2);
+  await expect.element(page.getByText("extra.png")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Remove attachment extra.png" }));
+  await expect.element(page.getByText("extra.png")).not.toBeInTheDocument();
+
+  await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "Check screenshot");
+  await userEvent.click(page.getByRole("button", { name: "Send", exact: true }));
+  expect(
+    posted.some(
+      (call) =>
+        call.path === "/api/sessions/vibemux/send" &&
+        call.body.text ===
+          "Check screenshot\n[Attached image: /tmp/vibemux/attachments/vibemux/att-1-layout.png]",
+    ),
+  ).toBe(true);
+  await expect.element(page.getByText("layout.png")).not.toBeInTheDocument();
+});
+
+it("manages 3 Safety Postures and Push Webhook / init.lua config in PanelMesh", async () => {
+  let currentPosture: SafetyPosture = "supervised";
+  const postureCalls: SafetyPosture[] = [];
+  const savedConfigs: ConfigUpdateRequest[] = [];
+  let configData: ConfigResponse = {
+    config: {
+      voice: { defaultVoiceId: "af_heart" },
+      notifications: {
+        webhookUrl: "https://ntfy.sh/existing",
+        webhookBearer: "***",
+        onBlocked: true,
+        onApproval: true,
+        onDone: false,
+      },
+      terminal: { defaultMode: "clean", fontSize: 13 },
+      keybindings: {},
+      hooks: [],
+    },
+    configJsonPath: "/Users/dev/.vibemux/config.json",
+    initLuaPath: "/Users/dev/.vibemux/init.lua",
+    initLuaPresent: true,
+    initLuaRaw: 'vibemux.setup { terminal = { defaultMode = "clean" } }',
+  };
+
+  const meshTransport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve({ ...makeLiveSnapshot(), posture: currentPosture }),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchPosture: () => Promise.resolve(currentPosture),
+    updatePosture: (next) => {
+      postureCalls.push(next);
+      currentPosture = next;
+      return Promise.resolve({ ok: true, posture: next });
+    },
+    fetchConfig: () => Promise.resolve(configData),
+    updateConfig: (request) => {
+      savedConfigs.push(request);
+      configData = {
+        ...configData,
+        config: {
+          ...configData.config,
+          notifications: {
+            ...configData.config.notifications,
+            ...(request.config?.notifications ?? {}),
+          },
+          terminal: {
+            ...configData.config.terminal,
+            ...(request.config?.terminal ?? {}),
+          },
+        },
+        ...(request.initLuaRaw !== undefined
+          ? { initLuaRaw: request.initLuaRaw, initLuaPresent: true }
+          : {}),
+      };
+      return Promise.resolve({ ok: true, data: configData });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(meshTransport);
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelMesh");
+
+  const postureGroup = page.getByRole("group", { name: "Safety posture" });
+  await expect.element(postureGroup.getByRole("button", { name: "Supervised" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await userEvent.click(postureGroup.getByRole("button", { name: "Paranoid" }));
+  await expect.poll(() => postureCalls).toEqual(["paranoid"]);
+  await expect.element(postureGroup.getByRole("button", { name: "Paranoid" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await userEvent.click(postureGroup.getByRole("button", { name: "Autonomous" }));
+  await expect.poll(() => postureCalls).toEqual(["paranoid", "autonomous"]);
+  await expect.element(postureGroup.getByRole("button", { name: "Autonomous" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+
+  const webhookInput = page.getByLabelText("Push Webhook / ntfy URL");
+  await expect.element(webhookInput).toHaveValue("https://ntfy.sh/existing");
+  await userEvent.clear(webhookInput);
+  await userEvent.type(webhookInput, "https://ntfy.sh/vibemux-alerts");
+
+  const onDoneBox = page.getByRole("checkbox", { name: "On Done" });
+  await userEvent.click(onDoneBox);
+  await expect.element(onDoneBox).toHaveAttribute("aria-checked", "true");
+
+  const luaArea = page.getByLabelText("init.lua Configuration");
+  await userEvent.fill(luaArea, "vibemux.setup { notifications = { onDone = true } }");
+
+  await userEvent.click(page.getByRole("button", { name: "Save Config" }));
+  await expect.poll(() => savedConfigs.length).toBe(1);
+  expect(savedConfigs[0]).toEqual({
+    config: {
+      notifications: {
+        webhookUrl: "https://ntfy.sh/vibemux-alerts",
+        webhookBearer: "***",
+        onBlocked: true,
+        onApproval: true,
+        onDone: true,
+      },
+      terminal: {
+        defaultMode: "clean",
+      },
+    },
+    initLuaRaw: "vibemux.setup { notifications = { onDone = true } }",
+  });
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
 });

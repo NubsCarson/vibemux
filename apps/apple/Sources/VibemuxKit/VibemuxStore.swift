@@ -61,6 +61,8 @@ public struct VibemuxBanner: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class VibemuxStore {
+    public static weak var sharedActive: VibemuxStore?
+
     public let client: DaemonClient
     public let voice: VoiceModeController
     public let bonjour: BonjourDiscovery
@@ -71,19 +73,38 @@ public final class VibemuxStore {
     public var snapshot: ControlPlaneSnapshot?
     public var lastSyncedAt: Date?
 
-    // Selection & UI Chrome
+    // Selection, Multi-Pane Splits & UI Chrome
     public var selectedSessionId: String?
+    public var splitState = WorkspaceSplitState()
     public var selectedDiscoveredChat: DiscoveredChatSummary?
     public var selectedDiscoveredChatDetail: DiscoveredChatDetail?
     public var isLoadingDiscoveredChatDetail = false
     public var discoveredChatError: String?
     public var isResumingDiscoveredChat = false
-    public var terminalMode: TerminalRenderMode = .clean
+    public var terminalMode: TerminalRenderMode = .clean {
+        didSet {
+            if splitState.activePane.terminalMode != terminalMode {
+                splitState.setTerminalMode(terminalMode)
+            }
+        }
+    }
     public var showArchivedSessions = false
     public var showDiffInspector = false
     public var showCommandPalette = false
     public var activeSheet: VibemuxSheet?
     public var banner: VibemuxBanner?
+
+    // Safety Posture & User Config / init.lua
+    public var safetyPosture: SafetyPosture = .supervised
+    public var isUpdatingPosture = false
+    public var daemonConfig: DaemonConfigResponse?
+    public var isLoadingDaemonConfig = false
+    public var isSavingDaemonConfig = false
+
+    // Composer Attachments & Inline Diff Review Comments
+    public var pendingAttachmentsBySession: [String: [AttachmentRecord]] = [:]
+    public var isUploadingAttachment = false
+    public var diffCommentsBySession: [String: [DiffReviewComment]] = [:]
 
     // Discovered Local Chats & SSH Hosts
     public var discoveredChats: [DiscoveredChatSummary] = []
@@ -94,6 +115,7 @@ public final class VibemuxStore {
 
     // Live Terminal Stream State
     public var sessionBuffers: [String: String] = [:]
+    public var sessionBufferEpochs: [String: Int] = [:]
     public var liveOscStates: [String: Osc7501State] = [:]
     public var liveOscMessages: [String: String] = [:]
     public var liveStatuses: [String: SessionDisplayStatus] = [:]
@@ -115,8 +137,9 @@ public final class VibemuxStore {
 
     // Internal Tasks
     private var eventsTask: Task<Void, Never>?
-    private var sessionStreamTask: Task<Void, Never>?
-    private var streamingSessionId: String?
+    private var sessionStreamTasks: [String: Task<Void, Never>] = [:]
+    private var resizeDebounceTasks: [String: Task<Void, Never>] = [:]
+    private var rawInputTasks: [String: Task<Void, Never>] = [:]
     private var refreshDebounceTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
     private var discoveredChatDetailTask: Task<Void, Never>?
@@ -157,11 +180,22 @@ public final class VibemuxStore {
         voice.toggleDictate()
     }
 
+    public func cycleTerminalMode() {
+        let modes = TerminalRenderMode.allCases
+        guard let idx = modes.firstIndex(of: terminalMode) else {
+            terminalMode = .clean
+            return
+        }
+        terminalMode = modes[(idx + 1) % modes.count]
+    }
+
     // MARK: - Lifecycle
 
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        Self.sharedActive = self
+        VibemuxNotificationManager.shared.configureAndRequestAuthorizationIfNeeded()
 
         #if os(iOS)
         if isUnpairedMobileClient {
@@ -178,13 +212,18 @@ public final class VibemuxStore {
 
     public func stop() {
         isStarted = false
+        if Self.sharedActive === self {
+            Self.sharedActive = nil
+        }
         voice.close()
         bonjour.stop()
         eventsTask?.cancel()
         eventsTask = nil
-        sessionStreamTask?.cancel()
-        sessionStreamTask = nil
-        streamingSessionId = nil
+        detachAllSessionStreams()
+        for task in resizeDebounceTasks.values { task.cancel() }
+        resizeDebounceTasks.removeAll()
+        for task in rawInputTasks.values { task.cancel() }
+        rawInputTasks.removeAll()
         refreshDebounceTask?.cancel()
         refreshDebounceTask = nil
         discoveredChatDetailTask?.cancel()
@@ -200,8 +239,7 @@ public final class VibemuxStore {
         #endif
         connectionState = .connecting
         eventsTask?.cancel()
-        sessionStreamTask?.cancel()
-        streamingSessionId = nil
+        detachAllSessionStreams()
         Task {
             await refreshSnapshot(initial: true)
             startEventsLoop()
@@ -213,9 +251,13 @@ public final class VibemuxStore {
         self.config = newConfig
         await client.updateConfig(newConfig, persist: persist)
         sessionBuffers.removeAll()
+        sessionBufferEpochs.removeAll()
         liveOscStates.removeAll()
         liveOscMessages.removeAll()
         liveStatuses.removeAll()
+        pendingAttachmentsBySession.removeAll()
+        diffCommentsBySession.removeAll()
+        daemonConfig = nil
         discoveredChats = []
         discoveredChatCounts = DiscoveredChatsCounts()
         selectedDiscoveredChat = nil
@@ -227,8 +269,7 @@ public final class VibemuxStore {
         activePairing = nil
 
         eventsTask?.cancel()
-        sessionStreamTask?.cancel()
-        streamingSessionId = nil
+        detachAllSessionStreams()
         connectionState = .connecting
 
         let ok = await refreshSnapshot(initial: true)
@@ -374,12 +415,16 @@ public final class VibemuxStore {
         do {
             let snap = try await client.getSnapshot()
             self.snapshot = snap
+            self.safetyPosture = snap.posture
             self.connectionState = .connected
             self.lastSyncedAt = Date()
 
-            // Reconcile selected session
+            // Reconcile selected session & split panes
             if let currentId = selectedSessionId, snap.sessions.contains(where: { $0.id == currentId }) {
-                attachSessionStreamIfNeeded(sessionId: currentId)
+                if splitState.activePane.sessionId == nil {
+                    splitState.setSession(currentId)
+                }
+                reconcileSessionStreams()
             } else if let firstProject = snap.projects.first,
                       let root = snap.sessions.first(where: { $0.id == firstProject.rootSessionId })
             {
@@ -388,8 +433,18 @@ public final class VibemuxStore {
                 selectSession(firstSession.id)
             } else {
                 selectedSessionId = nil
-                detachSessionStream()
+                splitState.setSession(nil)
+                detachAllSessionStreams()
             }
+
+            // Reconcile any other split panes pointing at deleted sessions
+            let validIds = Set(snap.sessions.map(\.id))
+            for idx in splitState.panes.indices {
+                if let pid = splitState.panes[idx].sessionId, !validIds.contains(pid) {
+                    splitState.panes[idx].sessionId = selectedSessionId
+                }
+            }
+            reconcileSessionStreams()
 
             if showDiffInspector, let sid = selectedSessionId, initial || currentDiff?.sessionId != sid {
                 await loadDiffAndCheckpoints()
@@ -400,6 +455,9 @@ public final class VibemuxStore {
             if initial || sshHosts.isEmpty {
                 Task { await refreshSshHosts() }
             }
+            if initial || daemonConfig == nil {
+                Task { await refreshDaemonConfig() }
+            }
             if let active = selectedSession {
                 voice.handleSessionUpdate(
                     sessionId: active.id,
@@ -409,6 +467,7 @@ public final class VibemuxStore {
                     oscMessage: effectiveOscMessage(for: active)
                 )
             }
+            syncSystemNotificationsAndLiveActivity(snapshot: snap)
             return true
         } catch {
             let detail = error.localizedDescription
@@ -433,7 +492,8 @@ public final class VibemuxStore {
         discoveredChatDetailTask = nil
 
         selectedSessionId = sessionId
-        attachSessionStreamIfNeeded(sessionId: sessionId)
+        splitState.setSession(sessionId)
+        reconcileSessionStreams()
 
         if changed {
             diffFromTurn = nil
@@ -444,7 +504,109 @@ public final class VibemuxStore {
             if showDiffInspector {
                 Task { await loadDiffAndCheckpoints() }
             }
+            syncLiveActivityIfNeeded()
         }
+    }
+
+    // MARK: - Multi-Pane Split Workspace Controls
+
+    @discardableResult
+    public func splitActivePane(axis: SplitAxis) -> WorkspacePane? {
+        guard splitState.canSplitMore else {
+            showBanner(.info, "Maximum of \(WorkspaceSplitState.maxPanes) split panes open")
+            return nil
+        }
+        let openIds = splitState.allSessionIds
+        let visible = orderedVisibleSessions
+        let suggested = visible.first(where: { !openIds.contains($0.id) })?.id
+            ?? selectedSessionId
+            ?? visible.first?.id
+
+        guard let created = splitState.split(
+            axis: axis,
+            suggestedSessionId: suggested,
+            defaultMode: terminalMode
+        ) else {
+            return nil
+        }
+        selectedDiscoveredChat = nil
+        selectedSessionId = created.sessionId
+        terminalMode = created.terminalMode
+        reconcileSessionStreams()
+        return created
+    }
+
+    @discardableResult
+    public func closeActivePane() -> Bool {
+        guard splitState.closeActivePane() else { return false }
+        selectedSessionId = splitState.activePane.sessionId
+        terminalMode = splitState.activePane.terminalMode
+        reconcileSessionStreams()
+        return true
+    }
+
+    @discardableResult
+    public func closePane(_ paneId: UUID) -> Bool {
+        guard splitState.closePane(id: paneId) else { return false }
+        selectedSessionId = splitState.activePane.sessionId
+        terminalMode = splitState.activePane.terminalMode
+        reconcileSessionStreams()
+        return true
+    }
+
+    public func focusPane(_ paneId: UUID) {
+        guard splitState.activePaneId != paneId else { return }
+        splitState.focusPane(id: paneId)
+        let active = splitState.activePane
+        if let sid = active.sessionId, sid != selectedSessionId {
+            selectedSessionId = sid
+            if showDiffInspector {
+                Task { await loadDiffAndCheckpoints() }
+            }
+        }
+        if terminalMode != active.terminalMode {
+            terminalMode = active.terminalMode
+        }
+        syncLiveActivityIfNeeded()
+    }
+
+    public func focusNextPane() {
+        guard splitState.isSplit else { return }
+        splitState.focusRelative(offset: 1)
+        let active = splitState.activePane
+        selectedSessionId = active.sessionId
+        terminalMode = active.terminalMode
+    }
+
+    public func focusPreviousPane() {
+        guard splitState.isSplit else { return }
+        splitState.focusRelative(offset: -1)
+        let active = splitState.activePane
+        selectedSessionId = active.sessionId
+        terminalMode = active.terminalMode
+    }
+
+    public func assignSession(_ sessionId: String, toPane paneId: UUID) {
+        splitState.setSession(sessionId, for: paneId)
+        if splitState.activePaneId == paneId {
+            selectedSessionId = sessionId
+            if showDiffInspector {
+                Task { await loadDiffAndCheckpoints() }
+            }
+        }
+        reconcileSessionStreams()
+    }
+
+    public func setTerminalMode(_ mode: TerminalRenderMode, forPane paneId: UUID) {
+        splitState.setTerminalMode(mode, for: paneId)
+        if splitState.activePaneId == paneId, terminalMode != mode {
+            terminalMode = mode
+        }
+    }
+
+    public func session(for sessionId: String?) -> SessionRecord? {
+        guard let sessionId else { return nil }
+        return sessions.first(where: { $0.id == sessionId })
     }
 
     // MARK: - Discovered Local Chats (Antigravity, Claude Code, Codex)
@@ -651,19 +813,34 @@ public final class VibemuxStore {
         }
     }
 
-    private func attachSessionStreamIfNeeded(sessionId: String) {
-        guard streamingSessionId != sessionId || sessionStreamTask == nil else { return }
-        detachSessionStream()
-        streamingSessionId = sessionId
+    private func reconcileSessionStreams() {
+        var desired = splitState.allSessionIds
+        if let sid = selectedSessionId {
+            desired.insert(sid)
+        }
 
-        sessionStreamTask = Task { [weak self] in
+        // Cancel streams no longer visible in any pane
+        for existingId in Array(sessionStreamTasks.keys) where !desired.contains(existingId) {
+            sessionStreamTasks[existingId]?.cancel()
+            sessionStreamTasks.removeValue(forKey: existingId)
+        }
+
+        // Attach streams for every visible pane session
+        for sessionId in desired where sessionStreamTasks[sessionId] == nil {
+            attachSessionStream(sessionId: sessionId)
+        }
+    }
+
+    private func attachSessionStream(sessionId: String) {
+        sessionStreamTasks[sessionId]?.cancel()
+        sessionStreamTasks[sessionId] = Task { [weak self] in
             var backoff: Double = 0.8
             while !Task.isCancelled {
-                guard let self, self.streamingSessionId == sessionId else { return }
+                guard let self else { return }
                 let stream = await self.client.sessionStream(sessionId: sessionId)
                 do {
                     for try await chunk in stream {
-                        if Task.isCancelled || self.streamingSessionId != sessionId { return }
+                        if Task.isCancelled { return }
                         backoff = 0.8
                         self.applyStreamChunk(chunk, sessionId: sessionId)
                     }
@@ -676,15 +853,17 @@ public final class VibemuxStore {
         }
     }
 
-    private func detachSessionStream() {
-        sessionStreamTask?.cancel()
-        sessionStreamTask = nil
-        streamingSessionId = nil
+    private func detachAllSessionStreams() {
+        for task in sessionStreamTasks.values {
+            task.cancel()
+        }
+        sessionStreamTasks.removeAll()
     }
 
     private func applyStreamChunk(_ event: SessionStreamEvent, sessionId: String) {
         if event.seq == 0 {
             sessionBuffers[sessionId] = event.text
+            sessionBufferEpochs[sessionId, default: 0] += 1
         } else if !event.text.isEmpty {
             var next = (sessionBuffers[sessionId] ?? "") + event.text
             if next.count > Self.maxBufferChars {
@@ -696,6 +875,19 @@ public final class VibemuxStore {
         liveOscMessages[sessionId] = event.oscMessage
         liveStatuses[sessionId] = event.status
 
+        if event.oscState == .blocked || event.status == .blocked {
+            let projName = session(for: sessionId)
+                .flatMap { sess in projects.first(where: { $0.id == sess.projectId })?.name }
+                ?? sessionId
+            VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                sessionId: sessionId,
+                sessionTitle: projName,
+                oscMessage: event.oscMessage
+            )
+        } else {
+            VibemuxNotificationManager.shared.clearBlockedState(for: sessionId)
+        }
+
         voice.handleSessionUpdate(
             sessionId: sessionId,
             text: sessionBuffers[sessionId] ?? event.text,
@@ -703,15 +895,79 @@ public final class VibemuxStore {
             oscState: event.oscState,
             oscMessage: event.oscMessage
         )
+
+        if sessionId == selectedSessionId {
+            syncLiveActivityIfNeeded()
+        }
+    }
+
+    private func syncSystemNotificationsAndLiveActivity(snapshot: ControlPlaneSnapshot) {
+        let pending = snapshot.tasks.filter { $0.status == .pendingApproval }
+        VibemuxNotificationManager.shared.pruneResolvedApprovals(activePendingIds: Set(pending.map(\.id)))
+        for task in pending {
+            VibemuxNotificationManager.shared.notifyPendingApprovalIfNeeded(task: task)
+        }
+
+        for sess in snapshot.sessions where !sess.archived {
+            let osc = effectiveOscState(for: sess)
+            let st = effectiveStatus(for: sess)
+            if osc == .blocked || st == .blocked {
+                let projName = snapshot.projects.first(where: { $0.id == sess.projectId })?.name ?? sess.projectId
+                VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                    sessionId: sess.id,
+                    sessionTitle: projName,
+                    oscMessage: effectiveOscMessage(for: sess)
+                )
+            } else {
+                VibemuxNotificationManager.shared.clearBlockedState(for: sess.id)
+            }
+        }
+
+        syncLiveActivityIfNeeded()
+    }
+
+    private func syncLiveActivityIfNeeded() {
+        #if os(iOS)
+        let active = selectedSession
+        let projectName = active.flatMap { sess in projects.first(where: { $0.id == sess.projectId })?.name }
+        let oscState = active.map { effectiveOscState(for: $0) } ?? .idle
+        let oscMsg = active.map { effectiveOscMessage(for: $0) } ?? ""
+        VibemuxLiveActivityManager.shared.sync(
+            session: active,
+            projectName: projectName,
+            oscState: oscState,
+            oscMessage: oscMsg,
+            pendingApprovals: pendingApprovals.count
+        )
+        #endif
     }
 
     // MARK: - Session Actions
 
-    public func sendPrompt(text: String, mode: SendMode = .auto) async {
+    public func sendPrompt(
+        text: String,
+        mode: SendMode = .auto,
+        sessionId explicitSessionId: String? = nil
+    ) async {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let sessionId = selectedSessionId else { return }
+        let attached = pendingAttachments(for: sessionId)
+        guard !trimmed.isEmpty || !attached.isEmpty else { return }
+
+        var parts: [String] = []
+        if !trimmed.isEmpty {
+            parts.append(trimmed)
+        }
+        if !attached.isEmpty {
+            parts.append(attached.map(\.promptTag).joined(separator: "\n"))
+        }
+        let finalPayload = parts.joined(separator: "\n")
+
         do {
-            let res = try await client.sendToSession(sessionId: sessionId, text: trimmed, submit: true, mode: mode)
+            let res = try await client.sendToSession(sessionId: sessionId, text: finalPayload, submit: true, mode: mode)
+            if !attached.isEmpty {
+                clearPendingAttachments(for: sessionId)
+            }
             if res.queued == true {
                 showBanner(.info, "Queued prompt for next turn")
             } else if let task = res.dispatchedTask {
@@ -727,8 +983,175 @@ public final class VibemuxStore {
         }
     }
 
-    public func sendKey(_ key: TerminalKey) async {
-        guard let sessionId = selectedSessionId else { return }
+    public func sendRawInput(sessionId: String, text: String) {
+        guard !text.isEmpty else { return }
+        let previous = rawInputTasks[sessionId]
+        rawInputTasks[sessionId] = Task { [weak self] in
+            _ = await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            do {
+                _ = try await self.client.sendRawInput(sessionId: sessionId, text: text)
+            } catch {
+                // Keep interactive terminal responsive without flashing error banners on every keystroke
+            }
+        }
+    }
+
+    public func scheduleResize(sessionId: String, cols: Int, rows: Int) {
+        guard cols >= 20, rows >= 5 else { return }
+        resizeDebounceTasks[sessionId]?.cancel()
+        resizeDebounceTasks[sessionId] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, !Task.isCancelled else { return }
+            _ = try? await self.client.resizeSession(sessionId: sessionId, cols: cols, rows: rows)
+        }
+    }
+
+    // MARK: - Composer Attachments
+
+    public func pendingAttachments(for sessionId: String) -> [AttachmentRecord] {
+        pendingAttachmentsBySession[sessionId] ?? []
+    }
+
+    @discardableResult
+    public func uploadAttachment(
+        sessionId explicitSessionId: String? = nil,
+        filename: String,
+        mimeType: String,
+        data: Data
+    ) async -> AttachmentRecord? {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return nil }
+        isUploadingAttachment = true
+        defer { isUploadingAttachment = false }
+        do {
+            let uploaded = try await client.uploadAttachment(
+                sessionId: sessionId,
+                filename: filename,
+                mimeType: mimeType,
+                data: data
+            )
+            pendingAttachmentsBySession[sessionId, default: []].append(uploaded)
+            showBanner(.success, "Attached \(uploaded.filename) (\(uploaded.formattedBytes))")
+            return uploaded
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func removePendingAttachment(id: String, sessionId: String) {
+        guard var list = pendingAttachmentsBySession[sessionId] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            pendingAttachmentsBySession.removeValue(forKey: sessionId)
+        } else {
+            pendingAttachmentsBySession[sessionId] = list
+        }
+    }
+
+    public func clearPendingAttachments(for sessionId: String) {
+        pendingAttachmentsBySession.removeValue(forKey: sessionId)
+    }
+
+    // MARK: - Inline Diff Review Comments
+
+    public func diffComments(for sessionId: String? = nil) -> [DiffReviewComment] {
+        guard let sid = sessionId ?? selectedSessionId else { return [] }
+        return diffCommentsBySession[sid] ?? []
+    }
+
+    public func addDiffComment(_ comment: DiffReviewComment, for sessionId: String? = nil) {
+        guard let sid = sessionId ?? selectedSessionId else { return }
+        diffCommentsBySession[sid, default: []].append(comment)
+    }
+
+    public func updateDiffComment(id: UUID, body: String, for sessionId: String? = nil) {
+        guard let sid = sessionId ?? selectedSessionId,
+              var list = diffCommentsBySession[sid],
+              let idx = list.firstIndex(where: { $0.id == id })
+        else { return }
+        list[idx].body = body
+        diffCommentsBySession[sid] = list
+    }
+
+    public func removeDiffComment(id: UUID, for sessionId: String? = nil) {
+        guard let sid = sessionId ?? selectedSessionId,
+              var list = diffCommentsBySession[sid]
+        else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            diffCommentsBySession.removeValue(forKey: sid)
+        } else {
+            diffCommentsBySession[sid] = list
+        }
+    }
+
+    @discardableResult
+    public func sendDiffCommentsToActiveSession() async -> Bool {
+        guard let sid = selectedSessionId else { return false }
+        let comments = diffComments(for: sid)
+        let prompt = DiffReviewPromptFormatter.format(comments: comments)
+        guard !prompt.isEmpty else { return false }
+        await sendPrompt(text: prompt, mode: .auto, sessionId: sid)
+        diffCommentsBySession.removeValue(forKey: sid)
+        showBanner(.success, "Sent \(comments.count) inline review comment\(comments.count == 1 ? "" : "s") to agent")
+        return true
+    }
+
+    // MARK: - Safety Posture & User Config / init.lua
+
+    @discardableResult
+    public func setSafetyPosture(_ posture: SafetyPosture) async -> Bool {
+        let previous = safetyPosture
+        safetyPosture = posture
+        isUpdatingPosture = true
+        defer { isUpdatingPosture = false }
+        do {
+            let confirmed = try await client.setPosture(posture)
+            safetyPosture = confirmed
+            showBanner(
+                confirmed == .autonomous ? .warning : .success,
+                "Safety posture set to \(confirmed.displayName)"
+            )
+            await refreshSnapshot()
+            return true
+        } catch {
+            safetyPosture = previous
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func refreshDaemonConfig() async {
+        isLoadingDaemonConfig = true
+        defer { isLoadingDaemonConfig = false }
+        do {
+            daemonConfig = try await client.fetchConfig()
+        } catch {
+            // Graceful fallback on older daemons without /api/config
+        }
+    }
+
+    @discardableResult
+    public func saveDaemonConfig(
+        config userConfig: DaemonUserConfig?,
+        initLuaRaw: String? = nil
+    ) async -> Bool {
+        isSavingDaemonConfig = true
+        defer { isSavingDaemonConfig = false }
+        do {
+            let updated = try await client.updateUserConfig(config: userConfig, initLuaRaw: initLuaRaw)
+            daemonConfig = updated
+            showBanner(.success, "Saved Vibemux config & notifications")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func sendKey(_ key: TerminalKey, sessionId explicitSessionId: String? = nil) async {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
         do {
             _ = try await client.sendKey(sessionId: sessionId, key: key)
         } catch {
@@ -736,8 +1159,8 @@ public final class VibemuxStore {
         }
     }
 
-    public func steerQueuedPrompt(_ queueId: String) async {
-        guard let sessionId = selectedSessionId else { return }
+    public func steerQueuedPrompt(_ queueId: String, sessionId explicitSessionId: String? = nil) async {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
         do {
             _ = try await client.steerQueuedPrompt(sessionId: sessionId, queueId: queueId)
             showBanner(.info, "Steered queued prompt immediately")
@@ -747,8 +1170,8 @@ public final class VibemuxStore {
         }
     }
 
-    public func cancelQueuedPrompt(_ queueId: String) async {
-        guard let sessionId = selectedSessionId else { return }
+    public func cancelQueuedPrompt(_ queueId: String, sessionId explicitSessionId: String? = nil) async {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
         do {
             _ = try await client.cancelQueuedPrompt(sessionId: sessionId, queueId: queueId)
             await refreshSnapshot()

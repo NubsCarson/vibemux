@@ -60,53 +60,78 @@
         "635c4eb9901c"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Mesh nodes and cross-agent tasks enforce idempotency and approval state": [
-        "897706824ed3",
-        "a757f6f60cfd"
+        "5d7e1cf2a79e",
+        "715854376fe0"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Registering and toggling mesh nodes keeps target routing explicit": [
         "e3b0c44298fc",
         "5555d52402b6",
-        "05cf56c7b8e5"
+        "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Only a human actor may change the bridge safety posture": [
+        "cbb218e0b4d1",
+        "659b55ee118b",
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Requesting a cross-agent task requires an online target node and unique idempotency key": [
-        "e3b0c44298fc",
-        "f80b2d9a6474",
-        "05cf56c7b8e5"
+        "d0e91d0f2a4d",
+        "45a3091d9a9a",
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Pending tasks require explicit human approval or rejection before execution": [
         "80becb1b7e07",
         "0a2ba351096a",
-        "05cf56c7b8e5"
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Queued tasks run and transition to terminal completion or failure": [
         "e3b0c44298fc",
         "dae1a1158527",
-        "05cf56c7b8e5"
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Approval-gated tasks never run or complete without explicit approval and always reference registered nodes": [
         "e3b0c44298fc",
         "2edde4f2ed7c",
-        "05cf56c7b8e5"
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Only a human actor may approve or reject a pending task": [
         "40af8c582223",
         "b22740533244",
-        "05cf56c7b8e5"
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Bridge task IDs are always unique": [
         "00b185322372",
         "4ef562a10206",
-        "05cf56c7b8e5"
+        "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Active safety posture is always valid and human-authorized": [
+        "f2a025363cac",
+        "4759882731e4",
+        "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Tasks requested under paranoid posture always require explicit human approval": [
+        "bf425c520652",
+        "a3dc5f82e364",
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Audit count and task ledger are append-only across steps": [
         "e3b0c44298fc",
         "30428581000c",
-        "05cf56c7b8e5"
+        "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / An agent can never change the bridge safety posture": [
+        "f68ef8c4d0ea",
+        "9f29c2c2dd22",
+        "d322dd080048"
       ],
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Approved completion and rejection are both reachable": [
         "e3b0c44298fc",
         "30a0a9bd62ce",
-        "05cf56c7b8e5"
+        "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Autonomous auto-queuing and paranoid forced approval are both reachable": [
+        "e543aed6b55a",
+        "0ff21f2b6890",
+        "d322dd080048"
       ]
     },
     "spec/core/index.md": {

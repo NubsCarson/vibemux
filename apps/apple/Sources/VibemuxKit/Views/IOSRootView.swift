@@ -565,6 +565,38 @@ public struct IOSRootView: View {
     private var approvalsTab: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker(
+                        "Safety Posture",
+                        selection: Binding(
+                            get: { store.safetyPosture },
+                            set: { next in
+                                guard next != store.safetyPosture else { return }
+                                PlatformHaptics.lightImpact()
+                                Task { _ = await store.setSafetyPosture(next) }
+                            }
+                        )
+                    ) {
+                        ForEach(SafetyPosture.allCases) { posture in
+                            Text(posture.displayName).tag(posture)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.isUpdatingPosture)
+
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: store.safetyPosture.sfSymbol)
+                            .font(.caption)
+                            .foregroundStyle(VibemuxTheme.postureColor(for: store.safetyPosture))
+                            .padding(.top, 1)
+                        Text(store.safetyPosture.summary)
+                            .font(.caption)
+                            .foregroundStyle(store.safetyPosture == .autonomous ? VibemuxTheme.amber : .secondary)
+                    }
+                } header: {
+                    Text("Safety Posture")
+                }
+
                 if store.pendingApprovals.isEmpty {
                     Section("Human Approvals") {
                         Label("All caught up — no pending approvals", systemImage: "checkmark.shield")
@@ -985,6 +1017,23 @@ private struct IOSSessionDetailView: View {
 
     var body: some View {
         WorkspaceCanvasView(store: store, showInlineHeader: false)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Picker("Output Mode", selection: $store.terminalMode) {
+                        ForEach(TerminalRenderMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .bottom) {
+                    Divider().opacity(0.28)
+                }
+            }
             .toolbar(.hidden, for: .tabBar)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -1013,18 +1062,6 @@ private struct IOSSessionDetailView: View {
                             .foregroundStyle(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : VibemuxTheme.cyan)
                     }
                     .accessibilityLabel(store.voice.isLiveVoiceActive ? "Close Live Voice" : "Open Live Voice")
-
-                    Button {
-                        PlatformHaptics.lightImpact()
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            store.terminalMode = store.terminalMode == .clean ? .raw : .clean
-                        }
-                    } label: {
-                        Text(store.terminalMode.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
 
                     Button {
                         PlatformHaptics.lightImpact()

@@ -1,6 +1,10 @@
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import PhotosUI
+import UIKit
 #endif
 
 public enum ComposerRoute: Hashable, Sendable {
@@ -69,6 +73,10 @@ public enum ComposerRoute: Hashable, Sendable {
 public struct WorkspaceCanvasView: View {
     @Bindable var store: VibemuxStore
     public let showInlineHeader: Bool
+    public let paneId: UUID?
+    public let paneSessionId: String?
+    public let paneTerminalMode: TerminalRenderMode?
+    public let isActivePane: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var draft: String
@@ -78,12 +86,47 @@ public struct WorkspaceCanvasView: View {
     @State private var hoveredPopoverRoute: ComposerRoute?
     @State private var autoFollow = true
     @State private var dictatePulse = false
+    @State private var isDropTargeted = false
+    #if os(iOS)
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    #endif
     @FocusState private var composerFocused: Bool
 
-    public init(store: VibemuxStore, showInlineHeader: Bool = false, initialDraft: String = "") {
+    public init(
+        store: VibemuxStore,
+        showInlineHeader: Bool = false,
+        initialDraft: String = "",
+        paneId: UUID? = nil,
+        paneSessionId: String? = nil,
+        paneTerminalMode: TerminalRenderMode? = nil,
+        isActivePane: Bool = true
+    ) {
         self.store = store
         self.showInlineHeader = showInlineHeader
+        self.paneId = paneId
+        self.paneSessionId = paneSessionId
+        self.paneTerminalMode = paneTerminalMode
+        self.isActivePane = isActivePane
         _draft = State(initialValue: initialDraft)
+    }
+
+    private var resolvedSession: SessionRecord? {
+        if let paneSessionId {
+            return store.session(for: paneSessionId) ?? store.selectedSession
+        }
+        return store.selectedSession
+    }
+
+    private var resolvedTerminalMode: TerminalRenderMode {
+        paneTerminalMode ?? store.terminalMode
+    }
+
+    private func updateTerminalMode(_ mode: TerminalRenderMode) {
+        if let paneId {
+            store.setTerminalMode(mode, forPane: paneId)
+        } else {
+            store.terminalMode = mode
+        }
     }
 
     public var body: some View {
@@ -93,8 +136,14 @@ public struct WorkspaceCanvasView: View {
 
             if case .offline(let reason) = store.connectionState, store.snapshot == nil {
                 OfflineEmptyStateView(store: store, reason: reason)
-            } else if let session = store.selectedSession {
-                sessionWorkspace(session)
+            } else if let session = resolvedSession {
+                VStack(spacing: 0) {
+                    if let paneId, store.splitState.isSplit {
+                        splitPaneHeaderBar(paneId: paneId, session: session)
+                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                    }
+                    sessionWorkspace(session)
+                }
             } else if case .connecting = store.connectionState {
                 VStack(spacing: 12) {
                     ProgressView()
@@ -107,18 +156,42 @@ public struct WorkspaceCanvasView: View {
                 emptyWorkspace
             }
         }
-        .onChange(of: store.selectedSessionId) { _, _ in
+        .overlay {
+            if paneId != nil && store.splitState.isSplit {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isActivePane
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.72 : 0.62)
+                            : VibemuxTheme.hairline(for: colorScheme),
+                        lineWidth: isActivePane ? 1.5 : 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if let paneId, !isActivePane {
+                    store.focusPane(paneId)
+                }
+            }
+        )
+        .onChange(of: resolvedSession?.id) { _, _ in
             selectedRoute = .direct
-            store.voice.activeRoute = .direct
+            if isActivePane {
+                store.voice.activeRoute = .direct
+            }
             showRoutePicker = false
             #if os(macOS)
-            if !store.voice.isOpen {
+            if isActivePane && !store.voice.isOpen && resolvedTerminalMode != .terminal {
                 composerFocused = true
             }
             #endif
         }
         .onChange(of: selectedRoute) { _, newRoute in
-            store.voice.activeRoute = newRoute
+            if isActivePane {
+                store.voice.activeRoute = newRoute
+            }
         }
         .onChange(of: store.voice.isOpen) { _, open in
             if open {
@@ -126,7 +199,7 @@ public struct WorkspaceCanvasView: View {
             }
         }
         .onChange(of: store.voice.pendingDraftTranscript) { _, nextTranscript in
-            guard let text = nextTranscript, !text.isEmpty else { return }
+            guard isActivePane, let text = nextTranscript, !text.isEmpty else { return }
             if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 draft = text
             } else {
@@ -135,6 +208,109 @@ public struct WorkspaceCanvasView: View {
             store.voice.pendingDraftTranscript = nil
             composerFocused = true
         }
+        #if os(iOS)
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item, let sessionId = resolvedSession?.id else { return }
+            Task {
+                await handleSelectedPhotoItem(item, sessionId: sessionId)
+                selectedPhotoItem = nil
+            }
+        }
+        #endif
+    }
+
+    // MARK: - Split Pane Compact Header Bar (Shown when 2–4 Panes Open)
+
+    private func splitPaneHeaderBar(paneId: UUID, session: SessionRecord) -> some View {
+        let projectName = store.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
+        let status = store.effectiveStatus(for: session)
+        let sessionLabel = session.isRoot
+            ? projectName
+            : "\(projectName) · \(session.branch.isEmpty ? session.id : session.branch)"
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(isActivePane ? Color.accentColor : VibemuxTheme.slate.opacity(0.45))
+                .frame(width: 6.5, height: 6.5)
+
+            Menu {
+                ForEach(store.orderedVisibleSessions) { candidate in
+                    let pName = store.projects.first(where: { $0.id == candidate.projectId })?.name ?? candidate.projectId
+                    let cLabel = candidate.isRoot
+                        ? "\(pName) (root · \(candidate.harness.displayName))"
+                        : "\(pName) · \(candidate.branch.isEmpty ? candidate.id : candidate.branch) (\(candidate.harness.displayName))"
+                    Button {
+                        store.assignSession(candidate.id, toPane: paneId)
+                        store.focusPane(paneId)
+                    } label: {
+                        if candidate.id == session.id {
+                            Label(cLabel, systemImage: "checkmark")
+                        } else {
+                            Text(cLabel)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    StatusDotView(status: status, size: 5)
+                    Text(sessionLabel)
+                        .font(.system(size: 11.5, weight: isActivePane ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(session.harness.displayName)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            Picker(
+                "Pane Mode",
+                selection: Binding(
+                    get: { resolvedTerminalMode },
+                    set: { next in
+                        store.focusPane(paneId)
+                        updateTerminalMode(next)
+                    }
+                )
+            ) {
+                ForEach(TerminalRenderMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.mini)
+            .frame(width: 172)
+
+            Button {
+                _ = store.closePane(paneId)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close Pane (⇧⌘W)")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(
+            isActivePane
+                ? Color.accentColor.opacity(colorScheme == .dark ? 0.11 : 0.08)
+                : VibemuxTheme.subtleFill(for: colorScheme).opacity(0.65)
+        )
     }
 
     // MARK: - Active Session Canvas
@@ -145,52 +321,85 @@ public struct WorkspaceCanvasView: View {
         let oscState = store.effectiveOscState(for: session)
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
-        let baseClearance: CGFloat = session.queuedPrompts.isEmpty ? 104 : 152
+        let attachments = store.pendingAttachments(for: session.id)
+        let queueClearance: CGFloat = session.queuedPrompts.isEmpty ? 0 : 48
+        let attachmentClearance: CGFloat = attachments.isEmpty ? 0 : 44
+        let baseClearance: CGFloat = 104 + queueClearance + attachmentClearance
         #if os(macOS)
-        let voiceOverlayClearance: CGFloat = store.voice.isLiveVoiceActive ? 156 : 0
+        let voiceOverlayClearance: CGFloat = (isActivePane && store.voice.isLiveVoiceActive) ? 156 : 0
         #else
         let voiceOverlayClearance: CGFloat = 0
         #endif
         let composerClearance: CGFloat = baseClearance + voiceOverlayClearance
 
         return ZStack {
-            outputStreamView(
-                session: session,
-                rawText: rawText,
-                composerClearance: composerClearance
-            )
-            .overlay(alignment: .top) {
-                if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
-                    floatingOscStatusCapsule(
-                        status: status,
-                        oscState: oscState,
-                        message: oscMessage
-                    )
-                    .padding(.top, 12)
-                    .padding(.horizontal, 16)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            if resolvedTerminalMode == .terminal {
+                InteractiveTerminalView(
+                    sessionId: session.id,
+                    bufferEpoch: store.sessionBufferEpochs[session.id] ?? 0,
+                    fullText: rawText,
+                    fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
+                    isFocusedPane: isActivePane,
+                    onSendRaw: { raw in
+                        store.sendRawInput(sessionId: session.id, text: raw)
+                    },
+                    onResize: { cols, rows in
+                        store.scheduleResize(sessionId: session.id, cols: cols, rows: rows)
+                    }
+                )
+                .overlay(alignment: .top) {
+                    if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
+                        floatingOscStatusCapsule(
+                            sessionId: session.id,
+                            status: status,
+                            oscState: oscState,
+                            message: oscMessage
+                        )
+                        .padding(.top, 10)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-            }
-            .overlay(alignment: .bottom) {
-                LinearGradient(
-                    colors: [
-                        .clear,
-                        VibemuxTheme.canvasBackground(for: colorScheme).opacity(colorScheme == .dark ? 0.82 : 0.72),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 82)
-                .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottom) {
-                floatingLiquidGlassComposer(
+            } else {
+                outputStreamView(
                     session: session,
-                    projectName: project?.name ?? session.projectId,
-                    status: status
+                    rawText: rawText,
+                    composerClearance: composerClearance
                 )
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+                .overlay(alignment: .top) {
+                    if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
+                        floatingOscStatusCapsule(
+                            sessionId: session.id,
+                            status: status,
+                            oscState: oscState,
+                            message: oscMessage
+                        )
+                        .padding(.top, 12)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [
+                            .clear,
+                            VibemuxTheme.canvasBackground(for: colorScheme).opacity(colorScheme == .dark ? 0.82 : 0.72),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 82)
+                    .allowsHitTesting(false)
+                }
+                .overlay(alignment: .bottom) {
+                    floatingLiquidGlassComposer(
+                        session: session,
+                        projectName: project?.name ?? session.projectId,
+                        status: status
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
@@ -199,7 +408,7 @@ public struct WorkspaceCanvasView: View {
         #if os(iOS)
         .sheet(
             isPresented: Binding(
-                get: { store.voice.isLiveVoiceActive && !session.archived },
+                get: { isActivePane && store.voice.isLiveVoiceActive && !session.archived },
                 set: { presented in
                     if !presented && store.voice.isLiveVoiceActive {
                         store.voice.close()
@@ -219,6 +428,7 @@ public struct WorkspaceCanvasView: View {
     // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
 
     private func floatingOscStatusCapsule(
+        sessionId: String,
         status: SessionDisplayStatus,
         oscState: Osc7501State,
         message: String
@@ -245,7 +455,7 @@ public struct WorkspaceCanvasView: View {
 
                     Button("Enter") {
                         PlatformHaptics.lightImpact()
-                        Task { await store.sendKey(.enter) }
+                        Task { await store.sendKey(.enter, sessionId: sessionId) }
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.emerald)
@@ -253,7 +463,7 @@ public struct WorkspaceCanvasView: View {
 
                     Button("C-c") {
                         PlatformHaptics.lightImpact()
-                        Task { await store.sendKey(.ctrlC) }
+                        Task { await store.sendKey(.ctrlC, sessionId: sessionId) }
                     }
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(VibemuxTheme.rose)
@@ -287,7 +497,7 @@ public struct WorkspaceCanvasView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     Group {
-                        switch store.terminalMode {
+                        switch resolvedTerminalMode {
                         case .clean:
                             cleanBlocksCanvas(
                                 session: session,
@@ -296,7 +506,7 @@ public struct WorkspaceCanvasView: View {
                                 topClearance: topClearance,
                                 composerClearance: composerClearance
                             )
-                        case .raw:
+                        case .raw, .terminal:
                             rawLinesCanvas(
                                 rawText: rawText,
                                 palette: palette,
@@ -318,7 +528,7 @@ public struct WorkspaceCanvasView: View {
                     autoFollow = true
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
-                .onChange(of: store.terminalMode) { _, _ in
+                .onChange(of: resolvedTerminalMode) { _, _ in
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
                 .onAppear {
@@ -355,7 +565,7 @@ public struct WorkspaceCanvasView: View {
         }
     }
 
-    // MARK: - Clean Mode (T3 Code / Conductor Scannable Blocks)
+    // MARK: - Clean Mode (T3 Code / Conductor Scannable Blocks & Collapsible Tool Cards)
 
     private func cleanBlocksCanvas(
         session: SessionRecord,
@@ -364,10 +574,10 @@ public struct WorkspaceCanvasView: View {
         topClearance: CGFloat,
         composerClearance: CGFloat
     ) -> some View {
-        let blocks = AnsiParser.parseCleanBlocks(rawText, palette: palette, fontSize: 13)
+        let items = AnsiParser.parseCleanItems(rawText, palette: palette, fontSize: 13)
 
-        return LazyVStack(alignment: .leading, spacing: 14) {
-            if blocks.isEmpty {
+        return LazyVStack(alignment: .leading, spacing: 12) {
+            if items.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(session.harness.displayName) session ready")
                         .font(.system(size: 14, weight: .medium))
@@ -377,7 +587,7 @@ public struct WorkspaceCanvasView: View {
                         .foregroundStyle(.tertiary)
                     if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button("Inspect raw shell output") {
-                            store.terminalMode = .raw
+                            updateTerminalMode(.raw)
                         }
                         .font(.system(size: 12, weight: .medium))
                         .buttonStyle(.plain)
@@ -387,9 +597,15 @@ public struct WorkspaceCanvasView: View {
                 }
                 .padding(.top, 28)
             } else {
-                ForEach(blocks) { block in
-                    cleanBlockRow(block)
-                        .id("clean-\(block.id)")
+                ForEach(items) { item in
+                    switch item {
+                    case .block(let block):
+                        cleanBlockRow(block)
+                            .id(item.id)
+                    case .card(let card):
+                        CleanCollapsibleCardView(card: card)
+                            .id(item.id)
+                    }
                 }
             }
 
@@ -512,13 +728,14 @@ public struct WorkspaceCanvasView: View {
         status: SessionDisplayStatus
     ) -> some View {
         let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = !trimmedDraft.isEmpty && !session.archived
+        let attachments = store.pendingAttachments(for: session.id)
+        let canSend = (!trimmedDraft.isEmpty || !attachments.isEmpty) && !session.archived
 
         return LiquidGlassGroup(spacing: 8) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 #if os(macOS)
                 // Floating Liquid Glass Live Voice Studio panel directly above composer (Live Voice ONLY, never Dictate)
-                if store.voice.isLiveVoiceActive && !session.archived {
+                if isActivePane && store.voice.isLiveVoiceActive && !session.archived {
                     VoiceModeOverlayView(
                         voice: store.voice,
                         session: session,
@@ -528,6 +745,54 @@ public struct WorkspaceCanvasView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 #endif
+
+                // Pending uploaded attachment chips (screenshots, photos, PDFs, files)
+                if !attachments.isEmpty || store.isUploadingAttachment {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(attachments) { att in
+                                HStack(spacing: 6) {
+                                    Image(systemName: att.isImage ? "photo.fill" : "doc.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(VibemuxTheme.cyan)
+                                    Text(att.filename)
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
+                                        .lineLimit(1)
+                                    Text(att.formattedBytes)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.58) : Color.secondary)
+                                    Button {
+                                        PlatformHaptics.lightImpact()
+                                        store.removePendingAttachment(id: att.id, sessionId: session.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.60) : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove attachment")
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                            }
+
+                            if store.isUploadingAttachment {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Uploading…")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                            }
+                        }
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
 
                 // Stacked whisper-thin translucent queued prompt pill(s) ONLY when queue is non-empty
                 if !session.queuedPrompts.isEmpty {
@@ -551,7 +816,7 @@ public struct WorkspaceCanvasView: View {
 
                                 Button("Steer") {
                                     PlatformHaptics.lightImpact()
-                                    Task { await store.steerQueuedPrompt(queued.id) }
+                                    Task { await store.steerQueuedPrompt(queued.id, sessionId: session.id) }
                                 }
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.workingBlue)
@@ -559,7 +824,7 @@ public struct WorkspaceCanvasView: View {
 
                                 Button {
                                     PlatformHaptics.lightImpact()
-                                    Task { await store.cancelQueuedPrompt(queued.id) }
+                                    Task { await store.cancelQueuedPrompt(queued.id, sessionId: session.id) }
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 9.5, weight: .semibold))
@@ -578,8 +843,10 @@ public struct WorkspaceCanvasView: View {
                 }
 
                 // Main floating smoked Liquid Glass capsule (pixel-aligned 28pt centerline across all controls)
-                HStack(alignment: .bottom, spacing: 8) {
+                HStack(alignment: .bottom, spacing: 7) {
                     routePickerPill(defaultHarness: session.harness, disabled: session.archived)
+
+                    attachComposerButton(sessionId: session.id, disabled: session.archived)
 
                     TextField(
                         session.archived ? "Session archived" : "Message \(projectName)…",
@@ -594,13 +861,13 @@ public struct WorkspaceCanvasView: View {
                     .padding(.vertical, 5)
                     .frame(minHeight: 28, alignment: .center)
                     .onSubmit {
-                        submitDraft(mode: .auto)
+                        submitDraft(mode: .auto, sessionId: session.id)
                     }
 
                     if canSend && status == .working {
                         Button {
                             PlatformHaptics.lightImpact()
-                            submitDraft(mode: .immediate)
+                            submitDraft(mode: .immediate, sessionId: session.id)
                         } label: {
                             Text("Steer")
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -622,7 +889,7 @@ public struct WorkspaceCanvasView: View {
 
                     Button {
                         PlatformHaptics.lightImpact()
-                        submitDraft(mode: .auto)
+                        submitDraft(mode: .auto, sessionId: session.id)
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 13, weight: .bold))
@@ -642,10 +909,66 @@ public struct WorkspaceCanvasView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
                 .vibemuxSmokedGlassSurface(cornerRadius: 21, colorScheme: colorScheme, interactive: false)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 21, style: .continuous)
+                        .strokeBorder(
+                            isDropTargeted ? VibemuxTheme.emerald : .clear,
+                            lineWidth: isDropTargeted ? 1.8 : 0
+                        )
+                        .allowsHitTesting(false)
+                )
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.11), radius: 22, y: 7)
+                #if os(macOS)
+                .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+                    handleDroppedProviders(providers, sessionId: session.id)
+                }
+                .onPasteCommand(of: [.png, .tiff, .image, .fileURL]) { providers in
+                    _ = handleDroppedProviders(providers, sessionId: session.id)
+                }
+                #endif
             }
         }
         .frame(maxWidth: 780)
+    }
+
+    @ViewBuilder
+    private func attachComposerButton(sessionId: String, disabled: Bool) -> some View {
+        #if os(macOS)
+        Menu {
+            Button {
+                chooseAndUploadAttachment(sessionId: sessionId)
+            } label: {
+                Label("Attach Image or File…", systemImage: "paperclip")
+            }
+
+            Button {
+                pasteImageFromClipboard(sessionId: sessionId)
+            } label: {
+                Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+            }
+        } label: {
+            Image(systemName: "paperclip")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(disabled || store.isUploadingAttachment)
+        .help("Attach image/file or drop screenshots here (⌘V paste supported)")
+        #elseif os(iOS)
+        PhotosPicker(selection: $selectedPhotoItem, matching: .images, photoLibrary: .shared()) {
+            Image(systemName: "photo.badge.plus")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Circle())
+        }
+        .disabled(disabled || store.isUploadingAttachment)
+        .accessibilityLabel("Attach Photo or Screenshot")
+        #endif
     }
 
     @ViewBuilder
@@ -1046,14 +1369,222 @@ public struct WorkspaceCanvasView: View {
         .help(isActive ? "Close Conversational Live Voice (⇧⌘V)" : "Start Conversational Live Voice (⇧⌘V)")
     }
 
-    private func submitDraft(mode: SendMode) {
-        guard let finalText = selectedRoute.composePrompt(draft) else { return }
+    private func submitDraft(mode: SendMode, sessionId: String) {
+        let composed = selectedRoute.composePrompt(draft) ?? ""
+        let hasAttachments = !store.pendingAttachments(for: sessionId).isEmpty
+        guard !composed.isEmpty || hasAttachments else { return }
 
+        let promptToSend = composed.isEmpty ? (selectedRoute.mentionPrefix ?? "") : composed
         draft = ""
         Task {
-            await store.sendPrompt(text: finalText, mode: mode)
+            await store.sendPrompt(text: promptToSend, mode: mode, sessionId: sessionId)
         }
     }
+
+    // MARK: - Attachment Upload Helpers (macOS Drop / Paste / File Picker & iOS PhotosPicker)
+
+    nonisolated private static func inferMimeType(for filename: String, fallback: String = "image/png") -> String {
+        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        switch ext {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "pdf": return "application/pdf"
+        case "txt", "md", "log", "json", "swift", "ts", "tsx", "lua": return "text/plain"
+        default: return fallback
+        }
+    }
+
+    nonisolated private static func detectImageMimeType(from data: Data) -> (mime: String, ext: String) {
+        if data.count >= 8, data.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return ("image/png", "png")
+        }
+        if data.count >= 3, data[0] == 0xFF, data[1] == 0xD8, data[2] == 0xFF {
+            return ("image/jpeg", "jpg")
+        }
+        if data.count >= 6,
+           String(decoding: data.prefix(6), as: UTF8.self).hasPrefix("GIF8")
+        {
+            return ("image/gif", "gif")
+        }
+        if data.count >= 12,
+           String(decoding: data.prefix(4), as: UTF8.self) == "RIFF",
+           String(decoding: data[8 ..< 12], as: UTF8.self) == "WEBP"
+        {
+            return ("image/webp", "webp")
+        }
+        return ("image/png", "png")
+    }
+
+    #if os(macOS)
+    private func chooseAndUploadAttachment(sessionId: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif, .pdf, .plainText]
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            uploadLocalFileURL(url, sessionId: sessionId)
+        }
+    }
+
+    private func pasteImageFromClipboard(sessionId: String) {
+        let pb = NSPasteboard.general
+        if let pngData = pb.data(forType: .png), !pngData.isEmpty {
+            let name = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+            Task { _ = await store.uploadAttachment(sessionId: sessionId, filename: name, mimeType: "image/png", data: pngData) }
+            return
+        }
+        if let tiffData = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiffData),
+           let pngData = rep.representation(using: .png, properties: [:])
+        {
+            let name = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+            Task { _ = await store.uploadAttachment(sessionId: sessionId, filename: name, mimeType: "image/png", data: pngData) }
+            return
+        }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
+            for url in urls where url.isFileURL {
+                uploadLocalFileURL(url, sessionId: sessionId)
+            }
+            return
+        }
+        store.showBanner(.info, "No image or file on clipboard")
+    }
+
+    private func uploadLocalFileURL(_ url: URL, sessionId: String) {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            store.showBanner(.error, "Could not read \(url.lastPathComponent)")
+            return
+        }
+        let filename = url.lastPathComponent
+        let mime = Self.inferMimeType(for: filename, fallback: Self.detectImageMimeType(from: data).mime)
+        Task {
+            _ = await store.uploadAttachment(sessionId: sessionId, filename: filename, mimeType: mime, data: data)
+        }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider], sessionId: String) -> Bool {
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                let storeRef = store
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                    guard let data,
+                          let str = String(data: data, encoding: .utf8),
+                          let url = URL(string: str),
+                          url.isFileURL,
+                          let fileData = try? Data(contentsOf: url),
+                          !fileData.isEmpty
+                    else { return }
+                    let filename = url.lastPathComponent
+                    let mime = Self.inferMimeType(for: filename, fallback: Self.detectImageMimeType(from: fileData).mime)
+                    Task { @MainActor in
+                        _ = await storeRef.uploadAttachment(
+                            sessionId: sessionId,
+                            filename: filename,
+                            mimeType: mime,
+                            data: fileData
+                        )
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                accepted = true
+                let storeRef = store
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data, !data.isEmpty else { return }
+                    let name = "screenshot-\(Int(Date().timeIntervalSince1970)).png"
+                    Task { @MainActor in
+                        _ = await storeRef.uploadAttachment(
+                            sessionId: sessionId,
+                            filename: name,
+                            mimeType: "image/png",
+                            data: data
+                        )
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                let storeRef = store
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data, !data.isEmpty else { return }
+                    let finalData: Data
+                    let mime: String
+                    let ext: String
+                    if let rep = NSBitmapImageRep(data: data),
+                       let png = rep.representation(using: .png, properties: [:])
+                    {
+                        finalData = png
+                        mime = "image/png"
+                        ext = "png"
+                    } else {
+                        let detected = Self.detectImageMimeType(from: data)
+                        finalData = data
+                        mime = detected.mime
+                        ext = detected.ext
+                    }
+                    let name = "image-\(Int(Date().timeIntervalSince1970)).\(ext)"
+                    Task { @MainActor in
+                        _ = await storeRef.uploadAttachment(
+                            sessionId: sessionId,
+                            filename: name,
+                            mimeType: mime,
+                            data: finalData
+                        )
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+    #elseif os(iOS)
+    private func handleSelectedPhotoItem(_ item: PhotosPickerItem, sessionId: String) async {
+        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
+            store.showBanner(.error, "Could not load selected photo")
+            return
+        }
+        let detected = Self.detectImageMimeType(from: rawData)
+        let uploadData: Data
+        let mime: String
+        let ext: String
+        // Convert HEIC / unknown formats cleanly to JPEG so daemon allowlist always accepts
+        if detected.mime == "image/png" || detected.mime == "image/jpeg" || detected.mime == "image/webp" || detected.mime == "image/gif" {
+            let isGenuinePNG = rawData.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            let isGenuineJPG = rawData.count >= 3 && rawData[0] == 0xFF && rawData[1] == 0xD8
+            if isGenuinePNG || isGenuineJPG || detected.mime == "image/webp" || detected.mime == "image/gif" {
+                uploadData = rawData
+                mime = detected.mime
+                ext = detected.ext
+            } else if let img = UIImage(data: rawData), let jpg = img.jpegData(compressionQuality: 0.88) {
+                uploadData = jpg
+                mime = "image/jpeg"
+                ext = "jpg"
+            } else {
+                uploadData = rawData
+                mime = "image/png"
+                ext = "png"
+            }
+        } else if let img = UIImage(data: rawData), let jpg = img.jpegData(compressionQuality: 0.88) {
+            uploadData = jpg
+            mime = "image/jpeg"
+            ext = "jpg"
+        } else {
+            uploadData = rawData
+            mime = "image/png"
+            ext = "png"
+        }
+        let filename = "iphone-\(Int(Date().timeIntervalSince1970)).\(ext)"
+        _ = await store.uploadAttachment(
+            sessionId: sessionId,
+            filename: filename,
+            mimeType: mime,
+            data: uploadData
+        )
+    }
+    #endif
 
     // MARK: - Empty Connected Workspace
 
@@ -1091,6 +1622,120 @@ public struct WorkspaceCanvasView: View {
             .padding(.top, 4)
         }
         .padding(32)
+    }
+}
+
+// MARK: - Structured Collapsible Tool-Call / Turn Card (T3 Code Clean Mode)
+
+public struct CleanCollapsibleCardView: View {
+    public let card: AnsiCleanCard
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isExpanded: Bool
+
+    public init(card: AnsiCleanCard) {
+        self.card = card
+        _isExpanded = State(initialValue: card.defaultExpanded)
+    }
+
+    private var accentColor: Color {
+        switch card.kind {
+        case .toolCall:
+            return VibemuxTheme.cyan
+        case .fileEdit:
+            return VibemuxTheme.violet
+        case .testSummary:
+            return card.badge?.lowercased() == "failed" ? VibemuxTheme.rose : VibemuxTheme.emerald
+        case .commandOutput:
+            return VibemuxTheme.workingBlue
+        }
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                PlatformHaptics.lightImpact()
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+
+                    Image(systemName: card.kind.sfSymbol)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(accentColor)
+
+                    Text(card.title)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let badge = card.badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(accentColor.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if !isExpanded, let subtitle = card.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 260, alignment: .trailing)
+                    } else {
+                        Text("\(card.lines.count)L")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                    .overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(card.lines) { line in
+                        Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(VibemuxTheme.subtleFill(for: colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isExpanded
+                        ? accentColor.opacity(colorScheme == .dark ? 0.28 : 0.24)
+                        : VibemuxTheme.hairline(for: colorScheme),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+        )
     }
 }
 

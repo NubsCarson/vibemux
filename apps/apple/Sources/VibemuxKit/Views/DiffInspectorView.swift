@@ -14,6 +14,11 @@ public struct DiffInspectorView: View {
     @State private var selectedTab: Tab = .changes
     @State private var selectedFilePath: String?
     @State private var pendingRollbackTurn: Int?
+    @State private var commentingLineId: Int?
+    @State private var commentDraft = ""
+    @State private var hoveredLineId: Int?
+    @State private var isSendingComments = false
+    @FocusState private var commentFieldFocused: Bool
 
     public init(store: VibemuxStore, embeddedInInspector: Bool = false) {
         self.store = store
@@ -218,21 +223,37 @@ public struct DiffInspectorView: View {
     }
 
     private func fileStatsList(_ files: [DiffFileStat]) -> some View {
-        ScrollView {
+        let allComments = store.diffComments()
+        return ScrollView {
             VStack(spacing: 2) {
                 ForEach(files) { file in
                     let isSelected = selectedFilePath == file.path
+                    let fileCommentCount = allComments.filter { $0.filePath == file.path }.count
                     Button {
                         selectedFilePath = isSelected ? nil : file.path
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Text(file.path)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
-                            Spacer(minLength: 6)
+                            Spacer(minLength: 4)
+
+                            if fileCommentCount > 0 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "text.bubble.fill")
+                                        .font(.system(size: 8.5))
+                                    Text("\(fileCommentCount)")
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                }
+                                .foregroundStyle(VibemuxTheme.cyan)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
+                                .fixedSize()
+                            }
 
                             if file.additions > 0 {
                                 Text("+\(file.additions)")
@@ -266,7 +287,8 @@ public struct DiffInspectorView: View {
 
     private func unifiedPatchView(_ diff: SessionDiffResult) -> some View {
         let patchText = filteredPatch(diff.patch, filePath: selectedFilePath)
-        let lines = patchText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let parsedLines = DiffPatchParser.parse(patchText, fallbackFilePath: selectedFilePath ?? diff.files.first?.path)
+        let comments = store.diffComments()
 
         return VStack(spacing: 0) {
             if diff.truncated {
@@ -283,53 +305,329 @@ public struct DiffInspectorView: View {
                 .background(VibemuxTheme.subtleFill(for: colorScheme))
             }
 
-            ScrollView([.vertical, .horizontal]) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Text("Click any diff line to add an inline review comment")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45))
+
+            ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        diffLineView(line)
+                    ForEach(parsedLines) { parsed in
+                        let lineComments: [DiffReviewComment] = {
+                            guard let anchor = parsed.anchorLineNumber else { return [] }
+                            return comments.filter {
+                                $0.filePath == parsed.filePath
+                                    && $0.lineNumber == anchor
+                                    && $0.lineKind == parsed.kind
+                            }
+                        }()
+
+                        diffLineRow(parsed, hasComments: !lineComments.isEmpty)
+
+                        if !lineComments.isEmpty {
+                            ForEach(lineComments) { comment in
+                                inlineCommentPill(comment)
+                            }
+                        }
+
+                        if commentingLineId == parsed.id, let anchor = parsed.anchorLineNumber {
+                            inlineCommentEditor(for: parsed, lineNumber: anchor)
+                        }
                     }
                 }
                 .padding(.vertical, 8)
             }
             .background(VibemuxTheme.terminalSurface(for: colorScheme))
+
+            if !comments.isEmpty {
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                sendReviewCommentsBar(comments: comments)
+            }
         }
     }
 
-    private func diffLineView(_ line: String) -> some View {
+    private func diffLineRow(_ line: ParsedDiffLine, hasComments: Bool) -> some View {
         let fg: Color
         let bg: Color
         let weight: Font.Weight
 
-        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff --git") {
+        switch line.kind {
+        case .fileHeader:
             fg = .secondary
             bg = VibemuxTheme.subtleFill(for: colorScheme)
             weight = .semibold
-        } else if line.hasPrefix("@@") {
+        case .hunkHeader:
             fg = VibemuxTheme.workingBlue
             bg = VibemuxTheme.workingBlue.opacity(0.08)
             weight = .medium
-        } else if line.hasPrefix("+") {
+        case .addition:
             fg = VibemuxTheme.diffAdditionForeground(for: colorScheme)
             bg = VibemuxTheme.emerald.opacity(colorScheme == .dark ? 0.11 : 0.14)
             weight = .regular
-        } else if line.hasPrefix("-") {
+        case .deletion:
             fg = VibemuxTheme.diffDeletionForeground(for: colorScheme)
             bg = VibemuxTheme.rose.opacity(colorScheme == .dark ? 0.11 : 0.14)
             weight = .regular
-        } else {
+        case .context:
             fg = .primary.opacity(0.84)
             bg = .clear
             weight = .regular
         }
 
-        return Text(line.isEmpty ? " " : line)
-            .font(.system(size: 11.5, weight: weight, design: .monospaced))
-            .foregroundStyle(fg)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 1.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(bg)
-            .textSelection(.enabled)
+        let isHovered = hoveredLineId == line.id
+        let isEditing = commentingLineId == line.id
+        let gutterNum = line.anchorLineNumber.map(String.init) ?? ""
+
+        return Button {
+            guard line.isCommentable else { return }
+            PlatformHaptics.lightImpact()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if commentingLineId == line.id {
+                    commentingLineId = nil
+                    commentDraft = ""
+                } else {
+                    commentingLineId = line.id
+                    commentDraft = ""
+                    commentFieldFocused = true
+                }
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(spacing: 3) {
+                    if line.isCommentable {
+                        Image(systemName: hasComments ? "text.bubble.fill" : "plus.bubble")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(
+                                hasComments
+                                    ? VibemuxTheme.cyan
+                                    : (isHovered || isEditing ? Color.accentColor : Color.secondary.opacity(0.28))
+                            )
+                            .frame(width: 12)
+                    } else {
+                        Color.clear.frame(width: 12, height: 1)
+                    }
+
+                    Text(gutterNum)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary.opacity(0.45))
+                        .frame(width: 28, alignment: .trailing)
+                }
+
+                Text(line.rawText.isEmpty ? " " : line.rawText)
+                    .font(.system(size: 11.5, weight: weight, design: .monospaced))
+                    .foregroundStyle(fg)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(
+                isEditing
+                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                    : (isHovered && line.isCommentable ? VibemuxTheme.selectionFill(for: colorScheme).opacity(0.55) : bg)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!line.isCommentable)
+        #if os(macOS)
+        .onHover { hovering in
+            if line.isCommentable {
+                hoveredLineId = hovering ? line.id : (hoveredLineId == line.id ? nil : hoveredLineId)
+            }
+        }
+        #endif
+    }
+
+    private func inlineCommentEditor(for line: ParsedDiffLine, lineNumber: Int) -> some View {
+        let canSave = !commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.bubble.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(VibemuxTheme.cyan)
+                Text("\(line.filePath):\(lineNumber)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+            }
+
+            TextField("Leave an inline review note for the agent…", text: $commentDraft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .lineLimit(2 ... 5)
+                .focused($commentFieldFocused)
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(VibemuxTheme.canvasBackground(for: colorScheme).opacity(0.75))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                )
+                .onSubmit {
+                    saveInlineComment(for: line, lineNumber: lineNumber)
+                }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Cancel") {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        commentingLineId = nil
+                        commentDraft = ""
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Add Comment") {
+                    saveInlineComment(for: line, lineNumber: lineNumber)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VibemuxTheme.cyan)
+                .controlSize(.small)
+                .disabled(!canSave)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(VibemuxTheme.smokedGlassFill(for: colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(VibemuxTheme.cyan.opacity(0.42), lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private func saveInlineComment(for line: ParsedDiffLine, lineNumber: Int) {
+        let trimmed = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let comment = DiffReviewComment(
+            filePath: line.filePath,
+            lineNumber: lineNumber,
+            lineKind: line.kind,
+            linePreview: line.rawText,
+            body: trimmed
+        )
+        store.addDiffComment(comment)
+        PlatformHaptics.success()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            commentingLineId = nil
+            commentDraft = ""
+        }
+    }
+
+    private func inlineCommentPill(_ comment: DiffReviewComment) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "text.bubble.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(VibemuxTheme.cyan)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(comment.locationLabel)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.cyan)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(comment.body)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                PlatformHaptics.lightImpact()
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    store.removeDiffComment(id: comment.id)
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("Delete review comment")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.14 : 0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(VibemuxTheme.cyan.opacity(0.32), lineWidth: 0.75)
+        )
+        .padding(.leading, 36)
+        .padding(.trailing, 10)
+        .padding(.vertical, 4)
+    }
+
+    private func sendReviewCommentsBar(comments: [DiffReviewComment]) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(comments.count) inline comment\(comments.count == 1 ? "" : "s")")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("Line-pinned review ready")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 6)
+
+            Button("Clear") {
+                if let sid = store.selectedSessionId {
+                    store.diffCommentsBySession.removeValue(forKey: sid)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                PlatformHaptics.success()
+                Task {
+                    isSendingComments = true
+                    _ = await store.sendDiffCommentsToActiveSession()
+                    isSendingComments = false
+                }
+            } label: {
+                Label(
+                    isSendingComments
+                        ? "Sending…"
+                        : "Send \(comments.count) to Agent",
+                    systemImage: "paperplane.fill"
+                )
+                .font(.system(size: 11.5, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(VibemuxTheme.cyan)
+            .controlSize(.small)
+            .disabled(isSendingComments || store.selectedSession == nil)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial)
     }
 
     private func filteredPatch(_ patch: String, filePath: String?) -> String {

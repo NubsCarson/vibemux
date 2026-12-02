@@ -1,10 +1,13 @@
 import type { RegisteredCommand } from "../runner.ts";
+import { attachCommand } from "./attach.ts";
 import { chatsCommand } from "./chats.ts";
+import { configCommand } from "./config.ts";
 import { daemonCommand } from "./daemon.ts";
 import { deployCommand } from "./deploy.ts";
 import { deviceCommand } from "./device.ts";
 import { doctorCommand } from "./doctor.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
+import { postureCommand } from "./posture.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
 import {
   captureCommand,
@@ -48,6 +51,9 @@ export const commands: readonly RegisteredCommand[] = [
   worktreeCommand,
   nodeCommand,
   pairCommand,
+  postureCommand,
+  configCommand,
+  attachCommand,
   mcpCommand,
   skillCommand,
   doctorCommand,

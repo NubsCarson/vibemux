@@ -438,6 +438,8 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       void store.loadDiscoveredChats();
     } else if (panel === "PanelMesh" && cpState.snapshot.connected) {
       void store.loadSshHosts();
+      void store.loadPosture();
+      void store.loadConfig();
     }
   }
 

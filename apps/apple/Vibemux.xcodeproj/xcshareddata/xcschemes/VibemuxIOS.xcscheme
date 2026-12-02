@@ -14,9 +14,23 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "818E9373496B2791017EAD41"
+               BlueprintIdentifier = "E92D75B3AA0D775DE25E73D5"
                BuildableName = "VibemuxIOS.app"
                BlueprintName = "VibemuxIOS"
+               ReferencedContainer = "container:Vibemux.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "0F4E3B68F86494DC4A593B1D"
+               BuildableName = "VibemuxLiveActivity.appex"
+               BlueprintName = "VibemuxLiveActivity"
                ReferencedContainer = "container:Vibemux.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -30,7 +44,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "818E9373496B2791017EAD41"
+            BlueprintIdentifier = "E92D75B3AA0D775DE25E73D5"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -53,7 +67,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "818E9373496B2791017EAD41"
+            BlueprintIdentifier = "E92D75B3AA0D775DE25E73D5"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -70,7 +84,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "818E9373496B2791017EAD41"
+            BlueprintIdentifier = "E92D75B3AA0D775DE25E73D5"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">

@@ -729,6 +729,15 @@ export interface SpawnPtyOptions {
   readonly onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
 }
 
+export function clampTerminalDimensions(cols: number, rows: number): { readonly cols: number; readonly rows: number } {
+  const rawCols = Number.isFinite(cols) ? Math.floor(cols) : 120;
+  const rawRows = Number.isFinite(rows) ? Math.floor(rows) : 30;
+  return {
+    cols: Math.max(20, Math.min(400, rawCols)),
+    rows: Math.max(5, Math.min(200, rawRows)),
+  };
+}
+
 export class PtySessionHandle {
   readonly sessionId: string;
   readonly harness: HarnessId;
@@ -914,16 +923,16 @@ export class PtySessionHandle {
   }
 
   /** @throws {never} */
-  resize(cols: number, rows: number): void {
-    if (!this.isAlive() || !this.child.stdin || this.child.stdin.destroyed) return;
-    const safeCols = Math.max(10, Math.min(500, Math.floor(cols)));
-    const safeRows = Math.max(4, Math.min(200, Math.floor(rows)));
-    this.decoder.setSize(safeRows, safeCols);
-    if (!this.usingPty) return;
+  resize(cols: number, rows: number): { readonly cols: number; readonly rows: number } {
+    const clamped = clampTerminalDimensions(cols, rows);
+    if (!this.isAlive() || !this.child.stdin || this.child.stdin.destroyed) return clamped;
+    this.decoder.setSize(clamped.rows, clamped.cols);
+    if (!this.usingPty) return clamped;
     const payload = Buffer.allocUnsafe(4);
-    payload.writeUInt16BE(safeRows, 0);
-    payload.writeUInt16BE(safeCols, 2);
+    payload.writeUInt16BE(clamped.rows, 0);
+    payload.writeUInt16BE(clamped.cols, 2);
     this.child.stdin.write(encodePtyFrame(1, payload));
+    return clamped;
   }
 
   /** @throws {never} */
@@ -931,6 +940,12 @@ export class PtySessionHandle {
     if (!this.isAlive() || !this.child.stdin || this.child.stdin.destroyed) return;
     const wire = this.usingPty ? encodePtyFrame(0, bytes) : bytes;
     this.child.stdin.write(wire);
+  }
+
+  /** @throws {never} */
+  writeRawText(text: string): void {
+    if (text.length === 0) return;
+    this.writeRaw(Buffer.from(text, "utf8"));
   }
 
   /** @throws {never} */

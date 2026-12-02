@@ -129,6 +129,8 @@ public struct MeshSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    safetyPostureCard
+
                     if showRegisterNode { registerNodeCard }
                     if showDispatchForm { dispatchCard }
                     if showAttachMcp { attachMcpCard }
@@ -257,6 +259,81 @@ public struct MeshSheetView: View {
         .task {
             await store.refreshSshHosts()
         }
+    }
+
+    private var safetyPostureCard: some View {
+        let posture = store.safetyPosture
+        let tint = VibemuxTheme.postureColor(for: posture)
+        let isAutonomous = posture == .autonomous
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: posture.sfSymbol)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text("SAFETY POSTURE")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if store.isUpdatingPosture {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Text(posture.displayName)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.15), in: Capsule())
+                }
+            }
+
+            Picker(
+                "Safety Posture",
+                selection: Binding(
+                    get: { store.safetyPosture },
+                    set: { next in
+                        guard next != store.safetyPosture else { return }
+                        PlatformHaptics.lightImpact()
+                        Task { _ = await store.setSafetyPosture(next) }
+                    }
+                )
+            ) {
+                ForEach(SafetyPosture.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(store.isUpdatingPosture)
+
+            HStack(alignment: .top, spacing: 6) {
+                if isAutonomous {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.amber)
+                        .padding(.top, 1)
+                }
+                Text(posture.summary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isAutonomous ? VibemuxTheme.amber : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(
+            isAutonomous
+                ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.12 : 0.14)
+                : VibemuxTheme.subtleFill(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isAutonomous ? VibemuxTheme.amber.opacity(0.45) : VibemuxTheme.hairline(for: colorScheme),
+                    lineWidth: isAutonomous ? 1 : 0.75
+                )
+        )
     }
 
     private var addActionMenu: some View {

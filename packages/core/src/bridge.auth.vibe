@@ -1,4 +1,4 @@
-// spec/core/bridge.md, "Only a human actor may approve or reject a pending task"
+// spec/core/bridge.md, "Only a human actor may approve or reject a pending task"; spec/core/bridge.md, "Only a human actor may change the bridge safety posture"
 import { authenticated, type Sender } from "../gen/_machine.ts"
 import type { BridgeActor } from "../gen/core__bridge.effect.vibe"
 

@@ -722,3 +722,101 @@ export async function startMockAntigravityLsServer(
     },
   };
 }
+
+export function makeMinimalPngBuffer(): Buffer {
+  return Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+}
+
+export function bufferToBase64(buf: Buffer): string {
+  return buf.toString("base64");
+}
+
+export function utf8ToBase64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+/** @throws {never} */
+export function nodeExecPath(): string {
+  return process.execPath;
+}
+
+export function buffersEqual(a: Buffer, b: Buffer): boolean {
+  return a.equals(b);
+}
+
+export interface MockWebhookRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly rawBody: string;
+  readonly jsonBody?: Record<string, unknown>;
+}
+
+export interface MockWebhookServer {
+  readonly port: number;
+  readonly url: string;
+  readonly requests: MockWebhookRequest[];
+  readonly close: () => Promise<void>;
+}
+
+export async function startMockWebhookServer(): Promise<MockWebhookServer> {
+  const requests: MockWebhookRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let jsonBody: Record<string, unknown> | undefined;
+      if (rawBody.trim().length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(rawBody);
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            jsonBody = parsed as Record<string, unknown>;
+          }
+        } catch {
+          jsonBody = undefined;
+        }
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+      }
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      requests.push({
+        method: req.method ?? "POST",
+        path: pathname,
+        headers,
+        rawBody,
+        ...(jsonBody !== undefined ? { jsonBody } : {}),
+      });
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${String(port)}`,
+    requests,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
+}

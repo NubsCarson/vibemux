@@ -30,7 +30,7 @@ import {
 import { defineCommand, type CommandResult } from "../runner.ts";
 
 const VALID_WAIT_STATES = new Set<string>(["idle", "done", "blocked"]);
-const VALID_SEND_MODES = new Set<SendMode>(["auto", "queue", "immediate"]);
+const VALID_SEND_MODES = new Set<SendMode | "raw">(["auto", "queue", "immediate", "raw"]);
 const SSE_FRAME_SEPARATOR_RE = /\r?\n\r?\n/;
 
 interface CapturePayload {
@@ -620,17 +620,17 @@ export const sendCommand = defineCommand({
       }
 
       const rawMode = flags.mode?.trim().toLowerCase();
-      if (rawMode !== undefined && !VALID_SEND_MODES.has(rawMode as SendMode)) {
+      if (rawMode !== undefined && !VALID_SEND_MODES.has(rawMode as SendMode | "raw")) {
         return {
           ok: false,
-          message: `Invalid --mode "${flags.mode ?? ""}". Expected auto, queue, or immediate.`,
+          message: `Invalid --mode "${flags.mode ?? ""}". Expected auto, queue, immediate, or raw.`,
           exitCode: 2,
         };
       }
-      const mode = rawMode !== undefined ? normalizeSendMode(rawMode) : undefined;
+      const mode = rawMode === "raw" ? "raw" : rawMode !== undefined ? normalizeSendMode(rawMode) : undefined;
       const text = rest.join(" ");
       if (text.length === 0) {
-        return { ok: false, message: "Usage: pnpm cli send <sessionId> <prompt...> [--mode auto|queue|immediate]", exitCode: 2 };
+        return { ok: false, message: "Usage: pnpm cli send <sessionId> <prompt...> [--mode auto|queue|immediate|raw]", exitCode: 2 };
       }
       const response = await daemonRequest<{
         readonly sent: boolean;

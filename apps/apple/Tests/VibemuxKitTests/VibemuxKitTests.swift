@@ -1361,4 +1361,307 @@ struct VibemuxKitTests {
 
         store.stop()
     }
+
+    // MARK: - Wave B: Safety Posture, Config/init.lua, Terminal/Raw/Resize, Clean Cards, Diff Comments, Attachments & Splits
+
+    @Test("Decodes SafetyPosture, TerminalRenderMode (clean|raw|terminal), and /api/posture + /api/config round-trip")
+    func postureAndConfigRoundTrip() async throws {
+        // Case-insensitive decoding for SafetyPosture and TerminalRenderMode
+        #expect(try JSONDecoder().decode(SafetyPosture.self, from: Data(#""paranoid""#.utf8)) == .paranoid)
+        #expect(try JSONDecoder().decode(SafetyPosture.self, from: Data(#""SUPERVISED""#.utf8)) == .supervised)
+        #expect(try JSONDecoder().decode(SafetyPosture.self, from: Data(#""autonomous""#.utf8)) == .autonomous)
+        #expect(try JSONDecoder().decode(SafetyPosture.self, from: Data(#""unknown""#.utf8)) == .supervised)
+
+        #expect(TerminalRenderMode.allCases == [.clean, .raw, .terminal])
+        #expect(try JSONDecoder().decode(TerminalRenderMode.self, from: Data(#""clean""#.utf8)) == .clean)
+        #expect(try JSONDecoder().decode(TerminalRenderMode.self, from: Data(#""raw""#.utf8)) == .raw)
+        #expect(try JSONDecoder().decode(TerminalRenderMode.self, from: Data(#""terminal""#.utf8)) == .terminal)
+        #expect(try JSONDecoder().decode(TerminalRenderMode.self, from: Data(#""Terminal""#.utf8)) == .terminal)
+
+        // Snapshot defaults posture to .supervised when omitted, and decodes explicit posture when present
+        let snapDefault = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
+        #expect(snapDefault.posture == .supervised)
+        let paranoidSnapJSON = sampleSnapshotJSON.replacingOccurrences(
+            of: #""version": "0.1.0","#,
+            with: #""version": "0.1.0", "posture": "paranoid","#
+        )
+        let snapParanoid = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(paranoidSnapJSON.utf8))
+        #expect(snapParanoid.posture == .paranoid)
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_wave_b"),
+            sessionConfiguration: sessionConfig
+        )
+
+        // PUT /api/posture
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/api/posture")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["posture"] as? String == "autonomous")
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"ok":true,"posture":"autonomous"}"#.utf8))
+        }
+        let nextPosture = try await client.setPosture(.autonomous)
+        #expect(nextPosture == .autonomous)
+
+        // GET /api/config + PUT /api/config
+        let configPayload = #"""
+        {
+          "ok": true,
+          "config": {
+            "voice": { "defaultVoiceId": "nubs_clone", "defaultTtsModel": "paradee-8m", "handsFreeDefault": true },
+            "notifications": { "webhookUrl": "https://ntfy.sh/vibemux-dev", "webhookBearer": "***", "onBlocked": true, "onApproval": true, "onDone": false },
+            "terminal": { "defaultMode": "terminal", "fontSize": 14 },
+            "keybindings": { "splitVertical": "cmd+\\" },
+            "hooks": [{ "event": "osc.blocked", "messageTemplate": "Needs input" }]
+          },
+          "configJsonPath": "/Users/nubs/.vibemux/config.json",
+          "initLuaPath": "/Users/nubs/.vibemux/init.lua",
+          "initLuaPresent": true,
+          "initLuaRaw": "vibemux.setup { terminal = { defaultMode = \"terminal\" } }"
+        }
+        """#
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/config")
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(configPayload.utf8))
+        }
+        let fetchedCfg = try await client.fetchConfig()
+        #expect(fetchedCfg.ok == true)
+        #expect(fetchedCfg.config.notifications.webhookUrl == "https://ntfy.sh/vibemux-dev")
+        #expect(fetchedCfg.config.notifications.webhookBearer == "***")
+        #expect(fetchedCfg.config.terminal.defaultMode == "terminal")
+        #expect(fetchedCfg.config.terminal.fontSize == 14)
+        #expect(fetchedCfg.initLuaPresent == true)
+        #expect(fetchedCfg.initLuaRaw?.contains("vibemux.setup") == true)
+    }
+
+    @Test("Clean mode parses structured collapsible tool-call, file-edit, test-summary, and command-output cards")
+    func cleanModeStructuredCards() {
+        let richStream = """
+        ● Read(Sources/VibemuxKit/Models.swift)
+          ⎿ Read 120 lines from Models.swift
+        ● Edit(Sources/VibemuxKit/Theme.swift)
+          ⎿ Updated postureColor palette helper
+
+        $ swift test
+        Test Suite 'VibemuxKitTests' passed at 2026-12-02
+        ✓ All 26 tests passed with 0 failures
+
+        $ git status -s
+         M Sources/VibemuxKit/Models.swift
+         M Sources/VibemuxKit/Theme.swift
+
+        diff --git a/Sources/App.swift b/Sources/App.swift
+        @@ -10,2 +10,3 @@
+        -let mode = "raw"
+        +let mode = "terminal"
+        +let fontSize = 13
+
+        Ready for review on develop.
+        """
+
+        let items = AnsiParser.parseCleanItems(richStream, palette: .dark)
+        let cards = items.compactMap { item -> AnsiCleanCard? in
+            if case .card(let c) = item { return c }
+            return nil
+        }
+
+        #expect(cards.contains(where: { $0.kind == .toolCall && $0.title.contains("Read(") && $0.badge == "Read" }))
+        #expect(cards.contains(where: { $0.kind == .fileEdit && $0.title.contains("Edit(") && $0.badge == "Edit" }))
+        #expect(cards.contains(where: { $0.kind == .testSummary && $0.badge == "Passed" }))
+        #expect(cards.contains(where: { $0.kind == .commandOutput && $0.title == "$ git status -s" }))
+        #expect(cards.contains(where: { $0.kind == .fileEdit && $0.title == "Sources/App.swift" && $0.badge == "+2 -1" }))
+
+        let proseBlocks = items.compactMap { item -> AnsiCleanBlock? in
+            if case .block(let b) = item { return b }
+            return nil
+        }
+        #expect(proseBlocks.contains(where: { $0.lines.first?.plainText == "Ready for review on develop." }))
+    }
+
+    @Test("DiffPatchParser tracks exact line numbers and DiffReviewPromptFormatter builds crisp line-pinned prompts")
+    func diffPatchParserAndInlineComments() {
+        let patch = """
+        diff --git a/Sources/Router.swift b/Sources/Router.swift
+        --- a/Sources/Router.swift
+        +++ b/Sources/Router.swift
+        @@ -14,3 +14,4 @@ func route() {
+         let target = resolve()
+        -return legacyRoute(target)
+        +guard !target.isEmpty else { return nil }
+        +return modernRoute(target)
+        """
+
+        let parsed = DiffPatchParser.parse(patch)
+        let deletionLine = parsed.first(where: { $0.kind == .deletion })
+        let additionLines = parsed.filter { $0.kind == .addition }
+
+        #expect(deletionLine?.filePath == "Sources/Router.swift")
+        #expect(deletionLine?.anchorLineNumber == 15)
+        #expect(deletionLine?.isCommentable == true)
+        #expect(additionLines.count == 2)
+        #expect(additionLines[0].anchorLineNumber == 15)
+        #expect(additionLines[1].anchorLineNumber == 16)
+        #expect(parsed.first(where: { $0.kind == .hunkHeader })?.isCommentable == false)
+
+        let comments = [
+            DiffReviewComment(
+                filePath: "Sources/Router.swift",
+                lineNumber: 15,
+                lineKind: .addition,
+                linePreview: "+guard !target.isEmpty else { return nil }",
+                body: "Log a warning before returning nil"
+            ),
+            DiffReviewComment(
+                filePath: "Sources/Router.swift",
+                lineNumber: 16,
+                lineKind: .addition,
+                linePreview: "+return modernRoute(target)",
+                body: "Add unit test coverage for fallback path"
+            ),
+        ]
+
+        let prompt = DiffReviewPromptFormatter.format(comments: comments)
+        #expect(prompt.contains("2 inline diff review comments"))
+        #expect(prompt.contains("`Sources/Router.swift:15`"))
+        #expect(prompt.contains("Log a warning before returning nil"))
+        #expect(prompt.contains("`Sources/Router.swift:16`"))
+        #expect(prompt.contains("Add unit test coverage for fallback path"))
+    }
+
+    @Test("Attachment DTO decoding, upload round-trip, raw VT100 send, resize clamping, and TerminalDeltaTracker")
+    func attachmentsAndInteractiveTerminalContract() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_term"),
+            sessionConfiguration: sessionConfig
+        )
+
+        // 1. Attachment upload POST /api/sessions/:id/attachments
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/sessions/sess-root-1/attachments")
+            #expect(request.url?.query == "filename=screen.png")
+            #expect(request.value(forHTTPHeaderField: "Content-Type") == "image/png")
+            #expect(readRequestBody(request) == pngBytes)
+            let body = #"""
+            {
+              "ok": true,
+              "attachment": {
+                "id": "att-1",
+                "sessionId": "sess-root-1",
+                "filename": "screen.png",
+                "mimeType": "image/png",
+                "bytes": 10,
+                "path": "/Users/nubs/.vibemux/attachments/sess-root-1/att-1-screen.png",
+                "url": "/api/sessions/sess-root-1/attachments/att-1",
+                "createdAt": 1764684100000
+              }
+            }
+            """#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+        let uploaded = try await client.uploadAttachment(sessionId: "sess-root-1", filename: "screen.png", mimeType: "image/png", data: pngBytes)
+        #expect(uploaded.id == "att-1")
+        #expect(uploaded.isImage == true)
+        #expect(uploaded.promptTag == "[Attached image: /Users/nubs/.vibemux/attachments/sess-root-1/att-1-screen.png]")
+
+        // 2. Raw VT100 input POST /api/sessions/:id/send with mode: "raw"
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/sessions/sess-root-1/send")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["mode"] as? String == "raw")
+            #expect(obj["text"] as? String == "\u{1B}[A")
+            #expect(obj["submit"] == nil)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"routedToSessionId":"sess-root-1","sent":true}"#.utf8))
+        }
+        let rawRes = try await client.sendRawInput(sessionId: "sess-root-1", text: "\u{1B}[A")
+        #expect(rawRes.sent == true)
+
+        // 3. Resize POST /api/sessions/:id/resize clamps cols 20..400 and rows 5..200
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/sessions/sess-root-1/resize")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["cols"] as? Int == 400)
+            #expect(obj["rows"] as? Int == 5)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"ok":true,"cols":400,"rows":5}"#.utf8))
+        }
+        let resizeRes = try await client.resizeSession(sessionId: "sess-root-1", cols: 999, rows: 1)
+        #expect(resizeRes.ok == true)
+        #expect(resizeRes.cols == 400)
+        #expect(resizeRes.rows == 5)
+
+        // 4. TerminalDeltaTracker computes incremental deltas and resets on epoch/session switch
+        var tracker = TerminalDeltaTracker()
+        #expect(tracker.computeUpdate(sessionId: "s1", epoch: 0, fullText: "hello\n") == .resetAndFeed("hello\n"))
+        #expect(tracker.computeUpdate(sessionId: "s1", epoch: 0, fullText: "hello\n") == .none)
+        #expect(tracker.computeUpdate(sessionId: "s1", epoch: 0, fullText: "hello\nworld\n") == .feedDelta("world\n"))
+        #expect(tracker.computeUpdate(sessionId: "s1", epoch: 1, fullText: "fresh") == .resetAndFeed("fresh"))
+        #expect(tracker.computeUpdate(sessionId: "s2", epoch: 0, fullText: "other") == .resetAndFeed("other"))
+    }
+
+    @Test("Multi-pane split state supports 2-4 live panes, independent terminal modes, focus navigation, and close")
+    @MainActor
+    func multiPaneSplitStateManagement() throws {
+        let snap = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"),
+            client: DaemonClient(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"))
+        )
+        store.snapshot = snap
+        store.selectSession("sess-root-1")
+        #expect(store.splitState.panes.count == 1)
+        #expect(store.splitState.isSplit == false)
+
+        // Split Right picks the other available session automatically
+        let pane2 = try #require(store.splitActivePane(axis: .horizontal))
+        #expect(store.splitState.panes.count == 2)
+        #expect(store.splitState.primaryAxis == .horizontal)
+        #expect(pane2.sessionId == "sess-child-codex")
+        #expect(store.selectedSessionId == "sess-child-codex")
+
+        // Each pane owns an independent TerminalRenderMode
+        let pane1Id = store.splitState.panes[0].id
+        store.setTerminalMode(.terminal, forPane: pane2.id)
+        #expect(store.splitState.panes[0].terminalMode == .clean)
+        #expect(store.splitState.panes[1].terminalMode == .terminal)
+        #expect(store.terminalMode == .terminal)
+
+        // Focus Previous Pane switches active pane + syncs selectedSessionId & terminalMode
+        store.focusPreviousPane()
+        #expect(store.splitState.activePaneId == pane1Id)
+        #expect(store.selectedSessionId == "sess-root-1")
+        #expect(store.terminalMode == .clean)
+
+        // Split up to max 4 panes, 5th split refused
+        #expect(store.splitActivePane(axis: .vertical) != nil)
+        #expect(store.splitActivePane(axis: .horizontal) != nil)
+        #expect(store.splitState.panes.count == 4)
+        #expect(store.splitState.canSplitMore == false)
+        #expect(store.splitActivePane(axis: .horizontal) == nil)
+
+        // Close active panes cleanly back down to 1 (closing the last pane returns false)
+        #expect(store.closeActivePane() == true)
+        #expect(store.closeActivePane() == true)
+        #expect(store.closeActivePane() == true)
+        #expect(store.splitState.panes.count == 1)
+        #expect(store.closeActivePane() == false)
+
+        store.stop()
+    }
 }

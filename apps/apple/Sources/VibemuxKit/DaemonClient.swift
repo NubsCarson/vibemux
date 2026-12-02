@@ -448,6 +448,77 @@ public actor DaemonClient {
         return try await send(method: "POST", path: "/api/sessions/\(encodedId)/send-key", body: Body(key: key.rawValue))
     }
 
+    public func sendRawInput(sessionId: String, text: String) async throws -> SendToSessionResponse {
+        struct Body: Encodable {
+            let text: String
+            let mode: String
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/send",
+            body: Body(text: text, mode: SendMode.raw.rawValue)
+        )
+    }
+
+    public func resizeSession(sessionId: String, cols: Int, rows: Int) async throws -> SessionResizeResponse {
+        struct Body: Encodable {
+            let cols: Int
+            let rows: Int
+        }
+        let clampedCols = min(max(cols, 20), 400)
+        let clampedRows = min(max(rows, 5), 200)
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/resize",
+            body: Body(cols: clampedCols, rows: clampedRows)
+        )
+    }
+
+    // MARK: - Composer Attachments
+
+    public func uploadAttachment(
+        sessionId: String,
+        filename: String,
+        mimeType: String,
+        data: Data
+    ) async throws -> AttachmentRecord {
+        let encodedId = encodePathSegment(sessionId)
+        let cleanName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        var queryItems: [URLQueryItem] = []
+        if !cleanName.isEmpty {
+            queryItems.append(URLQueryItem(name: "filename", value: cleanName))
+        }
+
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/attachments",
+            queryItems: queryItems,
+            accept: "application/json",
+            includeAuthHeader: true,
+            timeoutInterval: 30
+        )
+        request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        if !cleanName.isEmpty {
+            request.setValue(cleanName, forHTTPHeaderField: "X-Filename")
+        }
+        request.httpBody = data
+
+        let response: AttachmentUploadResponse = try await execute(request)
+        return response.attachment
+    }
+
+    public func listAttachments(sessionId: String) async throws -> [AttachmentRecord] {
+        let encodedId = encodePathSegment(sessionId)
+        let response: AttachmentsListResponse = try await send(
+            method: "GET",
+            path: "/api/sessions/\(encodedId)/attachments"
+        )
+        return response.attachments
+    }
+
     public func cancelQueuedPrompt(sessionId: String, queueId: String) async throws -> CancelQueuedPromptResponse {
         let sid = encodePathSegment(sessionId)
         let qid = encodePathSegment(queueId)
@@ -944,6 +1015,44 @@ public actor DaemonClient {
             command: command?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         )
         return try await send(method: "POST", path: "/api/devices/ssh-session", body: body)
+    }
+
+    // MARK: - Safety Posture & User Config / init.lua
+
+    public func getPosture() async throws -> SafetyPosture {
+        let response: PostureResponse = try await send(method: "GET", path: "/api/posture")
+        return response.posture
+    }
+
+    public func setPosture(_ posture: SafetyPosture) async throws -> SafetyPosture {
+        struct Body: Encodable {
+            let posture: String
+        }
+        let response: PostureResponse = try await send(
+            method: "PUT",
+            path: "/api/posture",
+            body: Body(posture: posture.rawValue)
+        )
+        return response.posture
+    }
+
+    public func fetchConfig() async throws -> DaemonConfigResponse {
+        try await send(method: "GET", path: "/api/config")
+    }
+
+    public func updateUserConfig(
+        config userConfig: DaemonUserConfig? = nil,
+        initLuaRaw: String? = nil
+    ) async throws -> DaemonConfigResponse {
+        struct Body: Encodable {
+            let config: DaemonUserConfig?
+            let initLuaRaw: String?
+        }
+        return try await send(
+            method: "PUT",
+            path: "/api/config",
+            body: Body(config: userConfig, initLuaRaw: initLuaRaw)
+        )
     }
 
     // MARK: - Live SSE Streams (Bearer Header Auth)

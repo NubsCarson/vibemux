@@ -151,6 +151,14 @@ public enum VibemuxTheme {
         case .codex: emerald
         }
     }
+
+    public static func postureColor(for posture: SafetyPosture) -> Color {
+        switch posture {
+        case .paranoid: workingBlue
+        case .supervised: emerald
+        case .autonomous: amber
+        }
+    }
 }
 
 // MARK: - macOS 26 / iOS 26 Liquid Glass Primitives (with macOS 15 / iOS 18 Material Fallback)

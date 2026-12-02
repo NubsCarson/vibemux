@@ -15,10 +15,49 @@ public struct SettingsSheetView: View {
     @State private var isTesting = false
     @State private var testStatus: String?
 
+    // Wave B: Push Webhook (ntfy / Generic) & ~/.vibemux/init.lua state
+    @State private var webhookUrl = ""
+    @State private var webhookBearer = ""
+    @State private var notifyOnBlocked = true
+    @State private var notifyOnApproval = true
+    @State private var notifyOnDone = false
+    @State private var defaultTerminalMode: TerminalRenderMode = .clean
+    @State private var initLuaRaw = ""
+    @State private var didHydrateConfig = false
+
+    private static let starterInitLua = """
+    vibemux.setup {
+      terminal = {
+        defaultMode = "clean",
+        fontSize = 13,
+      },
+      notifications = {
+        onBlocked = true,
+        onApproval = true,
+        onDone = false,
+      },
+    }
+    """
+
     public init(store: VibemuxStore) {
         self.store = store
         _baseURL = State(initialValue: store.config.baseURL)
         _bearerToken = State(initialValue: store.config.bearerToken)
+        if let resp = store.daemonConfig {
+            _webhookUrl = State(initialValue: resp.config.notifications.webhookUrl ?? "")
+            _webhookBearer = State(initialValue: resp.config.notifications.webhookBearer ?? "")
+            _notifyOnBlocked = State(initialValue: resp.config.notifications.onBlocked)
+            _notifyOnApproval = State(initialValue: resp.config.notifications.onApproval)
+            _notifyOnDone = State(initialValue: resp.config.notifications.onDone)
+            let initialMode: TerminalRenderMode = switch resp.config.terminal.defaultMode.lowercased() {
+            case "raw": .raw
+            case "terminal": .terminal
+            default: .clean
+            }
+            _defaultTerminalMode = State(initialValue: initialMode)
+            _initLuaRaw = State(initialValue: resp.initLuaRaw ?? "")
+            _didHydrateConfig = State(initialValue: true)
+        }
     }
 
     public var body: some View {
@@ -153,14 +192,120 @@ public struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                    // Wave B: User-Owned Push Notifications (ntfy / Webhook) + ~/.vibemux/init.lua
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("PUSH WEBHOOKS (NTFY) & INIT.LUA")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.5)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if store.isLoadingDaemonConfig {
+                                ProgressView().controlSize(.mini)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("ntfy / Push Webhook URL")
+                                .font(.system(size: 12, weight: .medium))
+                            TextField("https://ntfy.sh/vibemux-alerts", text: $webhookUrl)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                #endif
+
+                            Text("Webhook Bearer Token (optional; leave \"***\" to preserve existing)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
+                            TextField("Optional Bearer token", text: $webhookBearer)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Notify on OSC 7501 Blocked (agent needs input)", isOn: $notifyOnBlocked)
+                                .font(.system(size: 12))
+                            Toggle("Notify on Pending Bridge Approval", isOn: $notifyOnApproval)
+                                .font(.system(size: 12))
+                            Toggle("Notify on Session Done", isOn: $notifyOnDone)
+                                .font(.system(size: 12))
+                        }
+                        .padding(10)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                        HStack(spacing: 10) {
+                            Text("Default Terminal Mode")
+                                .font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            Picker("Default Mode", selection: $defaultTerminalMode) {
+                                ForEach(TerminalRenderMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 196)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(store.daemonConfig?.initLuaPath ?? "~/.vibemux/init.lua")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                if initLuaRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button("Insert Template") {
+                                        initLuaRaw = Self.starterInitLua
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+
+                            TextEditor(text: $initLuaRaw)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .frame(minHeight: 96, maxHeight: 132)
+                                .padding(6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(VibemuxTheme.terminalSurface(for: colorScheme))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                )
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button(store.isSavingDaemonConfig ? "Saving…" : "Save Config & init.lua") {
+                                saveWebhookAndInitLua()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(store.isSavingDaemonConfig)
+                        }
+                    }
                 }
                 .padding(16)
             }
         }
         #if os(macOS)
-        .frame(width: 460, height: 390)
+        .frame(width: 560, height: 740)
         #else
-        .navigationTitle("Connection & Daemon")
+        .navigationTitle("Connection & Config")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -168,6 +313,48 @@ public struct SettingsSheetView: View {
             }
         }
         #endif
+        .task {
+            if store.daemonConfig == nil {
+                await store.refreshDaemonConfig()
+            }
+            hydrateFromDaemonConfig()
+        }
+    }
+
+    private func hydrateFromDaemonConfig() {
+        guard !didHydrateConfig, let resp = store.daemonConfig else { return }
+        didHydrateConfig = true
+        webhookUrl = resp.config.notifications.webhookUrl ?? ""
+        webhookBearer = resp.config.notifications.webhookBearer ?? ""
+        notifyOnBlocked = resp.config.notifications.onBlocked
+        notifyOnApproval = resp.config.notifications.onApproval
+        notifyOnDone = resp.config.notifications.onDone
+        switch resp.config.terminal.defaultMode.lowercased() {
+        case "raw": defaultTerminalMode = .raw
+        case "terminal": defaultTerminalMode = .terminal
+        default: defaultTerminalMode = .clean
+        }
+        initLuaRaw = resp.initLuaRaw ?? ""
+    }
+
+    private func saveWebhookAndInitLua() {
+        var nextConfig = store.daemonConfig?.config ?? DaemonUserConfig()
+        let cleanedUrl = webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedBearer = webhookBearer.trimmingCharacters(in: .whitespacesAndNewlines)
+        nextConfig.notifications = DaemonNotificationsConfig(
+            webhookUrl: cleanedUrl,
+            webhookBearer: cleanedBearer,
+            onBlocked: notifyOnBlocked,
+            onApproval: notifyOnApproval,
+            onDone: notifyOnDone
+        )
+        nextConfig.terminal.defaultMode = defaultTerminalMode.wireValue
+        let luaPayload: String? = initLuaRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : initLuaRaw
+        Task {
+            _ = await store.saveDaemonConfig(config: nextConfig, initLuaRaw: luaPayload)
+        }
     }
 }
 

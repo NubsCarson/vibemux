@@ -12,28 +12,31 @@ import {
   type RateLimitWindow,
   type Worktree,
 } from "@vibemux/core";
-import type {
-  AccountRecord,
-  AuditRecord,
-  BridgeTaskDisplayStatus,
-  BridgeTaskRecord,
-  HarnessId,
-  McpAttachmentKind,
-  McpAttachmentRecord,
-  McpTransportKind,
-  NodeDisplayKind,
-  NodeRecord,
-  PermissionMode,
-  ProjectRecord,
-  ProviderId,
-  QueuedPromptRecord,
-  QuotaEventRecord,
-  SearchHit,
-  SessionCheckpointRecord,
-  SessionChunkRecord,
-  SessionDisplayStatus,
-  SessionRecord,
-  WorktreeRecord,
+import { parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
+import {
+  parseSafetyPostureId,
+  type AccountRecord,
+  type AuditRecord,
+  type BridgeTaskDisplayStatus,
+  type BridgeTaskRecord,
+  type HarnessId,
+  type McpAttachmentKind,
+  type McpAttachmentRecord,
+  type McpTransportKind,
+  type NodeDisplayKind,
+  type NodeRecord,
+  type PermissionMode,
+  type ProjectRecord,
+  type ProviderId,
+  type QueuedPromptRecord,
+  type QuotaEventRecord,
+  type SafetyPostureId,
+  type SearchHit,
+  type SessionCheckpointRecord,
+  type SessionChunkRecord,
+  type SessionDisplayStatus,
+  type SessionRecord,
+  type WorktreeRecord,
 } from "./types.vibe";
 
 export type MachineName = "quota" | "session" | "worktree" | "bridge";
@@ -370,6 +373,24 @@ CREATE TABLE IF NOT EXISTS quota_policy (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS bridge_policy (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  safety_posture TEXT NOT NULL DEFAULT 'supervised',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_attachments (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  url TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
 CREATE TABLE IF NOT EXISTS worktrees (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
@@ -460,6 +481,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_project_archived ON sessions(project_id,
 CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON session_chunks(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_prompt_queue_session ON session_prompt_queue(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_quota_events_acct_kind_ts ON quota_events(account_id, kind, ts, tokens);
+CREATE INDEX IF NOT EXISTS idx_attachments_session_created ON session_attachments(session_id, created_at);
 `;
 
 export class DaemonStore {
@@ -507,6 +529,9 @@ export class DaemonStore {
     this.ensureColumn("bridge_tasks", "decided_by", "TEXT NOT NULL DEFAULT 'ActorAgent'");
     this.db
       .prepare("INSERT OR IGNORE INTO quota_policy (id, allow_cross_provider_failover, updated_at) VALUES (1, 0, ?)")
+      .run(Date.now());
+    this.db
+      .prepare("INSERT OR IGNORE INTO bridge_policy (id, safety_posture, updated_at) VALUES (1, 'supervised', ?)")
       .run(Date.now());
 
     this.stmtLoadMachine = this.db.prepare("SELECT state_json FROM machine_states WHERE name = ?");
@@ -1024,6 +1049,76 @@ export class DaemonStore {
     this.db
       .prepare("UPDATE quota_policy SET allow_cross_provider_failover = ?, updated_at = ? WHERE id = 1")
       .run(allow ? 1 : 0, Date.now());
+  }
+
+  getSafetyPosture(): SafetyPostureId {
+    const row = this.db.prepare("SELECT safety_posture FROM bridge_policy WHERE id = 1").get() as SqlRow | undefined;
+    return parseSafetyPostureId(row?.safety_posture) ?? "supervised";
+  }
+
+  setSafetyPosture(posture: SafetyPostureId): void {
+    this.db
+      .prepare("UPDATE bridge_policy SET safety_posture = ?, updated_at = ? WHERE id = 1")
+      .run(posture, Date.now());
+  }
+
+  insertSessionAttachment(attachment: AttachmentRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO session_attachments (id, session_id, filename, mime_type, bytes, path, url, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        attachment.id,
+        attachment.sessionId,
+        attachment.filename,
+        attachment.mimeType,
+        attachment.bytes,
+        attachment.path,
+        attachment.url,
+        attachment.createdAt,
+      );
+  }
+
+  getSessionAttachment(sessionId: string, attachmentId: string): AttachmentRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM session_attachments WHERE session_id = ? AND id = ?")
+      .get(sessionId, attachmentId) as SqlRow | undefined;
+    if (!row) return undefined;
+    const mimeType = parseAttachmentMimeType(asString(row.mime_type));
+    if (!mimeType) return undefined;
+    return {
+      id: asString(row.id),
+      sessionId: asString(row.session_id),
+      filename: asString(row.filename),
+      mimeType,
+      bytes: asNumber(row.bytes),
+      path: asString(row.path),
+      url: asString(row.url),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  listSessionAttachments(sessionId: string): AttachmentRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM session_attachments WHERE session_id = ? ORDER BY created_at ASC")
+      .all(sessionId) as SqlRow[];
+    const out: AttachmentRecord[] = [];
+    for (const row of rows) {
+      const mimeType = parseAttachmentMimeType(asString(row.mime_type));
+      if (!mimeType) continue;
+      out.push({
+        id: asString(row.id),
+        sessionId: asString(row.session_id),
+        filename: asString(row.filename),
+        mimeType,
+        bytes: asNumber(row.bytes),
+        path: asString(row.path),
+        url: asString(row.url),
+        createdAt: asNumber(row.created_at),
+      });
+    }
+    return out;
   }
 
   upsertWorktree(worktree: WorktreeRecord): void {

@@ -11,6 +11,118 @@ import {
 export { normalizePermissionMode, type PermissionMode, type SendMode };
 export type WorktreeStatus = Worktree.WorktreeStatus;
 export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
+export type TerminalViewMode = "clean" | "raw" | "terminal";
+export type SafetyPosture = "paranoid" | "supervised" | "autonomous";
+export type ConfigHookEvent = "osc.blocked" | "bridge.pending" | "session.done";
+
+export interface AttachmentRecord {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly bytes: number;
+  readonly path: string;
+  readonly url: string;
+  readonly createdAt: number;
+}
+
+export interface AttachmentUploadRequest {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+}
+
+export type AttachmentUploadOutcome =
+  | { readonly ok: true; readonly attachment: AttachmentRecord }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface VoiceConfig {
+  readonly defaultVoiceId?: string;
+  readonly defaultTtsModel?: string;
+  readonly defaultSttModel?: string;
+  readonly handsFreeDefault?: boolean;
+}
+
+export interface NotificationsConfig {
+  readonly webhookUrl?: string;
+  readonly webhookBearer?: string;
+  readonly onBlocked: boolean;
+  readonly onApproval: boolean;
+  readonly onDone: boolean;
+}
+
+export interface TerminalConfig {
+  readonly defaultMode: TerminalViewMode;
+  readonly fontSize?: number;
+}
+
+export interface ConfigHook {
+  readonly event: ConfigHookEvent;
+  readonly webhookUrl?: string;
+  readonly messageTemplate?: string;
+}
+
+export interface VibemuxConfig {
+  readonly voice: VoiceConfig;
+  readonly notifications: NotificationsConfig;
+  readonly terminal: TerminalConfig;
+  readonly keybindings: Readonly<Record<string, string>>;
+  readonly hooks: readonly ConfigHook[];
+}
+
+export interface ConfigResponse {
+  readonly config: VibemuxConfig;
+  readonly configJsonPath: string;
+  readonly initLuaPath: string;
+  readonly initLuaPresent: boolean;
+  readonly initLuaRaw?: string;
+}
+
+export interface ConfigUpdateRequest {
+  readonly config?: {
+    readonly voice?: VoiceConfig;
+    readonly notifications?: Partial<NotificationsConfig>;
+    readonly terminal?: Partial<TerminalConfig>;
+    readonly keybindings?: Readonly<Record<string, string>>;
+    readonly hooks?: readonly ConfigHook[];
+  };
+  readonly initLuaRaw?: string;
+}
+
+export type ConfigUpdateOutcome =
+  | { readonly ok: true; readonly data: ConfigResponse }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type PostureUpdateOutcome =
+  | { readonly ok: true; readonly posture: SafetyPosture }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionResizeOutcome =
+  | { readonly ok: true; readonly cols: number; readonly rows: number }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
 
 export interface QueuedPromptRecord {
   readonly id: string;
@@ -211,6 +323,7 @@ export interface AuditEntry {
 export interface ConnectedSnapshot {
   readonly connected: true;
   readonly version: string;
+  readonly posture?: SafetyPosture;
   readonly daemon: DaemonInfo;
   readonly projects: readonly ProjectRecord[];
   readonly sessions: readonly SessionRecord[];
@@ -453,6 +566,20 @@ export interface ControlPlaneTransport {
     readonly projectId?: string;
     readonly command?: string;
   }) => Promise<SshSessionOpenOutcome>;
+  readonly fetchPosture?: () => Promise<SafetyPosture | null>;
+  readonly updatePosture?: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
+  readonly fetchConfig?: () => Promise<ConfigResponse | null>;
+  readonly updateConfig?: (request: ConfigUpdateRequest) => Promise<ConfigUpdateOutcome>;
+  readonly uploadAttachment?: (
+    sessionId: string,
+    request: AttachmentUploadRequest,
+  ) => Promise<AttachmentUploadOutcome>;
+  readonly sendRawInput?: (sessionId: string, text: string) => Promise<ActionResult>;
+  readonly resizeSession?: (
+    sessionId: string,
+    cols: number,
+    rows: number,
+  ) => Promise<SessionResizeOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
   readonly subscribeEvents: (onEvent: () => void, onError?: (status?: number) => void) => () => void;
@@ -473,6 +600,31 @@ export const DEFAULT_STT_MODEL = "phonon-2";
 export const DEFAULT_VOICE_ID = "af_heart";
 export const DEFAULT_TTS_MODELS: readonly string[] = ["paradee-8m", "kokoro-82m"];
 export const DEFAULT_STT_MODELS: readonly string[] = ["phonon-2", "parakeet-v3", "faster-whisper"];
+export const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+export const ALLOWED_ATTACHMENT_MIME_TYPES: readonly string[] = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "text/plain",
+];
+
+const ALLOWED_ATTACHMENT_MIME_SET = new Set(ALLOWED_ATTACHMENT_MIME_TYPES);
+
+export function isAllowedAttachmentMimeType(mimeType: string): boolean {
+  return ALLOWED_ATTACHMENT_MIME_SET.has(mimeType.trim().toLowerCase());
+}
+
+export function parseSafetyPosture(raw: unknown): SafetyPosture {
+  if (raw === "paranoid" || raw === "supervised" || raw === "autonomous") return raw;
+  return "supervised";
+}
+
+export function parseTerminalViewMode(raw: unknown): TerminalViewMode {
+  if (raw === "clean" || raw === "raw" || raw === "terminal") return raw;
+  return "clean";
+}
 
 const VALID_WORKTREE_STATUSES: ReadonlySet<WorktreeStatus> = new Set([
   "WtActive",
@@ -739,6 +891,7 @@ export function parseSnapshot(input: unknown): ControlPlaneSnapshot {
   return {
     connected: true,
     version: readString(input, "version", "0.1.0"),
+    posture: parseSafetyPosture(input.posture),
     daemon: parseDaemon(input.daemon),
     projects: parseArray(input.projects, parseProject),
     sessions: parseArray(input.sessions, parseSession),
@@ -1425,4 +1578,260 @@ export function resolveActiveSession(
     if (inProject) return inProject;
   }
   return snapshot.sessions.find((s) => !s.archived && s.parentId === null) ?? snapshot.sessions[0];
+}
+
+export function parsePostureResponse(input: unknown): SafetyPosture | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  if (input.posture === "paranoid" || input.posture === "supervised" || input.posture === "autonomous") {
+    return input.posture;
+  }
+  return null;
+}
+
+export function parsePostureUpdate(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): PostureUpdateOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected safety posture response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to update safety posture",
+    };
+  }
+  const posture = parsePostureResponse(input);
+  if (!posture) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Safety posture response missing valid posture",
+    };
+  }
+  return { ok: true, posture };
+}
+
+function parseAttachmentRecord(raw: Record<string, unknown>): AttachmentRecord | null {
+  const id = readString(raw, "id");
+  const path = readString(raw, "path");
+  if (!id || !path) return null;
+  return {
+    id,
+    sessionId: readString(raw, "sessionId"),
+    filename: readString(raw, "filename", formatPathBasename(path) || id),
+    mimeType: readString(raw, "mimeType", "application/octet-stream"),
+    bytes: readNumber(raw, "bytes"),
+    path,
+    url: readString(raw, "url"),
+    createdAt: readNumber(raw, "createdAt"),
+  };
+}
+
+export function parseAttachmentUpload(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): AttachmentUploadOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected attachment upload response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Attachment upload failed",
+    };
+  }
+  const recordObj = isRecord(input.attachment) ? input.attachment : input;
+  const attachment = parseAttachmentRecord(recordObj);
+  if (!attachment) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Attachment upload response missing attachment metadata",
+    };
+  }
+  return { ok: true, attachment };
+}
+
+export function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${Math.round(kb)} KB`;
+  return `${(kb / 1024).toFixed(1)} MB`;
+}
+
+export function formatAttachmentPromptLines(attachments: readonly AttachmentRecord[]): string {
+  return attachments
+    .map((attachment) =>
+      attachment.mimeType.startsWith("image/")
+        ? `[Attached image: ${attachment.path}]`
+        : `[Attached file: ${attachment.path}]`,
+    )
+    .join("\n");
+}
+
+function parseConfigHookEvent(raw: unknown): ConfigHookEvent | null {
+  if (raw === "osc.blocked" || raw === "bridge.pending" || raw === "session.done") return raw;
+  return null;
+}
+
+function parseConfigHook(raw: Record<string, unknown>): ConfigHook | null {
+  const event = parseConfigHookEvent(raw.event);
+  if (!event) return null;
+  const webhookUrl = readString(raw, "webhookUrl");
+  const messageTemplate = readString(raw, "messageTemplate");
+  return {
+    event,
+    ...(webhookUrl ? { webhookUrl } : {}),
+    ...(messageTemplate ? { messageTemplate } : {}),
+  };
+}
+
+function parseStringRecord(raw: unknown): Readonly<Record<string, string>> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+export function parseVibemuxConfig(raw: unknown): VibemuxConfig {
+  const obj = isRecord(raw) ? raw : {};
+  const voiceObj = isRecord(obj.voice) ? obj.voice : {};
+  const notifObj = isRecord(obj.notifications) ? obj.notifications : {};
+  const termObj = isRecord(obj.terminal) ? obj.terminal : {};
+
+  const defaultVoiceId = readString(voiceObj, "defaultVoiceId");
+  const defaultTtsModel = readString(voiceObj, "defaultTtsModel");
+  const defaultSttModel = readString(voiceObj, "defaultSttModel");
+  const handsFreeDefault =
+    typeof voiceObj.handsFreeDefault === "boolean" ? voiceObj.handsFreeDefault : undefined;
+
+  const webhookUrl = readString(notifObj, "webhookUrl");
+  const webhookBearer = readString(notifObj, "webhookBearer");
+  const fontSize = readNullableNumber(termObj, "fontSize");
+
+  const hooks: ConfigHook[] = [];
+  if (Array.isArray(obj.hooks)) {
+    for (const item of obj.hooks) {
+      if (!isRecord(item)) continue;
+      const parsed = parseConfigHook(item);
+      if (parsed) hooks.push(parsed);
+    }
+  }
+
+  return {
+    voice: {
+      ...(defaultVoiceId ? { defaultVoiceId } : {}),
+      ...(defaultTtsModel ? { defaultTtsModel } : {}),
+      ...(defaultSttModel ? { defaultSttModel } : {}),
+      ...(handsFreeDefault !== undefined ? { handsFreeDefault } : {}),
+    },
+    notifications: {
+      ...(webhookUrl ? { webhookUrl } : {}),
+      ...(webhookBearer ? { webhookBearer } : {}),
+      onBlocked: readBoolean(notifObj, "onBlocked", true),
+      onApproval: readBoolean(notifObj, "onApproval", true),
+      onDone: readBoolean(notifObj, "onDone", false),
+    },
+    terminal: {
+      defaultMode: parseTerminalViewMode(termObj.defaultMode),
+      ...(fontSize !== null && fontSize > 0 ? { fontSize } : {}),
+    },
+    keybindings: parseStringRecord(obj.keybindings),
+    hooks,
+  };
+}
+
+export function parseConfigResponse(input: unknown): ConfigResponse | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  const initLuaRaw = typeof input.initLuaRaw === "string" ? input.initLuaRaw : undefined;
+  return {
+    config: parseVibemuxConfig(input.config),
+    configJsonPath: readString(input, "configJsonPath"),
+    initLuaPath: readString(input, "initLuaPath"),
+    initLuaPresent: readBoolean(input, "initLuaPresent"),
+    ...(initLuaRaw !== undefined ? { initLuaRaw } : {}),
+  };
+}
+
+export function parseConfigUpdate(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): ConfigUpdateOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected config update response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to save configuration",
+    };
+  }
+  const data = parseConfigResponse(input);
+  if (!data) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Config response missing configuration payload",
+    };
+  }
+  return { ok: true, data };
+}
+
+export function parseSessionResize(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionResizeOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected resize response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      error: action.error ?? "Resize rejected",
+    };
+  }
+  return {
+    ok: true,
+    cols: readNumber(input, "cols", 120),
+    rows: readNumber(input, "rows", 30),
+  };
 }

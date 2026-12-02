@@ -44,6 +44,7 @@ export error DaemonError {
 export type SessionDisplayStatus = "idle" | "working" | "blocked" | "done" | "archived"
 export type NodeDisplayKind = "Mac" | "WindowsGpu" | "LinuxVps" | "RaspberryPi" | "DockerSwarm"
 export type BridgeTaskDisplayStatus = "pending_approval" | "queued" | "running" | "completed" | "failed" | "rejected"
+export type SafetyPostureId = "paranoid" | "supervised" | "autonomous"
 export type McpAttachmentKind = "nubstack" | "smthrs" | "bluebox" | "custom"
 export type McpTransportKind = "stdio" | "http"
 
@@ -280,6 +281,7 @@ export interface ControlPlaneSnapshot {
   readonly quotaPolicy: QuotaPolicySnapshot
   readonly worktrees: readonly WorktreeRecord[]
   readonly disk: DiskSnapshot
+  readonly posture: SafetyPostureId
   readonly nodes: readonly NodeRecord[]
   readonly tasks: readonly BridgeTaskRecord[]
   readonly mcpAttachments: readonly McpAttachmentRecord[]
@@ -399,4 +401,29 @@ export function parseRateLimitWindow(raw: unknown): RateLimitWindow | undefined 
   const value = raw.trim().toLowerCase()
   if (value === "5h" || value === "weekly" || value === "unknown") return value
   return undefined
+}
+
+export function parseSafetyPostureId(raw: unknown): SafetyPostureId | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "paranoid" || value === "postureparanoid") return "paranoid"
+  if (value === "supervised" || value === "posturesupervised") return "supervised"
+  if (value === "autonomous" || value === "postureautonomous") return "autonomous"
+  return undefined
+}
+
+export function safetyPostureIdToCore(posture: SafetyPostureId): Bridge.SafetyPosture {
+  return match (posture) {
+    when "paranoid": "PostureParanoid";
+    when "supervised": "PostureSupervised";
+    when "autonomous": "PostureAutonomous";
+  }
+}
+
+export function coreSafetyPostureToId(posture: Bridge.SafetyPosture): SafetyPostureId {
+  return match (posture) {
+    when "PostureParanoid": "paranoid";
+    when "PostureSupervised": "supervised";
+    when "PostureAutonomous": "autonomous";
+  }
 }
