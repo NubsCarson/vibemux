@@ -320,6 +320,8 @@ public struct IOSRootView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("workspace.settings")
                 }
             }
         }
@@ -1094,6 +1096,8 @@ public struct IOSRootView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("workspace.settings")
                 }
             }
         }
@@ -1117,6 +1121,8 @@ public struct IOSRootView: View {
                         } label: {
                             Image(systemName: "gearshape")
                         }
+                        .accessibilityLabel("Settings")
+                        .accessibilityIdentifier("workspace.settings")
                     }
                 }
         }

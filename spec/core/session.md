@@ -2,14 +2,14 @@
 
 ## Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival
 
-> As a developer juggling multiple repos, I want one persistent root chat per project that spawns and supervises child Claude, Codex, Antigravity, or shell sessions, reflects live OSC 7501 status, and archives finished runs so tabs never pile up.
+> As a developer juggling multiple repos, I want one persistent root chat per project that spawns and supervises child Claude, Codex, Antigravity, OpenCode, or shell sessions, reflects live OSC 7501 status, and archives finished runs so tabs never pile up.
 
 ### Projects own one canonical root session and zero or more child sessions
 
 Each session reports `OSC 7501` status (`SessionIdle`, `SessionWorking`, `SessionBlocked`, `SessionDone`) or `SessionArchived`.
 
 ```quint
-type HarnessKind = HarnessClaude | HarnessCodex | HarnessAntigravity | HarnessShell
+type HarnessKind = HarnessClaude | HarnessCodex | HarnessAntigravity | HarnessOpenCode | HarnessShell
 type SessionStatus = SessionIdle | SessionWorking | SessionBlocked | SessionDone | SessionArchived
 type Project = {
   projectId: str,

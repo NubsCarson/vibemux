@@ -820,7 +820,14 @@ export interface ComposerRouteGroup {
   readonly options: readonly ComposerRouteOption[];
 }
 
+export interface ModelConnectionChoice {
+  readonly id: string;
+  readonly name: string;
+  readonly modelId: string;
+}
+
 export interface ControlPlaneTransport {
+  readonly fetchModelConnections?: () => Promise<readonly ModelConnectionChoice[] | null>;
   readonly fetchSnapshot: () => Promise<ControlPlaneSnapshot>;
   readonly postAction: (path: string, body: Record<string, unknown>) => Promise<ActionResult>;
   readonly deleteAction?: (path: string) => Promise<ActionResult>;
@@ -1869,6 +1876,7 @@ export function formatHarnessDisplayName(harness: string): string {
   if (normalized === "claude") return "Claude";
   if (normalized === "codex") return "Codex";
   if (normalized === "agy" || normalized === "antigravity") return "Antigravity";
+  if (normalized === "opencode") return "OpenCode";
   if (normalized === "shell") return "Shell";
   if (!normalized) return "Agent";
   return `${normalized[0]?.toUpperCase() ?? ""}${normalized.slice(1)}`;

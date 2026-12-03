@@ -101,7 +101,8 @@ vibemux project ls --json
 vibemux ls [--project myapp] [--archived] --json
 
 # Spawn a persistent child sub-agent with official CLI permission preset
-# --harness: claude | codex | agy | shell | docker
+# --harness: claude | codex | agy | opencode | shell | docker
+# For OpenCode, --model-connection <connectionId> selects a saved host model connection.
 # --permission-mode: supervised | auto-edits | full-access | plan
 vibemux spawn --project myapp --harness codex --permission-mode auto-edits \
   --worktree /path/to/myapp/.worktrees/feat-auth [--parent <sid>] [--account <id>] [--branch <br>] [--docker-image <img>] [--no-pty] --json
@@ -267,7 +268,7 @@ vibemux voice transcribe --file audio.wav [--model phonon-2] [--language en] --j
 | --- | --- | --- | --- |
 | `vibemux_status` | *(none)* | — | Full control plane snapshot (projects, sessions, quotas, disk, nodes, tasks, MCP attachments). |
 | `vibemux_ls` | *(none)* | `projectId`, `includeArchived` | Lists projects, sessions, and detected official harnesses. |
-| `vibemux_spawn` | `projectId` | `harness` (`claude\|codex\|agy\|shell\|docker`), `permissionMode` (`supervised\|auto-edits\|full-access\|plan`), `accountId`, `worktreePath`, `branch`, `dockerImage` | Spawns a child session under an existing project. |
+| `vibemux_spawn` | `projectId` | `harness` (`claude\|codex\|agy\|opencode\|shell\|docker`), `permissionMode` (`supervised\|auto-edits\|full-access\|plan`), `accountId`, `worktreePath`, `branch`, `dockerImage` | Spawns a child session under an existing project. |
 | `vibemux_send` | `sessionId`, `text` | `submit`, `paste`, `mode` (`auto\|queue\|immediate`) | Sends input or `@mention` routed prompt as `ActorAgent`. |
 | `vibemux_capture` | `sessionId` | `maxChars` (default `16384`) | Returns secret-scrubbed output and `OSC 7501` status. |
 | `vibemux_ask` | `prompt` | `sessionId`, `projectId`, `target`, `waitMs` (`0..10000`), `requiresApproval` | Routes to a session, harness, or mesh node (remote nodes default `requiresApproval: true`). |

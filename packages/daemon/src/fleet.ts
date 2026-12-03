@@ -50,9 +50,9 @@ export interface ProbeNodeHealthInput {
 const DEFAULT_PEER_REDEEM_TIMEOUT_MS = 5_000;
 const DEFAULT_PING_TIMEOUT_MS = 4_000;
 const MAX_PROBE_OUTPUT_BYTES = 8 * 1024;
-const KNOWN_PING_CLIS = new Set(["claude", "codex", "agy", "node", "git"]);
+const KNOWN_PING_CLIS = new Set(["claude", "codex", "agy", "opencode", "node", "git"]);
 const SSH_PING_COMMAND =
-  "printf ok; for c in claude codex node git; do command -v $c >/dev/null 2>&1 && printf ',%s' $c; done";
+  "printf ok; for c in claude codex agy opencode node git; do command -v $c >/dev/null 2>&1 && printf ',%s' $c; done";
 
 export class PeerRedeemError extends Error {
   constructor(message: string) {

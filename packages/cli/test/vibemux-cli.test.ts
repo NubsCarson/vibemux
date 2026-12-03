@@ -1427,7 +1427,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       expect(doctorOnline.payload.data?.adminToken.regularFile).toBe(true);
       expect(doctorOnline.payload.data?.adminToken.symlink).toBe(false);
       expect(doctorOnline.payload.data?.adminToken.modeOk).toBe(true);
-      expect(doctorOnline.payload.data?.clis.map((c) => c.name)).toEqual(["claude", "codex", "git", "python3"]);
+      expect(doctorOnline.payload.data?.clis.map((c) => c.name)).toEqual(["claude", "codex", "agy", "opencode", "git", "python3"]);
       expect(doctorOnline.payload.data?.ecosystem.bluebox.reachable).toBe(true);
       expect(doctorOnline.payload.data?.ecosystem.nubstack.present).toBe(true);
       expect(doctorOnline.payload.data?.ecosystem.nubstack.dbPresent).toBe(true);

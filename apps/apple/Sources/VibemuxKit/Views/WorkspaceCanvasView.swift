@@ -56,6 +56,7 @@ public enum ComposerRoute: Hashable, Sendable {
             let mapped: HarnessId? = switch normalized {
             case "claude": .claude
             case "codex": .codex
+            case "opencode": .opencode
             case "agy", "antigravity": .agy
             case "shell", "ssh": .shell
             case "docker": .docker
@@ -2161,16 +2162,16 @@ public struct WorkspaceCanvasView: View {
             }
 
             Section(store.pairedHostDisplayName) {
-                ForEach([HarnessId.claude, .codex, .agy, .shell], id: \.self) { h in
+                ForEach([HarnessId.claude, .codex, .opencode, .agy, .shell], id: \.self) { h in
                     let route = ComposerRoute.harness(h)
                     Button {
                         PlatformHaptics.lightImpact()
                         selectedRoute = route
                     } label: {
                         if selectedRoute == route {
-                            Label(h.displayName, systemImage: "checkmark")
+                            Label(h.launchLabel, systemImage: "checkmark")
                         } else {
-                            Label(h.displayName, systemImage: h == .shell ? "apple.terminal" : "sparkles")
+                            Label(h.launchLabel, systemImage: h == .shell ? "apple.terminal" : "sparkles")
                         }
                     }
                 }
@@ -2286,10 +2287,10 @@ public struct WorkspaceCanvasView: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 1)
 
-                ForEach([HarnessId.claude, .codex, .agy, .shell], id: \.self) { h in
+                ForEach([HarnessId.claude, .codex, .opencode, .agy, .shell], id: \.self) { h in
                     routeOptionRow(
                         route: .harness(h),
-                        title: h.displayName,
+                        title: h.launchLabel,
                         detail: h.mentionTag,
                         symbol: h == .shell ? "apple.terminal" : "sparkles",
                         onlineDot: nil

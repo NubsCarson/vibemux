@@ -130,9 +130,9 @@ async function runMcpStdioServer(dataDir: string): Promise<void> {
 export const askCommand = defineCommand({
   name: "ask",
   summary: "Dispatch an Any-Agent-Through-Any-Agent prompt to a harness, session, or mesh node",
-  usage: "pnpm cli ask <prompt...> [--target claude|codex|agy|<node>] [--project <id>] [--session <id>] [--approval] [--json]",
+  usage: "pnpm cli ask <prompt...> [--target claude|codex|agy|opencode|<node>] [--project <id>] [--session <id>] [--approval] [--json]",
   flags: {
-    target: { kind: "string", short: "t", description: "Target harness (claude|codex|agy) or mesh node ID/name" },
+    target: { kind: "string", short: "t", description: "Target harness (claude|codex|agy|opencode) or mesh node ID/name" },
     project: { kind: "string", short: "p", description: "Route through an active session in this project" },
     session: { kind: "string", short: "s", description: "Explicit session ID to send the prompt to" },
     harness: { kind: "string", description: "Target harness when --target names a mesh node (default claude)" },
@@ -146,7 +146,7 @@ export const askCommand = defineCommand({
     if (prompt.length === 0) {
       return {
         ok: false,
-        message: "Usage: pnpm cli ask <prompt...> [--target claude|codex|agy|<node>] [--project <id>]",
+        message: "Usage: pnpm cli ask <prompt...> [--target claude|codex|agy|opencode|<node>] [--project <id>]",
         exitCode: 2,
       };
     }

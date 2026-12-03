@@ -533,6 +533,7 @@ function DispatchTaskDialog({
                 <option value="claude">claude</option>
                 <option value="codex">codex</option>
                 <option value="agy">agy</option>
+                <option value="opencode">OpenCode</option>
                 <option value="chatgpt-mobile">chatgpt-mobile</option>
                 <option value="alphaphone">alphaphone</option>
               </Select>
@@ -563,6 +564,7 @@ function DispatchTaskDialog({
                 <option value="codex">codex</option>
                 <option value="claude">claude</option>
                 <option value="agy">agy</option>
+                <option value="opencode">OpenCode</option>
                 <option value="shell">shell</option>
               </Select>
             </div>

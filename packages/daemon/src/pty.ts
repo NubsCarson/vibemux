@@ -1,4 +1,5 @@
 // spec/core/session.md, "OSC 7501 status updates require a reason when blocked and never archive directly"; spec/core/quota.md, "Rate-limited accounts enter cooldown and trigger failover or block cleanly"
+import { createHash } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -468,6 +469,20 @@ export function sanitizePtyEnv(
   return env;
 }
 
+function configureOpenCodeMode(env: Record<string, string>, mode: PermissionMode): void {
+  if (mode !== "plan" && mode !== "auto-edits") return;
+  const config: unknown = JSON.parse(env.OPENCODE_CONFIG_CONTENT || "{}");
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid OpenCode inline configuration");
+  if (mode === "plan") {
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...config, default_agent: "plan" });
+    return;
+  }
+  const permissions: readonly unknown[] = "permissions" in config && Array.isArray(config.permissions) ? config.permissions : [];
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    ...config, permissions: [{ action: "edit", resource: "*", effect: "allow" }, ...permissions],
+  });
+}
+
 function isExecutableFile(filePath: string): boolean {
   try {
     accessSync(filePath, constants.X_OK);
@@ -591,6 +606,7 @@ function buildProbeTargets(): readonly { readonly id: HarnessId; readonly bin: s
     { id: "claude", bin: "claude", versionProbe: true },
     { id: "codex", bin: "codex", versionProbe: true },
     { id: "agy", bin: "agy", versionProbe: true },
+    { id: "opencode", bin: "opencode", versionProbe: true },
     { id: "shell", bin: shellBin, versionProbe: false },
     { id: "docker", bin: "docker", versionProbe: true },
   ];
@@ -666,6 +682,7 @@ function buildCommandForHarness(
   overrideCommand?: string,
   overrideArgs?: readonly string[],
   dockerImage = "alpine:latest",
+  openCode?: { readonly binary?: string; readonly sessionId: string },
 ): { readonly command: string; readonly args: readonly string[] } {
   if (overrideCommand) {
     return { command: overrideCommand, args: overrideArgs ?? [] };
@@ -677,6 +694,12 @@ function buildCommandForHarness(
   if (harness === "codex") {
     const args = overrideArgs !== undefined ? overrideArgs : buildPermissionModeArgs("codex", permissionMode);
     return { command: findExecutable("codex") ?? "codex", args };
+  }
+  if (harness === "opencode") {
+    const args = ["--standalone"];
+    if (openCode) args.push("--session", openCode.sessionId);
+    if (permissionMode === "full-access") args.push("--auto");
+    return { command: openCode?.binary ?? findExecutable("opencode") ?? "opencode", args: overrideArgs ?? args };
   }
   if (harness === "agy") {
     return { command: findExecutable("agy") ?? "agy", args: overrideArgs ?? [] };
@@ -724,6 +747,8 @@ export interface SpawnPtyOptions {
   readonly dockerImage?: string;
   readonly usePty?: boolean;
   readonly daemonUrl?: string;
+  readonly daemonDataDir: string;
+  readonly openCodeBinary?: string;
   readonly extraEnv?: Record<string, string>;
   readonly onOutput: (payload: PtyChunkPayload) => void;
   readonly onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
@@ -773,6 +798,10 @@ export class PtySessionHandle {
       options.command,
       options.args,
       options.dockerImage,
+      options.harness === "opencode" ? {
+        binary: options.openCodeBinary,
+        sessionId: "ses_" + createHash("sha256").update(JSON.stringify([options.daemonDataDir, options.sessionId])).digest("hex").slice(0, 26),
+      } : undefined,
     );
     const env = sanitizePtyEnv(
       process.env,
@@ -783,6 +812,7 @@ export class PtySessionHandle {
       options.extraEnv,
       options.daemonUrl,
     );
+    if (options.harness === "opencode" && !options.command) configureOpenCodeMode(env, options.permissionMode ?? "supervised");
     const python3Path = options.usePty === false ? undefined : findExecutable("python3");
     this.usingPty = python3Path !== undefined;
 

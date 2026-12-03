@@ -48,9 +48,10 @@ export const VIBEMUX_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ["projectId"],
       properties: {
         projectId: { type: "string" },
-        harness: { type: "string", enum: ["claude", "codex", "agy", "shell", "docker"] },
+        harness: { type: "string", enum: ["claude", "codex", "agy", "opencode", "shell", "docker"] },
         permissionMode: { type: "string", enum: ["supervised", "auto-edits", "full-access", "plan"] },
         accountId: { type: "string" },
+        modelConnectionId: { type: "string" },
         worktreePath: { type: "string" },
         branch: { type: "string" },
         dockerImage: { type: "string" },
@@ -241,6 +242,7 @@ effect function executeMcpToolEffect(
     return try daemon.spawnSessionEffect({
       projectId,
       harness: readStr(args, "harness"),
+      modelConnectionId: readStr(args, "modelConnectionId"),
       permissionMode: readStr(args, "permissionMode"),
       accountId: readStr(args, "accountId"),
       worktreePath: readStr(args, "worktreePath"),

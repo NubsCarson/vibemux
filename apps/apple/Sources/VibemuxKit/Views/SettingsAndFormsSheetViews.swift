@@ -153,6 +153,11 @@ public struct SettingsSheetView: View {
 
                     Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
+                    ModelConnectionsSection(client: store.client, host: store.config.baseURL)
+                        .id(store.config.baseURL)
+
+                    Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
                     // Appearance Preference (Obsidian Dark default + System / Light)
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -205,7 +210,7 @@ public struct SettingsSheetView: View {
                                                 Circle()
                                                     .fill(h.available ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.5))
                                                     .frame(width: 6, height: 6)
-                                                Text(h.id.rawValue)
+                                                Text(h.id.launchLabel)
                                                     .font(.system(size: 11, design: .monospaced))
                                                     .lineLimit(1)
                                             }
@@ -545,6 +550,7 @@ public struct NewProjectSheetView: View {
 
     @State private var name = ""
     @State private var rootPath = ""
+    @State private var selectedModelConnection = ""
     @State private var harness: HarnessId = .claude
     @State private var defaultBranch = "develop"
     @State private var autoMerge = false
@@ -617,10 +623,11 @@ public struct NewProjectSheetView: View {
                             Text("Root Harness").font(.system(size: 12, weight: .medium))
                             Picker("Harness", selection: $harness) {
                                 ForEach(HarnessId.allCases) { h in
-                                    Text(h.displayName).tag(h)
+                                    Text(h.launchLabel).tag(h)
                                 }
                             }
                             .labelsHidden()
+                            .accessibilityIdentifier("session.harness")
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -633,6 +640,10 @@ public struct NewProjectSheetView: View {
                                 .autocorrectionDisabled()
                                 #endif
                         }
+                    }
+
+                    if harness == .opencode {
+                        OpenCodeConnectionPicker(store: store, inherit: false, selected: $selectedModelConnection)
                     }
 
                     Toggle("Auto-merge verified worktrees into default branch", isOn: $autoMerge)
@@ -651,7 +662,8 @@ public struct NewProjectSheetView: View {
                                     rootPath: rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
                                     harness: harness,
                                     defaultBranch: defaultBranch,
-                                    autoMerge: autoMerge
+                                    autoMerge: autoMerge,
+                                    modelConnectionId: harness == .opencode ? selectedModelConnection : nil
                                 )
                                 isSubmitting = false
                                 if ok { dismiss() }
@@ -659,6 +671,7 @@ public struct NewProjectSheetView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .lineLimit(1)
+                        .accessibilityIdentifier("project.create")
                         .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || rootPath.trimmingCharacters(in: .whitespaces).isEmpty || isSubmitting)
                     }
                     .padding(.top, 8)
@@ -703,6 +716,7 @@ public struct SpawnSubAgentSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedProjectId: String
+    @State private var selectedModelConnection = ""
     @State private var harness: HarnessId = .codex
     @State private var permissionMode: PermissionMode = .autoEdits
     @State private var branch = ""
@@ -761,10 +775,11 @@ public struct SpawnSubAgentSheetView: View {
                             Text("Harness").font(.system(size: 12, weight: .medium))
                             Picker("Harness", selection: $harness) {
                                 ForEach(HarnessId.allCases) { h in
-                                    Text(h.displayName).tag(h)
+                                    Text(h.launchLabel).tag(h)
                                 }
                             }
                             .labelsHidden()
+                            .accessibilityIdentifier("session.harness")
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -789,7 +804,9 @@ public struct SpawnSubAgentSheetView: View {
                             #endif
                     }
 
-                    if !store.accounts.isEmpty {
+                    if harness == .opencode {
+                        OpenCodeConnectionPicker(store: store, inherit: true, selected: $selectedModelConnection)
+                    } else if !store.accounts.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Account Profile").font(.system(size: 12, weight: .medium))
                             Picker("Account", selection: $selectedAccountId) {
@@ -815,7 +832,8 @@ public struct SpawnSubAgentSheetView: View {
                                     harness: harness,
                                     permissionMode: permissionMode,
                                     branch: branch,
-                                    accountId: selectedAccountId.isEmpty ? nil : selectedAccountId
+                                    accountId: harness == .opencode || selectedAccountId.isEmpty ? nil : selectedAccountId,
+                                    modelConnectionId: harness == .opencode ? selectedModelConnection : nil
                                 )
                                 isSubmitting = false
                                 if ok { dismiss() }
@@ -823,6 +841,7 @@ public struct SpawnSubAgentSheetView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .lineLimit(1)
+                        .accessibilityIdentifier("session.spawn")
                         .disabled(selectedProjectId.isEmpty || isSubmitting)
                     }
                     .padding(.top, 8)

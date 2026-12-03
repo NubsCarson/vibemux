@@ -6,6 +6,7 @@ import Foundation
 public enum HarnessId: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
     case claude
     case codex
+    case opencode
     case agy
     case shell
     case docker
@@ -16,9 +17,19 @@ public enum HarnessId: String, Codable, Sendable, CaseIterable, Hashable, Identi
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .opencode: "OpenCode CLI"
         case .agy: "Antigravity"
         case .shell: "Shell"
         case .docker: "Docker"
+        }
+    }
+
+    var launchLabel: String {
+        switch self {
+        case .claude: "Claude Code CLI"
+        case .codex: "Codex CLI"
+        case .agy: "Antigravity CLI"
+        default: displayName
         }
     }
 
@@ -417,6 +428,7 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public let parentId: String
     public let rootId: String
     public let harness: HarnessId
+    public let modelConnectionId: String?
     public let permissionMode: PermissionMode
     public let accountId: String
     public let worktreePath: String
@@ -470,13 +482,15 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         lineCount: Int,
         recentOutput: String,
         queuedPrompts: [QueuedPromptRecord],
-        control: SessionControlState? = nil
+        control: SessionControlState? = nil,
+        modelConnectionId: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
         self.parentId = parentId
         self.rootId = rootId
         self.harness = harness
+        self.modelConnectionId = modelConnectionId
         self.permissionMode = permissionMode
         self.accountId = accountId
         self.worktreePath = worktreePath

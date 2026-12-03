@@ -3532,3 +3532,177 @@ struct VibemuxKitTests {
         store.stop()
     }
 }
+
+extension VibemuxKitTests {
+    @MainActor
+    @Test("A fusion review retries once with the original diff and gesture across a relaunch, and obtains both panel answers and the synthesis")
+    func fusionReviewRetryAndResults() async throws {
+        let rec = WaveGAutomationRequestRecorder()
+        let suite = "fusion.tests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let context = FusionContext(endpoint: "http://127.0.0.1:4390", projectId: "example", scope: .staged)
+        let client = DaemonClient(config: .init(baseURL: context.endpoint), sessionConfiguration: network)
+        let overview = """
+        {"projectId":"example","fusion":{"available":true,"status":"ready","providers":[
+          {"provider":"claude-code","installed":true,"authenticated":true},
+          {"provider":"codex","installed":true,"authenticated":true}]},
+         "diffPreview":{"scope":"staged","hasDiff":true,"diffHash":"abc","summary":"1 file","files":["a"],"truncated":false},"runs":[]}
+        """
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod
+            let response = { (status: Int, body: String) in
+                (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            if method == "GET", url.path == "/api/automations/fusions" {
+                #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "scope", value: "staged")) == true)
+                return response(200, overview)
+            }
+            let key: String
+            let status: String
+            if method == "POST", url.path == "/api/automations/fusions" {
+                let body = try #require(try JSONSerialization.jsonObject(with: readRequestBody(request) ?? Data()) as? [String: Any])
+                rec.record(url: url.absoluteString, body: body)
+                key = try #require(body["idempotencyKey"] as? String)
+                #expect(body["projectId"] as? String == "example")
+                #expect(body["diffHash"] as? String == "abc")
+                #expect(body["scope"] as? String == "staged")
+                if rec.consumeFailFirstFire() { throw URLError(.timedOut) }
+                status = "running"
+            } else {
+                #expect(method == "GET")
+                #expect(url.path == "/api/automations/fusions/fusion-id")
+                #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "projectId", value: "example")) == true)
+                key = try #require(rec.snapshotBodies().last?["idempotencyKey"] as? String)
+                status = "completed"
+            }
+            let done = status == "completed"
+            let run = """
+            {"run":{"id":"fusion-id","projectId":"example","scope":"staged","diffHash":"abc","diffSummary":"1 file","idempotencyKey":"\(key)",
+                    "createdAt":20,"updatedAt":\(done ? 21 : 20),"status":"\(status)","panelists":[
+                    {"model":"claude-code","status":"\(status)","answer":"\(done ? "Claude finding" : "")"},
+                    {"model":"codex","status":"\(status)","answer":"\(done ? "Codex finding" : "")"}],
+                    "judge":{"model":"claude-code","status":"\(status)","synthesis":"\(done ? "Combined review" : "")"}}}
+            """
+            return response(status == "running" ? 202 : 200, run)
+        }
+        let first = FusionReviewModel(context: context, client: client, defaults: defaults)
+        await first.refresh()
+        #expect(first.canStart)
+        await first.start()
+        #expect(first.startError != nil)
+        let second = FusionReviewModel(context: context, client: client, defaults: defaults)
+        await second.refresh()
+        await second.start()
+        #expect(second.selected?.status == .running)
+        #expect(!second.canStart)
+        let keys = rec.snapshotBodies().compactMap { $0["idempotencyKey"] as? String }
+        #expect(keys.count == 2 && Set(keys).count == 1)
+        await second.pollRunning()
+        #expect(second.selected?.status == .completed)
+        #expect(second.selected?.panelists.map(\.answer) == ["Claude finding", "Codex finding"])
+        #expect(second.selected?.judge.synthesis == "Combined review")
+        #expect(defaults.string(forKey: context.intentSlot(diffHash: "abc")) == nil)
+        #expect(second.canStart)
+
+        let signedOut = try JSONDecoder().decode(FusionOverview.self, from: Data(
+            overview.replacingOccurrences(of: #""provider":"claude-code","installed":true,"authenticated":true"#,
+                                         with: #""provider":"claude-code","installed":true,"authenticated":false"#).utf8
+        ))
+        #expect(!signedOut.fusion.ready)
+        #expect(signedOut.fusion.providers.map(\.state.label) == ["Signed out", "Signed in"])
+        let unverified = try JSONDecoder().decode(FusionProviderAuth.self, from: Data(
+            #"{"provider":"claude-code","installed":true,"authenticated":false,"authState":"unknown"}"#.utf8
+        ))
+        #expect(unverified.state == .unknown)
+    }
+}
+
+extension VibemuxKitTests {
+    @Test("Model connection edits preserve, replace, or clear the write-only key and enforce its intended destination")
+    func modelConnectionCredentials() throws {
+        let host = "https://daemon.example.test"
+        let lanDaemon = "http://192.168.0.10:4390"
+        let example = ModelConnection(id: "one", name: "Example", baseUrl: "https://model.example.test/v1",
+                                      modelId: "local-mini", hasApiKey: true)
+        var draft = ModelConnectionDraft(example)
+        #expect(draft.apiKey.isEmpty)
+        #expect(draft.mutation.apiKey == nil)
+        #expect(draft.validationMessage(daemonURL: lanDaemon) == nil)
+        draft.baseUrl = "https://other.example.test/v1"
+        #expect(draft.validationMessage(daemonURL: host) != nil)
+        draft.apiKey = "unit-test-placeholder"
+        #expect(draft.validationMessage(daemonURL: host) == nil)
+        #expect(draft.validationMessage(daemonURL: lanDaemon) != nil)
+        draft.baseUrl = "http://192.168.0.12:8000/v1"
+        #expect(draft.validationMessage(daemonURL: host) != nil)
+        draft.baseUrl = "http://127.0.0.2:1234/v1"
+        #expect(draft.validationMessage(daemonURL: host) == nil)
+        draft.baseUrl = "http://[::1]:1234/v1"
+        #expect(draft.validationMessage(daemonURL: host) == nil)
+        draft.removeKey = true
+        draft.baseUrl = "http://192.168.0.12:8000/v1"
+        #expect(draft.mutation.apiKey == "")
+        #expect(draft.validationMessage(daemonURL: lanDaemon) == nil)
+    }
+
+    @Test("Keyless model CRUD, exact model discovery and OpenCode project and child launches use the configured daemon")
+    func modelConnectionsAndOpenCode() async throws {
+        let host = "http://192.168.0.10:4390"
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(config: .init(baseURL: host), sessionConfiguration: network)
+        let returned = #"{"id":"test-lan","name":"LAN","baseUrl":"http://192.168.0.12:8000/v1","modelId":"local-mini","hasApiKey":false}"#
+        let sample = try #require(try JSONSerialization.jsonObject(with: Data(sampleSnapshotJSON.utf8)) as? [String:Any])
+        let project = try #require((sample["projects"] as? [[String:Any]])?.first)
+        var session = try #require((sample["sessions"] as? [[String:Any]])?.first)
+        session["harness"] = "opencode"
+        session["modelConnectionId"] = "test-lan"
+        let projectResponse = try JSONSerialization.data(withJSONObject: ["project":project,"rootSession":session])
+        let sessionResponse = try JSONSerialization.data(withJSONObject: ["session":session])
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let body = try (readRequestBody(request).map { try JSONSerialization.jsonObject(with: $0) } as? [String:Any]) ?? [:]
+            let data: Data
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/api/model-connections"):
+                data = Data("{\"connections\":[\(returned)]}".utf8)
+            case ("POST","/api/model-connections"), ("PATCH","/api/model-connections/test-lan"):
+                #expect(body["modelId"] as? String == "local-mini")
+                #expect(body["baseUrl"] as? String == "http://192.168.0.12:8000/v1")
+                #expect(body["apiKey"] == nil)
+                data = Data("{\"connection\":\(returned)}".utf8)
+            case ("POST","/api/model-connections/test-lan/test"):
+                data = Data(#"{"ok":true,"modelId":"local-mini"}"#.utf8)
+            case ("DELETE","/api/model-connections/test-lan"):
+                data = Data(#"{"ok":true}"#.utf8)
+            case ("POST","/api/projects"), ("POST","/api/sessions"):
+                #expect(body["modelConnectionId"] as? String == "test-lan")
+                #expect(body["harness"] as? String == "opencode")
+                #expect(body["apiKey"] == nil)
+                data = url.path == "/api/projects" ? projectResponse : sessionResponse
+            default: throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        var draft = ModelConnectionDraft()
+        draft.name = "LAN"
+        draft.baseUrl = "http://192.168.0.12:8000/v1"
+        draft.modelId = "local-mini"
+        let created = try await client.saveModelConnection(draft, host: host)
+        #expect(!created.hasApiKey)
+        #expect(try await client.fetchModelConnections() == [created])
+        let edited = try await client.saveModelConnection(ModelConnectionDraft(created), host: host)
+        try await client.checkModelConnection(edited, host: host)
+        let root = try await client.registerProject(name: "fixture", rootPath: "/fixture", harness: .opencode, modelConnectionId: edited.id)
+        #expect(root.rootSession.modelConnectionId == edited.id)
+        let child = try await client.spawnSession(projectId: root.project.id, harness: .opencode, modelConnectionId: edited.id)
+        #expect(child.harness == .opencode)
+        #expect(child.modelConnectionId == edited.id)
+        try await client.deleteModelConnection(edited.id, host: host)
+    }
+}

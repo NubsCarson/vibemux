@@ -44,6 +44,14 @@ xcodebuild -project apps/apple/Vibemux.xcodeproj -scheme VibemuxIOS \
 
 ---
 
+## Code reviews and model connections
+
+In **Automations**, choose a project and a diff, then select **Review with Claude + Codex**. The Mac invokes both local CLI reviewers through Smithers Fusions and saves their answers, the synthesis, and the run ID. Opening an existing result reads that run. The connection indicators reflect the CLI accounts on the host. Use `claude auth login` or `codex login` in the host’s Terminal if the corresponding CLI reports signed out.
+
+In **Settings → Model Connections**, provide the OpenAI-compatible base URL and exact model ID. For a model server on another device, enter an address reachable from the Mac. **Test** checks whether the server lists that model. Choose **OpenCode CLI** and the saved connection when creating a project or spawning a child session. A child session can inherit the project’s connection.
+
+An API key is optional. On macOS, keyed connections store the key in Keychain and expose only its presence to clients. Add a key on the host Mac or through an HTTPS connection to the daemon. A keyless local model can use HTTP on the LAN. Keyed upstream connections use HTTPS or literal loopback HTTP on the host.
+
 ## Formally Verified Core (`169 / 169` Core + Nav Dafny 4.11 Obligations Proved)
 
 Every critical invariant in `vibemux` is specified in Quint (`spec/`), simulation-tested, replay-verified, explored by Bombadil, and **mathematically proved in Dafny 4.11** (`0` sorry, `0` unproved):

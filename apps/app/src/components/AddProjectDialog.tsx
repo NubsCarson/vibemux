@@ -2,23 +2,28 @@
 import { Button, Dialog, DialogClose, DialogContent, DialogTitle, Input, Label } from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import { Select } from "./StatusPrimitives.tsx";
+import { ModelConnectionPicker } from "./ModelConnectionPicker.tsx";
+import { type LoadModelConnections, useModelConnectionPicker } from "./useModelConnectionPicker.ts";
 
 export interface AddProjectDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly busy: boolean;
-  readonly onSubmit: (name: string, rootPath: string, harness: string) => Promise<boolean>;
+  readonly loadModelConnections: LoadModelConnections;
+  readonly onSubmit: (name: string, rootPath: string, harness: string, modelConnectionId?: string) => Promise<boolean>;
 }
 
-export function AddProjectDialog({ open, onOpenChange, busy, onSubmit }: AddProjectDialogProps) {
+export function AddProjectDialog({ open, onOpenChange, busy, loadModelConnections, onSubmit }: AddProjectDialogProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
   const [harness, setHarness] = useState("claude");
 
+  const picker = useModelConnectionPicker(loadModelConnections);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !rootPath.trim()) return;
-    const ok = await onSubmit(name.trim(), rootPath.trim(), harness);
+    const ok = await onSubmit(name.trim(), rootPath.trim(), harness, harness === "opencode" ? picker.value || undefined : undefined);
     if (ok) {
       setName("");
       setRootPath("");
@@ -61,14 +66,16 @@ export function AddProjectDialog({ open, onOpenChange, busy, onSubmit }: AddProj
             <Select
               id="add-project-harness"
               value={harness}
-              onChange={(event) => setHarness(event.target.value)}
+              onChange={(event) => { setHarness(event.target.value); if (event.target.value === "opencode") picker.refresh(); }}
             >
               <option value="claude">claude</option>
               <option value="codex">codex</option>
               <option value="agy">agy</option>
+              <option value="opencode">OpenCode</option>
               <option value="shell">shell</option>
             </Select>
           </div>
+          {harness === "opencode" ? <ModelConnectionPicker id="project-model-connection" picker={picker} defaultName="OpenCode default" /> : null}
           <div className="flex items-center justify-end gap-2 pt-1">
             <DialogClose asChild>
               <Button type="button" variant="ghost" size="sm" className="min-h-11 sm:min-h-8">

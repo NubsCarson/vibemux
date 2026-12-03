@@ -22,7 +22,7 @@ const REQUIRED_NODE_MAJOR = 26;
 const DEFAULT_BLUEBOX_HEALTH_URL = "http://127.0.0.1:4290/health";
 const DAEMON_HEALTH_TIMEOUT_MS = 2_000;
 const BLUEBOX_HEALTH_TIMEOUT_MS = 1_500;
-const EXPECTED_CLIS = ["claude", "codex", "git", "python3"] as const;
+const EXPECTED_CLIS = ["claude", "codex", "agy", "opencode", "git", "python3"] as const;
 const REQUIRED_CLIS = new Set<string>(["git", "python3"]);
 
 const SKILL_TARGETS = [

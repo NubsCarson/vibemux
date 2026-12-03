@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Cron, DateTime, Option, Result } from "effect";
 import { isValidEntityId, scrubSecrets } from "@vibemux/core";
 import { findExecutable } from "./pty.ts";
+import { canonicalRealpath } from "./platform.ts";
 
 export type SmithersAvailabilityStatus = "ready" | "not_installed" | "incompatible";
 export type AutomationOverlapPolicy = "skip" | "buffer-one" | "supersede";
@@ -125,6 +126,7 @@ interface CachedCapabilityProbe {
 }
 
 const capabilityProbeCache = new Map<string, CachedCapabilityProbe>();
+const projectCommands = new Map<string, Promise<unknown>>();
 
 /** @throws {never} */
 export function isValidAutomationTriggerId(raw: string): boolean {
@@ -231,6 +233,19 @@ function execSmithersRaw(
       },
     );
   });
+}
+
+async function execProjectCommand(binary: string, root: string, args: readonly string[], timeoutMs: number) {
+  const invoke = () => execSmithersRaw(binary, [...args, "--root", root, "--format", "json"], timeoutMs);
+  const projectPath = existsSync(root) ? canonicalRealpath(root) : root;
+  const previous = projectCommands.get(projectPath);
+  const next = previous ? previous.then(invoke, invoke) : invoke();
+  projectCommands.set(projectPath, next);
+  try {
+    return await next;
+  } finally {
+    if (projectCommands.get(projectPath) === next) projectCommands.delete(projectPath);
+  }
 }
 
 function parseJsonFromCli(raw: string): unknown {
@@ -706,30 +721,6 @@ function parseFlows(flowsPayload: unknown): readonly AutomationFlowOption[] {
   return out;
 }
 
-async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array<R>(items.length);
-  let cursor = 0;
-  const lanes = Math.min(Math.max(1, limit), items.length);
-  await Promise.all(
-    Array.from({ length: lanes }, async () => {
-      for (;;) {
-        const idx = cursor;
-        cursor += 1;
-        if (idx >= items.length) return;
-        const item = items[idx];
-        if (item !== undefined) {
-          results[idx] = await worker(item);
-        }
-      }
-    }),
-  );
-  return results;
-}
-
 export async function listProjectAutomations(
   projectId: string,
   projectRoot: string,
@@ -753,10 +744,10 @@ export async function listProjectAutomations(
   const dbInfo = readSmithersControlDbReadOnly(projectRoot, options?.schedulerStaleMs);
 
   const [listRes, historyRes, flowsRes, approvalsRes] = await Promise.all([
-    execSmithersRaw(bin, ["triggers", "list", "--root", projectRoot, "--format", "json"], timeoutMs),
-    execSmithersRaw(bin, ["triggers", "history", "--limit", "30", "--root", projectRoot, "--format", "json"], timeoutMs),
-    execSmithersRaw(bin, ["flow", "list", "--root", projectRoot, "--format", "json"], timeoutMs),
-    execSmithersRaw(bin, ["approvals", "list", "--root", projectRoot, "--format", "json"], timeoutMs),
+    execProjectCommand(bin, projectRoot, ["triggers", "list"], timeoutMs),
+    execProjectCommand(bin, projectRoot, ["triggers", "history", "--limit", "30"], timeoutMs),
+    execProjectCommand(bin, projectRoot, ["flow", "list"], timeoutMs),
+    execProjectCommand(bin, projectRoot, ["approvals", "list"], timeoutMs),
   ]);
 
   if (listRes.exitCode !== 0) {
@@ -774,16 +765,12 @@ export async function listProjectAutomations(
     .map((item) => asNonEmptyString(item.id ?? item.triggerId))
     .filter((id): id is string => id !== undefined);
 
-  await runWithConcurrency(triggerIds, 4, async (triggerId) => {
-    const showRes = await execSmithersRaw(
-      bin,
-      ["triggers", "show", triggerId, "--root", projectRoot, "--format", "json"],
-      timeoutMs,
-    );
+  for (const triggerId of triggerIds) {
+    const showRes = await execProjectCommand(bin, projectRoot, ["triggers", "show", triggerId], timeoutMs);
     if (showRes.exitCode === 0) {
       showById.set(triggerId, parseJsonFromCli(showRes.stdout));
     }
-  });
+  }
 
   const triggers: AutomationTriggerRecord[] = [];
   for (const raw of rawTriggers) {
@@ -894,8 +881,6 @@ export async function registerProjectAutomation(
     "triggers",
     "register",
     id,
-    "--root",
-    projectRoot,
     "--flow",
     flowId,
     "--cron",
@@ -909,10 +894,8 @@ export async function registerProjectAutomation(
     "--max-catch-up",
     String(maxCatchUp),
     enabled ? "--enabled" : "--no-enabled",
-    "--format",
-    "json",
   ];
-  const res = await execSmithersRaw(binaryPath, args, timeoutMs);
+  const res = await execProjectCommand(binaryPath, projectRoot, args, timeoutMs);
   if (res.exitCode !== 0) {
     const err = extractCliErrorMessage(res.stdout, res.stderr, `Failed to register trigger "${id}"`);
     throw new SmithersAdapterError(400, err.code, err.message);
@@ -940,11 +923,7 @@ export async function setProjectAutomationEnabled(
   const { binaryPath } = await requireReadySmithersBinary(projectRoot, options);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_SMITHERS_TIMEOUT_MS;
   const subcommand = enabled ? "enable" : "disable";
-  const res = await execSmithersRaw(
-    binaryPath,
-    ["triggers", subcommand, triggerId, "--root", projectRoot, "--format", "json"],
-    timeoutMs,
-  );
+  const res = await execProjectCommand(binaryPath, projectRoot, ["triggers", subcommand, triggerId], timeoutMs);
   if (res.exitCode !== 0) {
     const err = extractCliErrorMessage(res.stdout, res.stderr, `Failed to ${subcommand} trigger "${triggerId}"`);
     const status = err.message.toLowerCase().includes("not found") ? 404 : 400;
@@ -985,11 +964,7 @@ export async function fireProjectAutomation(
   }
   const { binaryPath } = await requireReadySmithersBinary(projectRoot, options);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_SMITHERS_TIMEOUT_MS;
-  const res = await execSmithersRaw(
-    binaryPath,
-    ["triggers", "fire", triggerId, "--root", projectRoot, "--occurrence", String(occurrence), "--format", "json"],
-    timeoutMs,
-  );
+  const res = await execProjectCommand(binaryPath, projectRoot, ["triggers", "fire", triggerId, "--occurrence", String(occurrence)], timeoutMs);
   if (res.exitCode !== 0) {
     const err = extractCliErrorMessage(res.stdout, res.stderr, `Failed to fire trigger "${triggerId}"`);
     const lowerMsg = err.message.toLowerCase();

@@ -26,6 +26,7 @@ import {
   type DiscoveredChatResumeOutcome,
   type DiscoveredChatSource,
   type DiscoveredChatsResult,
+  type ModelConnectionChoice,
   type NodeBootstrapKind,
   type NodeBootstrapScriptOutcome,
   type NodePingOutcome,
@@ -630,6 +631,22 @@ async function resumeDiscoveredChatHttp(
     return parseDiscoveredChatResume(parsed.data, response.ok, response.status);
   } catch {
     return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchModelConnectionsHttp(auth: HttpAuthContext): Promise<readonly ModelConnectionChoice[] | null> {
+  try {
+    const response = await fetch("/api/model-connections", { headers: auth.buildHeaders({ accept: "application/json" }), cache: "no-store" });
+    if (!response.ok) return null;
+    const { data } = await readJsonSafely(response);
+    if (!data || typeof data !== "object" || !("connections" in data) || !Array.isArray(data.connections)) return null;
+    return data.connections.flatMap((row: unknown) => {
+      if (!row || typeof row !== "object" || !("id" in row) || !("name" in row) || !("modelId" in row)) return [];
+      if (typeof row.id !== "string" || typeof row.name !== "string" || typeof row.modelId !== "string") return [];
+      return [{ id: row.id, name: row.name, modelId: row.modelId }];
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -1414,6 +1431,7 @@ export function createHttpTransport(): ControlPlaneTransport {
     fetchCoordinator: () => fetchCoordinatorHttp(auth),
     updateCoordinatorBrain: (brain) => updateCoordinatorBrainHttp(auth, brain),
     sendCoordinator: (request) => sendCoordinatorHttp(auth, request),
+    fetchModelConnections: () => fetchModelConnectionsHttp(auth),
     fetchSshHosts: () => fetchSshHostsHttp(auth),
     openSshSession: (request) => openSshSessionHttp(auth, request),
     pairPeerNode: (request) => pairPeerNodeHttp(auth, request),

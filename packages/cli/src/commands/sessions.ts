@@ -59,6 +59,7 @@ interface SessionSpawnFlagInput {
   readonly project?: string;
   readonly parent?: string;
   readonly harness?: string;
+  readonly "model-connection"?: string;
   readonly "permission-mode"?: string;
   readonly account?: string;
   readonly worktree?: string;
@@ -162,6 +163,7 @@ function buildSessionSpawnBody(
         readonly harness?: HarnessId;
         readonly permissionMode?: PermissionMode;
         readonly accountId?: string;
+        readonly modelConnectionId?: string;
         readonly worktreePath?: string;
         readonly branch?: string;
         readonly command?: string;
@@ -181,7 +183,7 @@ function buildSessionSpawnBody(
     if (!parsedHarness) {
       return {
         ok: false,
-        message: `Invalid --harness "${flags.harness}". Expected claude, codex, agy, shell, or docker.`,
+        message: `Invalid --harness "${flags.harness}". Expected claude, codex, agy, opencode, shell, or docker.`,
       };
     }
     harness = parsedHarness;
@@ -207,6 +209,7 @@ function buildSessionSpawnBody(
       harness,
       permissionMode,
       accountId: flags.account,
+      modelConnectionId: flags["model-connection"],
       worktreePath: flags.worktree ? path.resolve(cwd, flags.worktree) : undefined,
       branch: flags.branch,
       command,
@@ -412,9 +415,10 @@ async function waitForSessionOverSse(options: {
 export const projectCommand = defineCommand({
   name: "project",
   summary: "Register or list vibemux projects (1 root chat per project)",
-  usage: "pnpm cli project <add <name> <rootPath> [--harness claude|codex|agy|shell] | ls> [--json]",
+  usage: "pnpm cli project <add <name> <rootPath> [--harness claude|codex|agy|opencode|shell] [--model-connection <id>] | ls> [--json]",
   flags: {
-    harness: { kind: "string", description: "Default root session harness (claude|codex|agy|shell)" },
+    "model-connection": { kind: "string", description: "Saved model connection for OpenCode" },
+    harness: { kind: "string", description: "Default root session harness (claude|codex|agy|opencode|shell)" },
     branch: { kind: "string", description: "Default integration branch (default develop)" },
     "auto-merge": { kind: "boolean", description: "Enable test-gated auto-merge to default branch" },
     id: { kind: "string", description: "Explicit project ID override" },
@@ -434,7 +438,7 @@ export const projectCommand = defineCommand({
         if (name.length === 0 || rawRoot.length === 0) {
           return {
             ok: false,
-            message: "Usage: pnpm cli project add <name> <rootPath> [--harness claude|codex|agy|shell]",
+            message: "Usage: pnpm cli project add <name> <rootPath> [--harness claude|codex|agy|opencode|shell]",
             exitCode: 2,
           };
         }
@@ -444,7 +448,7 @@ export const projectCommand = defineCommand({
           if (!parsedHarness) {
             return {
               ok: false,
-              message: `Invalid --harness "${flags.harness}". Expected claude, codex, agy, shell, or docker.`,
+              message: `Invalid --harness "${flags.harness}". Expected claude, codex, agy, opencode, shell, or docker.`,
               exitCode: 2,
             };
           }
@@ -461,6 +465,7 @@ export const projectCommand = defineCommand({
               name,
               rootPath,
               harness,
+              modelConnectionId: flags["model-connection"],
               defaultBranch: flags.branch,
               autoMerge: flags["auto-merge"],
             },
@@ -515,12 +520,13 @@ export const lsCommand = defineCommand({
 export const spawnCommand = defineCommand({
   name: "spawn",
   summary: "Spawn a root or child sub-agent session under a project",
-  usage: "pnpm cli spawn --project <id> [--parent <sessionId>] [--harness claude|codex|agy|shell|docker] [--permission-mode supervised|auto-edits|full-access|plan] [--account <id>] [--worktree <path>] [--command <cmd>] [--json]",
+  usage: "pnpm cli spawn --project <id> [--parent <sessionId>] [--harness claude|codex|agy|opencode|shell|docker] [--model-connection <id>] [--permission-mode supervised|auto-edits|full-access|plan] [--account <id>] [--worktree <path>] [--command <cmd>] [--json]",
   flags: {
     project: { kind: "string", short: "p", description: "Project ID to spawn the session under" },
     parent: { kind: "string", description: "Parent session ID (defaults to project root session)" },
-    harness: { kind: "string", description: "Harness to launch (claude|codex|agy|shell|docker)" },
+    harness: { kind: "string", description: "Harness to launch (claude|codex|agy|opencode|shell|docker)" },
     "permission-mode": { kind: "string", description: "Official CLI permission preset (supervised|auto-edits|full-access|plan)" },
+    "model-connection": { kind: "string", description: "Saved model connection for OpenCode" },
     account: { kind: "string", description: "Account profile ID override" },
     worktree: { kind: "string", description: "Worktree directory path override" },
     branch: { kind: "string", description: "Git branch label for the session" },
@@ -732,13 +738,14 @@ export const sendKeyCommand = defineCommand({
 export const runCommand = defineCommand({
   name: "run",
   summary: "Spawn a command session and optionally wait over SSE and capture scrubbed output",
-  usage: "pnpm cli run --project <id> --command <cmd> [--parent <sessionId>] [--harness shell|claude|codex|agy|docker] [--wait] [--until done|idle|blocked] [--timeout 60] [--lines 200] [--json]",
+  usage: "pnpm cli run --project <id> --command <cmd> [--parent <sessionId>] [--harness shell|claude|codex|agy|opencode|docker] [--wait] [--until done|idle|blocked] [--timeout 60] [--lines 200] [--json]",
   flags: {
     project: { kind: "string", short: "p", description: "Project ID to run the session under" },
     command: { kind: "string", short: "c", description: "Command to execute in the spawned session" },
     parent: { kind: "string", description: "Parent session ID (defaults to project root session)" },
-    harness: { kind: "string", description: "Harness to launch (shell|claude|codex|agy|docker, default shell)" },
+    harness: { kind: "string", description: "Harness to launch (shell|claude|codex|agy|opencode|docker, default shell)" },
     "permission-mode": { kind: "string", description: "Official CLI permission preset (supervised|auto-edits|full-access|plan)" },
+    "model-connection": { kind: "string", description: "Saved model connection for OpenCode" },
     account: { kind: "string", description: "Account profile ID override" },
     worktree: { kind: "string", description: "Worktree directory path override" },
     branch: { kind: "string", description: "Git branch label for the session" },

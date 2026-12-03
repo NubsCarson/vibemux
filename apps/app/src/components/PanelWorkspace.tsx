@@ -800,7 +800,8 @@ export function PanelWorkspace({
         onOpenChange={setSpawnOpen}
         snapshot={snapshot}
         busy={state.busyAction === `spawn:${activeSession.projectId}`}
-        onSubmit={async (harness, mode, accountId, worktreePath) => {
+        loadModelConnections={store.loadModelConnections}
+        onSubmit={async (harness, mode, accountId, worktreePath, modelConnectionId) => {
           const res = await store.runAction(
             `spawn:${activeSession.projectId}`,
             "/api/sessions",
@@ -810,6 +811,7 @@ export function PanelWorkspace({
               harness,
               permissionMode: mode,
               ...(accountId ? { accountId } : {}),
+              ...(modelConnectionId ? { modelConnectionId } : {}),
               ...(worktreePath ? { worktreePath } : {}),
             },
             `Spawned ${harness} sub-agent (${mode})`,

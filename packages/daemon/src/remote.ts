@@ -273,7 +273,8 @@ export function buildRemoteSshCommand(harness: HarnessId, prompt: string): strin
   if (harness === "shell") return prompt;
   if (harness === "claude") return `claude -p ${shellSingleQuote(prompt)}`;
   if (harness === "codex") return `codex exec ${shellSingleQuote(prompt)}`;
-  if (harness === "agy") return `agy ${shellSingleQuote(prompt)}`;
+  if (harness === "opencode") return `opencode run --standalone -- ${shellSingleQuote(prompt)}`;
+  if (harness === "agy") return `agy -p ${shellSingleQuote(prompt)}`;
   return `sh -lc ${shellSingleQuote(prompt)}`;
 }
 

@@ -65,9 +65,11 @@ public struct AutomationsView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
+                #if os(macOS)
                 Text("Project")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                #endif
 
                 if store.projects.isEmpty {
                     Text("None")
@@ -93,6 +95,8 @@ public struct AutomationsView: View {
                         }
                     }
                     .labelsHidden()
+                    .lineLimit(1)
+                    .accessibilityIdentifier("automation.project")
                     #if os(macOS)
                     .pickerStyle(.menu)
                     .frame(maxWidth: 220)
@@ -102,7 +106,8 @@ public struct AutomationsView: View {
                 }
             }
 
-            Spacer(minLength: 8)
+            .layoutPriority(1)
+            Spacer(minLength: 4)
 
             Button {
                 PlatformHaptics.lightImpact()
@@ -133,9 +138,11 @@ public struct AutomationsView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .bold))
+                    #if os(macOS)
                     Text("Register Flow…")
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
+                    #endif
                 }
                 .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
                 .padding(.horizontal, 12)
@@ -149,6 +156,7 @@ public struct AutomationsView: View {
             }
             .buttonStyle(.plain)
             .disabled(selectedProject == nil || response?.smithers.available != true)
+            .accessibilityLabel("Register Flow")
             .fixedSize()
         }
         .padding(.horizontal, 16)
@@ -179,18 +187,40 @@ public struct AutomationsView: View {
             } description: {
                 Text("Choose an explicit project above to inspect its Smithers schedules and flows.")
             }
-        } else if store.isLoadingAutomations && response == nil {
-            VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Loading Smithers automations…")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+        } else if let pid = selectedProjectId {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    FusionReviewSection(projectId: pid, store: store)
+                        .id([store.config.baseURL, pid])
+                    scheduleContent
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .frame(maxWidth: 880, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let error = store.automationsError, response == nil {
+            .refreshable { _ = await store.refreshAutomations(projectId: pid, silent: false) }
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleContent: some View {
+        if let res = response {
+            if res.smithers.available {
+                smithersStatusBanner(res)
+                if res.triggers.isEmpty {
+                    emptySchedulesCard(res)
+                } else {
+                    ForEach(res.triggers) { trigger in
+                        triggerCard(trigger, projectId: res.projectId, schedulerRunning: res.schedulerRunning)
+                    }
+                }
+            } else {
+                smithersUnavailableView(res.smithers)
+            }
+        } else if let error = store.automationsError {
             ContentUnavailableView {
-                Label("Automations Unavailable", systemImage: "exclamationmark.triangle")
+                Label("Schedules Unavailable", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(error)
             } actions: {
@@ -201,36 +231,8 @@ public struct AutomationsView: View {
                 }
                 .vibemuxGlassButtonStyle(prominent: false)
             }
-        } else if let res = response {
-            if !res.smithers.available {
-                smithersUnavailableView(res.smithers)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        smithersStatusBanner(res)
-
-                        if res.triggers.isEmpty {
-                            emptySchedulesCard(res)
-                        } else {
-                            ForEach(res.triggers) { trigger in
-                                triggerCard(trigger, projectId: res.projectId, schedulerRunning: res.schedulerRunning)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: 880, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                }
-                .refreshable {
-                    if let pid = selectedProjectId {
-                        _ = await store.refreshAutomations(projectId: pid, silent: false)
-                    }
-                }
-            }
         } else {
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView("Loading Smithers schedules…")
         }
     }
 

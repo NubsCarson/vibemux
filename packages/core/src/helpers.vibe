@@ -3,7 +3,7 @@ import type * as Session from "../gen/core__session.effect.vibe"
 
 export const VIBEMUX_VERSION = "0.1.0"
 
-export type HarnessId = "claude" | "codex" | "agy" | "shell" | "docker"
+export type HarnessId = "claude" | "codex" | "agy" | "opencode" | "shell" | "docker"
 export type ProviderId = "anthropic" | "openai" | "google"
 export type PermissionMode = "supervised" | "auto-edits" | "full-access" | "plan"
 export type SendMode = "auto" | "queue" | "immediate"
@@ -43,6 +43,7 @@ export function parseHarnessId(raw: unknown): HarnessId | undefined {
   if (value === "claude" || value === "harnessclaude") return "claude"
   if (value === "codex" || value === "harnesscodex") return "codex"
   if (value === "agy" || value === "antigravity" || value === "harnessantigravity") return "agy"
+  if (value === "opencode" || value === "harnessopencode") return "opencode"
   if (value === "shell" || value === "harnessshell") return "shell"
   if (value === "docker") return "docker"
   return undefined

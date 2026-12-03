@@ -1895,7 +1895,8 @@ public final class VibemuxStore {
         rootPath: String,
         harness: HarnessId,
         defaultBranch: String,
-        autoMerge: Bool
+        autoMerge: Bool,
+        modelConnectionId: String? = nil
     ) async -> Bool {
         do {
             let created = try await client.registerProject(
@@ -1903,7 +1904,8 @@ public final class VibemuxStore {
                 rootPath: rootPath,
                 harness: harness,
                 defaultBranch: defaultBranch,
-                autoMerge: autoMerge
+                autoMerge: autoMerge,
+                modelConnectionId: modelConnectionId
             )
             await refreshSnapshot()
             selectSession(created.rootSession.id)
@@ -1920,7 +1922,8 @@ public final class VibemuxStore {
         harness: HarnessId,
         permissionMode: PermissionMode,
         branch: String,
-        accountId: String?
+        accountId: String?,
+        modelConnectionId: String? = nil
     ) async -> Bool {
         let parentId = projects.first(where: { $0.id == projectId })?.rootSessionId
         do {
@@ -1930,7 +1933,8 @@ public final class VibemuxStore {
                 harness: harness,
                 permissionMode: permissionMode,
                 accountId: accountId,
-                branch: branch
+                branch: branch,
+                modelConnectionId: modelConnectionId
             )
             await refreshSnapshot()
             selectSession(spawned.id)

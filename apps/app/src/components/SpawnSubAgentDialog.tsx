@@ -7,17 +7,21 @@ import {
   normalizePermissionMode,
 } from "../types.ts";
 import { Select } from "./StatusPrimitives.tsx";
+import { ModelConnectionPicker } from "./ModelConnectionPicker.tsx";
+import { type LoadModelConnections, useModelConnectionPicker } from "./useModelConnectionPicker.ts";
 
 export interface SpawnSubAgentDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly snapshot: ConnectedSnapshot;
   readonly busy: boolean;
+  readonly loadModelConnections: LoadModelConnections;
   readonly onSubmit: (
     harness: string,
     permissionMode: PermissionMode,
     accountId: string,
     worktreePath: string,
+    modelConnectionId?: string,
   ) => Promise<boolean>;
 }
 
@@ -26,6 +30,7 @@ export function SpawnSubAgentDialog({
   onOpenChange,
   snapshot,
   busy,
+  loadModelConnections,
   onSubmit,
 }: SpawnSubAgentDialogProps) {
   const [harness, setHarness] = useState("codex");
@@ -33,9 +38,11 @@ export function SpawnSubAgentDialog({
   const [accountId, setAccountId] = useState("");
   const [worktreePath, setWorktreePath] = useState("");
 
+  const picker = useModelConnectionPicker(loadModelConnections);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const ok = await onSubmit(harness, permissionMode, accountId, worktreePath.trim());
+    const ok = await onSubmit(harness, permissionMode, harness === "opencode" ? "" : accountId, worktreePath.trim(), harness === "opencode" ? picker.value || undefined : undefined);
     if (ok) {
       setWorktreePath("");
       onOpenChange(false);
@@ -58,11 +65,12 @@ export function SpawnSubAgentDialog({
               <Select
                 id="spawn-harness"
                 value={harness}
-                onChange={(event) => setHarness(event.target.value)}
+                onChange={(event) => { setHarness(event.target.value); if (event.target.value === "opencode") picker.refresh(); }}
               >
                 <option value="claude">claude</option>
                 <option value="codex">codex</option>
                 <option value="agy">agy</option>
+                <option value="opencode">OpenCode</option>
                 <option value="shell">shell</option>
                 <option value="docker">docker</option>
               </Select>
@@ -82,7 +90,7 @@ export function SpawnSubAgentDialog({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          {harness === "opencode" ? <ModelConnectionPicker id="spawn-model-connection" picker={picker} defaultName="Project default" /> : <div className="flex flex-col gap-1.5">
             <Label htmlFor="spawn-account">Account</Label>
             <Select
               id="spawn-account"
@@ -96,7 +104,7 @@ export function SpawnSubAgentDialog({
                 </option>
               ))}
             </Select>
-          </div>
+          </div>}
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="spawn-worktree">Worktree path</Label>

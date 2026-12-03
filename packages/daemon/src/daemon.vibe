@@ -107,7 +107,25 @@ import {
   parseSshTarget,
   type SshHostRecord,
 } from "./remote.ts"
+import { getModelConnection, prepareOpenCodeConnection, releaseModelSession, ModelConnectionError } from "./modelConnections.ts"
 import { CorruptMachineStateError, DaemonStore } from "./store.ts"
+import {
+  FusionAdapterError,
+  REQUIRED_FUSION_PANEL,
+  executeSmithersFusionReview,
+  extractProjectDiff,
+  isValidFusionRunId,
+  parseFusionDiffScope,
+  parseFusionJudge,
+  probeFusionCapabilities,
+  providerDisplayName,
+  type FusionAdapterOptions,
+  type FusionProjectOverviewResponse,
+  type FusionProviderAuthStatus,
+  type FusionReviewDetailResponse,
+  type FusionReviewRun,
+  type FusionReviewStartResponse,
+} from "./fusions.ts"
 import {
   SmithersAdapterError,
   fireProjectAutomation,
@@ -227,6 +245,7 @@ export interface VibemuxDaemonOptions {
   readonly sshBinary?: string
   readonly claudeBinary?: string
   readonly codexBinary?: string
+  readonly openCodeBinary?: string
   readonly remoteTaskTimeoutMs?: number
   readonly chatsWatchIntervalMs?: number
   readonly harnessesOverride?: readonly HarnessInfo[]
@@ -241,6 +260,10 @@ export interface VibemuxDaemonOptions {
   readonly controlLeaseTtlMs?: number
   readonly smithersBinary?: string
   readonly smithersSchedulerStaleMs?: number
+  readonly fusionsBinary?: string
+  readonly fusionTimeoutMs?: number
+  readonly fusionProviderAuthOverride?: readonly FusionProviderAuthStatus[]
+  readonly fusionSkipCapabilityCache?: boolean
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -450,6 +473,8 @@ function safeMessage(error: unknown): string {
 
 function toDaemonError(error: unknown, status = 500, code = "INTERNAL_ERROR"): DaemonError {
   if (error instanceof DaemonError) return error
+  if (error instanceof ModelConnectionError) return new DaemonError({ status: error.status, code: error.code, message: error.message })
+  if (error instanceof FusionAdapterError) return new DaemonError({ status: error.status, code: error.code, message: error.message })
   if (error instanceof CorruptMachineStateError) {
     return new DaemonError({ status: 500, code: "CORRUPT_MACHINE_STATE", message: safeMessage(error) })
   }
@@ -825,6 +850,7 @@ export class VibemuxDaemon {
   private readonly sshBinary: string | undefined
   private readonly claudeBinary: string | undefined
   private readonly codexBinary: string | undefined
+  private readonly openCodeBinary: string | undefined
   private readonly remoteTaskTimeoutMs: number | undefined
   private readonly chatsWatchIntervalMs: number
   private readonly coordinatorUsePty: boolean | undefined
@@ -839,6 +865,11 @@ export class VibemuxDaemon {
   private readonly controlLeaseTtlMs: number
   private readonly smithersBinary: string | undefined
   private readonly smithersSchedulerStaleMs: number | undefined
+  private readonly fusionsBinary: string | undefined
+  private readonly fusionTimeoutMs: number | undefined
+  private readonly fusionProviderAuthOverride: readonly FusionProviderAuthStatus[] | undefined
+  private readonly fusionSkipCapabilityCache: boolean | undefined
+  private readonly fusionFibers = new Map<Fiber.Fiber<void, never>, AbortController>()
   private shuttingDown = false
   private lastQuotaClockMs: number
 
@@ -852,6 +883,7 @@ export class VibemuxDaemon {
     this.sshBinary = options.sshBinary
     this.claudeBinary = options.claudeBinary
     this.codexBinary = options.codexBinary
+    this.openCodeBinary = options.openCodeBinary
     this.remoteTaskTimeoutMs = options.remoteTaskTimeoutMs
     this.chatsWatchIntervalMs = Math.max(50, Math.floor(options.chatsWatchIntervalMs ?? DEFAULT_CHATS_WATCH_INTERVAL_MS))
     this.coordinatorUsePty = options.coordinatorUsePty
@@ -866,8 +898,13 @@ export class VibemuxDaemon {
     this.controlLeaseTtlMs = Math.max(50, Math.floor(options.controlLeaseTtlMs ?? DEFAULT_CONTROL_LEASE_TTL_MS))
     this.smithersBinary = options.smithersBinary
     this.smithersSchedulerStaleMs = options.smithersSchedulerStaleMs
+    this.fusionsBinary = options.fusionsBinary
+    this.fusionTimeoutMs = options.fusionTimeoutMs
+    this.fusionProviderAuthOverride = options.fusionProviderAuthOverride
+    this.fusionSkipCapabilityCache = options.fusionSkipCapabilityCache
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
+    this.store.failInterruptedFusionReviews()
     this.checkpointsDir = boot.checkpointsDir
     this.quotaMachine = boot.quotaMachine
     this.sessionMachine = boot.sessionMachine
@@ -1810,11 +1847,21 @@ export class VibemuxDaemon {
     return undefined
   }
 
+  private effect validateModelConnectionEffect(harness: HarnessId, id: string | undefined): (string | undefined)!DaemonError {
+    if (id === undefined) return undefined
+    if (harness !== "opencode") {
+      throw new DaemonError({ status: 400, code: "INVALID_MODEL_HARNESS", message: "Saved model connections require the OpenCode harness." })
+    }
+    const connection = try runSyncStep(() => getModelConnection(this.store.dataDir, id))
+    return connection.id
+  }
+
   effect registerProjectEffect(input: {
     readonly id?: string
     readonly name: string
     readonly rootPath: string
     readonly harness?: string
+    readonly modelConnectionId?: string
     readonly defaultBranch?: string
     readonly autoMerge?: boolean
   }): { readonly project: ProjectRecord; readonly rootSession: SessionRecord }!DaemonError {
@@ -1839,11 +1886,12 @@ export class VibemuxDaemon {
     const rawBranch = input.defaultBranch?.trim() || "develop"
     const defaultBranch = try runSyncStep(() => assertSafeGitRef(rawBranch), 400, "INVALID_GIT_REF")
     const autoMerge = Boolean(input.autoMerge)
-    const harness = parseHarnessId(input.harness ?? "claude")
+    const harness = parseHarnessId(input.harness ?? (input.modelConnectionId ? "opencode" : "claude"))
     if (harness === undefined) {
       throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
     }
 
+    const modelConnectionId = try this.validateModelConnectionEffect(harness, input.modelConnectionId)
     const pickedAccount = try this.pickAccountForHarnessEffect(harness)
 
     try sendMachine(
@@ -1875,6 +1923,7 @@ export class VibemuxDaemon {
           parentId: "",
           rootId: projectId,
           harness,
+          modelConnectionId,
           permissionMode: "supervised",
           accountId: pickedAccount?.id ?? "",
           worktreePath: rootPath,
@@ -1906,6 +1955,7 @@ export class VibemuxDaemon {
     readonly name: string
     readonly rootPath: string
     readonly harness?: string
+    readonly modelConnectionId?: string
     readonly defaultBranch?: string
     readonly autoMerge?: boolean
   }): Promise<{ readonly project: ProjectRecord; readonly rootSession: SessionRecord }> {
@@ -1917,6 +1967,7 @@ export class VibemuxDaemon {
     readonly projectId: string
     readonly parentId?: string
     readonly harness?: string
+    readonly modelConnectionId?: string
     readonly permissionMode?: string
     readonly accountId?: string
     readonly worktreePath?: string
@@ -1932,7 +1983,7 @@ export class VibemuxDaemon {
     if (!project) {
       throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${input.projectId}" not found` })
     }
-    const harness = parseHarnessId(input.harness ?? "shell")
+    const harness = parseHarnessId(input.harness ?? (input.modelConnectionId ? "opencode" : "shell"))
     if (harness === undefined) {
       throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
     }
@@ -1978,6 +2029,15 @@ export class VibemuxDaemon {
       throw new DaemonError({ status: 400, code: "INVALID_WORKDIR", message: `Working directory does not exist: ${worktreePath}` })
     }
 
+    const root = harness === "opencode" && !input.modelConnectionId
+      ? try runSyncStep(() => this.store.getSession(project.rootSessionId)) : undefined
+    const modelConnectionId = try this.validateModelConnectionEffect(harness, input.modelConnectionId ?? root?.modelConnectionId)
+    if (modelConnectionId && (input.command !== undefined || input.args !== undefined)) {
+      throw new DaemonError({ status: 400, code: "INVALID_OPENCODE_COMMAND", message: "A saved model connection uses the OpenCode interactive command." })
+    }
+    if (harness === "opencode" && input.accountId) {
+      throw new DaemonError({ status: 400, code: "INVALID_ACCOUNT", message: "Select an OpenCode model connection for this session." })
+    }
     const account = input.accountId?.trim()
       ? try this.getAccountByIdEffect(input.accountId.trim())
       : try this.pickAccountForHarnessEffect(harness)
@@ -2001,6 +2061,7 @@ export class VibemuxDaemon {
           parentId: input.parentId?.trim() || project.rootSessionId,
           rootId: project.rootSessionId,
           harness,
+          modelConnectionId,
           permissionMode,
           accountId: account?.id ?? "",
           worktreePath,
@@ -2057,6 +2118,7 @@ export class VibemuxDaemon {
     readonly projectId: string
     readonly parentId?: string
     readonly harness?: string
+    readonly modelConnectionId?: string
     readonly permissionMode?: string
     readonly accountId?: string
     readonly worktreePath?: string
@@ -2080,7 +2142,10 @@ export class VibemuxDaemon {
     spec: SessionSpawnSpec,
     extraEnv?: Record<string, string>,
   ): PtySessionHandle!DaemonError {
-    const handle = try runSyncStep(
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    const selectedConnection = harness === "opencode" ? session?.modelConnectionId : undefined
+    const connection = selectedConnection ? try runSyncStep(() => prepareOpenCodeConnection(this.store.dataDir, selectedConnection, sessionId)) : undefined
+    const handle = try Effect.onError(runSyncStep(
       () =>
         new PtySessionHandle({
           sessionId,
@@ -2096,7 +2161,9 @@ export class VibemuxDaemon {
           dockerImage: spec.dockerImage,
           usePty: spec.usePty,
           daemonUrl: `http://127.0.0.1:${String(this.port)}`,
-          extraEnv,
+          daemonDataDir: this.store.dataDir,
+          openCodeBinary: this.openCodeBinary,
+          extraEnv: connection ? { ...extraEnv, ...connection.env } : extraEnv,
           onOutput: (payload) => {
             this.scheduleSessionEvent(sessionId, this.handlePtyOutputEffect(sessionId, projectId, payload))
           },
@@ -2104,7 +2171,7 @@ export class VibemuxDaemon {
             this.scheduleSessionEvent(sessionId, this.handlePtyExitEffect(sessionId, handle))
           },
         }),
-    )
+    ), () => Effect.sync(() => releaseModelSession(this.store.dataDir, sessionId)))
     this.ptys.set(sessionId, handle)
     const current = try runSyncStep(() => this.store.getSession(sessionId))
     if (current) {
@@ -2221,10 +2288,15 @@ export class VibemuxDaemon {
     }
   }
 
+  private detachPty(sessionId: string): void {
+    this.ptys.delete(sessionId)
+    releaseModelSession(this.store.dataDir, sessionId)
+  }
+
   private effect handlePtyExitEffect(sessionId: string, exitingHandle: PtySessionHandle): void!DaemonError {
     if (this.store.isClosed()) return
     if (this.ptys.get(sessionId) !== exitingHandle) return
-    this.ptys.delete(sessionId)
+    this.detachPty(sessionId)
     this.activeOscWorkingSessions.delete(sessionId)
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
@@ -3092,7 +3164,7 @@ export class VibemuxDaemon {
     const handle = this.ptys.get(sessionId)
     if (handle) {
       try runAsyncStep(() => handle.stop())
-      this.ptys.delete(sessionId)
+      this.detachPty(sessionId)
     }
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
@@ -3145,7 +3217,7 @@ export class VibemuxDaemon {
     const handle = this.ptys.get(sessionId)
     if (handle) {
       try runAsyncStep(() => handle.stop())
-      this.ptys.delete(sessionId)
+      this.detachPty(sessionId)
     }
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
@@ -3522,7 +3594,7 @@ export class VibemuxDaemon {
       effect {
         if (oldHandle) {
           try runAsyncStep(() => oldHandle.stop(800))
-          this.ptys.delete(sessionId)
+          this.detachPty(sessionId)
         }
         const spec = this.spawnSpecs.get(sessionId) ?? {}
         return try this.attachLivePtyEffect(
@@ -3585,7 +3657,7 @@ export class VibemuxDaemon {
     const handle = this.ptys.get(sessionId)
     if (handle) {
       try runAsyncStep(() => handle.stop(800))
-      this.ptys.delete(sessionId)
+      this.detachPty(sessionId)
     }
     const safeReason = scrubSecrets(reason) || "QuotaExhausted"
     const accepted = try this.tryReportSessionStatusEffect(sessionId, "SessionBlocked", safeReason)
@@ -4513,7 +4585,7 @@ export class VibemuxDaemon {
 
     const localClis: string[] = []
     for (const h of this.harnessesCache) {
-      if (h.available && (h.id === "claude" || h.id === "codex" || h.id === "agy")) {
+      if (h.available && (h.id === "claude" || h.id === "codex" || h.id === "agy" || h.id === "opencode")) {
         localClis.push(h.id)
       }
     }
@@ -5259,6 +5331,237 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.fireProjectAutomationEffect(projectId, triggerId, occurrence))
   }
 
+  private buildFusionOptions(): FusionAdapterOptions {
+    return {
+      ...(this.fusionsBinary !== undefined ? { fusionsBinary: this.fusionsBinary } : {}),
+      ...(this.claudeBinary !== undefined ? { claudeBinary: this.claudeBinary } : {}),
+      ...(this.codexBinary !== undefined ? { codexBinary: this.codexBinary } : {}),
+      ...(this.fusionTimeoutMs !== undefined ? { timeoutMs: this.fusionTimeoutMs } : {}),
+      ...(this.fusionProviderAuthOverride !== undefined ? { providerAuthOverride: this.fusionProviderAuthOverride } : {}),
+      ...(this.fusionSkipCapabilityCache !== undefined ? { skipCapabilityCache: this.fusionSkipCapabilityCache } : {}),
+    }
+  }
+
+  effect getProjectFusionsEffect(
+    projectIdRaw: string | undefined,
+    scopeRaw?: string,
+  ): FusionProjectOverviewResponse!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectIdRaw)
+    const scope = try runSyncStep(() => parseFusionDiffScope(scopeRaw))
+    const fusionOptions = this.buildFusionOptions()
+    const [fusion, extracted] = try runAsyncStep(
+      () => Promise.all([probeFusionCapabilities(fusionOptions), extractProjectDiff(project.rootPath, scope)]), 502, "FUSION_ERROR",
+    )
+    const runs = try runSyncStep(() => this.store.listFusionReviews(project.id, 20))
+    return {
+      ok: true,
+      projectId: project.id,
+      projectName: project.name,
+      projectRoot: project.rootPath,
+      fusion,
+      diffPreview: extracted.preview,
+      runs,
+    }
+  }
+
+  async getProjectFusions(
+    projectId: string | undefined,
+    scope?: string,
+  ): Promise<FusionProjectOverviewResponse> {
+    return runDaemonPromise(this.getProjectFusionsEffect(projectId, scope))
+  }
+
+  effect getFusionReviewEffect(runIdRaw: string, projectId: string | undefined): FusionReviewDetailResponse!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectId)
+    const runId = runIdRaw.trim()
+    if (!(try runSyncStep(() => isValidFusionRunId(runId)))) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_FUSION_RUN_ID",
+        message: `Invalid fusion run ID: ${JSON.stringify(runIdRaw)}`,
+      })
+    }
+    const run = try runSyncStep(() => this.store.getFusionReview(runId))
+    if (!run || run.projectId !== project.id) {
+      throw new DaemonError({
+        status: 404,
+        code: "FUSION_RUN_NOT_FOUND",
+        message: `Fusion review run "${runId}" not found`,
+      })
+    }
+    return { ok: true, run }
+  }
+
+  async getFusionReview(runId: string, projectId: string | undefined): Promise<FusionReviewDetailResponse> {
+    return runDaemonPromise(this.getFusionReviewEffect(runId, projectId))
+  }
+
+  effect startProjectFusionReviewEffect(input: {
+    readonly projectId?: string
+    readonly scope?: string
+    readonly diffHash: string
+    readonly idempotencyKey: string
+    readonly judge?: string
+  }): FusionReviewStartResponse!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(input.projectId)
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (idempotencyKey.length === 0 || idempotencyKey.length > 128) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_IDEMPOTENCY_KEY",
+        message: "idempotencyKey must be a non-empty string (max 128 chars)",
+      })
+    }
+    const diffHash = input.diffHash
+    if (!/^(?:[a-f0-9]{16}|[a-f0-9]{64})$/.test(diffHash)) {
+      throw new DaemonError({ status: 400, code: "INVALID_DIFF_HASH", message: "Request a new diff preview before starting a review." })
+    }
+    if (!input.scope?.trim()) {
+      throw new DaemonError({ status: 400, code: "INVALID_DIFF_SCOPE", message: "An explicit diff scope is required to start a review." })
+    }
+    const parsed = try runSyncStep(() => ({ scope: parseFusionDiffScope(input.scope), judge: parseFusionJudge(input.judge) }))
+    const request = { projectId: project.id, scope: parsed.scope, judgeModel: parsed.judge, idempotencyKey, diffHash }
+    const retry = try runSyncStep(() => this.store.findFusionRetry(request))
+    if (retry) return { ok: true, run: retry, deduplicated: true }
+
+    const fusionOptions = this.buildFusionOptions()
+    const [capability, extracted] = try runAsyncStep(
+      () => Promise.all([probeFusionCapabilities(fusionOptions), extractProjectDiff(project.rootPath, parsed.scope)]), 502, "FUSION_ERROR",
+    )
+
+    if (!extracted.preview.hasDiff) {
+      throw new DaemonError({
+        status: 400,
+        code: "EMPTY_DIFF",
+        message: extracted.preview.reason ?? "No local diff found to review for this project.",
+      })
+    }
+
+    if (diffHash !== extracted.preview.diffHash) {
+      throw new DaemonError({ status: 409, code: "FUSION_DIFF_CHANGED", message: "The diff changed since the preview. Refresh the preview before starting a review." })
+    }
+
+    if (!capability.available) {
+      throw new DaemonError({
+        status: capability.status === "providers_unavailable" ? 409 : 503,
+        code: capability.status === "providers_unavailable" ? "FUSION_PROVIDERS_UNAVAILABLE" : "FUSION_UNAVAILABLE",
+        message: capability.reason ?? "Smithers Fusions is unavailable on this Mac.",
+      })
+    }
+
+    const now = Date.now()
+    const runId = `fusion-${randomHex(16)}`
+    const initialRun = try runSyncStep((): FusionReviewRun => ({
+      id: runId,
+      projectId: project.id,
+      idempotencyKey,
+      scope: parsed.scope,
+      diffHash: extracted.preview.diffHash,
+      diffSummary: extracted.preview.summary,
+      filesChanged: extracted.preview.filesChanged,
+      insertions: extracted.preview.insertions,
+      deletions: extracted.preview.deletions,
+      files: extracted.preview.files,
+      truncated: extracted.preview.truncated,
+      panel: REQUIRED_FUSION_PANEL,
+      judgeModel: parsed.judge,
+      status: "running",
+      panelists: REQUIRED_FUSION_PANEL.map((m) => ({
+        model: m,
+        displayName: providerDisplayName(m),
+        status: "running",
+        succeeded: false,
+        answer: "",
+        confidence: null,
+        error: null,
+      })),
+      judge: {
+        model: parsed.judge,
+        displayName: providerDisplayName(parsed.judge),
+        status: "running",
+        succeeded: false,
+        synthesis: "",
+        judgment: null,
+        error: null,
+      },
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    }))
+    if (this.shuttingDown) {
+      throw new DaemonError({ status: 503, code: "DAEMON_SHUTTING_DOWN", message: "The daemon is shutting down." })
+    }
+    const reserved = try runSyncStep(() => this.store.reserveFusionReview(initialRun))
+    if (reserved.deduplicated) return reserved
+    this.emitChange("automations.update")
+
+    this.spawnFusionReview(initialRun, project, extracted.diffText, fusionOptions)
+    return reserved
+  }
+
+  private spawnFusionReview(initialRun: FusionReviewRun, project: ProjectRecord, diffText: string, fusionOptions: FusionAdapterOptions): void {
+    const runId = initialRun.id
+    const controller = new AbortController()
+    const fiber = runFork(
+      effect {
+        const outcome = Effect.tryPromise(() =>
+          executeSmithersFusionReview({
+            runId,
+            projectName: project.name,
+            projectRoot: project.rootPath,
+            scope: initialRun.scope,
+            files: initialRun.files,
+            diffText,
+            truncated: initialRun.truncated,
+            judge: initialRun.judgeModel,
+            options: fusionOptions,
+            signal: controller.signal,
+          }),
+        ) catch (err) => ({
+          status: "failed" as const,
+          panelists: initialRun.panelists.map((panelist) => ({ ...panelist, status: "failed" as const, error: safeMessage(err) })),
+          judge: { ...initialRun.judge, status: "failed" as const, error: safeMessage(err) },
+          error: safeMessage(err),
+        })
+        if (this.shuttingDown) return
+        const doneAt = Date.now()
+        const finishedRun: FusionReviewRun = {
+          ...initialRun,
+          status: outcome.status,
+          panelists: outcome.panelists,
+          judge: outcome.judge,
+          error: outcome.error,
+          updatedAt: doneAt,
+          completedAt: doneAt,
+        }
+        Effect.try(() => {
+          this.store.upsertFusionReview(finishedRun)
+          this.store.trimFusionHistory(finishedRun.projectId)
+          this.store.appendAudit(
+            outcome.status === "completed" ? "automations.fusion.completed" : "automations.fusion.failed",
+            `Review ${runId} (${initialRun.projectId}) ${outcome.status}${outcome.error ? `: ${outcome.error.slice(0, 160)}` : ""}`,
+          )
+        }) catch () => undefined
+        this.emitChange("automations.update")
+      },
+    )
+    this.fusionFibers.set(fiber, controller)
+    void Effect.runPromise(Fiber.await(fiber)).finally(() => {
+      this.fusionFibers.delete(fiber)
+    })
+  }
+
+  async startProjectFusionReview(input: {
+    readonly projectId?: string
+    readonly scope?: string
+    readonly diffHash: string
+    readonly idempotencyKey: string
+    readonly judge?: string
+  }): Promise<FusionReviewStartResponse> {
+    return runDaemonPromise(this.startProjectFusionReviewEffect(input))
+  }
+
   effect readDiscoveredChatEffect(sourceRaw: string, idRaw: string, maxMessages?: number): DiscoveredChatDetail!DaemonError {
     const source = parseDiscoveredChatSource(sourceRaw)
     if (source === undefined) {
@@ -5922,7 +6225,7 @@ export class VibemuxDaemon {
       const newHandle = try Effect.ensuring(
         effect {
           try runAsyncStep(() => liveHandle.stop(800))
-          this.ptys.delete(VIBE_COORDINATOR_ID)
+          this.detachPty(VIBE_COORDINATOR_ID)
           this.coordinatorBootstrapped = false
           return try this.attachLivePtyEffect(
             VIBE_COORDINATOR_ID,
@@ -6168,6 +6471,12 @@ export class VibemuxDaemon {
       this.notificationFibers.delete(fiber)
       try Fiber.interrupt(fiber)
     }
+    const fusionJobs = [...this.fusionFibers.entries()]
+    for (const [, controller] of fusionJobs) controller.abort()
+    for (const [fiber] of fusionJobs) {
+      try Fiber.await(fiber)
+    }
+    Effect.try(() => this.store.failInterruptedFusionReviews("Fusion review stopped when the daemon shut down. Retry to run it again.")) catch () => undefined
     if (this.harnessProbeFiber !== null) {
       const fiber = this.harnessProbeFiber
       this.harnessProbeFiber = null
@@ -6176,10 +6485,10 @@ export class VibemuxDaemon {
     for (const sessionId of [...this.coalesceBuffers.keys()]) {
       this.flushCoalescedStream(sessionId)
     }
-    for (const handle of this.ptys.values()) {
+    for (const [sessionId, handle] of this.ptys) {
       Effect.tryPromise(() => handle.stop(800)) catch () => undefined
+      this.detachPty(sessionId)
     }
-    this.ptys.clear()
     Effect.try(() => this.store.close()) catch () => undefined
   }
 

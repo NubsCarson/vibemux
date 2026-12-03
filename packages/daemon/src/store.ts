@@ -14,6 +14,7 @@ import {
 } from "@vibemux/core";
 import { getAttachmentKind, parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
 import type { AntigravityContinueReceipt } from "./antigravityBridge.ts";
+import { FusionAdapterError, type FusionReviewRun, type FusionReviewStartResponse } from "./fusions.ts";
 import {
   VIBE_COORDINATOR_ID,
   parseSafetyPostureId,
@@ -163,6 +164,7 @@ function mapSessionRow(row: SqlRow): Omit<SessionRecord, "alive" | "recentOutput
     parentId: asString(row.parent_id),
     rootId: asString(row.root_id),
     harness,
+    ...(asString(row.model_connection_id) ? { modelConnectionId: asString(row.model_connection_id) } : {}),
     permissionMode,
     accountId: asString(row.account_id),
     worktreePath: asString(row.worktree_path),
@@ -499,6 +501,26 @@ CREATE TABLE IF NOT EXISTS antigravity_continue_dedup (
   sent_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS fusion_reviews (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL,
+  diff_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS fusion_review_requests (
+  idempotency_key TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO fusion_review_requests (idempotency_key, run_id)
+SELECT idempotency_key, id FROM fusion_reviews;
+CREATE INDEX IF NOT EXISTS idx_fusion_reviews_project_created ON fusion_reviews(project_id, created_at DESC);
+
 DROP INDEX IF EXISTS idx_checkpoints_session_turn;
 DROP INDEX IF EXISTS idx_audit_ts;
 DROP INDEX IF EXISTS idx_sessions_project;
@@ -557,6 +579,7 @@ export class DaemonStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(SCHEMA_SQL);
     this.ensureColumn("sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'supervised'");
+    this.ensureColumn("sessions", "model_connection_id", "TEXT");
     this.ensureColumn("nodes", "allowed_capabilities_json", "TEXT");
     this.ensureColumn("bridge_tasks", "decided_by", "TEXT NOT NULL DEFAULT 'ActorAgent'");
     this.db
@@ -751,12 +774,13 @@ export class DaemonStore {
     this.db
       .prepare(
         `INSERT INTO sessions (
-           id, project_id, parent_id, root_id, harness, permission_mode, account_id, worktree_path, branch,
+           id, project_id, parent_id, root_id, harness, permission_mode, model_connection_id, account_id, worktree_path, branch,
            status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            harness = excluded.harness,
            permission_mode = excluded.permission_mode,
+           model_connection_id = excluded.model_connection_id,
            account_id = excluded.account_id,
            worktree_path = excluded.worktree_path,
            branch = excluded.branch,
@@ -775,6 +799,7 @@ export class DaemonStore {
         session.rootId,
         session.harness,
         session.permissionMode,
+        session.modelConnectionId ?? null,
         session.accountId,
         session.worktreePath,
         session.branch,
@@ -1506,5 +1531,133 @@ export class DaemonStore {
         receipt.queuedWhileActive ? 1 : 0,
         receipt.sentAt,
       );
+  }
+
+  upsertFusionReview(run: FusionReviewRun): void {
+    this.db
+      .prepare(
+        `INSERT INTO fusion_reviews (
+           id, project_id, idempotency_key, scope, diff_hash, status, payload_json, created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at,
+           completed_at = excluded.completed_at`,
+      )
+      .run(
+        run.id,
+        run.projectId,
+        run.idempotencyKey,
+        run.scope,
+        run.diffHash,
+        run.status,
+        JSON.stringify(run),
+        run.createdAt,
+        run.updatedAt,
+        run.completedAt ?? null,
+      );
+  }
+
+  private parseFusionReviewRow(row: SqlRow | undefined): FusionReviewRun | undefined {
+    if (!row) return undefined;
+    const raw = asString(row.payload_json);
+    if (raw.length === 0) return undefined;
+    try {
+      return JSON.parse(raw) as FusionReviewRun;
+    } catch {
+      return undefined;
+    }
+  }
+
+  getFusionReview(id: string): FusionReviewRun | undefined {
+    const row = this.db
+      .prepare("SELECT payload_json FROM fusion_reviews WHERE id = ?")
+      .get(id) as SqlRow | undefined;
+    return this.parseFusionReviewRow(row);
+  }
+
+  findFusionRetry(request: Pick<FusionReviewRun, "projectId" | "scope" | "judgeModel" | "diffHash" | "idempotencyKey">): FusionReviewRun | undefined {
+    const row = this.db.prepare("SELECT run_id FROM fusion_review_requests WHERE idempotency_key = ?")
+      .get(request.idempotencyKey) as SqlRow | undefined;
+    if (!row) return undefined;
+    const run = this.getFusionReview(asString(row.run_id));
+    if (!run) {
+      throw new FusionAdapterError(410, "FUSION_REVIEW_EXPIRED", "This request already ran and its review has expired.");
+    }
+    if (run.projectId !== request.projectId || run.scope !== request.scope || run.judgeModel !== request.judgeModel || run.diffHash !== request.diffHash) {
+      throw new FusionAdapterError(409, "IDEMPOTENCY_CONFLICT", "This request key is already bound to a different review.");
+    }
+    return run;
+  }
+
+  reserveFusionReview(request: FusionReviewRun): FusionReviewStartResponse {
+    return this.runInTransaction(() => {
+      const retry = this.findFusionRetry(request);
+      if (retry) return { ok: true, run: retry, deduplicated: true };
+      const row = this.db.prepare(`SELECT payload_json FROM fusion_reviews
+        WHERE project_id = ? AND scope = ? AND diff_hash = ? AND status = 'running'
+        AND json_extract(payload_json, '$.judgeModel') = ? LIMIT 1`)
+        .get(request.projectId, request.scope, request.diffHash, request.judgeModel) as SqlRow | undefined;
+      const running = this.parseFusionReviewRow(row);
+      const run = running ?? request;
+      if (!running) {
+        this.upsertFusionReview(run);
+        this.appendAudit("automations.fusion.start", `Started Review with Claude + Codex (${run.id}, scope=${run.scope}, judge=${run.judgeModel}) for project ${run.projectId}`);
+      }
+      this.db.prepare("INSERT INTO fusion_review_requests (idempotency_key, run_id) VALUES (?, ?)").run(request.idempotencyKey, run.id);
+      return { ok: true, run, deduplicated: running !== undefined };
+    });
+  }
+
+  trimFusionHistory(projectId: string): void {
+    this.db.prepare(`DELETE FROM fusion_reviews WHERE id IN (
+      SELECT id FROM fusion_reviews WHERE project_id = ? AND status != 'running'
+      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 20
+    )`).run(projectId);
+  }
+
+  listFusionReviews(projectId: string, limit = 20): FusionReviewRun[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT payload_json FROM fusion_reviews WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(projectId, safeLimit) as SqlRow[];
+    const runs: FusionReviewRun[] = [];
+    for (const row of rows) {
+      const parsed = this.parseFusionReviewRow(row);
+      if (parsed) runs.push(parsed);
+    }
+    return runs;
+  }
+
+  failInterruptedFusionReviews(reason = "Fusion review was interrupted by daemon restart. Retry to run it again."): number {
+    const rows = this.db
+      .prepare("SELECT payload_json FROM fusion_reviews WHERE status = 'running'")
+      .all() as SqlRow[];
+    let count = 0;
+    const now = Date.now();
+    for (const row of rows) {
+      const parsed = this.parseFusionReviewRow(row);
+      if (!parsed) continue;
+      const errMsg = reason;
+      const updated: FusionReviewRun = {
+        ...parsed,
+        status: "failed",
+        error: errMsg,
+        updatedAt: now,
+        completedAt: now,
+        panelists: parsed.panelists.map((p) =>
+          p.status === "running" ? { ...p, status: "failed", succeeded: false, error: errMsg } : p,
+        ),
+        judge:
+          parsed.judge.status === "running"
+            ? { ...parsed.judge, status: "failed", succeeded: false, error: errMsg }
+            : parsed.judge,
+      };
+      this.upsertFusionReview(updated);
+      this.trimFusionHistory(updated.projectId);
+      count += 1;
+    }
+    return count;
   }
 }

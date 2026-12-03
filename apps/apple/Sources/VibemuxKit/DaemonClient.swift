@@ -373,12 +373,14 @@ public actor DaemonClient {
         rootPath: String,
         harness: HarnessId? = nil,
         defaultBranch: String? = nil,
-        autoMerge: Bool? = nil
+        autoMerge: Bool? = nil,
+        modelConnectionId: String? = nil
     ) async throws -> RegisterProjectResponse {
         struct Body: Encodable {
             let name: String
             let rootPath: String
             let harness: String?
+            let modelConnectionId: String?
             let defaultBranch: String?
             let autoMerge: Bool?
         }
@@ -386,6 +388,7 @@ public actor DaemonClient {
             name: name,
             rootPath: rootPath,
             harness: harness?.rawValue,
+            modelConnectionId: harness == .opencode ? modelConnectionId?.nilIfEmpty : nil,
             defaultBranch: defaultBranch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             autoMerge: autoMerge
         )
@@ -399,12 +402,14 @@ public actor DaemonClient {
         permissionMode: PermissionMode? = nil,
         accountId: String? = nil,
         branch: String? = nil,
-        worktreePath: String? = nil
+        worktreePath: String? = nil,
+        modelConnectionId: String? = nil
     ) async throws -> SessionRecord {
         struct Body: Encodable {
             let projectId: String
             let parentId: String?
             let harness: String?
+            let modelConnectionId: String?
             let permissionMode: String?
             let accountId: String?
             let branch: String?
@@ -414,6 +419,7 @@ public actor DaemonClient {
             projectId: projectId,
             parentId: parentId?.nilIfEmpty,
             harness: harness?.rawValue,
+            modelConnectionId: harness == .opencode ? modelConnectionId?.nilIfEmpty : nil,
             permissionMode: permissionMode?.rawValue,
             accountId: accountId?.nilIfEmpty,
             branch: branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
@@ -1587,6 +1593,65 @@ public actor DaemonClient {
             path: "/api/chats/discovered/antigravity/\(encodedId)/continue",
             body: body,
             timeoutInterval: 25
+        )
+    }
+
+    func fetchModelConnections() async throws -> [ModelConnection] {
+        let result: ModelConnectionsResponse = try await send(method: "GET", path: "/api/model-connections")
+        return result.connections
+    }
+
+    func saveModelConnection(_ draft: ModelConnectionDraft, host: String) async throws -> ModelConnection {
+        try requireModelConnectionHost(host)
+        if let message = draft.validationMessage(daemonURL: config.baseURL) {
+            throw DaemonClientError.networkError(message)
+        }
+        let id = draft.original?.id
+        let path = "/api/model-connections" + (id.map { "/" + encodeStrictPathSegment($0) } ?? "")
+        let result: ModelConnectionResponse = try await send(method: id == nil ? "POST" : "PATCH", path: path, body: draft.mutation)
+        return result.connection
+    }
+
+    private func requireModelConnectionHost(_ host: String) throws {
+        guard host == config.baseURL else {
+            throw DaemonClientError.networkError("The paired daemon changed. Reopen Model Connections on the current host.")
+        }
+    }
+
+    func checkModelConnection(_ connection: ModelConnection, host: String) async throws {
+        struct Probe: Decodable { let ok: Bool; let modelId: String }
+        try requireModelConnectionHost(host)
+        let result: Probe = try await send(method: "POST", path: "/api/model-connections/\(encodeStrictPathSegment(connection.id))/test",
+                                           timeoutInterval: 20)
+        guard result.ok, result.modelId == connection.modelId else {
+            throw DaemonClientError.decodingError("The endpoint did not confirm the selected model ID.")
+        }
+    }
+
+    func deleteModelConnection(_ id: String, host: String) async throws {
+        try requireModelConnectionHost(host)
+        struct Acknowledgement: Decodable { let ok: Bool }
+        let result: Acknowledgement = try await send(method: "DELETE", path: "/api/model-connections/\(encodeStrictPathSegment(id))")
+        guard result.ok else { throw DaemonClientError.decodingError("The host did not confirm deletion.") }
+    }
+
+    func fetchFusions(projectId: String, scope: FusionScope) async throws -> FusionOverview {
+        try await send(
+            method: "GET", path: "/api/automations/fusions",
+            queryItems: [URLQueryItem(name: "projectId", value: projectId), URLQueryItem(name: "scope", value: scope.rawValue)],
+            timeoutInterval: 25
+        )
+    }
+
+    func startFusionReview(_ request: FusionReviewRequest) async throws -> FusionRunResponse {
+        try await send(method: "POST", path: "/api/automations/fusions", body: request, timeoutInterval: 25)
+    }
+
+    func fetchFusionRun(projectId: String, id: String) async throws -> FusionRunResponse {
+        try await send(
+            method: "GET", path: "/api/automations/fusions/\(encodeStrictPathSegment(id))",
+            queryItems: [URLQueryItem(name: "projectId", value: projectId)],
+            timeoutInterval: 15
         )
     }
 

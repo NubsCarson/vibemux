@@ -168,6 +168,7 @@ export interface SessionRecord {
   readonly parentId: string
   readonly rootId: string
   readonly harness: HarnessId
+  readonly modelConnectionId?: string
   readonly permissionMode: PermissionMode
   readonly accountId: string
   readonly worktreePath: string
@@ -448,6 +449,7 @@ export function harnessIdToCoreKind(harness: HarnessId): Session.HarnessKind {
     when "claude": "HarnessClaude";
     when "codex": "HarnessCodex";
     when "agy": "HarnessAntigravity";
+    when "opencode": "HarnessOpenCode";
     when "shell": "HarnessShell";
     when "docker": "HarnessShell";
   }
@@ -458,6 +460,7 @@ export function harnessIdToProviderId(harness: HarnessId): ProviderId | undefine
     when "claude": "anthropic";
     when "codex": "openai";
     when "agy": "google";
+    when "opencode": undefined;
     when "shell": undefined;
     when "docker": undefined;
   }

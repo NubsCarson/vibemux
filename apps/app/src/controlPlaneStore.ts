@@ -276,6 +276,7 @@ export interface VoiceStoreMethods {
 }
 
 export interface ControlPlaneStore extends VoiceStoreMethods {
+  readonly loadModelConnections: NonNullable<ControlPlaneTransport["fetchModelConnections"]>;
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ControlPlaneState;
   readonly getMachineState: () => Promise<AppState>;
@@ -3412,6 +3413,7 @@ export function createControlPlaneStore(
 
   return {
     ...voice.methods,
+    loadModelConnections: () => transport.fetchModelConnections?.() ?? Promise.resolve(null),
     ...discovery.methods,
     ...utility,
     ...superpowers,

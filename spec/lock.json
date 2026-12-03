@@ -157,6 +157,10 @@
         "e543aed6b55a",
         "0ff21f2b6890",
         "d322dd080048"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Opt-in project-scoped Review with Claude + Codex via Smithers Fusions under a disposable read-only diff context": [
+        "c333f6873adf",
+        "c3c9617c559d"
       ]
     },
     "spec/core/index.md": {
@@ -256,51 +260,51 @@
         "835cc412e2aa"
       ],
       "## Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival": [
-        "25208fe8f025"
+        "b3c0b8de87ec"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Projects own one canonical root session and zero or more child sessions": [
         "f4339191db01",
-        "cb36e209f44d"
+        "6e62f8e71c77"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Registering a project creates its single root session atomically": [
         "e3b0c44298fc",
         "ab70518135ea",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Spawning a child session attaches it under an existing project's root session": [
         "e3b0c44298fc",
         "dbea2fe51a13",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / OSC 7501 status updates require a reason when blocked and never archive directly": [
         "e3b0c44298fc",
         "4ddc9199b5cd",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Only idle or done child sessions can be archived, and archived sessions can be reopened": [
         "12d309d60407",
         "649c2809a2c5",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Every project has an active root session and every child points to an existing project": [
         "e3b0c44298fc",
         "4ff8afbe93f0",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Child sessions never reuse a project's root session ID": [
         "6220e169c54e",
         "2a7983406246",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Registered projects are never lost across steps": [
         "e3b0c44298fc",
         "4f08cd301296",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ],
       "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival / Working child sessions, blocked sessions, and archived sessions are all reachable": [
         "e3b0c44298fc",
         "8460170184ed",
-        "4906e16f14d3"
+        "cfec9c36672c"
       ]
     },
     "spec/core/worktree.md": {

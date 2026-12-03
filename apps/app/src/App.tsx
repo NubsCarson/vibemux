@@ -501,11 +501,12 @@ function AppOverlays({
         open={addProjectOpen}
         onOpenChange={onAddProjectOpenChange}
         busy={cpState.busyAction === "add-project"}
-        onSubmit={async (name, rootPath, harness) => {
+        loadModelConnections={store.loadModelConnections}
+        onSubmit={async (name, rootPath, harness, modelConnectionId) => {
           const res = await store.runAction(
             "add-project",
             "/api/projects",
-            { name, rootPath, harness },
+            { name, rootPath, harness, ...(modelConnectionId ? { modelConnectionId } : {}) },
             `Added project ${name}`,
           );
           return res.ok;

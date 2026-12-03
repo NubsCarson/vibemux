@@ -14,6 +14,7 @@ import {
 } from "./attachments.ts";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
 import { handleMcpJsonRpc } from "./mcp.vibe";
+import { registerModelInferencePort, routeModelConnections, routeModelInference, unregisterModelInferencePort } from "./modelConnections.ts";
 import { IpRateLimiter } from "./pairing.ts";
 import { resolveSmartPairingNetwork, startBonjourAdvertiser } from "./platform.ts";
 import {
@@ -262,6 +263,15 @@ function asOptionalString(body: Record<string, unknown>, ...keys: string[]): str
     if (typeof val === "string" && val.trim().length > 0) return val;
   }
   return undefined;
+}
+
+function readModelConnectionId(body: Record<string, unknown>): string | undefined {
+  const value = body.modelConnectionId;
+  if (value == null) return undefined;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new DaemonError({ status: 400, code: "INVALID_MODEL_CONNECTION", message: "modelConnectionId must be a saved connection ID." });
+  }
+  return value.trim();
 }
 
 function asOptionalNumber(body: Record<string, unknown>, ...keys: string[]): number | undefined {
@@ -962,6 +972,30 @@ async function routeAutomationsRequest(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
+  if (method === "GET" && path === "/api/automations/fusions") {
+    const projectId = url.searchParams.get("projectId") ?? undefined;
+    const scope = url.searchParams.get("scope") ?? undefined;
+    sendJson(res, 200, await daemon.getProjectFusions(projectId, scope));
+    return true;
+  }
+  if (method === "POST" && path === "/api/automations/fusions") {
+    const body = await readJsonBody(req);
+    const result = await daemon.startProjectFusionReview({
+      projectId: asOptionalString(body, "projectId"),
+      scope: asOptionalString(body, "scope"),
+      diffHash: asOptionalString(body, "diffHash") ?? "",
+      idempotencyKey: asOptionalString(body, "idempotencyKey") ?? "",
+      judge: asOptionalString(body, "judge"),
+    });
+    sendJson(res, result.deduplicated ? 200 : 202, result);
+    return true;
+  }
+  const fusionDetailMatch = /^\/api\/automations\/fusions\/([^/]+)$/.exec(path);
+  if (method === "GET" && fusionDetailMatch) {
+    const runId = safeDecodeParam(fusionDetailMatch[1] ?? "");
+    sendJson(res, 200, await daemon.getFusionReview(runId, url.searchParams.get("projectId") ?? undefined));
+    return true;
+  }
   if (method === "GET" && path === "/api/automations") {
     const projectId = url.searchParams.get("projectId") ?? undefined;
     sendJson(res, 200, await daemon.getProjectAutomations(projectId));
@@ -1062,6 +1096,8 @@ async function routeCoordinatorRequest(
   return false;
 }
 
+const modelHttpHelpers = { isLoopback: checkDirectLoopbackRequest, read: readJsonBody, send: sendJson };
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -1073,6 +1109,8 @@ async function routeApiRequest(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
+
+  if (path.startsWith("/api/model-connections") && await routeModelConnections(req, res, path, daemon.store.dataDir, modelHttpHelpers)) return true;
 
   if (path === "/mcp") {
     if (method !== "POST") {
@@ -1236,6 +1274,7 @@ async function routeApiRequest(
       name: asOptionalString(body, "name", "projectId") ?? "",
       rootPath: asOptionalString(body, "rootPath", "repoPath") ?? "",
       harness: asOptionalString(body, "harness"),
+      modelConnectionId: readModelConnectionId(body),
       defaultBranch: asOptionalString(body, "defaultBranch"),
       autoMerge: asOptionalBoolean(body, "autoMerge"),
     });
@@ -1250,6 +1289,7 @@ async function routeApiRequest(
       projectId: asOptionalString(body, "projectId") ?? "",
       parentId: asOptionalString(body, "parentId"),
       harness: asOptionalString(body, "harness"),
+      modelConnectionId: readModelConnectionId(body),
       permissionMode: asOptionalString(body, "permissionMode"),
       accountId: asOptionalString(body, "accountId"),
       worktreePath: asOptionalString(body, "worktreePath"),
@@ -1931,6 +1971,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
+        if (url.pathname.startsWith("/api/model-inference/") && await routeModelInference(req, res, url.pathname, daemon.store.dataDir, modelHttpHelpers)) return;
         const method = req.method ?? "GET";
         if ((method === "GET" || method === "HEAD") && SKILL_DISCOVERY_PATHS.has(url.pathname)) {
           serveAgentSkillDocument(bundledSkillPath, res, method === "HEAD");
@@ -2072,6 +2113,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const actualPort = address ? address.port : requestedPort;
   boundPort = actualPort;
   daemon.setPort(actualPort);
+  registerModelInferencePort(daemon.store.dataDir, actualPort);
+  server.once("close", () => unregisterModelInferencePort(daemon.store.dataDir, actualPort));
   const bonjour = !loopbackOnly ? startBonjourAdvertiser({ port: actualPort, host }) : undefined;
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
 

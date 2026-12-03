@@ -346,3 +346,12 @@ pure def sometimesParanoidForcesApproval(b: BridgeState): bool =
       and t.status == TaskPendingApproval
   )
 ```
+
+### Opt-in project-scoped Review with Claude + Codex via Smithers Fusions under a disposable read-only diff context
+
+In Automations, the user selects a project and a Git diff scope. The host previews the change and binds the user's review request to its hash. The Claude Code CLI and Codex CLI review that snapshot using their respective host credentials. The phone shows each CLI's availability, each attributed review, the synthesis, and the persisted run identity. Only an explicit start may invoke the reviewers. Retrying the same gesture returns its existing run. Reopening a run reads its results. An interrupted run or a missing provider result remains visible as a failure.
+
+```quint
+pure def fusionReviewComplete(claudeReviewed: bool, codexReviewed: bool, judgeCompleted: bool, hasSynthesis: bool): bool =
+  claudeReviewed and codexReviewed and judgeCompleted and hasSynthesis
+```

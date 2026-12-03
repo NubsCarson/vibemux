@@ -19,9 +19,14 @@ import {
   type AutomationFireResponse,
   type AutomationsResponse,
   type DiscoveredChatDetail,
+  type FusionProjectOverviewResponse,
+  type FusionReviewDetailResponse,
+  type FusionReviewStartResponse,
   type SessionControlResponse,
   type SessionRecord,
 } from "../src/index.vibe";
+
+import { initGitRepo, waitForCondition } from "./helpers.ts";
 
 const tempDirs: string[] = [];
 
@@ -860,8 +865,8 @@ process.exit(1);
       expect(((await pauseRes.json()) as { readonly trigger: { readonly enabled: boolean } }).trigger.enabled).toBe(false);
 
       const bazelList0Res = await fetch(`${running.url}/api/automations?projectId=sm-bazel`);
-      expect(bazelList0Res.status).toBe(200);
       const bazelList0 = (await bazelList0Res.json()) as AutomationsResponse;
+      expect(bazelList0Res.status, JSON.stringify(bazelList0)).toBe(200);
       expect(bazelList0.triggers).toEqual([]);
 
       const regNightly = await fetch(`${running.url}/api/automations/register`, {
@@ -982,6 +987,14 @@ process.exit(1);
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("1.0.0-rc.23"); process.exit(0); }
 if (args[0] === "triggers" && args[1] === "--help") { console.log("list register fire show enable disable history"); process.exit(0); }
+const { openSync, closeSync, unlinkSync } = await import("node:fs");
+const { join } = await import("node:path");
+const { setTimeout: delay } = await import("node:timers/promises");
+const lock = join(args[args.indexOf("--root") + 1], ".flows", "migration.lock");
+try { closeSync(openSync(lock, "wx")); }
+catch { console.log(JSON.stringify({code:"operator_failed", message:"could not run trigger migrations"})); process.exit(1); }
+process.on("exit", () => unlinkSync(lock));
+await delay(45);
 if (args[0] === "flow" && args[1] === "list") { console.log(JSON.stringify({ _tag: "flows", items: [{ id: "deploy", name: "Deploy Flow" }] })); process.exit(0); }
 if (args[0] === "approvals" && args[1] === "list") { console.log(JSON.stringify([{ triggerId: "//:deploy-gate", runId: "run-approval-7", status: "waiting-approval", summary: "Approve production deploy" }])); process.exit(0); }
 if (args[0] === "triggers" && args[1] === "history") { console.log(JSON.stringify({ items: [{ triggerId: "//:deploy-gate", occurrence: 1770000000000, outcome: "waiting-approval", runId: "run-approval-7" }], more: false })); process.exit(0); }
@@ -1012,7 +1025,11 @@ process.exit(1);
     });
     try {
       await running.daemon.registerProject({ id: "sm-app", name: "SM App", rootPath: repoDir, harness: "shell" });
-      const res = (await (await fetch(`${running.url}/api/automations?projectId=sm-app`)).json()) as AutomationsResponse;
+      const replies = await Promise.all([1, 2].map(() => fetch(`${running.url}/api/automations?projectId=sm-app`)));
+      expect(replies.map(reply => reply.status)).toEqual([200, 200]);
+      const [res, other] = await Promise.all(replies.map(reply => reply.json() as Promise<AutomationsResponse>));
+      if (!res || !other) throw new Error("Missing a project overview");
+      expect(other.triggers).toEqual(res.triggers);
       expect(res.smithers.available).toBe(true);
       expect(res.smithers.schedulerRunning).toBe(true);
       expect(res.smithers.schedulerLastTickAt).toBe(now);
@@ -1026,6 +1043,185 @@ process.exit(1);
       expect(gate?.lastFire?.outcome).toBe("waiting-approval");
     } finally {
       await running.close();
+    }
+  });
+});
+
+describe('Fusions (spec/core/bridge.md, "Opt-in project-scoped Review with Claude + Codex via Smithers Fusions under a disposable read-only diff context")', () => {
+  test("a previewed review runs once, survives lost responses, and stays inside its project", async () => {
+    const root = createTempDir("vibemux-fusion-api-");
+    const repo = join(root, "repo");
+    initGitRepo(repo);
+    const cli = join(root, "stub-fusions.cjs");
+    writeExecutableScript(cli, `#!/usr/bin/env node
+const { setTimeout: delay } = require("node:timers/promises");
+const args = process.argv.slice(2);
+if (args.includes("--version")) process.stdout.write("1.0.0");
+else if (args.includes("--help")) process.stdout.write("fuse --panel --judge --synthesizer --format --json --preset --db --state-dir");
+else if (args.includes("fuse")) {
+  delay(args.join(" ").includes("long-running-review") ? 60000 : 180).then(() => {
+    process.stdout.write(JSON.stringify({
+      answer: "Keep the added coverage.",
+      panel: [{runId:process.env.VIBEMUX_FUSION_RUN_ID, nodeId:"panelist-claude-code", state:"finished", answer:"Review A"}, {runId:process.env.VIBEMUX_FUSION_RUN_ID, nodeId:"panelist-codex", state:"finished", answer:"Review B"}],
+      judgment: {consensus:["Ship the fix"], contradictions:[], uniqueInsights:[], blindSpots:[], recommendation:"Keep the coverage", confidence:"high"}
+    }));
+  });
+} else process.exitCode = 2;
+`);
+    const options = {
+      dataDir: join(root, "data"), homeDir: join(root, "home"), port: 0, host: "127.0.0.1",
+      harnessesOverride: [{ id: "shell" as const, available: true, path: "/bin/sh" }],
+      coordinatorUsePty: false, fusionsBinary: cli, claudeBinary: cli, codexBinary: cli,
+      fusionProviderAuthOverride: [
+        { provider: "claude-code" as const, displayName: "Claude Code", installed: true, authenticated: true },
+        { provider: "codex" as const, displayName: "Codex", installed: true, authenticated: true },
+      ],
+    };
+    let server = await startDaemonServer(options);
+    const projectId = "review-project";
+    const scope = "working_tree";
+    const base = () => `${server.url}/api/automations/fusions`;
+    const overview = async (): Promise<FusionProjectOverviewResponse> =>
+      (await fetch(`${base()}?projectId=${projectId}&scope=${scope}`)).json() as Promise<FusionProjectOverviewResponse>;
+    const post = (body: Record<string, unknown>) => fetch(base(), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const detail = async (id: string): Promise<FusionReviewDetailResponse> =>
+      (await fetch(`${base()}/${id}?projectId=${projectId}`)).json() as Promise<FusionReviewDetailResponse>;
+    try {
+      await server.daemon.registerProject({ id: projectId, name: "Review Project", rootPath: repo, harness: "shell" });
+      await server.daemon.registerProject({ id: "other-project", name: "Other", rootPath: root, harness: "shell" });
+      expect((await fetch(base())).status).toBe(400);
+      expect((await fetch(`${base()}?projectId=absent`)).status).toBe(404);
+      expect((await overview()).diffPreview.hasDiff).toBe(false);
+      writeFileSync(join(repo, "README.md"), "original change\n");
+      const oldHash = (await overview()).diffPreview.diffHash;
+      writeFileSync(join(repo, "README.md"), "revised change\n");
+      expect((await post({ projectId, scope, idempotencyKey: "stale", diffHash: oldHash })).status).toBe(409);
+      const preview = await overview();
+      expect(preview).toMatchObject({ runs: [], fusion: { available: true }, diffPreview: { hasDiff: true } });
+      const input = { projectId, scope, diffHash: preview.diffPreview.diffHash };
+      expect((await post({ projectId, scope, idempotencyKey: "missing-hash" })).status).toBe(400);
+      expect((await post({ ...input, scope: "bogus", idempotencyKey: "invalid-scope" })).status).toBe(400);
+      const keys = ["first", "first", "second"];
+      const attempts = await Promise.all(keys.map(idempotencyKey => post({ ...input, idempotencyKey })));
+      expect(attempts.map(r => r.status).sort()).toEqual([200, 200, 202]);
+      const receipts = await Promise.all(attempts.map(r => r.json() as Promise<FusionReviewStartResponse>));
+      const id = receipts[0]?.run.id;
+      if (!id) throw new Error("The review did not start");
+      expect(receipts.map(r => r.run.id)).toEqual([id, id, id]);
+      expect((await fetch(`${base()}/${id}?projectId=other-project`)).status).toBe(404);
+      expect((await fetch(`${base()}/${id}`)).status).toBe(400);
+      await waitForCondition(async () => (await detail(id)).run.status !== "running", 10000);
+      const completed = (await detail(id)).run;
+      expect(completed, completed.error ?? undefined).toMatchObject({ status: "completed", judge: { succeeded: true } });
+      writeFileSync(join(repo, "README.md"), "long-running-review\n");
+      expect((await post({ ...input, idempotencyKey: "second" })).status).toBe(200);
+      const next = { ...input, diffHash: (await overview()).diffPreview.diffHash };
+      expect((await post({ ...next, idempotencyKey: "first" })).status).toBe(409);
+      const active = await post({ ...next, idempotencyKey: "interrupt" });
+      expect(active.status).toBe(202);
+      const interruptedId = ((await active.json()) as FusionReviewStartResponse).run.id;
+      await server.close();
+      server = await startDaemonServer(options);
+      expect((await detail(interruptedId)).run).toMatchObject({ status: "failed", judge: { status: "failed" } });
+      expect((await post({ ...next, idempotencyKey: "interrupt" })).status).toBe(200);
+      expect((await overview()).runs.map(run => run.id).sort()).toEqual([id, interruptedId].sort());
+      const priorRun = (await detail(id)).run;
+      const lostRun = {
+        ...priorRun, id: "fusion-crashed", idempotencyKey: "crashed", status: "running" as const,
+        completedAt: null, judge: { ...priorRun.judge, status: "running" as const },
+      };
+      await server.close();
+      const disk = new DatabaseSync(join(options.dataDir, "vibemux.db"));
+      try {
+        disk.prepare(`INSERT INTO fusion_reviews (id, project_id, idempotency_key, scope, diff_hash, status,
+          payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          lostRun.id, projectId, lostRun.idempotencyKey, scope, lostRun.diffHash, lostRun.status,
+          JSON.stringify(lostRun), lostRun.createdAt, lostRun.updatedAt,
+        );
+      } finally {
+        disk.close();
+      }
+      server = await startDaemonServer(options);
+      expect((await detail(lostRun.id)).run).toMatchObject({ status: "failed", judge: { status: "failed" } });
+      expect((await post({ ...input, idempotencyKey: lostRun.idempotencyKey })).status).toBe(200);
+      for (let i = 0; i < 20; i++) {
+        server.daemon.store.upsertFusionReview({
+          ...priorRun, id: `archived-${i}`, idempotencyKey: `archived-key-${i}`, createdAt: Date.now() + i,
+        });
+      }
+      writeFileSync(join(repo, "README.md"), "final change after history grew\n");
+      const recentInput = { ...input, diffHash: (await overview()).diffPreview.diffHash, idempotencyKey: "latest" };
+      const latest = await post(recentInput);
+      expect(latest.status).toBe(202);
+      const latestId = ((await latest.json()) as FusionReviewStartResponse).run.id;
+      await waitForCondition(async () => (await detail(latestId)).run.status !== "running", 10000);
+      expect((await overview()).runs).toHaveLength(20);
+      expect((await fetch(`${base()}/${id}?projectId=${projectId}`)).status).toBe(404);
+      expect((await post({ ...input, idempotencyKey: "second" })).status).toBe(410);
+    } finally {
+      await server.close();
+    }
+  }, 30000);
+});
+
+describe('OpenCode host harness (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  test("an OpenCode child inherits its project model connection and reopens the same CLI session after restart", async () => {
+    const root = createTempDir("vibemux-opencode-session-");
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    const binary = join(root, "fixture-opencode.cjs");
+    writeExecutableScript(binary, `#!/usr/bin/env node
+const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+const args = process.argv.slice(2);
+if (!args.includes("--standalone") || !args.includes("--session")) process.exit(64);
+const model = config.providers[config.model.split("/")[0]].models.selected.modelID;
+const report = () => process.stdout.write("CLI_READY " + args[args.indexOf("--session") + 1] + " MODEL " + model + "\\n");
+report();
+process.stdin.on("data", report);
+`);
+    const options = {
+      port: 0, host: "127.0.0.1", dataDir: join(root, "daemon"), homeDir: join(root, "home"),
+      openCodeBinary: binary, coordinatorUsePty: false,
+      harnessesOverride: [{ id: "opencode" as const, available: true, path: binary }],
+    };
+    let service = await startDaemonServer(options);
+    const post = (path: string, body: Record<string, unknown>) => fetch(service.url + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    try {
+      const registered = await post("/api/model-connections", { name: "Workstation", baseUrl: "http://127.0.0.1:1234/v1", modelId: "my-local-model" });
+      expect(registered.status).toBe(201);
+      const { connection } = await registered.json() as { connection: { id: string } };
+      const modelConnectionId = connection.id;
+      const project = await post("/api/projects", { id: "local", name: "Local", rootPath: repo, harness: "opencode", modelConnectionId });
+      expect(project.status).toBe(201);
+      expect(await project.json()).toMatchObject({ rootSession: { harness: "opencode", modelConnectionId } });
+      const child = { projectId: "local", harness: "opencode", id: "child", usePty: false };
+      expect((await post("/api/sessions", { ...child, harness: "shell", modelConnectionId })).status).toBe(400);
+      expect((await post("/api/sessions", { ...child, modelConnectionId: 7 })).status).toBe(400);
+      expect((await post("/api/sessions", { ...child, args: ["--server", "http://localhost:9911"] })).status).toBe(400);
+      const started = await post("/api/sessions", child);
+      expect(started.status).toBe(201);
+      expect(await started.json()).toMatchObject({ session: { id: "child", harness: "opencode", modelConnectionId } });
+      async function getIdentity() {
+        const { text } = await (await fetch(service.url + "/api/sessions/child/capture")).json() as { text: string };
+        return Array.from(text.matchAll(/CLI_READY (ses_[a-f0-9]+) MODEL my-local-model/g)).at(-1)?.[1];
+      }
+      await waitForCondition(async () => Boolean(await getIdentity()));
+      const original = await getIdentity();
+      await service.close();
+      service = await startDaemonServer(options);
+      const sent = await post("/api/sessions/child/send", { text: "resume fixture", mode: "immediate" });
+      expect(sent.status).toBe(200);
+      await waitForCondition(async () => {
+        const { text } = await (await fetch(service.url + "/api/sessions/child/capture")).json() as { text: string };
+        return text.split("CLI_READY").length >= 3;
+      });
+      expect(await getIdentity()).toBe(original);
+    } finally {
+      await service.close();
     }
   });
 });
