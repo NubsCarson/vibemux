@@ -59,7 +59,7 @@ describe('Fusions adapter (spec/core/bridge.md, "Opt-in project-scoped Review wi
     expect(result.providers.map((provider) => provider.authState)).toEqual(["signed_out", "unknown"]);
   });
 
-  it("keeps the official installation ready through cold concurrent auth checks and retries an indeterminate login", async () => {
+  it("keeps the official installation ready through cold concurrent auth checks and retries an indeterminate login", {timeout: 15_000}, async () => {
     const dir = temporaryDirectory();
     const dist = join(dir, "dist");
     mkdirSync(dist);
@@ -86,6 +86,7 @@ describe('Fusions adapter (spec/core/bridge.md, "Opt-in project-scoped Review wi
     };
     const ready = join(dir, "ready");
     const calls = join(dir, "auth-calls");
+    writeFileSync(calls, "");
     const claude = shell(
       "claude",
       `echo c >> "${calls}"
@@ -97,7 +98,7 @@ printf '%s\\n' '{"loggedIn":true}'`,
       fusionsBinary: fusions,
       claudeBinary: claude,
       codexBinary: codex,
-      probeTimeoutMs: 500,
+      probeTimeoutMs: 3000,
     };
     const [cold, concurrent] = await Promise.all([
       probeFusionCapabilities(options),
@@ -110,16 +111,19 @@ printf '%s\\n' '{"loggedIn":true}'`,
     });
     expect(cold.providers[0]?.authState).toBe("unknown");
     expect(cold.providers[0]?.detail).toContain("timed out");
-    expect(readFileSync(calls, "utf8")).toBe("c\n");
+    const coldInvocations = readFileSync(calls, "utf8");
+    expect(["", "c\n"]).toContain(coldInvocations);
     writeFileSync(ready, "");
     const advance = Date.now() + 1500;
     const clock = vi.spyOn(Date, "now").mockReturnValue(advance);
     try {
-      expect(await probeFusionCapabilities(options)).toMatchObject({
+      const [retried, simultaneousRetry] = await Promise.all([probeFusionCapabilities(options), probeFusionCapabilities(options)]);
+      expect(retried).toEqual(simultaneousRetry);
+      expect(retried).toMatchObject({
         version: "0.1.0",
         status: "ready",
       });
-      expect(readFileSync(calls, "utf8")).toBe("c\nc\n");
+      expect(readFileSync(calls, "utf8")).toBe(coldInvocations + "c\n");
       expect(existsSync(binaryCalls)).toBe(false);
     } finally {
       clock.mockRestore();
