@@ -22,6 +22,15 @@ import {
   type RateLimitWindow,
 } from "@vibemux/core"
 import {
+  AccountAuthError,
+  AccountReauthManager,
+  parseAccountReauthMethod,
+  type AccountAuthProfileStatus,
+  type AccountAuthStatusProbe,
+  type AccountReauthRunPublic,
+  type AccountReauthSpawner,
+} from "./accountAuth.ts"
+import {
   isValidAttachmentId,
   parseAttachmentMimeType,
   readSessionAttachmentFile,
@@ -264,6 +273,11 @@ export interface VibemuxDaemonOptions {
   readonly fusionTimeoutMs?: number
   readonly fusionProviderAuthOverride?: readonly FusionProviderAuthStatus[]
   readonly fusionSkipCapabilityCache?: boolean
+  readonly agyBinary?: string
+  readonly accountAuthStatusProbe?: AccountAuthStatusProbe
+  readonly accountReauthSpawner?: AccountReauthSpawner
+  readonly accountAuthProbeTimeoutMs?: number
+  readonly accountReauthTimeoutMs?: number
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -473,6 +487,7 @@ function safeMessage(error: unknown): string {
 
 function toDaemonError(error: unknown, status = 500, code = "INTERNAL_ERROR"): DaemonError {
   if (error instanceof DaemonError) return error
+  if (error instanceof AccountAuthError) return new DaemonError({ status: error.status, code: error.code, message: error.message })
   if (error instanceof ModelConnectionError) return new DaemonError({ status: error.status, code: error.code, message: error.message })
   if (error instanceof FusionAdapterError) return new DaemonError({ status: error.status, code: error.code, message: error.message })
   if (error instanceof CorruptMachineStateError) {
@@ -870,6 +885,7 @@ export class VibemuxDaemon {
   private readonly fusionProviderAuthOverride: readonly FusionProviderAuthStatus[] | undefined
   private readonly fusionSkipCapabilityCache: boolean | undefined
   private readonly fusionFibers = new Map<Fiber.Fiber<void, never>, AbortController>()
+  private readonly accountReauthManager: AccountReauthManager
   private shuttingDown = false
   private lastQuotaClockMs: number
 
@@ -902,6 +918,19 @@ export class VibemuxDaemon {
     this.fusionTimeoutMs = options.fusionTimeoutMs
     this.fusionProviderAuthOverride = options.fusionProviderAuthOverride
     this.fusionSkipCapabilityCache = options.fusionSkipCapabilityCache
+    this.accountReauthManager = new AccountReauthManager({
+      ...(options.accountAuthStatusProbe !== undefined ? { statusProbe: options.accountAuthStatusProbe } : {}),
+      ...(options.accountReauthSpawner !== undefined ? { spawner: options.accountReauthSpawner } : {}),
+      ...(options.claudeBinary !== undefined ? { claudeBinary: options.claudeBinary } : {}),
+      ...(options.codexBinary !== undefined ? { codexBinary: options.codexBinary } : {}),
+      ...(options.agyBinary !== undefined ? { agyBinary: options.agyBinary } : {}),
+      ...(options.openCodeBinary !== undefined ? { openCodeBinary: options.openCodeBinary } : {}),
+      ...(options.accountAuthProbeTimeoutMs !== undefined ? { probeTimeoutMs: options.accountAuthProbeTimeoutMs } : {}),
+      ...(options.accountReauthTimeoutMs !== undefined ? { reauthTimeoutMs: options.accountReauthTimeoutMs } : {}),
+      onAccountVerifiedReady: async (accountId) => {
+        await this.clearVerifiedAccountCooldown(accountId)
+      },
+    })
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.store.failInterruptedFusionReviews()
@@ -3516,6 +3545,149 @@ export class VibemuxDaemon {
     readonly failedOverSessions: readonly string[]
   }> {
     return runDaemonPromise(this.markAccountRateLimitedEffect(accountId, cooldownSeconds, window))
+  }
+
+  private effect requireAccountRecordEffect(accountIdRaw: string): AccountRecord!DaemonError {
+    const accountId = accountIdRaw.trim()
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const found = accounts.find((acc) => acc.id === accountId)
+    if (!found) {
+      throw new DaemonError({ status: 404, code: "ACCOUNT_NOT_FOUND", message: `Account "${accountId}" not found` })
+    }
+    return found
+  }
+
+  private effect clearVerifiedAccountCooldownEffect(accountId: string): void!DaemonError {
+    const current = try this.syncQuotaClockEffect()
+    const target = current.accounts.find((acc) => acc.accountId === accountId)
+    if (!target || target.status !== "Cooldown" || target.weeklyUsed >= target.weeklyLimit) {
+      return
+    }
+    const nextAccounts = current.accounts.map((acc) =>
+      acc.accountId === accountId
+        ? {
+            ...acc,
+            status: "Ready" as const,
+            fiveHourUsed: acc.fiveHourUsed >= acc.fiveHourLimit ? 0 : acc.fiveHourUsed,
+            cooldownUntil: 0,
+          }
+        : acc,
+    )
+    const nextActive = current.activeAccountId !== "" ? current.activeAccountId : accountId
+    const nextState: Quota.QuotaState = {
+      ...current,
+      accounts: nextAccounts,
+      activeAccountId: nextActive,
+      blockedReason: nextActive !== "" ? "" : current.blockedReason,
+    }
+    const validated = Quota.parseState(nextState)
+    if (!validated) return
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.saveMachineState("quota", validated)
+        this.store.recordQuotaEvent({
+          accountId,
+          kind: "recover",
+          tokens: 0,
+          window: "unknown",
+          cooldownSeconds: 0,
+          note: "account auth verified ready",
+        })
+        this.store.appendAudit("account.reauth.verify", `Cleared cooldown after auth verify for account ${accountId}`)
+      })
+    })
+    try this.syncAccountsToStoreEffect(validated)
+    this.emitChange("account.reauth.verify")
+  }
+
+  private async clearVerifiedAccountCooldown(accountId: string): Promise<void> {
+    return runDaemonPromise(this.clearVerifiedAccountCooldownEffect(accountId))
+  }
+
+  effect listAccountAuthProfilesEffect(): AccountAuthProfileStatus[]!DaemonError {
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    return try runAsyncStep(() => this.accountReauthManager.inspectAllAccounts(accounts))
+  }
+
+  async listAccountAuthProfiles(): Promise<AccountAuthProfileStatus[]> {
+    return runDaemonPromise(this.listAccountAuthProfilesEffect())
+  }
+
+  effect getAccountAuthStatusEffect(accountId: string): AccountAuthProfileStatus!DaemonError {
+    const account = try this.requireAccountRecordEffect(accountId)
+    return try runAsyncStep(() => this.accountReauthManager.inspectAccount(account))
+  }
+
+  async getAccountAuthStatus(accountId: string): Promise<AccountAuthProfileStatus> {
+    return runDaemonPromise(this.getAccountAuthStatusEffect(accountId))
+  }
+
+  effect startAccountReauthEffect(
+    accountId: string,
+    rawMethod?: unknown,
+  ): { readonly run: AccountReauthRunPublic; readonly profile: AccountAuthProfileStatus }!DaemonError {
+    const account = try this.requireAccountRecordEffect(accountId)
+    const method = try runSyncStep(() => parseAccountReauthMethod(rawMethod))
+    const result = try runAsyncStep(() => this.accountReauthManager.startReauth(account, method))
+    try runSyncStep(() => {
+      this.store.appendAudit("account.reauth.start", `Started ${method} re-auth for account ${account.id}`)
+    })
+    this.emitChange("account.reauth.start")
+    return result
+  }
+
+  async startAccountReauth(
+    accountId: string,
+    rawMethod?: unknown,
+  ): Promise<{ readonly run: AccountReauthRunPublic; readonly profile: AccountAuthProfileStatus }> {
+    return runDaemonPromise(this.startAccountReauthEffect(accountId, rawMethod))
+  }
+
+  effect getAccountReauthStatusEffect(
+    accountId: string,
+  ): { readonly run: AccountReauthRunPublic | null; readonly profile: AccountAuthProfileStatus }!DaemonError {
+    const account = try this.requireAccountRecordEffect(accountId)
+    return try runAsyncStep(() => this.accountReauthManager.getReauthStatus(account))
+  }
+
+  async getAccountReauthStatus(
+    accountId: string,
+  ): Promise<{ readonly run: AccountReauthRunPublic | null; readonly profile: AccountAuthProfileStatus }> {
+    return runDaemonPromise(this.getAccountReauthStatusEffect(accountId))
+  }
+
+  effect cancelAccountReauthEffect(
+    accountId: string,
+  ): { readonly run: AccountReauthRunPublic | null; readonly profile: AccountAuthProfileStatus }!DaemonError {
+    const account = try this.requireAccountRecordEffect(accountId)
+    const result = try runAsyncStep(() => this.accountReauthManager.cancelReauth(account))
+    try runSyncStep(() => {
+      this.store.appendAudit("account.reauth.cancel", `Cancelled re-auth for account ${account.id}`)
+    })
+    this.emitChange("account.reauth.cancel")
+    return result
+  }
+
+  async cancelAccountReauth(
+    accountId: string,
+  ): Promise<{ readonly run: AccountReauthRunPublic | null; readonly profile: AccountAuthProfileStatus }> {
+    return runDaemonPromise(this.cancelAccountReauthEffect(accountId))
+  }
+
+  effect verifyAccountAuthEffect(accountId: string): { readonly profile: AccountAuthProfileStatus }!DaemonError {
+    const account = try this.requireAccountRecordEffect(accountId)
+    const result = try runAsyncStep(() => this.accountReauthManager.verifyAccountAuth(account))
+    try runSyncStep(() => {
+      this.store.appendAudit("account.reauth.verify", `Verified account ${account.id} auth state: ${result.profile.authState}`)
+    })
+    this.emitChange("account.reauth.verify")
+    return result
+  }
+
+  async verifyAccountAuth(accountId: string): Promise<{ readonly profile: AccountAuthProfileStatus }> {
+    return runDaemonPromise(this.verifyAccountAuthEffect(accountId))
   }
 
   private effect handleDetectedRateLimitEffect(sessionId: string, detection: RateLimitDetection): void!DaemonError {
@@ -6485,6 +6657,7 @@ export class VibemuxDaemon {
     for (const sessionId of [...this.coalesceBuffers.keys()]) {
       this.flushCoalescedStream(sessionId)
     }
+    Effect.try(() => this.accountReauthManager.shutdown()) catch () => undefined
     for (const [sessionId, handle] of this.ptys) {
       Effect.tryPromise(() => handle.stop(800)) catch () => undefined
       this.detachPty(sessionId)

@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Testing
+import WebKit
 @testable import VibemuxKit
 
 // MARK: - Mock URLProtocol for Deterministic HTTP Round-Trip Tests
@@ -1564,7 +1565,8 @@ struct VibemuxKitTests {
         #expect(cards.contains(where: { $0.kind == .fileEdit && $0.title.contains("Edit(") && $0.badge == "Edit" }))
         #expect(cards.contains(where: { $0.kind == .testSummary && $0.badge == "Passed" }))
         #expect(cards.contains(where: { $0.kind == .commandOutput && $0.title == "$ git status -s" }))
-        #expect(cards.contains(where: { $0.kind == .fileEdit && $0.title == "Sources/App.swift" && $0.badge == "+2 -1" }))
+        let hasFileEditCard = cards.contains(where: { $0.kind == .fileEdit && $0.title == "Sources/App.swift" && $0.badge == "+2 -1" })
+        #expect(hasFileEditCard)
 
         let proseBlocks = items.compactMap { item -> AnsiCleanBlock? in
             if case .block(let b) = item { return b }
@@ -3704,5 +3706,395 @@ extension VibemuxKitTests {
         #expect(child.harness == .opencode)
         #expect(child.modelConnectionId == edited.id)
         try await client.deleteModelConnection(edited.id, host: host)
+    }
+}
+
+// MARK: - Isolated Per-Account Browser Profiles & Multi-Method Re-Auth Tests
+
+private final class AccountAuthRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [(method: String, path: String, body: [String: Any])] = []
+
+    func record(method: String, path: String, body: [String: Any]) {
+        lock.lock()
+        requests.append((method, path, body))
+        lock.unlock()
+    }
+
+    func snapshot() -> [(method: String, path: String, body: [String: Any])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+}
+
+private func makeAccountAuthProfileJSON(
+    accountId: String,
+    label: String,
+    uuid: String,
+    authState: String,
+    reason: String,
+    activeReauthJSON: String = "null",
+    lastReauthAt: String = "null"
+) -> String {
+    """
+    {
+      "accountId": "\(accountId)",
+      "provider": "anthropic",
+      "label": "\(label)",
+      "profileDir": "/tmp/vibemux-profiles/\(accountId)",
+      "profileDirExists": true,
+      "browserProfileUuid": "\(uuid)",
+      "authState": "\(authState)",
+      "authStateReason": "\(reason)",
+      "supportedMethods": ["in_app_profile", "system_browser", "cli_login"],
+      "officialLoginUrl": "https://claude.ai/login",
+      "allowedAuthHosts": ["claude.ai", "console.anthropic.com", "accounts.google.com"],
+      "cliLoginCommand": "claude auth login",
+      "activeReauth": \(activeReauthJSON),
+      "lastCheckedAt": 1764700000000,
+      "lastReauthAt": \(lastReauthAt),
+      "storageIsolationNote": "Local isolated WKWebsiteDataStore per account; never synced to iCloud."
+    }
+    """
+}
+
+extension VibemuxKitTests {
+    @Test("AccountBrowserProfileIdentity matches RFC-4122 UUIDv5 daemon test vectors byte-for-byte and isolates accounts")
+    func accountBrowserProfileUUIDv5Vectors() {
+        let vectors: [(accountId: String, expected: String)] = [
+            ("claude-personal", "90c06863-bd3a-572c-8158-12999bd617c5"),
+            ("claude-work", "2df2f6ea-1bdd-5e9a-a152-b0c096e2a780"),
+            ("codex-main", "e773119d-c0c8-5146-a090-8b8f0d1e1c11"),
+            ("agy-primary", "d25e2e6a-14b9-56ab-b310-a166f8ac7301"),
+        ]
+
+        var seen = Set<UUID>()
+        for (accountId, expected) in vectors {
+            let uuid = AccountBrowserProfileIdentity.uuid(forAccountId: accountId)
+            let lowercase = AccountBrowserProfileIdentity.uuidString(forAccountId: accountId)
+            #expect(lowercase == expected)
+            #expect(uuid == UUID(uuidString: expected))
+            #expect(AccountBrowserProfileIdentity.uuid(forAccountId: accountId) == uuid)
+            #expect(AccountBrowserProfileIdentity.shortIdentifier(forAccountId: accountId) == String(expected.prefix(8)))
+
+            // Verify RFC-4122 version 5 and variant 1 bits directly on UUID bytes
+            let raw = uuid.uuid
+            #expect((raw.6 & 0xF0) == 0x50)
+            #expect((raw.8 & 0xC0) == 0x80)
+            seen.insert(uuid)
+        }
+
+        // Account A != Account B across all distinct accounts
+        #expect(seen.count == vectors.count)
+        #expect(
+            AccountBrowserProfileIdentity.uuid(forAccountId: "claude-personal")
+                != AccountBrowserProfileIdentity.uuid(forAccountId: "claude-work")
+        )
+    }
+
+    @Test("OfficialAuthURLValidator enforces HTTPS-only exact allowlist and blocks lookalikes, userinfo, and dangerous schemes")
+    func officialAuthURLValidatorStrictAllowlist() {
+        let validURLs = [
+            "https://claude.ai/login",
+            "https://CLAUDE.AI/oauth/authorize?client_id=abc&state=123",
+            "https://console.anthropic.com/login",
+            "https://auth.openai.com/authorize?response_type=code",
+            "https://chatgpt.com/auth/login",
+            "https://platform.openai.com:443/login",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://opencode.ai/auth/device",
+        ]
+        for raw in validURLs {
+            let validated = OfficialAuthURLValidator.validatedURL(raw)
+            #expect(validated != nil, "Expected valid official auth URL: \(raw)")
+            #expect(validated?.scheme == "https")
+        }
+
+        let rejectedURLs = [
+            "",
+            "http://claude.ai/login",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://claude.ai/login",
+            "https://claude.ai.evil.com/login",
+            "https://evil-claude.ai/login",
+            "https://sub.claude.ai/login",
+            "https://chatgpt.com.attacker.example/login",
+            "https://claude.ai@evil.com/login",
+            "https://user:pass@claude.ai/login",
+            "https://claude.ai\\@evil.com/login",
+            "https://claude.ai:8443/login",
+            "https://claude.ai./login",
+            "https://claude.ai/login\nX-Injected: 1",
+            "https://evil.example/oauth",
+        ]
+        for raw in rejectedURLs {
+            #expect(
+                OfficialAuthURLValidator.validatedURL(raw) == nil,
+                "Expected URL to be rejected: \(raw)"
+            )
+        }
+
+        // Narrow host subset enforcement
+        #expect(OfficialAuthURLValidator.validatedURL("https://claude.ai/login", allowedHosts: ["accounts.google.com"]) == nil)
+        #expect(OfficialAuthURLValidator.validatedURL("https://accounts.google.com", allowedHosts: ["accounts.google.com"]) != nil)
+
+        // Server-supplied host clamping never widens beyond defaultAllowedHosts
+        let clamped = OfficialAuthURLValidator.clampedAllowedHosts(["claude.ai", "evil.example", "claude.ai.evil.com"])
+        #expect(clamped == ["claude.ai"])
+    }
+
+    @MainActor
+    @Test("AccountIsolatedWebProfileManager binds distinct persistent WKWebsiteDataStore(forIdentifier:) stores per account")
+    func isolatedWKWebsiteDataStoreDistinctness() async throws {
+        let manager = AccountIsolatedWebProfileManager.shared
+        let accountA = "unit-test-isolated-a-\(UUID().uuidString.prefix(8))"
+        let accountB = "unit-test-isolated-b-\(UUID().uuidString.prefix(8))"
+
+        let uuidA = manager.profileIdentifier(forAccountId: accountA)
+        let uuidB = manager.profileIdentifier(forAccountId: accountB)
+        #expect(uuidA != uuidB)
+
+        let configA = manager.makeWebViewConfiguration(forAccountId: accountA)
+        let configB = manager.makeWebViewConfiguration(forAccountId: accountB)
+        let storeA = configA.websiteDataStore
+        let storeB = configB.websiteDataStore
+
+        #expect(storeA.identifier == uuidA)
+        #expect(storeB.identifier == uuidB)
+        #expect(storeA.identifier != storeB.identifier)
+        #expect(storeA.identifier != WKWebsiteDataStore.default().identifier)
+        #expect(storeB.identifier != WKWebsiteDataStore.default().identifier)
+        #expect(storeA.isPersistent == true)
+        #expect(storeB.isPersistent == true)
+        #expect(configA.preferences.javaScriptCanOpenWindowsAutomatically == false)
+
+        // Clean up ephemeral test data stores
+        try await manager.clearProfileData(forAccountId: accountA)
+        try await manager.clearProfileData(forAccountId: accountB)
+    }
+
+    @MainActor
+    @Test("DaemonClient and VibemuxStore round-trip account auth profiles and full multi-method re-auth lifecycle")
+    func accountAuthProfilesAndReauthLifecycle() async throws {
+        let recorder = AccountAuthRequestRecorder()
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: network
+        )
+
+        let personalUUID = "90c06863-bd3a-572c-8158-12999bd617c5"
+        let workUUID = "2df2f6ea-1bdd-5e9a-a152-b0c096e2a780"
+
+        let awaitingRunJSON = """
+        {
+          "runId": "reauth-run-1",
+          "accountId": "claude-work",
+          "provider": "anthropic",
+          "method": "cli_login",
+          "status": "awaiting_user",
+          "cliCommand": "claude auth login",
+          "detectedAuthUrl": "https://claude.ai/oauth/authorize?code_challenge=xyz",
+          "deviceCode": "ABCD-1234",
+          "safeOutputTail": "Open https://claude.ai/oauth/authorize?code_challenge=xyz and enter code ABCD-1234",
+          "exitCode": null,
+          "error": null,
+          "startedAt": 1764700001000,
+          "updatedAt": 1764700002000,
+          "finishedAt": null
+        }
+        """
+
+        let cancelledRunJSON = """
+        {
+          "runId": "reauth-run-1",
+          "accountId": "claude-work",
+          "provider": "anthropic",
+          "method": "cli_login",
+          "status": "cancelled",
+          "cliCommand": "claude auth login",
+          "detectedAuthUrl": "https://claude.ai/oauth/authorize?code_challenge=xyz",
+          "deviceCode": "ABCD-1234",
+          "safeOutputTail": "Cancelled by operator",
+          "exitCode": null,
+          "error": null,
+          "startedAt": 1764700001000,
+          "updatedAt": 1764700003000,
+          "finishedAt": 1764700003000
+        }
+        """
+
+        let snapshotJSON = sampleSnapshotJSON
+
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            let rawBody = readRequestBody(request)
+            let jsonBody = (rawBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+            recorder.record(method: method, path: url.path, body: jsonBody)
+
+            let makeResp: (Int, String) -> (HTTPURLResponse, Data) = { status, text in
+                (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    Data(text.utf8)
+                )
+            }
+
+            switch (method, url.path) {
+            case ("GET", "/api/snapshot"):
+                return makeResp(200, snapshotJSON)
+
+            case ("GET", "/api/accounts/auth-profiles"):
+                let p1 = makeAccountAuthProfileJSON(
+                    accountId: "claude-personal",
+                    label: "Claude Personal",
+                    uuid: personalUUID,
+                    authState: "ready",
+                    reason: "Authenticated"
+                )
+                let p2 = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "needs_reauth",
+                    reason: "Session expired"
+                )
+                return makeResp(200, #"{"ok":true,"profiles":[\#(p1),\#(p2)]}"#)
+
+            case ("GET", "/api/accounts/claude-work/auth-status"):
+                let p = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "needs_reauth",
+                    reason: "Session expired"
+                )
+                return makeResp(200, #"{"ok":true,"profile":\#(p)}"#)
+
+            case ("POST", "/api/accounts/claude-work/reauth/start"):
+                let p = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "needs_reauth",
+                    reason: "Awaiting browser login",
+                    activeReauthJSON: awaitingRunJSON
+                )
+                return makeResp(201, #"{"ok":true,"run":\#(awaitingRunJSON),"profile":\#(p)}"#)
+
+            case ("GET", "/api/accounts/claude-work/reauth/status"):
+                let p = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "needs_reauth",
+                    reason: "Awaiting browser login",
+                    activeReauthJSON: awaitingRunJSON
+                )
+                return makeResp(200, #"{"ok":true,"run":\#(awaitingRunJSON),"profile":\#(p)}"#)
+
+            case ("POST", "/api/accounts/claude-work/reauth/cancel"):
+                let p = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "needs_reauth",
+                    reason: "Re-auth cancelled",
+                    activeReauthJSON: cancelledRunJSON
+                )
+                return makeResp(200, #"{"ok":true,"run":\#(cancelledRunJSON),"profile":\#(p)}"#)
+
+            case ("POST", "/api/accounts/claude-work/reauth/verify"):
+                let p = makeAccountAuthProfileJSON(
+                    accountId: "claude-work",
+                    label: "Claude Work",
+                    uuid: workUUID,
+                    authState: "ready",
+                    reason: "CLI auth verified",
+                    activeReauthJSON: "null",
+                    lastReauthAt: "1764700005000"
+                )
+                return makeResp(200, #"{"ok":true,"profile":\#(p)}"#)
+
+            default:
+                throw URLError(.badURL)
+            }
+        }
+
+        // Direct DaemonClient round-trips
+        let fetchedProfiles = try await client.fetchAccountAuthProfiles()
+        #expect(fetchedProfiles.count == 2)
+        #expect(fetchedProfiles[0].browserProfileUuid == personalUUID)
+        #expect(fetchedProfiles[1].browserProfileUuid == workUUID)
+        #expect(fetchedProfiles[1].authState == .needsReauth)
+
+        let singleStatus = try await client.fetchAccountAuthStatus(accountId: "claude-work")
+        #expect(singleStatus.accountId == "claude-work")
+        #expect(singleStatus.shortProfileUUID == "2df2f6ea")
+
+        // VibemuxStore round-trips for full lifecycle
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            client: client
+        )
+        defer { store.stop() }
+
+        let storeProfiles = await store.fetchAccountAuthProfiles()
+        #expect(storeProfiles.count == 2)
+        #expect(store.accountAuthProfiles["claude-personal"]?.authState == .ready)
+        #expect(store.accountAuthProfiles["claude-work"]?.authState == .needsReauth)
+
+        let started = await store.startAccountReauth(accountId: "claude-work", method: .cliLogin)
+        #expect(started?.run?.runId == "reauth-run-1")
+        #expect(started?.run?.status == .awaitingUser)
+        #expect(started?.run?.cliCommand == "claude auth login")
+        #expect(started?.run?.deviceCode == "ABCD-1234")
+        #expect(started?.run?.validatedDetectedAuthURL?.host == "claude.ai")
+        #expect(store.accountAuthProfiles["claude-work"]?.activeReauth?.runId == "reauth-run-1")
+
+        let polled = await store.fetchAccountReauthStatus(accountId: "claude-work")
+        #expect(polled?.run?.status == .awaitingUser)
+        #expect(polled?.run?.deviceCode == "ABCD-1234")
+
+        let cancelled = await store.cancelAccountReauth(accountId: "claude-work")
+        #expect(cancelled?.run?.status == .cancelled)
+        #expect(store.accountAuthProfiles["claude-work"]?.activeReauth?.status == .cancelled)
+
+        let verified = await store.verifyAccountAuth(accountId: "claude-work")
+        #expect(verified?.authState == .ready)
+        #expect(verified?.lastReauthAt == 1_764_700_005_000)
+        #expect(store.accountAuthProfiles["claude-work"]?.authState == .ready)
+
+        // Verify exact request paths and JSON body sent to daemon
+        let recorded = recorder.snapshot()
+        let startReq = try #require(recorded.first(where: { $0.path == "/api/accounts/claude-work/reauth/start" }))
+        #expect(startReq.method == "POST")
+        #expect(startReq.body["method"] as? String == "cli_login")
+        #expect(recorded.contains(where: { $0.method == "GET" && $0.path == "/api/accounts/claude-work/reauth/status" }))
+        #expect(recorded.contains(where: { $0.method == "POST" && $0.path == "/api/accounts/claude-work/reauth/cancel" }))
+        #expect(recorded.contains(where: { $0.method == "POST" && $0.path == "/api/accounts/claude-work/reauth/verify" }))
+
+        // Untrusted detectedAuthUrl in run payload MUST be rejected by validatedDetectedAuthURL
+        let maliciousRun = AccountReauthRunPublic(
+            runId: "mal-1",
+            accountId: "claude-work",
+            provider: .anthropic,
+            method: .cliLogin,
+            status: .awaitingUser,
+            cliCommand: "claude auth login",
+            detectedAuthUrl: "https://claude.ai.evil.com/phish",
+            startedAt: 1,
+            updatedAt: 1
+        )
+        #expect(maliciousRun.validatedDetectedAuthURL == nil)
     }
 }

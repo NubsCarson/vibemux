@@ -259,6 +259,8 @@ public struct MacWorkspaceRootView: View {
             switch sheet {
             case .quotas:
                 QuotasSheetView(store: store)
+            case .accountReauth(let accountId):
+                AccountReauthSheetView(store: store, accountId: accountId)
             case .worktrees:
                 WorktreesSheetView(store: store)
             case .mesh:

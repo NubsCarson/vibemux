@@ -1105,6 +1105,8 @@ async function routeApiRequest(
   url: URL,
   sseTracker: SseTracker,
   previewSessions: PreviewSessionRegistry,
+  authToken: string,
+  loopbackOnly: boolean,
   blueboxUrl?: string,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
@@ -1346,6 +1348,10 @@ async function routeApiRequest(
     return true;
   }
 
+  if (await routeAccountAuthRequest(daemon, req, res, method, path, authToken, loopbackOnly)) {
+    return true;
+  }
+
   return routeControlSubsystems(daemon, req, res, url, method, path);
 }
 
@@ -1469,6 +1475,85 @@ async function routeSessionAction(
   if (method === "POST" && action === "stop") {
     await readJsonBody(req);
     sendJson(res, 200, { session: await daemon.stopSession(sessionId) });
+    return true;
+  }
+  return false;
+}
+
+function enforceAccountReauthAdminAccess(
+  req: IncomingMessage,
+  res: ServerResponse,
+  authToken: string,
+  loopbackOnly: boolean,
+): boolean {
+  if (loopbackOnly) {
+    if (req.headers.authorization && !verifyAdminBearerToken(req, authToken)) {
+      sendJson(res, 403, {
+        error: "Admin VIBEMUX_TOKEN required to manage account re-auth",
+        code: "ADMIN_TOKEN_REQUIRED",
+      });
+      return false;
+    }
+    return true;
+  }
+  if (!verifyAdminBearerToken(req, authToken)) {
+    sendJson(res, 403, {
+      error: "Admin VIBEMUX_TOKEN required to manage account re-auth on non-loopback listener",
+      code: "ADMIN_TOKEN_REQUIRED",
+    });
+    return false;
+  }
+  return true;
+}
+
+async function routeAccountAuthRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+  authToken: string,
+  loopbackOnly: boolean,
+): Promise<boolean> {
+  if (method === "GET" && path === "/api/accounts/auth-profiles") {
+    const profiles = await daemon.listAccountAuthProfiles();
+    sendJson(res, 200, { ok: true, profiles });
+    return true;
+  }
+  const authStatusMatch = /^\/api\/accounts\/([^/]+)\/auth-status$/.exec(path);
+  if (method === "GET" && authStatusMatch) {
+    const accountId = safeDecodeParam(authStatusMatch[1] ?? "");
+    const profile = await daemon.getAccountAuthStatus(accountId);
+    sendJson(res, 200, { ok: true, profile });
+    return true;
+  }
+  const reauthMatch = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/.exec(path);
+  if (!reauthMatch) return false;
+  const accountId = safeDecodeParam(reauthMatch[1] ?? "");
+  const action = reauthMatch[2] ?? "";
+  if (method === "GET" && action === "status") {
+    const result = await daemon.getAccountReauthStatus(accountId);
+    sendJson(res, 200, { ok: true, run: result.run, profile: result.profile });
+    return true;
+  }
+  if (method === "POST" && action === "start") {
+    if (!enforceAccountReauthAdminAccess(req, res, authToken, loopbackOnly)) return true;
+    const body = await readJsonBody(req);
+    const result = await daemon.startAccountReauth(accountId, body.method);
+    sendJson(res, 201, { ok: true, run: result.run, profile: result.profile });
+    return true;
+  }
+  if (method === "POST" && action === "cancel") {
+    if (!enforceAccountReauthAdminAccess(req, res, authToken, loopbackOnly)) return true;
+    await readJsonBody(req);
+    const result = await daemon.cancelAccountReauth(accountId);
+    sendJson(res, 200, { ok: true, run: result.run, profile: result.profile });
+    return true;
+  }
+  if (method === "POST" && action === "verify") {
+    await readJsonBody(req);
+    const result = await daemon.verifyAccountAuth(accountId);
+    sendJson(res, 200, { ok: true, profile: result.profile });
     return true;
   }
   return false;
@@ -2077,6 +2162,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           url,
           sseTracker,
           previewSessions,
+          authToken,
+          loopbackOnly,
           options.blueboxUrl,
         );
         if (handled) return;
