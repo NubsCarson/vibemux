@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"
 import { Alert, Button, cn, focusRing } from "@repo/ui";
-import { Suspense, lazy, useCallback, useState } from "react";
+import { useCallback, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -20,18 +20,14 @@ import {
   normalizeOscState,
   resolveCoordinatorSession,
 } from "../types.ts";
+import { DeferredInteractiveTerminalPane } from "./DeferredInteractiveTerminalPane.tsx";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
   OfflinePanelState,
   OscStatusBadge,
-  PanelLoadingFallback,
 } from "./StatusPrimitives.tsx";
 import { TerminalPane } from "./TerminalPane.tsx";
 import { WebPreviewPane } from "./WebPreviewPane.tsx";
-
-const LazyInteractiveTerminalPane = lazy(() =>
-  import("./InteractiveTerminalPane.tsx").then((m) => ({ default: m.InteractiveTerminalPane })),
-);
 
 export interface PanelCoordinatorProps {
   readonly appState: AppState;
@@ -394,17 +390,15 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
       >
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {viewMode === "terminal" ? (
-            <Suspense fallback={<PanelLoadingFallback label="Loading interactive terminal" />}>
-              <LazyInteractiveTerminalPane
-                key={`coord:${coordSessionId}`}
-                sessionId={coordSessionId}
-                store={store}
-                alive={alive}
-                fontSize={terminalFontSize}
-                ariaLabel="Coordinator interactive VT100 terminal"
-                onRawInput={store.sendCoordinatorRawInput}
-              />
-            </Suspense>
+            <DeferredInteractiveTerminalPane
+              key={`coord:${coordSessionId}`}
+              sessionId={coordSessionId}
+              store={store}
+              alive={alive}
+              fontSize={terminalFontSize}
+              ariaLabel="Coordinator interactive VT100 terminal"
+              onRawInput={store.sendCoordinatorRawInput}
+            />
           ) : (
             <TerminalPane
               resetKey={`coord:${coordSessionId}`}

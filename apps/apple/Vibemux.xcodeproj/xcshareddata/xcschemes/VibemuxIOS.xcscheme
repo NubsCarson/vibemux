@@ -14,7 +14,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "9B4609DCB2234CFDAE7CD367"
+               BlueprintIdentifier = "CF9DB006C79ABF78F06A47C9"
                BuildableName = "VibemuxIOS.app"
                BlueprintName = "VibemuxIOS"
                ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -28,7 +28,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "31CF0BAAAF8C5598302B7C55"
+               BlueprintIdentifier = "BB720718291B3D008F8E0AEA"
                BuildableName = "VibemuxLiveActivity.appex"
                BlueprintName = "VibemuxLiveActivity"
                ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -44,7 +44,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9B4609DCB2234CFDAE7CD367"
+            BlueprintIdentifier = "CF9DB006C79ABF78F06A47C9"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -67,7 +67,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9B4609DCB2234CFDAE7CD367"
+            BlueprintIdentifier = "CF9DB006C79ABF78F06A47C9"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">
@@ -84,7 +84,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "9B4609DCB2234CFDAE7CD367"
+            BlueprintIdentifier = "CF9DB006C79ABF78F06A47C9"
             BuildableName = "VibemuxIOS.app"
             BlueprintName = "VibemuxIOS"
             ReferencedContainer = "container:Vibemux.xcodeproj">

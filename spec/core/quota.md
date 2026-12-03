@@ -396,3 +396,17 @@ pure def sometimesBlockedOnExhaustion(q: QuotaState): bool =
 pure def sometimesRecoveredAfterCooldown(q: QuotaState): bool =
   q.clock > 0 and q.accounts.length() >= 1 and q.activeAccountId != ""
 ```
+
+### Isolated per-account auth profiles keep credentials local and allow optional per-project pinning
+
+Each registered account maps to a deterministic RFC-4122 UUIDv5 local browser profile (`WKWebsiteDataStore(forIdentifier:)`) paired with an isolated CLI profile directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `AGY_CONFIG_DIR`). Multi-method re-auth (in-app isolated profile, system browser, or official CLI login) enforces an HTTPS-only exact allowlist of official provider auth hosts, never reads or exports raw tokens or cookies, and keeps all provider sessions local to the Mac host. Projects may optionally pin a default account (`pinnedAccountId`) when that account is ready and enabled, falling back cleanly to the quota router pool when unavailable.
+
+```quint
+pure def accountProfileReauthAllowed(
+  httpsOnly: bool,
+  allowlistedHost: bool,
+  isolatedProfileDir: bool,
+  noRawSecretsExported: bool
+): bool =
+  httpsOnly and allowlistedHost and isolatedProfileDir and noRawSecretsExported
+```

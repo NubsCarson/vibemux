@@ -355,3 +355,54 @@ In Automations, the user selects a project and a Git diff scope. The host previe
 pure def fusionReviewComplete(claudeReviewed: bool, codexReviewed: bool, judgeCompleted: bool, hasSynthesis: bool): bool =
   claudeReviewed and codexReviewed and judgeCompleted and hasSynthesis
 ```
+
+### Revocable narrow-scoped per-device grants require protected transport and explicit Mac approval
+
+Paired phones authenticate with individually revocable per-device grants (`vbm_dev_*`) scoped to least-privilege capabilities (`read`, `chat`, `glass:watch`, `glass:control`) rather than the host admin token or provider credentials. Opt-in same-owner bootstrap enrollment requires protected transport (direct TLS with QR-pinned certificate fingerprint, genuine loopback, or a positively verified tailnet peer — never unverified cleartext LAN HTTP), creates a pending enrollment requiring explicit local Mac approval, and allows one-time token claim. Revoking a device grant immediately invalidates any active bootstrap secret, closes open SSE and Window Glass streams, and releases held control. Centralized pre-dispatch authorization fails closed on unknown or admin-only routes, and legacy terminal pairings are never upgraded into real external-window access.
+
+```quint
+pure def deviceGrantAccessAllowed(
+  notRevoked: bool,
+  transportProtected: bool,
+  macApproved: bool,
+  hasRequiredScope: bool,
+  isExternalWindow: bool,
+  isLegacyPairing: bool
+): bool =
+  notRevoked
+    and transportProtected
+    and macApproved
+    and hasRequiredScope
+    and not(isExternalWindow and isLegacyPairing)
+```
+
+### Single-window Window Glass input fails closed on focus, Secure Input, screen lock, identity, and Accessibility
+
+Window Glass streams one explicitly selected window over dedicated `/api/window-glass/*` routes isolated from `/mcp` and automation endpoints, opening in Watch-Only mode (`Watching · Zero Input`). Remote input requires explicit Take Over with a matching monotonic `controlEpoch`, exact `(windowId, windowInstanceId, ownerPid)` identity, active focus without minimization or window close, no macOS Secure Input, and an unlocked screen. Real external windows additionally require explicit user consent through Apple's single-window system picker, granted Screen Recording permission, a non-legacy approved grant, and macOS Accessibility permission before accepting control or input (remaining Watch-Only otherwise).
+
+```quint
+pure def windowGlassInputAllowed(
+  isControlled: bool,
+  epochMatches: bool,
+  windowIdentityMatches: bool,
+  focused: bool,
+  windowMinimized: bool,
+  windowClosed: bool,
+  secureInputActive: bool,
+  screenLocked: bool,
+  isExternalWindow: bool,
+  pickerConsentVerified: bool,
+  screenRecordingGranted: bool,
+  accessibilityGranted: bool,
+  isLegacyPairing: bool
+): bool =
+  isControlled
+    and epochMatches
+    and windowIdentityMatches
+    and focused
+    and not(windowMinimized)
+    and not(windowClosed)
+    and not(secureInputActive)
+    and not(screenLocked)
+    and (isExternalWindow implies (pickerConsentVerified and screenRecordingGranted and accessibilityGranted and not(isLegacyPairing)))
+```

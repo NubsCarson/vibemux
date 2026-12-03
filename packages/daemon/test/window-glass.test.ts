@@ -319,7 +319,7 @@ afterEach(async () => {
   }
 });
 
-describe("Pillar A: Revocable per-device grants, mandatory Mac approval, and protected transport", () => {
+describe('Pillar A: Revocable per-device grants, mandatory Mac approval, and protected transport (spec/core/bridge.md, "Revocable narrow-scoped per-device grants require protected transport and explicit Mac approval")', () => {
   test("bootstrap enable, pending local Mac approval, one-time claim, hash-only SQLite, and zero secret exposure", async () => {
     const { srv, dataDir, adminToken } = await startTestDaemon();
 
@@ -791,7 +791,7 @@ describe("Pillar A: Revocable per-device grants, mandatory Mac approval, and pro
   });
 });
 
-describe("Pillar B: Window Glass VGLS framing, fail-closed guards, slow-viewer resync, and MCP isolation", () => {
+describe('Pillar B: Window Glass VGLS framing, fail-closed guards, slow-viewer resync, and MCP isolation (spec/core/bridge.md, "Single-window Window Glass input fails closed on focus, Secure Input, screen lock, identity, and Accessibility")', () => {
   test("48-byte VGLS binary packet encode/decode round-trip and validation", () => {
     const payload = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]);
     const captureMs = 1_760_000_123_456;
@@ -1390,7 +1390,7 @@ function connectRawSse(
   });
 }
 
-describe("Centralized fail-closed authorization matrix & immediate SSE revocation teardown", () => {
+describe('Centralized fail-closed authorization matrix & immediate SSE revocation teardown (spec/core/bridge.md, "Revocable narrow-scoped per-device grants require protected transport and explicit Mac approval")', () => {
   test("glass:watch-only and glass:watch+control grants fail closed on all legacy, admin, preview, MCP, and unknown routes", async () => {
     const { srv, adminToken } = await startTestDaemon();
     const projDir = join(createTempDir("vibemux-auth-proj-"), "repo");

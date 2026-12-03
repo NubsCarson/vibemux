@@ -110,7 +110,7 @@ afterEach(async () => {
   }
 });
 
-describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover")', () => {
+describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Isolated per-account auth profiles keep credentials local and allow optional per-project pinning")', () => {
   it("derives deterministic RFC-4122 UUIDv5 values matching locked cross-platform test vectors", () => {
     expect(ACCOUNT_BROWSER_PROFILE_UUID_NAMESPACE).toBe("7f2b4b7e-8a61-4d39-9f4e-3a72c5e61b01");
     expect(deriveAccountBrowserProfileUuid("claude-personal")).toBe("90c06863-bd3a-572c-8158-12999bd617c5");
@@ -166,11 +166,23 @@ describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: 
       "https://claude.ai:8443/login",
       "https://claude.ai\\@evil.com/login",
       "https://claude.ai/login\nhttps://evil.com",
+      "https://%63laude.ai/login",
+      "https://claude.%61i/login",
+      "https://auth.%6fpenai.com/authorize",
       "",
     ];
     for (const candidate of rejected) {
       expect(validateOfficialAuthUrl(candidate)).toBeNull();
     }
+
+    const withSensitiveParams =
+      "https://claude.ai/oauth/authorize?client_id=abc&access_token=s1&refresh_token=s2&id_token=s3&token=s4&code=s5&code_verifier=s6&client_secret=s7&api_key=s8&key=s9&secret=s10&password=s11&session_token=s12&state=ok123&code_challenge=pubchal#access_token=fragsec&state=keepfrag";
+    expect(validateOfficialAuthUrl(withSensitiveParams, "anthropic")).toBe(
+      "https://claude.ai/oauth/authorize?client_id=abc&state=ok123&code_challenge=pubchal#state=keepfrag",
+    );
+    expect(validateOfficialAuthUrl("https://claude.ai/oauth/authorize?access_token=onlysecret#id_token=onlyfrag", "anthropic")).toBe(
+      "https://claude.ai/oauth/authorize",
+    );
   });
 
   it("extracts only allowlisted official URLs and standalone device codes while scrubbing all secrets", () => {
@@ -191,8 +203,13 @@ describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: 
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
       "Set-Cookie: session_id=rawcookievalue12345; HttpOnly",
       '{"refresh_token":"raw_refresh_999","id_token":"raw_id_888"}',
+      'refresh_token="QUOTED_REFRESH_SECRET_111" access_token=\'SINGLE_QUOTED_ACCESS_222\'',
+      "google_at=ya29.a0AfB_byCGoogleAccessToken_333 google_rt=1//0gGoogleRefreshToken-444_555",
+      "http://127.0.0.1:5321/callback?code=oauth_cb_code_666&state=safe_state",
+      "https://claude.ai/callback?state=safe_state&code=oauth_amp_code_777",
       "code_verifier=raw_verifier_777&access_token=raw_access_666",
       "VIBEMUX_TOKEN=admin_secret_token_555 vbm_paired_secret_token_444",
+      "Device code: WDJB-MJHT https://auth.openai.com/device?user_code=WDJB-MJHT",
     ].join("\n");
     const scrubbed = scrubAccountAuthOutput(secretPayload);
     for (const leaked of [
@@ -203,6 +220,12 @@ describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: 
       "rawcookievalue12345",
       "raw_refresh_999",
       "raw_id_888",
+      "QUOTED_REFRESH_SECRET_111",
+      "SINGLE_QUOTED_ACCESS_222",
+      "ya29.a0AfB_byCGoogleAccessToken_333",
+      "1//0gGoogleRefreshToken-444_555",
+      "oauth_cb_code_666",
+      "oauth_amp_code_777",
       "raw_verifier_777",
       "raw_access_666",
       "admin_secret_token_555",
@@ -210,6 +233,108 @@ describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: 
     ]) {
       expect(scrubbed).not.toContain(leaked);
     }
+    expect(scrubbed).toContain("Device code: WDJB-MJHT");
+    expect(scrubbed).toContain("user_code=WDJB-MJHT");
+    expect(
+      extractOfficialAuthUrlFromText(
+        "Ignore https://%63laude.ai/login open https://claude.ai/oauth/authorize?client_id=cid&code=secretcode&access_token=secretat&state=s1",
+        "anthropic",
+      ),
+    ).toBe("https://claude.ai/oauth/authorize?client_id=cid&state=s1");
+  });
+
+  it("scrubs secrets split across stdout/stderr chunk boundaries without leaking into safeOutputTail or detectedAuthUrl", async () => {
+    const root = makeTempRoot("vibemux-auth-chunk-");
+    const profileDir = join(root, "claude-chunk");
+    mkdirSync(profileDir, { recursive: true });
+    let activeProc: MockReauthProcess | undefined;
+    const manager = new AccountReauthManager({
+      statusProbe: () => Promise.resolve({ authState: "needs_reauth", reason: "Signed out." }),
+      spawner: () => {
+        activeProc = createMockReauthProcess();
+        return activeProc.handle;
+      },
+    });
+    const account = makeAccount({ id: "claude-chunk", provider: "anthropic", profileDir });
+    await manager.startReauth(account, "cli_login");
+    if (!activeProc) throw new Error("Expected spawned mock process");
+
+    activeProc.stdout.write("Authorization: Bearer 12345678");
+    await waitTick();
+    expect((await manager.getReauthStatus(account)).run?.safeOutputTail).not.toContain("12345678");
+
+    activeProc.stdout.write("_SPLIT_BEARER_SECOND_HALF\nAuthorization: Bearer 1234");
+    await waitTick();
+    const afterShortBearer = (await manager.getReauthStatus(account)).run;
+    expect(afterShortBearer?.safeOutputTail).not.toContain("12345678");
+    expect(afterShortBearer?.safeOutputTail).not.toContain("_SPLIT_BEARER_SECOND_HALF");
+    expect(afterShortBearer?.safeOutputTail).not.toContain("1234");
+
+    activeProc.stdout.write("5678_SHORT_TAIL\nrefresh_token=SPLIT_RT_FIRST");
+    await waitTick();
+    const afterRtFirst = (await manager.getReauthStatus(account)).run;
+    expect(afterRtFirst?.safeOutputTail).not.toContain("5678_SHORT_TAIL");
+    expect(afterRtFirst?.safeOutputTail).not.toContain("SPLIT_RT_FIRST");
+
+    activeProc.stderr.write("_SPLIT_RT_SECOND\nrefresh_token=\"QUOTED_SPLIT_A");
+    await waitTick();
+    const afterRtSecond = (await manager.getReauthStatus(account)).run;
+    expect(afterRtSecond?.safeOutputTail).not.toContain("_SPLIT_RT_SECOND");
+    expect(afterRtSecond?.safeOutputTail).not.toContain("QUOTED_SPLIT_A");
+
+    activeProc.stderr.write("_QUOTED_SPLIT_B\"\naccess_token='SINGLE_QUOTED_SPLIT'\n");
+    activeProc.stdout.write("ya29.GOOGLE_AT_PART1");
+    await waitTick();
+    activeProc.stdout.write("_GOOGLE_AT_PART2 1//GOOGLE_RT_PART1");
+    await waitTick();
+    activeProc.stdout.write("_GOOGLE_RT_PART2\nhttp://127.0.0.1:4321/cb?code=CB_CODE_P1");
+    await waitTick();
+    activeProc.stdout.write("_CB_CODE_P2&state=ok\n");
+    activeProc.stdout.write(
+      "Login: https://claude.ai/oauth/authorize?client_id=abc&access_token=URL_AT&refresh_token=URL_RT&id_token=URL_ID&token=URL_TOK&code=URL_CODE&code_verifier=URL_CV&client_secret=URL_CS&api_key=URL_AK&key=URL_KEY&secret=URL_SEC&password=URL_PW&session_token=URL_ST&state=xyz\n",
+    );
+    await waitTick();
+
+    const finalStatus = await manager.getReauthStatus(account);
+    const run = finalStatus.run;
+    expect(run).not.toBeNull();
+    expect(run?.detectedAuthUrl).toBe("https://claude.ai/oauth/authorize?client_id=abc&state=xyz");
+    expect(Object.prototype.hasOwnProperty.call(run, "rawOutputBuffer")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(run, "scanWindow")).toBe(false);
+
+    const serialized = JSON.stringify(finalStatus);
+    for (const secret of [
+      "12345678",
+      "_SPLIT_BEARER_SECOND_HALF",
+      "5678_SHORT_TAIL",
+      "SPLIT_RT_FIRST",
+      "_SPLIT_RT_SECOND",
+      "QUOTED_SPLIT_A",
+      "_QUOTED_SPLIT_B",
+      "SINGLE_QUOTED_SPLIT",
+      "GOOGLE_AT_PART1",
+      "_GOOGLE_AT_PART2",
+      "GOOGLE_RT_PART1",
+      "_GOOGLE_RT_PART2",
+      "CB_CODE_P1",
+      "_CB_CODE_P2",
+      "URL_AT",
+      "URL_RT",
+      "URL_ID",
+      "URL_TOK",
+      "URL_CODE",
+      "URL_CV",
+      "URL_CS",
+      "URL_AK",
+      "URL_KEY",
+      "URL_SEC",
+      "URL_PW",
+      "URL_ST",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    manager.shutdown();
   });
 
   it("validates isolated non-symlinked profile directories and injects strict per-provider env isolation", () => {
@@ -528,6 +653,20 @@ describe('Account auth profiles & isolated re-auth (spec/core/quota.md, "Story: 
       body: JSON.stringify({}),
     });
     expect(pairedCancel.status).toBe(403);
+
+    const pairedVerify = await fetch(`${baseUrl}/api/accounts/codex-main/reauth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${redeemed.token}` },
+      body: JSON.stringify({}),
+    });
+    expect(pairedVerify.status).toBe(403);
+
+    const adminVerify = await fetch(`${baseUrl}/api/accounts/codex-main/reauth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({}),
+    });
+    expect(adminVerify.status).toBe(200);
 
     const adminCancel = await fetch(`${baseUrl}/api/accounts/codex-main/reauth/cancel`, {
       method: "POST",

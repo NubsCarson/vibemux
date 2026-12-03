@@ -1,21 +1,30 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { X509Certificate, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
+import { Duration, Effect } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   DaemonStore,
   GLASS_FLAG_CODEC_CONFIG,
   GLASS_FLAG_KEYFRAME,
+  HOST_TLS_CERT_FILE,
+  HOST_TLS_DIR_NAME,
+  HOST_TLS_KEY_FILE,
   computeCertDerSha256Fingerprint,
   ensurePersistentHostTlsMaterial,
   inspectHostTlsCertificate,
   parsePairingUrl,
   resolveSmartPairingNetwork,
   startDaemonServer,
+  type AccountAuthProfileStatus,
+  type AccountReauthProcessHandle,
+  type AccountReauthRunPublic,
   type BootstrapEnableResponse,
   type BootstrapRedeemPendingResponse,
   type BootstrapStatusResponse,
@@ -311,7 +320,7 @@ async function openHostEventsCapture(
   };
 }
 
-describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fencing, Auth Scopes & Project Pinning", () => {
+describe('Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fencing, Auth Scopes & Project Pinning (spec/core/bridge.md, "Single-window Window Glass input fails closed on focus, Secure Input, screen lock, identity, and Accessibility")', () => {
   test("persistent ECDSA P-256 cert SANs, 0600 key perms, reuse, LAN IP change & <30d expiry auto-regeneration", () => {
     const dataDir = makeTempDir("vibemux-tls-unit-");
     const mullvadLanInterfaces: PairingInterfaceMap = {
@@ -379,6 +388,33 @@ describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fe
     });
     expect(renewed.regenerated).toBe(true);
     expect(renewed.tlsFingerprintSha256).not.toBe(lanChanged.tlsFingerprintSha256);
+  });
+
+  test("rejects dangling symlinks at TLS cert, key, and tls directory targets", () => {
+    const keyLinkRoot = makeTempDir("vibemux-tls-dangling-key-");
+    const keyTlsDir = join(keyLinkRoot, HOST_TLS_DIR_NAME);
+    mkdirSync(keyTlsDir, { recursive: true, mode: 0o700 });
+    const danglingKeyPath = join(keyTlsDir, HOST_TLS_KEY_FILE);
+    symlinkSync(join(keyLinkRoot, "nonexistent-key-target.pem"), danglingKeyPath);
+    expect(() => ensurePersistentHostTlsMaterial({ dataDir: keyLinkRoot })).toThrow(/Refusing symlink TLS file/);
+    expect(lstatSync(danglingKeyPath).isSymbolicLink()).toBe(true);
+
+    const certLinkRoot = makeTempDir("vibemux-tls-dangling-cert-");
+    const certTlsDir = join(certLinkRoot, HOST_TLS_DIR_NAME);
+    mkdirSync(certTlsDir, { recursive: true, mode: 0o700 });
+    const danglingCertPath = join(certTlsDir, HOST_TLS_CERT_FILE);
+    symlinkSync(join(certLinkRoot, "nonexistent-cert-target.pem"), danglingCertPath);
+    expect(() => ensurePersistentHostTlsMaterial({ dataDir: certLinkRoot })).toThrow(/Refusing symlink TLS file/);
+    expect(lstatSync(danglingCertPath).isSymbolicLink()).toBe(true);
+    expect(() => lstatSync(join(certTlsDir, HOST_TLS_KEY_FILE))).toThrow();
+
+    const dirLinkRoot = makeTempDir("vibemux-tls-dangling-dir-");
+    const danglingTlsDir = join(dirLinkRoot, HOST_TLS_DIR_NAME);
+    symlinkSync(join(dirLinkRoot, "nonexistent-tls-dir"), danglingTlsDir);
+    expect(() => ensurePersistentHostTlsMaterial({ dataDir: dirLinkRoot })).toThrow(
+      /Refusing non-directory or symlink TLS directory/,
+    );
+    expect(lstatSync(danglingTlsDir).isSymbolicLink()).toBe(true);
   });
 
   test("real Node https TLS server serves exact pinned fingerprint, Mullvad-friendly lanPosture, and TLS transportSecurity on bootstrap redeem/claim", async () => {
@@ -893,13 +929,28 @@ describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fe
     }
   });
 
-  test("read-scoped device_grant allowed on GET auth-profiles/auth-status and denied 403 ADMIN_REQUIRED on reauth/* & project account pinning", async () => {
+  test("read-scoped device_grant allowed on GET auth-profiles/auth-status/reauth/status with redaction and denied 403 ADMIN_REQUIRED on reauth/* & project account pinning", async () => {
     const root = makeTempDir("vibemux-m2-scopes-");
     const dataDir = join(root, "data");
     const profileDir = join(root, "claude-profile");
     const repoDir = join(root, "repo");
     mkdirSync(profileDir, { recursive: true });
     mkdirSync(repoDir, { recursive: true });
+
+    const mockStdout = new PassThrough();
+    const mockStderr = new PassThrough();
+    const mockEmitter = new EventEmitter();
+    const mockHandle: AccountReauthProcessHandle = {
+      stdout: mockStdout,
+      stderr: mockStderr,
+      kill: () => true,
+      onExit: (listener) => {
+        mockEmitter.once("exit", listener);
+      },
+      onError: (listener) => {
+        mockEmitter.once("error", listener);
+      },
+    };
 
     const adminToken = `adm_${randomBytes(16).toString("hex")}`;
     const srv = await startDaemonServer({
@@ -910,6 +961,7 @@ describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fe
       harnessesOverride: [],
       coordinatorUsePty: false,
       accountAuthStatusProbe: () => Promise.resolve({ authState: "ready", reason: "Signed in." }),
+      accountReauthSpawner: () => mockHandle,
     });
     runningServers.push(srv);
     const baseUrl = `http://127.0.0.1:${String(srv.port)}`;
@@ -926,33 +978,88 @@ describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fe
     });
     expect(regProj.status).toBe(201);
 
+    const startedReauth = await httpJsonRequest(baseUrl, "POST", "/api/accounts/claude-work/reauth/start", {
+      token: adminToken,
+      body: { method: "cli_login" },
+    });
+    expect(startedReauth.status).toBe(201);
+    mockStdout.write(
+      "Host diagnostic line\nOpen https://claude.ai/oauth/authorize?client_id=abc&access_token=LEAK_SECRET&state=ok\nCode: WDJB-MJHT\n",
+    );
+    await Effect.runPromise(Effect.sleep(Duration.millis(20)));
+
+    const adminStatus = await httpJsonRequest<{
+      readonly ok: true;
+      readonly run: AccountReauthRunPublic | null;
+      readonly profile: AccountAuthProfileStatus;
+    }>(baseUrl, "GET", "/api/accounts/claude-work/reauth/status", { token: adminToken });
+    expect(adminStatus.status).toBe(200);
+    expect(adminStatus.data.profile.profileDir).toBe(profileDir);
+    expect(adminStatus.data.run?.safeOutputTail).toContain("Host diagnostic line");
+    expect(adminStatus.data.run?.detectedAuthUrl).toBe("https://claude.ai/oauth/authorize?client_id=abc&state=ok");
+    expect(JSON.stringify(adminStatus.data)).not.toContain("LEAK_SECRET");
+
     const readGrant = await mintScopedGrant(baseUrl, adminToken, ["read"], "iphone-read-only");
     const glassOnlyGrant = await mintScopedGrant(baseUrl, adminToken, ["glass:watch"], "iphone-glass-only");
 
-    const profilesRead = await httpJsonRequest<{ readonly ok: true; readonly profiles: readonly { readonly accountId: string }[] }>(
-      baseUrl,
-      "GET",
-      "/api/accounts/auth-profiles",
-      { token: readGrant.deviceToken },
-    );
-    expect(profilesRead.status).toBe(200);
-    expect(profilesRead.data.profiles.some((p) => p.accountId === "claude-work")).toBe(true);
+    const pairCreate = await httpJsonRequest<PairingCreateResult>(baseUrl, "POST", "/api/pair/create", {
+      token: adminToken,
+      body: { baseUrl },
+    });
+    const pairRedeem = await httpJsonRequest<{ readonly token: string }>(baseUrl, "POST", "/api/pair/redeem", {
+      body: { code: pairCreate.data.code, label: "legacy-reauth-check" },
+    });
+    const legacyToken = pairRedeem.data.token;
 
-    const statusRead = await httpJsonRequest<{ readonly ok: true; readonly profile: { readonly accountId: string; readonly authState: string } }>(
-      baseUrl,
-      "GET",
-      "/api/accounts/claude-work/auth-status",
-      { token: readGrant.deviceToken },
-    );
+    const profilesRead = await httpJsonRequest<{
+      readonly ok: true;
+      readonly profiles: readonly AccountAuthProfileStatus[];
+    }>(baseUrl, "GET", "/api/accounts/auth-profiles", { token: readGrant.deviceToken });
+    expect(profilesRead.status).toBe(200);
+    const listedProfile = profilesRead.data.profiles.find((p) => p.accountId === "claude-work");
+    expect(listedProfile?.profileDir).toBe("");
+    expect(listedProfile?.activeReauth?.safeOutputTail).toBe("");
+    expect(JSON.stringify(profilesRead.data)).not.toContain(profileDir);
+    expect(JSON.stringify(profilesRead.data)).not.toContain("Host diagnostic line");
+
+    const statusRead = await httpJsonRequest<{
+      readonly ok: true;
+      readonly profile: AccountAuthProfileStatus;
+    }>(baseUrl, "GET", "/api/accounts/claude-work/auth-status", { token: readGrant.deviceToken });
     expect(statusRead.status).toBe(200);
     expect(statusRead.data.profile.accountId).toBe("claude-work");
     expect(statusRead.data.profile.authState).toBe("ready");
+    expect(statusRead.data.profile.profileDir).toBe("");
+    expect(statusRead.data.profile.activeReauth?.safeOutputTail).toBe("");
+
+    const reauthStatusRead = await httpJsonRequest<{
+      readonly ok: true;
+      readonly run: AccountReauthRunPublic | null;
+      readonly profile: AccountAuthProfileStatus;
+    }>(baseUrl, "GET", "/api/accounts/claude-work/reauth/status", { token: readGrant.deviceToken });
+    expect(reauthStatusRead.status).toBe(200);
+    expect(reauthStatusRead.data.run?.detectedAuthUrl).toBe("https://claude.ai/oauth/authorize?client_id=abc&state=ok");
+    expect(reauthStatusRead.data.run?.deviceCode).toBe("WDJB-MJHT");
+    expect(reauthStatusRead.data.run?.safeOutputTail).toBe("");
+    expect(reauthStatusRead.data.profile.profileDir).toBe("");
+    expect(reauthStatusRead.data.profile.activeReauth?.safeOutputTail).toBe("");
+    expect(JSON.stringify(reauthStatusRead.data)).not.toContain(profileDir);
+    expect(JSON.stringify(reauthStatusRead.data)).not.toContain("Host diagnostic line");
 
     const profilesDeniedForGlassOnly = await httpJsonRequest(baseUrl, "GET", "/api/accounts/auth-profiles", {
       token: glassOnlyGrant.deviceToken,
     });
     expect(profilesDeniedForGlassOnly.status).toBe(403);
     expect(profilesDeniedForGlassOnly.data.code).toBe("INSUFFICIENT_SCOPE");
+
+    const reauthStatusDeniedForGlassOnly = await httpJsonRequest(
+      baseUrl,
+      "GET",
+      "/api/accounts/claude-work/reauth/status",
+      { token: glassOnlyGrant.deviceToken },
+    );
+    expect(reauthStatusDeniedForGlassOnly.status).toBe(403);
+    expect(reauthStatusDeniedForGlassOnly.data.code).toBe("INSUFFICIENT_SCOPE");
 
     for (const action of ["start", "cancel", "verify"]) {
       const denied = await httpJsonRequest(baseUrl, "POST", `/api/accounts/claude-work/reauth/${action}`, {
@@ -961,6 +1068,13 @@ describe("Milestone 2 Host TLS, Mullvad-Friendly LAN Posture, External Window Fe
       });
       expect(denied.status).toBe(403);
       expect(denied.data.code).toBe("ADMIN_REQUIRED");
+
+      const legacyDenied = await httpJsonRequest(baseUrl, "POST", `/api/accounts/claude-work/reauth/${action}`, {
+        token: legacyToken,
+        body: action === "start" ? { method: "cli_login" } : {},
+      });
+      expect(legacyDenied.status).toBe(403);
+      expect(legacyDenied.data.code).toBe("ADMIN_REQUIRED");
     }
 
     const pinDenied = await httpJsonRequest(baseUrl, "PATCH", "/api/projects/proj-scope/account", {

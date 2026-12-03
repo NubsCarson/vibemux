@@ -1450,6 +1450,7 @@ struct VibemuxKitTests {
         #expect(DiscoveredBonjourMac.formatBaseURL(host: "fe80::1%en0", port: 4390) == "http://[fe80::1]:4390")
 
         store.stop()
+        try? await Task.sleep(nanoseconds: 30_000_000)
     }
 
     // MARK: - Wave B: Safety Posture, Config/init.lua, Terminal/Raw/Resize, Clean Cards, Diff Comments, Attachments & Splits
@@ -5385,5 +5386,504 @@ extension VibemuxKitTests {
         #expect(patchCalls[1].body["accountId"] is NSNull)
         #expect(patchCalls[2].body["accountId"] as? String == "claude-personal")
         #expect(patchCalls[3].body["accountId"] is NSNull)
+    }
+
+    // MARK: - M2 Security Audit Remediation Tests (#275 / #277)
+
+    @Test("ExternalWindowInputFence blocks macOS escape shortcuts and layer>0 floating system overlays")
+    func externalWindowEscapeShortcutsAndOverlayFailClosed() {
+        let frame = CGRect(x: 100, y: 200, width: 800, height: 600)
+        let target = ExternalWindowTarget(
+            windowId: 4242,
+            windowInstanceId: "inst-sec-1",
+            ownerPid: 7777,
+            appBundleId: "dev.vibemux.qa",
+            title: "Fenced Window",
+            frame: frame,
+            scaleFactor: 2.0
+        )
+        let focusedSnapshot = ExternalWindowLiveSnapshot(
+            accessibilityGranted: true,
+            frontmostPid: 7777,
+            frontmostWindowId: 4242,
+            windowVisible: true,
+            windowMinimized: false,
+            windowClosed: false,
+            secureInputActive: false,
+            screenLocked: false,
+            obscuredByOverlay: false,
+            selectedWindowFrame: frame
+        )
+
+        // 1. OS global escape shortcuts MUST be blocked with `.forbiddenSystemShortcut`
+        let forbiddenShortcuts: [(String, [GlassKeyModifier])] = [
+            ("space", [.command]),
+            (" ", [.command]),
+            ("space", [.command, .option]),
+            ("tab", [.command]),
+            ("tab", [.command, .shift]),
+            ("ArrowUp", [.control]),
+            ("ArrowDown", [.control]),
+            ("ArrowLeft", [.control]),
+            ("ArrowRight", [.control]),
+            ("left", [.control]),
+            ("up", [.control, .shift]),
+            ("escape", [.command, .option]),
+            ("esc", [.command, .option]),
+            ("q", [.command]),
+            ("Q", [.command, .control]),
+            ("h", [.command]),
+            ("h", [.command, .option]),
+            ("m", [.command]),
+            ("m", [.command, .option]),
+        ]
+        for (key, mods) in forbiddenShortcuts {
+            let ev = GlassInputEvent.key(key, modifiers: mods)
+            #expect(
+                ExternalWindowInputFence.isForbiddenOSShortcut(key: key, modifiers: mods) == true,
+                "Expected forbidden OS shortcut: \(mods) + \(key)"
+            )
+            #expect(
+                ExternalWindowInputFence.isForbiddenOSShortcut(event: ev) == true,
+                "Expected forbidden OS shortcut event: \(mods) + \(key)"
+            )
+            #expect(
+                ExternalWindowInputFence.evaluate(
+                    selectedWindow: target,
+                    snapshot: focusedSnapshot,
+                    event: ev
+                ) == .denied(.forbiddenSystemShortcut),
+                "Fence must reject \(mods) + \(key) with .forbiddenSystemShortcut"
+            )
+        }
+
+        // 2. Normal in-window keys and text MUST remain allowed
+        let allowedEvents: [GlassInputEvent] = [
+            .key("c", modifiers: [.command]),
+            .key("v", modifiers: [.command]),
+            .key("a", modifiers: [.command]),
+            .key("z", modifiers: [.command]),
+            .key("Enter"),
+            .key("Escape"),
+            .key("Tab"),
+            .key("Space"),
+            .key("ArrowUp"),
+            .key("ArrowRight", modifiers: [.shift]),
+            .key("ArrowLeft", modifiers: [.option]),
+            .text("hello fenced window"),
+        ]
+        for ev in allowedEvents {
+            #expect(ExternalWindowInputFence.isForbiddenOSShortcut(event: ev) == false)
+            #expect(
+                ExternalWindowInputFence.evaluate(
+                    selectedWindow: target,
+                    snapshot: focusedSnapshot,
+                    event: ev
+                ).isAllowed == true
+            )
+        }
+
+        // 3. Benign macOS top menu-bar chrome & target app's own palette do NOT trigger false positives
+        let benignOverlays: [ExternalWindowOverlayDescriptor] = [
+            ExternalWindowOverlayDescriptor(
+                windowId: 10,
+                ownerPid: 100,
+                ownerName: "Window Server",
+                bundleId: nil,
+                windowName: "Menubar",
+                layer: 24,
+                alpha: 1.0,
+                bounds: CGRect(x: 0, y: 0, width: 1512, height: 33)
+            ),
+            ExternalWindowOverlayDescriptor(
+                windowId: 11,
+                ownerPid: 101,
+                ownerName: "Control Center",
+                bundleId: "com.apple.controlcenter",
+                windowName: "Clock",
+                layer: 25,
+                alpha: 1.0,
+                bounds: CGRect(x: 1360, y: 0, width: 154, height: 33)
+            ),
+            ExternalWindowOverlayDescriptor(
+                windowId: 12,
+                ownerPid: 100,
+                ownerName: "Window Server",
+                bundleId: nil,
+                windowName: "StatusIndicator",
+                layer: 2_147_483_630,
+                alpha: 1.0,
+                bounds: CGRect(x: 1336, y: 2, width: 29, height: 29)
+            ),
+            ExternalWindowOverlayDescriptor(
+                windowId: 13,
+                ownerPid: 7777,
+                ownerName: "QA App",
+                bundleId: "dev.vibemux.qa",
+                windowName: "Inspector Palette",
+                layer: 3,
+                alpha: 1.0,
+                bounds: CGRect(x: 200, y: 240, width: 220, height: 140)
+            ),
+        ]
+        #expect(
+            ExternalWindowInputFence.hasBlockingSystemOverlay(
+                targetWindowId: target.windowId,
+                targetOwnerPid: target.ownerPid,
+                targetFrame: frame,
+                windowsAboveTarget: benignOverlays
+            ) == false
+        )
+
+        // 4. Active Spotlight floating panel fails closed EVEN without geometric intersection
+        let spotlightNonOverlapping = ExternalWindowOverlayDescriptor(
+            windowId: 900,
+            ownerPid: 500,
+            ownerName: "Spotlight",
+            bundleId: "com.apple.Spotlight",
+            windowName: "Spotlight",
+            layer: 23,
+            alpha: 1.0,
+            bounds: CGRect(x: 1000, y: 120, width: 680, height: 56)
+        )
+        #expect(
+            ExternalWindowInputFence.hasBlockingSystemOverlay(
+                targetWindowId: target.windowId,
+                targetOwnerPid: target.ownerPid,
+                targetFrame: frame,
+                windowsAboveTarget: benignOverlays + [spotlightNonOverlapping]
+            ) == true
+        )
+
+        // 5. Active Control Center dropdown fails closed
+        let controlCenterPanel = ExternalWindowOverlayDescriptor(
+            windowId: 901,
+            ownerPid: 101,
+            ownerName: "Control Center",
+            bundleId: "com.apple.controlcenter",
+            windowName: "Control Center",
+            layer: 25,
+            alpha: 1.0,
+            bounds: CGRect(x: 1120, y: 38, width: 340, height: 420)
+        )
+        #expect(
+            ExternalWindowInputFence.hasBlockingSystemOverlay(
+                targetWindowId: target.windowId,
+                targetOwnerPid: target.ownerPid,
+                targetFrame: frame,
+                windowsAboveTarget: benignOverlays + [controlCenterPanel]
+            ) == true
+        )
+
+        // 6. Foreign layer > 0 floating window overlapping the picked window bounds fails closed
+        let foreignFloatingOverlay = ExternalWindowOverlayDescriptor(
+            windowId: 902,
+            ownerPid: 8888,
+            ownerName: "ThirdPartyHUD",
+            bundleId: "com.example.hud",
+            windowName: "Quick Panel",
+            layer: 3,
+            alpha: 1.0,
+            bounds: CGRect(x: 450, y: 350, width: 300, height: 180)
+        )
+        #expect(
+            ExternalWindowInputFence.hasBlockingSystemOverlay(
+                targetWindowId: target.windowId,
+                targetOwnerPid: target.ownerPid,
+                targetFrame: frame,
+                windowsAboveTarget: benignOverlays + [foreignFloatingOverlay]
+            ) == true
+        )
+
+        // 7. Fence denies with `.obscuredByOverlay` even when frontmostPid & frontmostWindowId match
+        let obscuredSnapshot = ExternalWindowLiveSnapshot(
+            accessibilityGranted: true,
+            frontmostPid: 7777,
+            frontmostWindowId: 4242,
+            windowVisible: true,
+            windowMinimized: false,
+            windowClosed: false,
+            secureInputActive: false,
+            screenLocked: false,
+            obscuredByOverlay: true,
+            selectedWindowFrame: frame
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: obscuredSnapshot,
+                event: .text("should never reach Spotlight")
+            ) == .denied(.obscuredByOverlay)
+        )
+    }
+
+    @Test("ExternalWindowInputFence macOS 15.0-15.1 fallback matches strictly by size within 2pt and fails closed when ambiguous")
+    func externalWindowFallbackResolutionFailsClosed() {
+        let winA = ExternalWindowTarget(
+            windowId: 101,
+            windowInstanceId: "inst-a",
+            ownerPid: 1111,
+            appBundleId: "com.apple.Terminal",
+            title: "Terminal A",
+            frame: CGRect(x: 640, y: 320, width: 900, height: 600)
+        )
+        let winB = ExternalWindowTarget(
+            windowId: 102,
+            windowInstanceId: "inst-b",
+            ownerPid: 2222,
+            appBundleId: "com.apple.Safari",
+            title: "Safari B",
+            frame: CGRect(x: 10, y: 40, width: 901.5, height: 598.5)
+        )
+        let winDifferentSize = ExternalWindowTarget(
+            windowId: 103,
+            windowInstanceId: "inst-c",
+            ownerPid: 3333,
+            appBundleId: "com.apple.Notes",
+            title: "Notes",
+            frame: CGRect(x: 0, y: 0, width: 905, height: 600)
+        )
+
+        // 1. Unique size match within <= 2pt succeeds regardless of global screen origin (ignoring local (0,0) contentRect origin)
+        let uniqueResult = ExternalWindowInputFence.resolveUniqueSizeMatch(
+            contentSize: CGSize(width: 900, height: 600),
+            candidates: [winA, winDifferentSize]
+        )
+        #expect(uniqueResult == .success(winA))
+
+        // 2. Two windows within <= 2pt size tolerance MUST fail closed (ambiguous) — never pick wrong window/PID
+        let ambiguousResult = ExternalWindowInputFence.resolveUniqueSizeMatch(
+            contentSize: CGSize(width: 900, height: 600),
+            candidates: [winA, winB]
+        )
+        #expect(ambiguousResult == .failure(.ambiguousWindowMatch(count: 2)))
+
+        // 3. No window within <= 2pt (even if at origin (0,0)!) MUST fail closed
+        let noMatchResult = ExternalWindowInputFence.resolveUniqueSizeMatch(
+            contentSize: CGSize(width: 900, height: 600),
+            candidates: [winDifferentSize]
+        )
+        #expect(noMatchResult == .failure(.noMatchingWindow))
+
+        // 4. Invalid content size fails closed
+        #expect(
+            ExternalWindowInputFence.resolveUniqueSizeMatch(
+                contentSize: CGSize(width: 0, height: 0),
+                candidates: [winA]
+            ) == .failure(.invalidContentSize)
+        )
+    }
+
+    @Test("DaemonClient TLS pin override isolation prevents cross-host pin leakage and guards stale VIBEMUX_URL UserDefaults pin")
+    func daemonClientTLSPinOverrideIsolationAndEnvGuard() async throws {
+        let fpA = String(repeating: "A", count: 64)
+        let fpB = String(repeating: "B", count: 64)
+
+        // 1. Configured to Host A (fpA), calling Host B (overrideBaseURL != nil) with nil pin -> dedicated session with nil pin!
+        let crossHostUnpinned = DaemonClient.resolveTLSSessionPlan(
+            configuredFingerprintSha256: fpA,
+            hasOverrideBaseURL: true,
+            overrideTLSFingerprintSha256: nil
+        )
+        #expect(crossHostUnpinned.useDedicatedSession == true)
+        #expect(crossHostUnpinned.effectiveFingerprintSha256 == nil)
+
+        // 2. Configured to Host A (fpA), calling Host B with fpB -> dedicated session pinned strictly to fpB
+        let crossHostPinned = DaemonClient.resolveTLSSessionPlan(
+            configuredFingerprintSha256: fpA,
+            hasOverrideBaseURL: true,
+            overrideTLSFingerprintSha256: fpB
+        )
+        #expect(crossHostPinned.useDedicatedSession == true)
+        #expect(crossHostPinned.effectiveFingerprintSha256 == fpB)
+
+        // 3. Explicit overrideTLSFingerprintSha256 preserved EVEN when overrideBaseURL == nil
+        let sameHostOverridePin = DaemonClient.resolveTLSSessionPlan(
+            configuredFingerprintSha256: fpA,
+            hasOverrideBaseURL: false,
+            overrideTLSFingerprintSha256: fpB
+        )
+        #expect(sameHostOverridePin.useDedicatedSession == true)
+        #expect(sameHostOverridePin.effectiveFingerprintSha256 == fpB)
+
+        let unpinnedConfigExplicitOverride = DaemonClient.resolveTLSSessionPlan(
+            configuredFingerprintSha256: nil,
+            hasOverrideBaseURL: false,
+            overrideTLSFingerprintSha256: fpB
+        )
+        #expect(unpinnedConfigExplicitOverride.useDedicatedSession == true)
+        #expect(unpinnedConfigExplicitOverride.effectiveFingerprintSha256 == fpB)
+
+        // 4. Normal request with no overrides reuses configured session & pin
+        let normalPlan = DaemonClient.resolveTLSSessionPlan(
+            configuredFingerprintSha256: fpA,
+            hasOverrideBaseURL: false,
+            overrideTLSFingerprintSha256: nil
+        )
+        #expect(normalPlan.useDedicatedSession == false)
+        #expect(normalPlan.effectiveFingerprintSha256 == fpA)
+
+        // 5. DaemonConnectionConfig.loadDefault() MUST NOT inherit stale UserDefaults pin when VIBEMUX_URL targets a different host
+        let suite = UserDefaults(suiteName: "dev.vibemux.test.tls.override.\(UUID().uuidString)")!
+        let savedHostA = DaemonConnectionConfig(
+            baseURL: "https://host-a.example:4390",
+            bearerToken: "",
+            tlsFingerprintSha256: fpA
+        )
+        savedHostA.persist(defaults: suite)
+
+        // Different HTTPS host via VIBEMUX_URL without VIBEMUX_TLS_FINGERPRINT_SHA256 -> pin cleared (nil)
+        let envHostB = DaemonConnectionConfig.loadDefault(
+            environment: ["VIBEMUX_URL": "https://host-b.example:4390"],
+            defaults: suite,
+            readKeychain: false
+        )
+        #expect(envHostB.baseURL == "https://host-b.example:4390")
+        #expect(envHostB.tlsFingerprintSha256 == nil)
+
+        // Different port on same hostname -> pin cleared (nil)
+        let envDifferentPort = DaemonConnectionConfig.loadDefault(
+            environment: ["VIBEMUX_URL": "https://host-a.example:5443"],
+            defaults: suite,
+            readKeychain: false
+        )
+        #expect(envDifferentPort.tlsFingerprintSha256 == nil)
+
+        // Same HTTPS origin -> inherits saved pin
+        let envSameOrigin = DaemonConnectionConfig.loadDefault(
+            environment: ["VIBEMUX_URL": "https://host-a.example:4390/"],
+            defaults: suite,
+            readKeychain: false
+        )
+        #expect(envSameOrigin.tlsFingerprintSha256 == fpA)
+
+        // Different host WITH explicit VIBEMUX_TLS_FINGERPRINT_SHA256 -> uses explicit env pin
+        let envHostBExplicit = DaemonConnectionConfig.loadDefault(
+            environment: [
+                "VIBEMUX_URL": "https://host-b.example:4390",
+                "VIBEMUX_TLS_FINGERPRINT_SHA256": fpB,
+            ],
+            defaults: suite,
+            readKeychain: false
+        )
+        #expect(envHostBExplicit.tlsFingerprintSha256 == fpB)
+
+        // 6. End-to-end redeemPairing against Host B via dedicated ephemeral session leaves Host A config untouched
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(
+                baseURL: "https://host-a.example:4390",
+                bearerToken: "vbm_host_a",
+                tlsFingerprintSha256: fpA
+            ),
+            sessionConfiguration: network
+        )
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            #expect(url.host == "host-b.example")
+            #expect(url.path == "/api/pair/redeem")
+            let body = #"{"ok":true,"token":"vbm_host_b","baseUrl":"https://host-b.example:4390","deviceId":"dev-1","label":"Phone"}"#
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+        let redeemed = try await client.redeemPairing(
+            targetBaseURL: "https://host-b.example:4390",
+            code: "VBM-1234",
+            label: "Phone",
+            tlsFingerprintSha256: nil
+        )
+        #expect(redeemed.token == "vbm_host_b")
+        #expect(await client.currentConfig().tlsFingerprintSha256 == fpA)
+    }
+
+    @MainActor
+    @Test("OfficialAuthURLValidator enforces 2048-char cap, rejects percent-encoded hosts, and clamps strictly to provider-scoped defaults")
+    func officialAuthURLValidatorParityAndProviderScopedClamping() async throws {
+        // 1. 2048-char max URL length parity with daemon accountAuth.ts
+        let basePrefix = "https://claude.ai/login?state="
+        let exact2048 = basePrefix + String(repeating: "a", count: 2048 - basePrefix.count)
+        let over2048 = basePrefix + String(repeating: "a", count: 2049 - basePrefix.count)
+        #expect(exact2048.count == 2048)
+        #expect(over2048.count == 2049)
+        #expect(OfficialAuthURLValidator.validatedURL(exact2048) != nil)
+        #expect(OfficialAuthURLValidator.validatedURL(over2048) == nil)
+
+        // 2. Reject percent-encoded hostnames (`%` in host/authority) while still allowing percent-encoding in query/path
+        let percentHosts = [
+            "https://%63laude.ai/login",
+            "https://claude.%61i/login",
+            "https://claude.ai%2f.evil.com/login",
+            "https://accounts.google.com%00.evil.com/o/oauth2",
+        ]
+        for raw in percentHosts {
+            #expect(
+                OfficialAuthURLValidator.validatedURL(raw) == nil,
+                "Percent-encoded host must be rejected: \(raw)"
+            )
+        }
+        #expect(OfficialAuthURLValidator.validatedURL("https://claude.ai/login?redirect=%2Fchat") != nil)
+
+        // 3. clampedAllowedHosts NEVER widens back to all 7 hosts when intersection is empty
+        #expect(OfficialAuthURLValidator.clampedAllowedHosts(["evil.example", "phish.test"]) == [])
+        #expect(
+            OfficialAuthURLValidator.clampedAllowedHosts(["evil.example", "chatgpt.com"], for: .anthropic)
+                == OfficialAuthURLValidator.defaultAllowedHosts(for: .anthropic)
+        )
+        #expect(
+            !OfficialAuthURLValidator.clampedAllowedHosts(["evil.example", "chatgpt.com"], for: .anthropic)
+                .contains("chatgpt.com")
+        )
+        #expect(
+            OfficialAuthURLValidator.clampedAllowedHosts(["claude.ai", "chatgpt.com"], for: .google, includeGoogleSSO: true)
+                == ["accounts.google.com"]
+        )
+
+        // 4. AccountAuthProfileStatus.resolvedAllowedHosts & AccountReauthRunPublic.validatedDetectedAuthURL stay provider-scoped
+        let poisonedGoogleProfile = AccountAuthProfileStatus(
+            accountId: "google-work",
+            provider: .google,
+            label: "Google Work",
+            profileDir: "",
+            profileDirExists: true,
+            browserProfileUuid: AccountBrowserProfileIdentity.uuidString(forAccountId: "google-work"),
+            authState: .needsReauth,
+            authStateReason: "Expired",
+            officialLoginUrl: "https://chatgpt.com/login",
+            allowedAuthHosts: ["evil.example", "claude.ai", "chatgpt.com"],
+            cliLoginCommand: "agy auth login"
+        )
+        #expect(poisonedGoogleProfile.resolvedAllowedHosts == ["accounts.google.com"])
+        #expect(poisonedGoogleProfile.validatedOfficialLoginURL?.host == "accounts.google.com")
+
+        let crossProviderRun = AccountReauthRunPublic(
+            runId: "run-cross-1",
+            accountId: "google-work",
+            provider: .google,
+            method: .cliLogin,
+            status: .awaitingUser,
+            cliCommand: "agy auth login",
+            detectedAuthUrl: "https://claude.ai/login",
+            startedAt: 1,
+            updatedAt: 1
+        )
+        #expect(crossProviderRun.validatedDetectedAuthURL == nil)
+
+        // 5. IsolatedAuthWebController.reloadOrStop validates against provider-scoped allowedHosts
+        let testReloadAccountId = "unit-test-reload-scope-\(UUID().uuidString.prefix(8))"
+        let webController = IsolatedAuthWebController(
+            allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts(for: .anthropic)
+        )
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: AccountIsolatedWebProfileManager.shared.makeWebViewConfiguration(
+                forAccountId: testReloadAccountId
+            )
+        )
+        webController.webView = webView
+        webController.currentURLString = "https://chatgpt.com/auth/login"
+        webController.reloadOrStop(allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts(for: .anthropic))
+        #expect(webController.blockedNavigationNotice != nil)
+        try? await AccountIsolatedWebProfileManager.shared.clearProfileData(forAccountId: testReloadAccountId)
     }
 }

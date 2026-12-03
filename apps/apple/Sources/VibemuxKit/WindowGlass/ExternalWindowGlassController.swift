@@ -40,6 +40,57 @@ public struct ExternalWindowTarget: Sendable, Equatable {
     }
 }
 
+public struct ExternalWindowOverlayDescriptor: Sendable, Equatable {
+    public let windowId: UInt32
+    public let ownerPid: Int
+    public let ownerName: String
+    public let bundleId: String?
+    public let windowName: String
+    public let layer: Int
+    public let alpha: Double
+    public let bounds: CGRect
+
+    public init(
+        windowId: UInt32,
+        ownerPid: Int,
+        ownerName: String,
+        bundleId: String? = nil,
+        windowName: String = "",
+        layer: Int,
+        alpha: Double = 1.0,
+        bounds: CGRect
+    ) {
+        self.windowId = windowId
+        self.ownerPid = ownerPid
+        self.ownerName = ownerName
+        self.bundleId = bundleId
+        self.windowName = windowName
+        self.layer = layer
+        self.alpha = alpha
+        self.bounds = bounds
+    }
+}
+
+public enum ExternalWindowFallbackResolutionError: Error, LocalizedError, Equatable, Sendable {
+    case invalidContentSize
+    case noMatchingWindow
+    case ambiguousWindowMatch(count: Int)
+    case shareableContentUnavailable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidContentSize:
+            "Selected window content size is invalid — refusing fallback window resolution."
+        case .noMatchingWindow:
+            "Could not uniquely identify the selected window on macOS 15.0–15.1 (no on-screen window matches size within 2 pt) — failing closed."
+        case .ambiguousWindowMatch(let count):
+            "Could not uniquely identify the selected window on macOS 15.0–15.1 (\(count) on-screen windows share the same size within 2 pt) — failing closed instead of binding to the wrong window."
+        case .shareableContentUnavailable(let detail):
+            "Could not inspect on-screen windows safely on macOS 15.0–15.1: \(detail)"
+        }
+    }
+}
+
 public struct ExternalWindowLiveSnapshot: Sendable, Equatable {
     public let accessibilityGranted: Bool
     public let frontmostPid: Int?
@@ -49,6 +100,7 @@ public struct ExternalWindowLiveSnapshot: Sendable, Equatable {
     public let windowClosed: Bool
     public let secureInputActive: Bool
     public let screenLocked: Bool
+    public let obscuredByOverlay: Bool
     public let selectedWindowFrame: CGRect
 
     public init(
@@ -60,6 +112,7 @@ public struct ExternalWindowLiveSnapshot: Sendable, Equatable {
         windowClosed: Bool = false,
         secureInputActive: Bool,
         screenLocked: Bool,
+        obscuredByOverlay: Bool = false,
         selectedWindowFrame: CGRect
     ) {
         self.accessibilityGranted = accessibilityGranted
@@ -70,6 +123,7 @@ public struct ExternalWindowLiveSnapshot: Sendable, Equatable {
         self.windowClosed = windowClosed
         self.secureInputActive = secureInputActive
         self.screenLocked = screenLocked
+        self.obscuredByOverlay = obscuredByOverlay
         self.selectedWindowFrame = selectedWindowFrame
     }
 }
@@ -83,6 +137,8 @@ public enum ExternalWindowFenceDenialReason: String, Sendable, Equatable, Locali
     case windowNotVisible = "WINDOW_NOT_VISIBLE"
     case frontmostPidMismatch = "FRONTMOST_PID_MISMATCH"
     case frontmostWindowMismatch = "FRONTMOST_WINDOW_MISMATCH"
+    case obscuredByOverlay = "OBSCURED_BY_OVERLAY"
+    case forbiddenSystemShortcut = "FORBIDDEN_SYSTEM_SHORTCUT"
     case invalidWindowFrame = "INVALID_WINDOW_FRAME"
     case invalidCoordinate = "INVALID_COORDINATE"
 
@@ -104,6 +160,10 @@ public enum ExternalWindowFenceDenialReason: String, Sendable, Equatable, Locali
             "Selected window's app is not frontmost — background input is strictly forbidden."
         case .frontmostWindowMismatch:
             "Selected window is not the frontmost window — background input is strictly forbidden."
+        case .obscuredByOverlay:
+            "A floating system overlay (such as Spotlight or Control Center) is active above the selected window — external window input blocked."
+        case .forbiddenSystemShortcut:
+            "System-wide macOS shortcut is blocked inside single-window capture."
         case .invalidWindowFrame:
             "Selected window bounds are invalid — cannot clamp input safely."
         case .invalidCoordinate:
@@ -138,18 +198,209 @@ public enum ExternalWindowFenceDecision: Sendable, Equatable {
 /// 3. `!windowClosed`, `!windowMinimized`, and `windowVisible == true`
 /// 4. `frontmostPid == selectedWindow.ownerPid` (ZERO background app input)
 /// 5. `frontmostWindowId == selectedWindow.windowId` (ZERO background window input even within same PID)
-/// 6. Clamps `(xNorm, yNorm)` strictly inside `[0.0, 1.0]` AND strictly inside `selectedWindowFrame` (`CGRect.contains == true`).
+/// 6. `!obscuredByOverlay` (ZERO input while Spotlight, Control Center, or any floating system overlay is active above the window)
+/// 7. Blocks OS-global escape shortcuts (`Cmd+Space`, `Cmd+Tab`, `Cmd+Shift+Tab`, `Ctrl+Arrow`, `Cmd+Option+Esc`, `Cmd+Q`, `Cmd+H`, `Cmd+M`)
+/// 8. Clamps `(xNorm, yNorm)` strictly inside `[0.0, 1.0]` AND strictly inside `selectedWindowFrame` (`CGRect.contains == true`).
 public struct ExternalWindowInputFence: Sendable {
     public static let watchOnlyAccessibilityBanner =
         "Watch-Only · Grant Accessibility in System Settings for Interactive Control"
 
+    private static let arrowKeyNames: Set<String> = [
+        "arrowleft", "left",
+        "arrowright", "right",
+        "arrowup", "up",
+        "arrowdown", "down",
+    ]
+
+    private static let globalOverlayBundleIds: Set<String> = [
+        "com.apple.spotlight",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.siri",
+        "com.apple.securityagent",
+        "com.apple.coreservicesuiagent",
+        "com.apple.loginwindow",
+        "com.apple.screensaver.engine",
+        "com.apple.systemuiserver",
+        "com.raycast.macos",
+        "com.runningwithcrayons.alfred",
+        "com.runningwithcrayons.alfred-3",
+        "com.runningwithcrayons.alfred-4",
+        "com.runningwithcrayons.alfred-5",
+    ]
+
+    private static let globalOverlayOwnerNames: Set<String> = [
+        "spotlight",
+        "control center",
+        "controlcenter",
+        "notification center",
+        "notificationcenter",
+        "siri",
+        "securityagent",
+        "coreservicesuiagent",
+        "loginwindow",
+        "raycast",
+        "alfred",
+    ]
+
     public init() {}
+
+    /// Returns `true` when the key + modifier combination is a macOS global escape/window-management shortcut
+    /// that could break single-window isolation (Spotlight, App Switcher, Mission Control/Spaces, Force Quit, Quit/Hide/Minimize).
+    public static func isForbiddenOSShortcut(
+        key: String,
+        modifiers: [GlassKeyModifier]
+    ) -> Bool {
+        let normalizedKey: String
+        if key == " " {
+            normalizedKey = "space"
+        } else {
+            normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard !normalizedKey.isEmpty else { return false }
+
+        let mods = Set(modifiers)
+        let hasCommand = mods.contains(.command)
+        let hasControl = mods.contains(.control)
+        let hasOption = mods.contains(.option)
+
+        // Cmd+Space (Spotlight / Finder Search / Input Switcher)
+        if hasCommand && normalizedKey == "space" {
+            return true
+        }
+        // Cmd+Tab / Cmd+Shift+Tab (App Switcher)
+        if hasCommand && normalizedKey == "tab" {
+            return true
+        }
+        // Ctrl+Arrow (Mission Control / Spaces / App Exposé)
+        if hasControl && arrowKeyNames.contains(normalizedKey) {
+            return true
+        }
+        // Cmd+Option+Esc (Force Quit Applications)
+        if hasCommand && hasOption && (normalizedKey == "escape" || normalizedKey == "esc") {
+            return true
+        }
+        // Cmd+Q (Quit / Cmd+Ctrl+Q Lock Screen), Cmd+H (Hide App), Cmd+M (Minimize Window)
+        if hasCommand && (normalizedKey == "q" || normalizedKey == "h" || normalizedKey == "m") {
+            return true
+        }
+
+        return false
+    }
+
+    public static func isForbiddenOSShortcut(event: GlassInputEvent) -> Bool {
+        guard event.kind == .key else { return false }
+        return isForbiddenOSShortcut(key: event.key ?? "", modifiers: event.modifiers ?? [])
+    }
+
+    /// Scans visible `layer > 0` windows above the selected window to detect non-activating floating panels
+    /// (Spotlight, Control Center, launchers, system overlays) that could capture typed input or obscure the window.
+    public static func hasBlockingSystemOverlay(
+        targetWindowId: UInt32,
+        targetOwnerPid: Int,
+        targetFrame: CGRect,
+        windowsAboveTarget: [ExternalWindowOverlayDescriptor]
+    ) -> Bool {
+        let hasValidTargetFrame = !targetFrame.isNull
+            && !targetFrame.isInfinite
+            && targetFrame.width >= 2
+            && targetFrame.height >= 2
+
+        for overlay in windowsAboveTarget {
+            guard overlay.windowId != targetWindowId,
+                  overlay.layer > 0,
+                  overlay.alpha > 0.01,
+                  !overlay.bounds.isNull,
+                  !overlay.bounds.isInfinite,
+                  overlay.bounds.width >= 2,
+                  overlay.bounds.height >= 2
+            else {
+                continue
+            }
+
+            let ownerLower = overlay.ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bundleLower = overlay.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            // Exclude permanently visible macOS top menu-bar strip and tiny menu-bar status icons
+            // that do not overlap the selected window.
+            let intersectsTarget = hasValidTargetFrame && overlay.bounds.intersects(targetFrame)
+            let isMenuBarBackdrop = ownerLower == "window server"
+                && overlay.layer == 24
+                && overlay.bounds.height <= 44
+                && !intersectsTarget
+            let isMenuBarStatusItem = (overlay.layer == 25 || overlay.layer >= 2_147_483_600)
+                && overlay.bounds.height <= 44
+                && overlay.bounds.width <= 240
+                && !intersectsTarget
+            if isMenuBarBackdrop || isMenuBarStatusItem {
+                continue
+            }
+
+            let isKnownGlobalOverlay = (bundleLower.map { globalOverlayBundleIds.contains($0) } ?? false)
+                || globalOverlayOwnerNames.contains(ownerLower)
+
+            // Active non-activating system overlay / launcher panel (e.g. Spotlight, Raycast, Alfred, Control Center)
+            // can steal keyboard focus even without overlapping the target window frame.
+            if isKnownGlobalOverlay && overlay.bounds.width >= 40 && overlay.bounds.height >= 40 {
+                return true
+            }
+
+            // Skip floating palettes owned by the target process itself.
+            if overlay.ownerPid == targetOwnerPid && targetOwnerPid > 0 {
+                continue
+            }
+
+            // Any foreign layer > 0 window overlapping the selected window bounds fails closed.
+            if intersectsTarget {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// macOS 15.0–15.1 fallback window matching strictly by size within `<= tolerancePt` (default 2 pt).
+    /// NEVER scores local `(0,0)` `SCContentFilter.contentRect` origins against global screen origins.
+    /// Fails closed whenever `!= 1` unique on-screen window matches.
+    public static func resolveUniqueSizeMatch(
+        contentSize: CGSize,
+        candidates: [ExternalWindowTarget],
+        tolerancePt: CGFloat = 2.0
+    ) -> Result<ExternalWindowTarget, ExternalWindowFallbackResolutionError> {
+        guard contentSize.width.isFinite,
+              contentSize.height.isFinite,
+              contentSize.width >= 16,
+              contentSize.height >= 16
+        else {
+            return .failure(.invalidContentSize)
+        }
+
+        let effectiveTolerance = max(0, tolerancePt)
+        let matches = candidates.filter { candidate in
+            candidate.windowId > 0
+                && candidate.ownerPid > 0
+                && candidate.frame.width.isFinite
+                && candidate.frame.height.isFinite
+                && candidate.frame.width >= 16
+                && candidate.frame.height >= 16
+                && abs(candidate.frame.width - contentSize.width) <= effectiveTolerance
+                && abs(candidate.frame.height - contentSize.height) <= effectiveTolerance
+        }
+
+        guard !matches.isEmpty else {
+            return .failure(.noMatchingWindow)
+        }
+        guard matches.count == 1, let unique = matches.first else {
+            return .failure(.ambiguousWindowMatch(count: matches.count))
+        }
+        return .success(unique)
+    }
 
     public static func evaluate(
         selectedWindow: ExternalWindowTarget,
         snapshot: ExternalWindowLiveSnapshot,
         xNorm: Double = 0.5,
-        yNorm: Double = 0.5
+        yNorm: Double = 0.5,
+        event: GlassInputEvent? = nil
     ) -> ExternalWindowFenceDecision {
         guard snapshot.accessibilityGranted else {
             return .denied(.accessibilityRequired)
@@ -174,6 +425,12 @@ public struct ExternalWindowInputFence: Sendable {
         }
         guard selectedWindow.windowId > 0, snapshot.frontmostWindowId == selectedWindow.windowId else {
             return .denied(.frontmostWindowMismatch)
+        }
+        guard !snapshot.obscuredByOverlay else {
+            return .denied(.obscuredByOverlay)
+        }
+        if let event, isForbiddenOSShortcut(event: event) {
+            return .denied(.forbiddenSystemShortcut)
         }
 
         let frame = snapshot.selectedWindowFrame
@@ -235,6 +492,7 @@ private struct ExternalWindowListInspection: Sendable {
     let windowVisible: Bool
     let windowMinimized: Bool
     let windowClosed: Bool
+    let obscuredByOverlay: Bool
     let liveFrame: CGRect
     let liveTitle: String?
 }
@@ -242,6 +500,7 @@ private struct ExternalWindowListInspection: Sendable {
 private enum ExternalWindowCGInspector {
     static func inspect(
         targetWindowId: UInt32,
+        targetOwnerPid: Int,
         fallbackFrame: CGRect
     ) -> ExternalWindowListInspection {
         let frontmostPid = NSWorkspace.shared.frontmostApplication.map { Int($0.processIdentifier) }
@@ -254,6 +513,9 @@ private enum ExternalWindowCGInspector {
         var targetFoundOnScreen = false
         var liveFrame = fallbackFrame
         var liveTitle: String?
+        var effectiveTargetOwnerPid = targetOwnerPid
+        var windowsAboveTarget: [ExternalWindowOverlayDescriptor] = []
+        var bundleCache: [Int: String?] = [:]
 
         for info in onScreenRaw {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
@@ -263,6 +525,38 @@ private enum ExternalWindowCGInspector {
             guard let wid = widNumber?.uint32Value, let pid = pidNumber?.intValue else { continue }
 
             let bounds = parseBounds(info[kCGWindowBounds as String])
+
+            // Collect visible layer > 0 windows appearing above the picked window (CGWindowList is front-to-back).
+            if !targetFoundOnScreen,
+               layer > 0,
+               alpha > 0.01,
+               let bounds,
+               bounds.width >= 2,
+               bounds.height >= 2
+            {
+                let bundleId: String?
+                if let cached = bundleCache[pid] {
+                    bundleId = cached
+                } else {
+                    let resolved = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier
+                    bundleCache[pid] = resolved
+                    bundleId = resolved
+                }
+                let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+                let windowName = (info[kCGWindowName as String] as? String) ?? ""
+                windowsAboveTarget.append(
+                    ExternalWindowOverlayDescriptor(
+                        windowId: wid,
+                        ownerPid: pid,
+                        ownerName: ownerName,
+                        bundleId: bundleId,
+                        windowName: windowName,
+                        layer: layer,
+                        alpha: alpha,
+                        bounds: bounds
+                    )
+                )
+            }
 
             // First visible normal-layer window owned by the frontmost app is the active frontmost window.
             if frontmostWindowId == nil,
@@ -279,6 +573,9 @@ private enum ExternalWindowCGInspector {
 
             if wid == targetWindowId {
                 targetFoundOnScreen = alpha > 0.01
+                if pid > 0 {
+                    effectiveTargetOwnerPid = pid
+                }
                 if let bounds, bounds.width >= 2, bounds.height >= 2 {
                     liveFrame = bounds
                 }
@@ -288,6 +585,13 @@ private enum ExternalWindowCGInspector {
             }
         }
 
+        let obscuredByOverlay = ExternalWindowInputFence.hasBlockingSystemOverlay(
+            targetWindowId: targetWindowId,
+            targetOwnerPid: effectiveTargetOwnerPid,
+            targetFrame: liveFrame,
+            windowsAboveTarget: windowsAboveTarget
+        )
+
         if targetFoundOnScreen {
             return ExternalWindowListInspection(
                 frontmostPid: frontmostPid,
@@ -295,6 +599,7 @@ private enum ExternalWindowCGInspector {
                 windowVisible: true,
                 windowMinimized: false,
                 windowClosed: false,
+                obscuredByOverlay: obscuredByOverlay,
                 liveFrame: liveFrame,
                 liveTitle: liveTitle
             )
@@ -312,53 +617,62 @@ private enum ExternalWindowCGInspector {
             windowVisible: false,
             windowMinimized: existsInAll,
             windowClosed: !existsInAll,
+            obscuredByOverlay: obscuredByOverlay,
             liveFrame: liveFrame,
             liveTitle: liveTitle
         )
     }
 
-    static func resolveFallbackWindow(matching contentRect: CGRect) -> ExternalWindowTarget? {
-        let onScreenRaw = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] ?? []
-
-        var bestMatch: (score: CGFloat, target: ExternalWindowTarget)?
-        for info in onScreenRaw {
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-            guard layer == 0,
-                  let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue,
-                  let bounds = parseBounds(info[kCGWindowBounds as String]),
-                  bounds.width >= 16,
-                  bounds.height >= 16
-            else { continue }
-
-            let score = abs(bounds.minX - contentRect.minX)
-                + abs(bounds.minY - contentRect.minY)
-                + abs(bounds.width - contentRect.width)
-                + abs(bounds.height - contentRect.height)
-
-            let app = NSRunningApplication(processIdentifier: pid_t(pid))
-            let bundleId = app?.bundleIdentifier ?? (info[kCGWindowOwnerName as String] as? String ?? "unknown.app")
-            let rawTitle = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let ownerName = (info[kCGWindowOwnerName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = (rawTitle?.isEmpty == false) ? rawTitle! : (ownerName ?? "Window #\(wid)")
-
-            let target = ExternalWindowTarget(
-                windowId: wid,
-                windowInstanceId: UUID().uuidString.lowercased(),
-                ownerPid: pid,
-                appBundleId: bundleId,
-                title: title,
-                frame: bounds,
-                scaleFactor: Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+    /// macOS 15.0–15.1 fallback when `SCContentFilter.includedWindows` is unavailable.
+    /// Queries `SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)` and matches
+    /// strictly by size within `<= 2 pt` (never scoring local `(0,0)` `contentRect` origins against global bounds).
+    /// Fails closed unless exactly one unique on-screen window matches.
+    @MainActor
+    static func resolveFallbackWindow(
+        matching contentRect: CGRect,
+        scaleFactor: Double
+    ) async -> Result<ExternalWindowTarget, ExternalWindowFallbackResolutionError> {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                true,
+                onScreenWindowsOnly: true
             )
-            if bestMatch == nil || score < bestMatch!.score {
-                bestMatch = (score, target)
+            let candidates: [ExternalWindowTarget] = content.windows.compactMap { scWindow in
+                guard scWindow.windowLayer == 0,
+                      scWindow.isOnScreen,
+                      let owningApp = scWindow.owningApplication,
+                      owningApp.processID > 0,
+                      scWindow.frame.width >= 16,
+                      scWindow.frame.height >= 16
+                else {
+                    return nil
+                }
+                let appBundleId = owningApp.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (owningApp.applicationName.isEmpty ? "unknown.app" : owningApp.applicationName)
+                    : owningApp.bundleIdentifier
+                let rawTitle = scWindow.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let appName = owningApp.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = (rawTitle?.isEmpty == false)
+                    ? rawTitle!
+                    : (!appName.isEmpty ? appName : "Window #\(scWindow.windowID)")
+                return ExternalWindowTarget(
+                    windowId: scWindow.windowID,
+                    windowInstanceId: UUID().uuidString.lowercased(),
+                    ownerPid: Int(owningApp.processID),
+                    appBundleId: appBundleId,
+                    title: title,
+                    frame: scWindow.frame,
+                    scaleFactor: max(1.0, scaleFactor)
+                )
             }
+            return ExternalWindowInputFence.resolveUniqueSizeMatch(
+                contentSize: contentRect.size,
+                candidates: candidates,
+                tolerancePt: 2.0
+            )
+        } catch {
+            return .failure(.shareableContentUnavailable(error.localizedDescription))
         }
-        return bestMatch?.target
     }
 
     private static func parseBounds(_ raw: Any?) -> CGRect? {
@@ -372,9 +686,11 @@ private enum ExternalWindowCGInspector {
 private enum ExternalWindowCGEventSynthesizer {
     static func synthesize(
         event: GlassInputEvent,
-        clampedScreenPoint: CGPoint
+        clampedScreenPoint: CGPoint,
+        targetPid: pid_t
     ) {
         guard AXIsProcessTrusted() else { return }
+        guard !ExternalWindowInputFence.isForbiddenOSShortcut(event: event) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
 
         switch event.kind {
@@ -459,7 +775,7 @@ private enum ExternalWindowCGEventSynthesizer {
             }
 
         case .text:
-            guard let rawText = event.text, !rawText.isEmpty else { return }
+            guard targetPid > 0, let rawText = event.text, !rawText.isEmpty else { return }
             let utf16 = Array(rawText.utf16)
             let chunkSize = 16
             var offset = 0
@@ -468,38 +784,42 @@ private enum ExternalWindowCGEventSynthesizer {
                 var slice = Array(utf16[offset ..< end])
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
                     down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                    down.post(tap: .cghidEventTap)
+                    down.postToPid(targetPid)
                 }
                 if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                     up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                    up.post(tap: .cghidEventTap)
+                    up.postToPid(targetPid)
                 }
                 offset = end
             }
 
         case .key:
-            guard let rawKey = event.key, !rawKey.isEmpty else { return }
-            let flags = modifierFlags(for: event.modifiers ?? [])
+            guard targetPid > 0, let rawKey = event.key, !rawKey.isEmpty else { return }
+            let modifiers = event.modifiers ?? []
+            guard !ExternalWindowInputFence.isForbiddenOSShortcut(key: rawKey, modifiers: modifiers) else {
+                return
+            }
+            let flags = modifierFlags(for: modifiers)
             if let keyCode = keyCodeForName(rawKey) {
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
                     down.flags = flags
-                    down.post(tap: .cghidEventTap)
+                    down.postToPid(targetPid)
                 }
                 if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
                     up.flags = flags
-                    up.post(tap: .cghidEventTap)
+                    up.postToPid(targetPid)
                 }
             } else if rawKey.count == 1 {
                 var chars = Array(rawKey.utf16)
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
                     down.flags = flags
                     down.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
-                    down.post(tap: .cghidEventTap)
+                    down.postToPid(targetPid)
                 }
                 if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                     up.flags = flags
                     up.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
-                    up.post(tap: .cghidEventTap)
+                    up.postToPid(targetPid)
                 }
             }
         }
@@ -519,10 +839,13 @@ private enum ExternalWindowCGEventSynthesizer {
     }
 
     private static func keyCodeForName(_ raw: String) -> CGKeyCode? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        if raw == " " {
+            return CGKeyCode(kVK_Space)
+        }
+        return switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "enter", "return": CGKeyCode(kVK_Return)
         case "tab": CGKeyCode(kVK_Tab)
-        case "space", " ": CGKeyCode(kVK_Space)
+        case "space": CGKeyCode(kVK_Space)
         case "backspace", "delete": CGKeyCode(kVK_Delete)
         case "forwarddelete": CGKeyCode(kVK_ForwardDelete)
         case "escape", "esc": CGKeyCode(kVK_Escape)
@@ -712,6 +1035,7 @@ public final class ExternalWindowGlassHostController {
     public var windowFocused: Bool = false
     public var windowMinimized: Bool = false
     public var windowVisible: Bool = false
+    public var obscuredByOverlay: Bool = false
     public var systemScreenLocked: Bool = false
     public var systemSecureInputActive: Bool = false
     public var lastFenceDenial: ExternalWindowFenceDenialReason?
@@ -839,6 +1163,7 @@ public final class ExternalWindowGlassHostController {
         isSharing = false
         isStarting = false
         isPickerPresented = false
+        obscuredByOverlay = false
         scStream = nil
         streamOutputBridge = nil
         detachPickerObserver()
@@ -931,8 +1256,14 @@ public final class ExternalWindowGlassHostController {
             return
         }
 
-        guard let target = resolveSelectedWindowTarget(from: filter) else {
-            statusMessage = "Could not identify the selected window safely — refusing broad capture."
+        let targetResult = await resolveSelectedWindowTarget(from: filter)
+        let target: ExternalWindowTarget
+        switch targetResult {
+        case .success(let resolved):
+            target = resolved
+        case .failure(let error):
+            statusMessage = error.localizedDescription
+            store.showBanner(.error, error.localizedDescription)
             return
         }
 
@@ -943,15 +1274,17 @@ public final class ExternalWindowGlassHostController {
         await startCapturingSelectedWindow(target: target, filter: filter, store: store)
     }
 
-    private func resolveSelectedWindowTarget(from filter: SCContentFilter) -> ExternalWindowTarget? {
+    private func resolveSelectedWindowTarget(
+        from filter: SCContentFilter
+    ) async -> Result<ExternalWindowTarget, ExternalWindowFallbackResolutionError> {
         let scale = max(1.0, Double(filter.pointPixelScale))
         if #available(macOS 15.2, *) {
             let windows = filter.includedWindows
             guard windows.count == 1, let scWindow = windows.first else {
-                return nil
+                return .failure(windows.isEmpty ? .noMatchingWindow : .ambiguousWindowMatch(count: windows.count))
             }
             let ownerPid = Int(scWindow.owningApplication?.processID ?? 0)
-            guard ownerPid > 0 else { return nil }
+            guard ownerPid > 0 else { return .failure(.noMatchingWindow) }
             let appBundleId = scWindow.owningApplication?.bundleIdentifier
                 ?? scWindow.owningApplication?.applicationName
                 ?? "unknown.app"
@@ -961,17 +1294,22 @@ public final class ExternalWindowGlassHostController {
                 ? rawTitle!
                 : ((appName?.isEmpty == false) ? appName! : "Window #\(scWindow.windowID)")
             let frame = scWindow.frame.width >= 2 ? scWindow.frame : filter.contentRect
-            return ExternalWindowTarget(
-                windowId: scWindow.windowID,
-                windowInstanceId: UUID().uuidString.lowercased(),
-                ownerPid: ownerPid,
-                appBundleId: appBundleId,
-                title: title,
-                frame: frame,
-                scaleFactor: scale
+            return .success(
+                ExternalWindowTarget(
+                    windowId: scWindow.windowID,
+                    windowInstanceId: UUID().uuidString.lowercased(),
+                    ownerPid: ownerPid,
+                    appBundleId: appBundleId,
+                    title: title,
+                    frame: frame,
+                    scaleFactor: scale
+                )
             )
         } else {
-            return ExternalWindowCGInspector.resolveFallbackWindow(matching: filter.contentRect)
+            return await ExternalWindowCGInspector.resolveFallbackWindow(
+                matching: filter.contentRect,
+                scaleFactor: scale
+            )
         }
     }
 
@@ -994,6 +1332,7 @@ public final class ExternalWindowGlassHostController {
 
         let liveInspection = ExternalWindowCGInspector.inspect(
             targetWindowId: target.windowId,
+            targetOwnerPid: target.ownerPid,
             fallbackFrame: target.frame
         )
         let currentFrame = liveInspection.liveFrame
@@ -1003,9 +1342,14 @@ public final class ExternalWindowGlassHostController {
 
         let isFocusedNow = liveInspection.windowVisible
             && !liveInspection.windowMinimized
+            && !liveInspection.obscuredByOverlay
             && liveInspection.frontmostPid == target.ownerPid
             && liveInspection.frontmostWindowId == target.windowId
         let secureNow = WindowGlassSystemSafetyMonitor.querySystemSecureEventInputEnabled()
+
+        var createdSessionId: String?
+        var createdHostSecret: String?
+        var createdEncoder: WindowGlassHardwareEncoder?
 
         do {
             let enc = try WindowGlassHardwareEncoder(
@@ -1014,6 +1358,7 @@ public final class ExternalWindowGlassHostController {
                 height: heightPx,
                 targetFps: 60
             )
+            createdEncoder = enc
 
             let req = GlassCreateSessionRequest(
                 windowId: String(target.windowId),
@@ -1038,6 +1383,8 @@ public final class ExternalWindowGlassHostController {
                 accessibilityGranted: accessibilityGranted
             )
             let created = try await store.client.createWindowGlassSession(req)
+            createdSessionId = created.session.sessionId
+            createdHostSecret = created.hostSecret
 
             let streamConfig = SCStreamConfiguration()
             streamConfig.capturesAudio = false
@@ -1100,6 +1447,7 @@ public final class ExternalWindowGlassHostController {
             self.windowFocused = isFocusedNow
             self.windowMinimized = liveInspection.windowMinimized
             self.windowVisible = liveInspection.windowVisible
+            self.obscuredByOverlay = liveInspection.obscuredByOverlay
             self.systemSecureInputActive = secureNow
             self.lastPushedFocused = isFocusedNow
             self.lastPushedMinimized = liveInspection.windowMinimized
@@ -1134,10 +1482,18 @@ public final class ExternalWindowGlassHostController {
             startHostEventsLoop(store: store, sessionId: created.session.sessionId, hostSecret: created.hostSecret)
             startSerializedPublisherLoop()
         } catch {
+            createdEncoder?.invalidate()
             encoder?.invalidate()
             encoder = nil
             scStream = nil
             streamOutputBridge = nil
+            if let orphanSessionId = createdSessionId {
+                _ = try? await store.client.stopWindowGlassSession(
+                    sessionId: orphanSessionId,
+                    reason: .hostStopped,
+                    hostSecret: createdHostSecret
+                )
+            }
             statusMessage = error.localizedDescription
             store.showBanner(.error, "External Window Glass start failed: \(error.localizedDescription)")
         }
@@ -1168,6 +1524,7 @@ public final class ExternalWindowGlassHostController {
 
         let inspection = ExternalWindowCGInspector.inspect(
             targetWindowId: target.windowId,
+            targetOwnerPid: target.ownerPid,
             fallbackFrame: target.frame
         )
         let secureNow = WindowGlassSystemSafetyMonitor.querySystemSecureEventInputEnabled()
@@ -1188,12 +1545,14 @@ public final class ExternalWindowGlassHostController {
         let focusedNow = inspection.windowVisible
             && !inspection.windowMinimized
             && !inspection.windowClosed
+            && !inspection.obscuredByOverlay
             && inspection.frontmostPid == target.ownerPid
             && inspection.frontmostWindowId == target.windowId
 
         windowFocused = focusedNow
         windowMinimized = inspection.windowMinimized
         windowVisible = inspection.windowVisible
+        obscuredByOverlay = inspection.obscuredByOverlay
 
         if inspection.windowClosed {
             _ = try? await store.client.updateWindowGlassState(
@@ -1358,8 +1717,10 @@ public final class ExternalWindowGlassHostController {
         accessibilityGranted = axGranted
         let liveInspection = ExternalWindowCGInspector.inspect(
             targetWindowId: target.windowId,
+            targetOwnerPid: target.ownerPid,
             fallbackFrame: target.frame
         )
+        obscuredByOverlay = liveInspection.obscuredByOverlay
         let secureNow = WindowGlassSystemSafetyMonitor.querySystemSecureEventInputEnabled()
         let liveSnapshot = ExternalWindowLiveSnapshot(
             accessibilityGranted: axGranted,
@@ -1370,6 +1731,7 @@ public final class ExternalWindowGlassHostController {
             windowClosed: liveInspection.windowClosed,
             secureInputActive: secureNow,
             screenLocked: systemScreenLocked,
+            obscuredByOverlay: liveInspection.obscuredByOverlay,
             selectedWindowFrame: liveInspection.liveFrame
         )
 
@@ -1377,7 +1739,8 @@ public final class ExternalWindowGlassHostController {
             selectedWindow: target,
             snapshot: liveSnapshot,
             xNorm: env.event.xNorm ?? 0.5,
-            yNorm: env.event.yNorm ?? 0.5
+            yNorm: env.event.yNorm ?? 0.5,
+            event: env.event
         )
 
         switch decision {
@@ -1395,7 +1758,8 @@ public final class ExternalWindowGlassHostController {
             }
             ExternalWindowCGEventSynthesizer.synthesize(
                 event: env.event,
-                clampedScreenPoint: screenPoint
+                clampedScreenPoint: screenPoint,
+                targetPid: pid_t(target.ownerPid)
             )
             signalPublisherDirty(forceKeyframe: false)
         }

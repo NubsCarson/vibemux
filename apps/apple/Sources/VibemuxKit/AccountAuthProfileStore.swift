@@ -67,8 +67,11 @@ public enum AccountBrowserProfileIdentity {
 // MARK: - Strict Official Provider Auth URL Validator
 
 public enum OfficialAuthURLValidator {
+    /// Strict maximum URL length matching `@vibemux/daemon`'s `MAX_URL_LENGTH` (`2048`).
+    public static let maxURLLength = 2048
+
     /// Strict official provider authentication host allowlist.
-    /// Rejects lookalike suffixes (`claude.ai.evil.com`), non-HTTPS schemes, and userinfo URLs.
+    /// Rejects lookalike suffixes (`claude.ai.evil.com`), non-HTTPS schemes, percent-encoded hostnames, and userinfo URLs.
     public static let defaultAllowedHosts: Set<String> = [
         "claude.ai",
         "console.anthropic.com",
@@ -101,30 +104,45 @@ public enum OfficialAuthURLValidator {
         }
     }
 
-    /// Normalizes a server-supplied host list while strictly clamping it to `defaultAllowedHosts`
-    /// so an unexpected host can never widen the embedded WebView allowlist.
-    public static func clampedAllowedHosts(_ rawHosts: [String]?, includeGoogleSSO: Bool = false) -> Set<String> {
+    /// Normalizes a server-supplied host list while strictly clamping it to the provider-scoped allowlist
+    /// (or `defaultAllowedHosts` when `provider` is nil) so an unexpected host can never widen the embedded WebView allowlist.
+    /// When a non-empty host list has an empty intersection, clamps strictly to provider defaults (never widening back to all 7 hosts)
+    /// or fails closed (`[]`) when no provider scope is given.
+    public static func clampedAllowedHosts(
+        _ rawHosts: [String]?,
+        for provider: ProviderId? = nil,
+        includeGoogleSSO: Bool = false
+    ) -> Set<String> {
+        let baselineHosts = provider.map { defaultAllowedHosts(for: $0) } ?? defaultAllowedHosts
         guard let rawHosts, !rawHosts.isEmpty else {
-            return defaultAllowedHosts
+            return baselineHosts
         }
         let cleaned = Set(
             rawHosts
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty }
         )
-        var allowed = cleaned.intersection(defaultAllowedHosts)
+        var allowed = cleaned.intersection(baselineHosts)
+        if allowed.isEmpty {
+            guard let provider else {
+                return includeGoogleSSO ? ["accounts.google.com"] : []
+            }
+            return defaultAllowedHosts(for: provider)
+        }
         if includeGoogleSSO {
             allowed.insert("accounts.google.com")
         }
-        return allowed.isEmpty ? defaultAllowedHosts : allowed
+        return allowed
     }
 
-    /// Validates an official authentication URL against HTTPS-only and an exact host allowlist.
-    /// Rejects `http://`, `javascript:`, `file://`, `data:`, userinfo (`user@host`), backslashes,
-    /// non-443 ports, and lookalike domains (`claude.ai.evil.com`).
+    /// Validates an official authentication URL against HTTPS-only, max length (`2048`), and an exact host allowlist.
+    /// Rejects `http://`, `javascript:`, `file://`, `data:`, userinfo (`user@host`), percent-encoded hostnames (`%` in host),
+    /// backslashes, non-443 ports, and lookalike domains (`claude.ai.evil.com`).
     public static func validatedURL(_ raw: String, allowedHosts: Set<String> = defaultAllowedHosts) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
+              trimmed.count <= maxURLLength,
+              trimmed.utf16.count <= maxURLLength,
               !trimmed.contains("\\"),
               trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F })
@@ -132,12 +150,12 @@ public enum OfficialAuthURLValidator {
             return nil
         }
 
-        // Reject raw `@` in authority segment to prevent URL parser userinfo differentials.
+        // Reject raw `@` or `%` in authority segment to prevent URL parser userinfo and percent-encoded host differentials.
         if let schemeRange = trimmed.range(of: "://") {
             let afterScheme = trimmed[schemeRange.upperBound...]
             let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
             let authority = afterScheme[..<authorityEnd]
-            if authority.contains("@") {
+            if authority.isEmpty || authority.contains("@") || authority.contains("%") {
                 return nil
             }
         } else {
@@ -153,6 +171,8 @@ public enum OfficialAuthURLValidator {
               components.percentEncodedPassword == nil,
               let rawHost = components.host,
               !rawHost.isEmpty,
+              !rawHost.contains("%"),
+              components.percentEncodedHost?.contains("%") != true,
               !rawHost.hasSuffix(".")
         else {
             return nil
@@ -373,7 +393,7 @@ public struct AccountReauthRunPublic: Codable, Sendable, Hashable, Identifiable 
     public var id: String { runId }
 
     public var validatedDetectedAuthURL: URL? {
-        validatedDetectedAuthURL(allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts)
+        validatedDetectedAuthURL(allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts(for: provider))
     }
 
     public func validatedDetectedAuthURL(allowedHosts: Set<String>) -> URL? {
@@ -475,7 +495,11 @@ public struct AccountAuthProfileStatus: Codable, Sendable, Hashable, Identifiabl
     }
 
     public var resolvedAllowedHosts: Set<String> {
-        OfficialAuthURLValidator.clampedAllowedHosts(allowedAuthHosts, includeGoogleSSO: true)
+        OfficialAuthURLValidator.clampedAllowedHosts(
+            allowedAuthHosts,
+            for: provider,
+            includeGoogleSSO: true
+        )
     }
 
     public var validatedOfficialLoginURL: URL? {
@@ -484,7 +508,7 @@ public struct AccountAuthProfileStatus: Codable, Sendable, Hashable, Identifiabl
         }
         return OfficialAuthURLValidator.validatedURL(
             OfficialAuthURLValidator.defaultOfficialLoginURL(for: provider),
-            allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts
+            allowedHosts: OfficialAuthURLValidator.defaultAllowedHosts(for: provider)
         )
     }
 

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
+import type { AccountAuthProfileStatus, AccountReauthRunPublic } from "./accountAuth.ts";
 import type { ControlPlaneSnapshot, PairingNetworkInfo, SessionRecord } from "./types.vibe";
 
 export const DEVICE_GRANT_TOKEN_PREFIX = "vbm_dev_";
@@ -386,6 +387,7 @@ const ADMIN_ONLY_NEW_ROUTES: readonly { readonly method: string; readonly patter
   { method: "DELETE", pattern: /^\/api\/pair\/grants\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/pair\/enrollments$/ },
   { method: "POST", pattern: /^\/api\/pair\/enrollments\/[^/]+\/(?:approve|deny)$/ },
+  { method: "POST", pattern: /^\/api\/accounts\/[^/]+\/reauth\/(?:start|cancel|verify)$/ },
   { method: "POST", pattern: /^\/api\/window-glass\/sessions$/ },
   { method: "POST", pattern: /^\/api\/window-glass\/sessions\/[^/]+\/(?:state|frames)$/ },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+\/host-events$/ },
@@ -407,6 +409,7 @@ const SCOPED_DEVICE_GRANT_ALLOWLIST: readonly ScopedRouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/accounts\/auth-profiles$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/accounts\/[^/]+\/auth-status$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/accounts\/[^/]+\/reauth\/status$/, requiredScopesAny: ["read"] },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/send$/, requiredScopesAny: ["chat"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions$/, requiredScopesAny: ["glass:watch", "glass:control"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+$/, requiredScopesAny: ["glass:watch", "glass:control"] },
@@ -460,6 +463,23 @@ export function redactSessionForScopedGrant(session: SessionRecord): SessionReco
     accountId: "",
     worktreePath: "",
     pid: null,
+  };
+}
+
+export function redactAccountReauthRunForScopedGrant(run: AccountReauthRunPublic): AccountReauthRunPublic {
+  return {
+    ...run,
+    safeOutputTail: "",
+  };
+}
+
+export function redactAccountAuthProfileForScopedGrant(
+  profile: AccountAuthProfileStatus,
+): AccountAuthProfileStatus {
+  return {
+    ...profile,
+    profileDir: "",
+    activeReauth: profile.activeReauth ? redactAccountReauthRunForScopedGrant(profile.activeReauth) : null,
   };
 }
 

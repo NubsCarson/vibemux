@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { Button, EmptyState, Input, cn, focusRing } from "@repo/ui";
-import { Suspense, lazy, useCallback, useState } from "react";
+import { useCallback, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -18,24 +18,17 @@ import {
   normalizeOscState,
   resolveActiveSession,
 } from "../types.ts";
+import { DeferredInteractiveTerminalPane } from "./DeferredInteractiveTerminalPane.tsx";
+import { DiffCheckpointsDrawer } from "./DiffCheckpointsDrawer.tsx";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
   HarnessTag,
   OfflinePanelState,
   OscStatusBadge,
-  PanelLoadingFallback,
 } from "./StatusPrimitives.tsx";
 import { SpawnSubAgentDialog } from "./SpawnSubAgentDialog.tsx";
 import { TerminalPane } from "./TerminalPane.tsx";
 import { WebPreviewPane } from "./WebPreviewPane.tsx";
-
-const LazyDiffCheckpointsDrawer = lazy(() =>
-  import("./DiffCheckpointsDrawer.tsx").then((m) => ({ default: m.DiffCheckpointsDrawer })),
-);
-
-const LazyInteractiveTerminalPane = lazy(() =>
-  import("./InteractiveTerminalPane.tsx").then((m) => ({ default: m.InteractiveTerminalPane })),
-);
 
 export interface PanelWorkspaceProps {
   readonly appState: AppState;
@@ -193,16 +186,14 @@ function SecondarySplitPane({
       </div>
 
       {splitViewMode === "terminal" ? (
-        <Suspense fallback={<PanelLoadingFallback label="Loading interactive terminal" />}>
-          <LazyInteractiveTerminalPane
-            key={`split:${session.id}`}
-            sessionId={session.id}
-            store={store}
-            alive={session.alive}
-            fontSize={fontSize}
-            ariaLabel="Split interactive VT100 terminal"
-          />
-        </Suspense>
+        <DeferredInteractiveTerminalPane
+          key={`split:${session.id}`}
+          sessionId={session.id}
+          store={store}
+          alive={session.alive}
+          fontSize={fontSize}
+          ariaLabel="Split interactive VT100 terminal"
+        />
       ) : (
         <TerminalPane
           resetKey={`split:${session.id}`}
@@ -490,15 +481,13 @@ function PrimaryWorkspacePane({
       ) : null}
 
       {viewMode === "terminal" ? (
-        <Suspense fallback={<PanelLoadingFallback label="Loading interactive terminal" />}>
-          <LazyInteractiveTerminalPane
-            key={activeSession.id}
-            sessionId={activeSession.id}
-            store={store}
-            alive={activeSession.alive}
-            fontSize={terminalFontSize}
-          />
-        </Suspense>
+        <DeferredInteractiveTerminalPane
+          key={activeSession.id}
+          sessionId={activeSession.id}
+          store={store}
+          alive={activeSession.alive}
+          fontSize={terminalFontSize}
+        />
       ) : (
         <TerminalPane
           resetKey={activeSession.id}
@@ -765,33 +754,31 @@ export function PanelWorkspace({
         </div>
 
         {showDiff ? (
-          <Suspense fallback={<PanelLoadingFallback label="Loading diff and checkpoints" />}>
-            <LazyDiffCheckpointsDrawer
-              key={activeSession.id}
-              sessionId={activeSession.id}
-              checkpoints={checkpoints}
-              diff={sessionDiff}
-              loading={state.diffLoading}
-              busyAction={state.busyAction}
-              rollbackError={state.rollbackError}
-              onRefresh={(fromTurn, toTurn) => {
-                void store.loadDiffAndCheckpoints(activeSession.id, fromTurn, toTurn);
-              }}
-              onRollback={(turn) => {
-                void store.rollbackSession(activeSession.id, turn);
-              }}
-              onSendReviewPrompt={async (promptText) => {
-                const res = await store.runAction(
-                  `send:${activeSession.id}`,
-                  `/api/sessions/${encodeURIComponent(activeSession.id)}/send`,
-                  { text: promptText, submit: true, mode: "auto" },
-                  `Sent diff review comments to ${activeSession.id}`,
-                );
-                return res.ok;
-              }}
-              onClose={onCloseDiff}
-            />
-          </Suspense>
+          <DiffCheckpointsDrawer
+            key={activeSession.id}
+            sessionId={activeSession.id}
+            checkpoints={checkpoints}
+            diff={sessionDiff}
+            loading={state.diffLoading}
+            busyAction={state.busyAction}
+            rollbackError={state.rollbackError}
+            onRefresh={(fromTurn, toTurn) => {
+              void store.loadDiffAndCheckpoints(activeSession.id, fromTurn, toTurn);
+            }}
+            onRollback={(turn) => {
+              void store.rollbackSession(activeSession.id, turn);
+            }}
+            onSendReviewPrompt={async (promptText) => {
+              const res = await store.runAction(
+                `send:${activeSession.id}`,
+                `/api/sessions/${encodeURIComponent(activeSession.id)}/send`,
+                { text: promptText, submit: true, mode: "auto" },
+                `Sent diff review comments to ${activeSession.id}`,
+              );
+              return res.ok;
+            }}
+            onClose={onCloseDiff}
+          />
         ) : null}
       </div>
 

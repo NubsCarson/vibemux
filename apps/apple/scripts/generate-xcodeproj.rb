@@ -146,6 +146,9 @@ config_group.new_file('VibemuxMac-Info.plist')
 config_group.new_file('VibemuxIOS-Info.plist')
 config_group.new_file('VibemuxLiveActivity-Info.plist')
 config_group.new_file('VibemuxMac.entitlements')
+config_group.new_file('VibemuxMacSharedKeychain.entitlements.template')
+config_group.new_file('VibemuxSharedKeychain.entitlements.template')
+config_group.new_file('Signing.xcconfig.template')
 assets_ref = resources_group.new_file('Assets.xcassets')
 
 def attach_package_product(project, target, pkg_ref, product_name)
@@ -159,11 +162,28 @@ def attach_package_product(project, target, pkg_ref, product_name)
   target.frameworks_build_phase.files << build_file
 end
 
+def normalize_keychain_access_group(raw_group, dev_team)
+  group = raw_group.to_s.strip
+  loop do
+    prev = group
+    group = group.delete_prefix('$(AppIdentifierPrefix)').strip
+    group = group.delete_prefix("#{dev_team}.").strip unless dev_team.empty?
+    group = group.delete_prefix('.').strip
+    break if group == prev
+  end
+  group.empty? ? 'dev.vibemux.shared' : group
+end
+
 dev_team = ENV.fetch('VIBEMUX_DEVELOPMENT_TEAM', '').strip
-keychain_access_group = ENV.fetch('VIBEMUX_KEYCHAIN_ACCESS_GROUP', '').strip
+keychain_access_group = normalize_keychain_access_group(
+  ENV.fetch('VIBEMUX_KEYCHAIN_ACCESS_GROUP', ''),
+  dev_team
+)
 mac_bundle_id = ENV.fetch('VIBEMUX_BUNDLE_ID', 'dev.vibemux.mac').strip
+mac_bundle_id = 'dev.vibemux.mac' if mac_bundle_id.empty?
 ios_bundle_id = ENV.fetch('VIBEMUX_IOS_BUNDLE_ID', 'dev.vibemux.ios').strip
-use_shared_keychain = !dev_team.empty? && !keychain_access_group.empty?
+ios_bundle_id = 'dev.vibemux.ios' if ios_bundle_id.empty?
+use_shared_keychain = !dev_team.empty?
 
 common_settings = {
   'SWIFT_VERSION' => '6.0',
@@ -176,10 +196,8 @@ common_settings = {
   'ASSETCATALOG_COMPILER_APPICON_NAME' => 'AppIcon',
   'ENABLE_PREVIEWS' => 'YES',
   'SWIFT_STRICT_CONCURRENCY' => 'complete',
+  'VIBEMUX_KEYCHAIN_ACCESS_GROUP' => keychain_access_group,
 }
-if use_shared_keychain
-  common_settings['VIBEMUX_KEYCHAIN_ACCESS_GROUP'] = keychain_access_group
-end
 
 ghostty_xcframework_path = File.join(APPLE_DIR, 'Frameworks', 'GhosttyKit.xcframework')
 has_ghosttykit = File.exist?(ghostty_xcframework_path)
@@ -225,9 +243,11 @@ mac_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'Vibemux',
-    'PRODUCT_BUNDLE_IDENTIFIER' => mac_bundle_id,
+    'VIBEMUX_BUNDLE_ID' => mac_bundle_id,
+    'PRODUCT_BUNDLE_IDENTIFIER' => '$(VIBEMUX_BUNDLE_ID)',
     'INFOPLIST_FILE' => 'Config/VibemuxMac-Info.plist',
-    'CODE_SIGN_ENTITLEMENTS' => use_shared_keychain ? 'Config/VibemuxSharedKeychain.entitlements.template' : 'Config/VibemuxMac.entitlements',
+    'VIBEMUX_MAC_ENTITLEMENTS' => use_shared_keychain ? 'Config/VibemuxMacSharedKeychain.entitlements.template' : 'Config/VibemuxMac.entitlements',
+    'CODE_SIGN_ENTITLEMENTS' => '$(VIBEMUX_MAC_ENTITLEMENTS)',
     'MACOSX_DEPLOYMENT_TARGET' => '26.0',
     'SUPPORTED_PLATFORMS' => 'macosx',
     'COMBINE_HIDPI_IMAGES' => 'YES',
@@ -237,6 +257,7 @@ end
 attach_optional_ghosttykit(mac_target, ghostty_ref, ghostty_xcframework_path)
 
 # Target 2: VibemuxLiveActivity (iOS 26 Dynamic Island & Lock Screen Live Activity Widget Extension)
+# Intentionally never attaches shared keychain entitlements.
 live_activity_target = project.new_target(:app_extension, 'VibemuxLiveActivity', :ios, '26.0')
 live_activity_target.add_file_references([live_activity_file])
 attach_package_product(project, live_activity_target, pkg_ref, 'VibemuxLiveActivityKit')
@@ -244,9 +265,11 @@ attach_package_product(project, live_activity_target, pkg_ref, 'VibemuxLiveActiv
 live_activity_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
   cfg.build_settings.delete('ASSETCATALOG_COMPILER_APPICON_NAME')
+  cfg.build_settings.delete('VIBEMUX_KEYCHAIN_ACCESS_GROUP')
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'VibemuxLiveActivity',
-    'PRODUCT_BUNDLE_IDENTIFIER' => "#{ios_bundle_id}.LiveActivity",
+    'VIBEMUX_IOS_BUNDLE_ID' => ios_bundle_id,
+    'PRODUCT_BUNDLE_IDENTIFIER' => '$(VIBEMUX_IOS_BUNDLE_ID).LiveActivity',
     'INFOPLIST_FILE' => 'Config/VibemuxLiveActivity-Info.plist',
     'INFOPLIST_KEY_CFBundleDisplayName' => 'Vibemux Live Activity',
     'IPHONEOS_DEPLOYMENT_TARGET' => '26.0',
@@ -277,9 +300,12 @@ ios_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'Vibemux',
-    'PRODUCT_BUNDLE_IDENTIFIER' => ios_bundle_id,
+    'VIBEMUX_IOS_BUNDLE_ID' => ios_bundle_id,
+    'PRODUCT_BUNDLE_IDENTIFIER' => '$(VIBEMUX_IOS_BUNDLE_ID)',
     'INFOPLIST_FILE' => 'Config/VibemuxIOS-Info.plist',
     'INFOPLIST_KEY_UILaunchScreen_Generation' => 'YES',
+    'VIBEMUX_IOS_ENTITLEMENTS' => use_shared_keychain ? 'Config/VibemuxSharedKeychain.entitlements.template' : '',
+    'CODE_SIGN_ENTITLEMENTS' => '$(VIBEMUX_IOS_ENTITLEMENTS)',
     'IPHONEOS_DEPLOYMENT_TARGET' => '26.0',
     'SDKROOT' => 'iphoneos',
     'SUPPORTED_PLATFORMS' => 'iphoneos iphonesimulator',
@@ -287,9 +313,6 @@ ios_target.build_configurations.each do |cfg|
     'SUPPORTS_MACCATALYST' => 'NO',
     'ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES' => 'YES'
   )
-  if use_shared_keychain
-    cfg.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'Config/VibemuxSharedKeychain.entitlements.template'
-  end
 end
 attach_optional_ghosttykit(ios_target, ghostty_ref, ghostty_xcframework_path)
 

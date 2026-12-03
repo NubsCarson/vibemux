@@ -171,6 +171,7 @@ interface InternalReauthState {
   detectedAuthUrl: string | null;
   deviceCode: string | null;
   safeOutputTail: string;
+  rawOutputBuffer: string;
   scanWindow: string;
   exitCode: number | null;
   error: string | null;
@@ -184,9 +185,32 @@ interface InternalReauthState {
 const OFFICIAL_AUTH_HOSTS_SET = new Set<string>(OFFICIAL_AUTH_ALLOWED_HOSTS);
 const MAX_URL_LENGTH = 2048;
 const MAX_SAFE_OUTPUT_TAIL_CHARS = 2000;
+const MAX_RAW_OUTPUT_BUFFER_CHARS = 8192;
 const MAX_SCAN_WINDOW_CHARS = 4096;
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
 const DEFAULT_REAUTH_TIMEOUT_MS = 300_000;
+
+const SENSITIVE_AUTH_URL_QUERY_PARAMS = new Set<string>([
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "token",
+  "oauth_token",
+  "auth_token",
+  "code",
+  "code_verifier",
+  "client_secret",
+  "api_key",
+  "apikey",
+  "key",
+  "secret",
+  "password",
+  "passwd",
+  "session_token",
+  "session_id",
+  "session_key",
+  "csrf_token",
+]);
 
 const FORBIDDEN_SYSTEM_PREFIXES = [
   "/etc",
@@ -236,13 +260,18 @@ const URL_CANDIDATE_RE = /https:\/\/[^\s"'<>)\]]+/gi;
 const DEVICE_CODE_RE = /(?<![A-Za-z0-9-])([A-Z0-9]{4}-[A-Z0-9]{4})(?![A-Za-z0-9-])/;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const ANTHROPIC_OAUTH_RE = /\bsk-ant-(?:oat|ort|api)[A-Za-z0-9_-]{8,}\b/g;
+const GOOGLE_OAUTH_ACCESS_RE = /\bya29\.[A-Za-z0-9._-]+/g;
+const GOOGLE_OAUTH_REFRESH_RE = /(?<![A-Za-z0-9_-])1\/\/[A-Za-z0-9._-]+/g;
+const BEARER_AUTH_RE = /\bBearer\s+(?!\[REDACTED:)[A-Za-z0-9._~+/=-]+/gi;
 const COOKIE_HEADER_RE = /\b(set-cookie|cookie)\s*:\s*([^\r\n]+)/gi;
 const OAUTH_JSON_SECRET_RE =
-  /"(refresh[_-]?token|id[_-]?token|oauth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|csrf[_-]?token|cookie|set[_-]?cookie)"\s*:\s*"(?!\[REDACTED:)([^"]+)"/gi;
-const OAUTH_PLAIN_SECRET_RE =
-  /\b(refresh[_-]?token|id[_-]?token|oauth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|csrf[_-]?token)\s*([:=])\s*(?!\[REDACTED:)([^\s'",;&]+)/gi;
+  /"(access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|client[_-]?secret|csrf[_-]?token|cookie|set[_-]?cookie)"\s*:\s*"(?!\[REDACTED:)([^"\r\n]+)("|$)/gi;
+const OAUTH_QUOTED_SECRET_RE =
+  /\b(access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|client[_-]?secret|csrf[_-]?token|api[_-]?key|apikey|password|passwd|cookie|set[_-]?cookie)\s*([:=])\s*(["'])(?!\[REDACTED:)([^\r\n'"]+)(\3|$)/gi;
 const OAUTH_QUERY_SECRET_RE =
-  /([?&](?:refresh[_-]?token|id[_-]?token|oauth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|client[_-]?secret)=)(?!\[REDACTED:)([^&\s#'"]+)/gi;
+  /([?&#](?:access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|token|code|code[_-]?verifier|client[_-]?secret|api[_-]?key|apikey|key|secret|password|passwd|session[_-]?(?:key|token|id)|csrf[_-]?token)=)(?!\[REDACTED:)([^&\s#'"<>)\]]+)/gi;
+const OAUTH_PLAIN_SECRET_RE =
+  /\b(access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|session[_-]?(?:key|token|id)|code[_-]?verifier|client[_-]?secret|csrf[_-]?token)\s*([:=])\s*(?!\[REDACTED:)([^\s'",;&]+)/gi;
 
 function stripAnsiSequences(input: string): string {
   let out = "";
@@ -380,6 +409,36 @@ function extractRawAuthority(trimmedUrl: string): string {
   return slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
 }
 
+function stripSensitiveAuthUrlParams(parsed: URL): void {
+  const keysToDelete: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    const normalized = key.trim().toLowerCase().replaceAll("-", "_");
+    if (SENSITIVE_AUTH_URL_QUERY_PARAMS.has(normalized)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    parsed.searchParams.delete(key);
+  }
+  if (parsed.hash.length > 1 && parsed.hash.includes("=")) {
+    const hashParams = new URLSearchParams(parsed.hash.slice(1));
+    const hashKeysToDelete: string[] = [];
+    for (const key of hashParams.keys()) {
+      const normalized = key.trim().toLowerCase().replaceAll("-", "_");
+      if (SENSITIVE_AUTH_URL_QUERY_PARAMS.has(normalized)) {
+        hashKeysToDelete.push(key);
+      }
+    }
+    if (hashKeysToDelete.length > 0) {
+      for (const key of hashKeysToDelete) {
+        hashParams.delete(key);
+      }
+      const nextHash = hashParams.toString();
+      parsed.hash = nextHash.length > 0 ? `#${nextHash}` : "";
+    }
+  }
+}
+
 export function validateOfficialAuthUrl(rawUrl: string, provider?: string): string | null {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
@@ -387,7 +446,7 @@ export function validateOfficialAuthUrl(rawUrl: string, provider?: string): stri
   if (hasControlChars(trimmed) || /\s/.test(trimmed) || trimmed.includes("\\")) return null;
   if (!trimmed.toLowerCase().startsWith("https://")) return null;
   const rawAuthority = extractRawAuthority(trimmed);
-  if (rawAuthority.length === 0 || rawAuthority.includes("@")) return null;
+  if (rawAuthority.length === 0 || rawAuthority.includes("@") || rawAuthority.includes("%")) return null;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -400,6 +459,7 @@ export function validateOfficialAuthUrl(rawUrl: string, provider?: string): stri
   if (host.length === 0 || host.endsWith(".")) return null;
   const allowedHosts = getAllowedHostSetForProvider(provider);
   if (!allowedHosts.has(host)) return null;
+  stripSensitiveAuthUrlParams(parsed);
   return parsed.href;
 }
 
@@ -408,10 +468,14 @@ export function scrubAccountAuthOutput(raw: string): string {
   let scrubbed = scrubSecrets(withoutAnsi);
   scrubbed = scrubbed.replace(JWT_RE, "[REDACTED:JWT]");
   scrubbed = scrubbed.replace(ANTHROPIC_OAUTH_RE, "[REDACTED:OAUTH_TOKEN]");
+  scrubbed = scrubbed.replace(GOOGLE_OAUTH_ACCESS_RE, "[REDACTED:OAUTH_TOKEN]");
+  scrubbed = scrubbed.replace(GOOGLE_OAUTH_REFRESH_RE, "[REDACTED:OAUTH_TOKEN]");
+  scrubbed = scrubbed.replace(BEARER_AUTH_RE, "[REDACTED:BEARER_TOKEN]");
   scrubbed = scrubbed.replace(COOKIE_HEADER_RE, "$1: [REDACTED:COOKIE]");
-  scrubbed = scrubbed.replace(OAUTH_JSON_SECRET_RE, '"$1":"[REDACTED:OAUTH_SECRET]"');
-  scrubbed = scrubbed.replace(OAUTH_PLAIN_SECRET_RE, "$1$2[REDACTED:OAUTH_SECRET]");
+  scrubbed = scrubbed.replace(OAUTH_JSON_SECRET_RE, '"$1":"[REDACTED:OAUTH_SECRET]$3');
+  scrubbed = scrubbed.replace(OAUTH_QUOTED_SECRET_RE, "$1$2$3[REDACTED:OAUTH_SECRET]$5");
   scrubbed = scrubbed.replace(OAUTH_QUERY_SECRET_RE, "$1[REDACTED:OAUTH_SECRET]");
+  scrubbed = scrubbed.replace(OAUTH_PLAIN_SECRET_RE, "$1$2[REDACTED:OAUTH_SECRET]");
   return scrubbed;
 }
 
@@ -752,6 +816,17 @@ function sliceTail(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : text.slice(text.length - maxChars);
 }
 
+function appendRawOutputBuffer(existing: string, chunk: string, maxChars: number): string {
+  const combined = existing + chunk;
+  if (combined.length <= maxChars) return combined;
+  const sliced = combined.slice(combined.length - maxChars);
+  const newlineIdx = sliced.indexOf("\n");
+  if (newlineIdx >= 0 && sliced.length - (newlineIdx + 1) >= MAX_SAFE_OUTPUT_TAIL_CHARS) {
+    return sliced.slice(newlineIdx + 1);
+  }
+  return sliced;
+}
+
 export class AccountReauthManager {
   private readonly options: AccountReauthManagerOptions;
   private readonly runs = new Map<string, InternalReauthState>();
@@ -836,8 +911,8 @@ export class AccountReauthManager {
     if ((state.detectedAuthUrl !== null || state.deviceCode !== null) && state.status === "running") {
       state.status = "awaiting_user";
     }
-    const scrubbedCombined = scrubAccountAuthOutput(state.safeOutputTail + text);
-    state.safeOutputTail = sliceTail(scrubbedCombined, MAX_SAFE_OUTPUT_TAIL_CHARS);
+    state.rawOutputBuffer = appendRawOutputBuffer(state.rawOutputBuffer, text, MAX_RAW_OUTPUT_BUFFER_CHARS);
+    state.safeOutputTail = sliceTail(scrubAccountAuthOutput(state.rawOutputBuffer), MAX_SAFE_OUTPUT_TAIL_CHARS);
     state.updatedAt = Date.now();
   }
 
@@ -853,6 +928,7 @@ export class AccountReauthManager {
       state.status = "failed";
       state.error = "Official CLI re-authentication timed out.";
       state.scanWindow = "";
+      state.rawOutputBuffer = "";
       state.updatedAt = now;
       state.finishedAt = now;
       this.terminateRunHandle(state);
@@ -870,6 +946,7 @@ export class AccountReauthManager {
       this.clearRunTimers(state);
       state.handle = null;
       state.scanWindow = "";
+      state.rawOutputBuffer = "";
       state.status = "failed";
       state.error = scrubAccountAuthOutput(error.message || "Failed to spawn official CLI login process.");
       state.updatedAt = now;
@@ -879,6 +956,7 @@ export class AccountReauthManager {
       this.clearRunTimers(state);
       state.handle = null;
       state.scanWindow = "";
+      state.rawOutputBuffer = "";
       if (isTerminalRunStatus(state.status)) return;
       const now = Date.now();
       state.exitCode = code;
@@ -905,6 +983,7 @@ export class AccountReauthManager {
       this.clearRunTimers(existing);
       existing.status = "cancelled";
       existing.scanWindow = "";
+      existing.rawOutputBuffer = "";
       existing.updatedAt = Date.now();
       existing.finishedAt = existing.updatedAt;
       this.terminateRunHandle(existing);
@@ -922,6 +1001,7 @@ export class AccountReauthManager {
         method === "cli_login" ? null : validateOfficialAuthUrl(descriptor.officialLoginUrl, account.provider),
       deviceCode: null,
       safeOutputTail: "",
+      rawOutputBuffer: "",
       scanWindow: "",
       exitCode: null,
       error: null,
@@ -982,6 +1062,7 @@ export class AccountReauthManager {
       this.clearRunTimers(existing);
       existing.status = "cancelled";
       existing.scanWindow = "";
+      existing.rawOutputBuffer = "";
       existing.updatedAt = now;
       existing.finishedAt = now;
       this.terminateRunHandle(existing);
@@ -1001,6 +1082,8 @@ export class AccountReauthManager {
       const existing = this.runs.get(account.id);
       if (existing && !isTerminalRunStatus(existing.status) && existing.method !== "cli_login") {
         existing.status = "succeeded";
+        existing.scanWindow = "";
+        existing.rawOutputBuffer = "";
         existing.updatedAt = now;
         existing.finishedAt = now;
       }
@@ -1016,6 +1099,7 @@ export class AccountReauthManager {
     for (const state of this.runs.values()) {
       this.clearRunTimers(state);
       state.scanWindow = "";
+      state.rawOutputBuffer = "";
       if (!isTerminalRunStatus(state.status)) {
         const now = Date.now();
         state.status = "cancelled";

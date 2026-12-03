@@ -483,6 +483,8 @@ export {
   isValidEnrollmentId,
   normalizeDeviceLabel,
   parseRequestedDeviceScopes,
+  redactAccountAuthProfileForScopedGrant,
+  redactAccountReauthRunForScopedGrant,
   redactSessionForScopedGrant,
   redactSnapshotForScopedGrant,
   resolveBootstrapExpiry,

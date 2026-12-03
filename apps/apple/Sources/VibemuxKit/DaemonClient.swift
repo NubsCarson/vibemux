@@ -255,6 +255,24 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
     }
 
+    /// Returns `true` only when both URLs parse cleanly and match on scheme, host, and effective port.
+    public static func hasSameOrigin(_ lhs: String, _ rhs: String?) -> Bool {
+        guard let rhs = rhs?.trimmingCharacters(in: .whitespacesAndNewlines), !rhs.isEmpty,
+              let urlA = URL(string: normalizeBaseURL(lhs)),
+              let urlB = URL(string: normalizeBaseURL(rhs)),
+              let schemeA = urlA.scheme?.lowercased(),
+              let schemeB = urlB.scheme?.lowercased(),
+              let hostA = urlA.host?.lowercased(),
+              let hostB = urlB.host?.lowercased(),
+              !hostA.isEmpty
+        else {
+            return false
+        }
+        let portA = urlA.port ?? (schemeA == "https" ? 443 : 80)
+        let portB = urlB.port ?? (schemeB == "https" ? 443 : 80)
+        return schemeA == schemeB && hostA == hostB && portA == portB
+    }
+
     private static func readLocalMacAdminToken() -> String? {
         #if os(macOS)
         let path = (NSHomeDirectory() as NSString).appendingPathComponent(".vibemux/admin.token")
@@ -281,6 +299,7 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         let envToken = environment["VIBEMUX_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasEnvFingerprint = environment["VIBEMUX_TLS_FINGERPRINT_SHA256"] != nil
         let envFingerprint = environment["VIBEMUX_TLS_FINGERPRINT_SHA256"]
+        let savedURL = defaults.string(forKey: Self.urlDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let resolvedURL: String
         let usedEnvURL: Bool
@@ -290,8 +309,8 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         } else if let envPort, !envPort.isEmpty {
             resolvedURL = "http://127.0.0.1:\(envPort)"
             usedEnvURL = true
-        } else if let saved = defaults.string(forKey: Self.urlDefaultsKey), !saved.isEmpty {
-            resolvedURL = saved
+        } else if let savedURL, !savedURL.isEmpty {
+            resolvedURL = savedURL
             usedEnvURL = false
         } else {
             resolvedURL = defaultLoopbackURL
@@ -312,8 +331,17 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         let resolvedFingerprint: String?
         if hasEnvFingerprint {
             resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(envFingerprint)
-        } else if usedEnvURL && !resolvedURL.lowercased().hasPrefix("https://") {
-            resolvedFingerprint = nil
+        } else if usedEnvURL {
+            // Only inherit a saved UserDefaults TLS pin when the env-overridden URL targets the exact same HTTPS origin.
+            if resolvedURL.lowercased().hasPrefix("https://"),
+               Self.hasSameOrigin(resolvedURL, savedURL)
+            {
+                resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(
+                    defaults.string(forKey: Self.tlsFingerprintDefaultsKey)
+                )
+            } else {
+                resolvedFingerprint = nil
+            }
         } else {
             resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(
                 defaults.string(forKey: Self.tlsFingerprintDefaultsKey)
@@ -1021,7 +1049,16 @@ public actor DaemonClient {
             includeAuthHeader: true,
             timeoutInterval: 30
         )
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if let rejection = tlsPinner.consumeLastRejectionReason() {
+                throw DaemonClientError.networkError(rejection)
+            }
+            throw Self.mapError(error)
+        }
         guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             throw DaemonClientError.httpError(status: status, code: nil, message: "Failed to load attachment")
@@ -2015,6 +2052,9 @@ public actor DaemonClient {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            if let rejection = tlsPinner.consumeLastRejectionReason() {
+                throw DaemonClientError.networkError(rejection)
+            }
             throw Self.mapError(error)
         }
 
@@ -2776,6 +2816,48 @@ public actor DaemonClient {
 
     // MARK: - Internal Request Execution
 
+    public struct ResolvedTLSSessionPlan: Equatable, Sendable {
+        public let useDedicatedSession: Bool
+        public let effectiveFingerprintSha256: String?
+
+        public init(useDedicatedSession: Bool, effectiveFingerprintSha256: String?) {
+            self.useDedicatedSession = useDedicatedSession
+            self.effectiveFingerprintSha256 = effectiveFingerprintSha256
+        }
+    }
+
+    /// Computes whether a request must execute on a dedicated ephemeral `URLSession` with isolated TLS pinning.
+    /// - Whenever `hasOverrideBaseURL` is `true`, ALWAYS isolates the request on a dedicated ephemeral session pinned
+    ///   strictly to `overrideTLSFingerprintSha256` (`nil` -> `.performDefaultHandling`), never leaking the configured
+    ///   host's TLS pin onto another host.
+    /// - Whenever `hasOverrideBaseURL` is `false` and an explicit `overrideTLSFingerprintSha256` differs from
+    ///   `configuredFingerprintSha256`, preserves the explicit override on a dedicated ephemeral session.
+    public static func resolveTLSSessionPlan(
+        configuredFingerprintSha256: String?,
+        hasOverrideBaseURL: Bool,
+        overrideTLSFingerprintSha256: String?
+    ) -> ResolvedTLSSessionPlan {
+        let normalizedConfigured = HostTLSCertificatePinner.normalizeFingerprint(configuredFingerprintSha256)
+        let normalizedOverride = HostTLSCertificatePinner.normalizeFingerprint(overrideTLSFingerprintSha256)
+
+        if hasOverrideBaseURL {
+            return ResolvedTLSSessionPlan(
+                useDedicatedSession: true,
+                effectiveFingerprintSha256: normalizedOverride
+            )
+        }
+        if let normalizedOverride, normalizedOverride != normalizedConfigured {
+            return ResolvedTLSSessionPlan(
+                useDedicatedSession: true,
+                effectiveFingerprintSha256: normalizedOverride
+            )
+        }
+        return ResolvedTLSSessionPlan(
+            useDedicatedSession: false,
+            effectiveFingerprintSha256: normalizedConfigured
+        )
+    }
+
     private struct EmptyBody: Encodable {}
 
     private func send<Response: Decodable>(
@@ -2787,10 +2869,11 @@ public actor DaemonClient {
         includeAuthHeader: Bool = true,
         timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
+        let cleanOverrideBaseURL = overrideBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let activeConfig: DaemonConnectionConfig
-        if let overrideBaseURL {
+        if let cleanOverrideBaseURL {
             activeConfig = DaemonConnectionConfig(
-                baseURL: overrideBaseURL,
+                baseURL: cleanOverrideBaseURL,
                 bearerToken: config.bearerToken,
                 tlsFingerprintSha256: overrideTLSFingerprintSha256
             )
@@ -2808,7 +2891,8 @@ public actor DaemonClient {
         )
         return try await execute(
             request,
-            overrideTLSFingerprintSha256: overrideBaseURL != nil ? overrideTLSFingerprintSha256 : nil
+            hasOverrideBaseURL: cleanOverrideBaseURL != nil,
+            overrideTLSFingerprintSha256: overrideTLSFingerprintSha256
         )
     }
 
@@ -2822,10 +2906,11 @@ public actor DaemonClient {
         includeAuthHeader: Bool = true,
         timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
+        let cleanOverrideBaseURL = overrideBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let activeConfig: DaemonConnectionConfig
-        if let overrideBaseURL {
+        if let cleanOverrideBaseURL {
             activeConfig = DaemonConnectionConfig(
-                baseURL: overrideBaseURL,
+                baseURL: cleanOverrideBaseURL,
                 bearerToken: config.bearerToken,
                 tlsFingerprintSha256: overrideTLSFingerprintSha256
             )
@@ -2845,28 +2930,48 @@ public actor DaemonClient {
         request.httpBody = try encoder.encode(body)
         return try await execute(
             request,
-            overrideTLSFingerprintSha256: overrideBaseURL != nil ? overrideTLSFingerprintSha256 : nil
+            hasOverrideBaseURL: cleanOverrideBaseURL != nil,
+            overrideTLSFingerprintSha256: overrideTLSFingerprintSha256
         )
+    }
+
+    private func makeDedicatedEphemeralSessionConfiguration() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = httpSessionConfiguration.timeoutIntervalForRequest
+        cfg.timeoutIntervalForResource = httpSessionConfiguration.timeoutIntervalForResource
+        cfg.waitsForConnectivity = httpSessionConfiguration.waitsForConnectivity
+        cfg.protocolClasses = httpSessionConfiguration.protocolClasses
+        cfg.httpAdditionalHeaders = httpSessionConfiguration.httpAdditionalHeaders
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return cfg
     }
 
     private func execute<Response: Decodable>(
         _ request: URLRequest,
+        hasOverrideBaseURL: Bool = false,
         overrideTLSFingerprintSha256: String? = nil
     ) async throws -> Response {
-        let normalizedOverride = HostTLSCertificatePinner.normalizeFingerprint(overrideTLSFingerprintSha256)
-        let useDedicatedSession = normalizedOverride != nil && normalizedOverride != tlsPinner.pinnedFingerprintSha256
+        let plan = Self.resolveTLSSessionPlan(
+            configuredFingerprintSha256: tlsPinner.pinnedFingerprintSha256,
+            hasOverrideBaseURL: hasOverrideBaseURL,
+            overrideTLSFingerprintSha256: overrideTLSFingerprintSha256
+        )
 
         let activePinner: HostTLSCertificatePinner
         let activeSession: URLSession
-        if useDedicatedSession {
-            activePinner = HostTLSCertificatePinner(pinnedFingerprintSha256: normalizedOverride)
-            activeSession = URLSession(configuration: httpSessionConfiguration, delegate: activePinner, delegateQueue: nil)
+        if plan.useDedicatedSession {
+            activePinner = HostTLSCertificatePinner(pinnedFingerprintSha256: plan.effectiveFingerprintSha256)
+            activeSession = URLSession(
+                configuration: makeDedicatedEphemeralSessionConfiguration(),
+                delegate: activePinner,
+                delegateQueue: nil
+            )
         } else {
             activePinner = tlsPinner
             activeSession = session
         }
         defer {
-            if useDedicatedSession {
+            if plan.useDedicatedSession {
                 activeSession.finishTasksAndInvalidate()
             }
         }

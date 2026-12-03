@@ -161,6 +161,14 @@
       "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Opt-in project-scoped Review with Claude + Codex via Smithers Fusions under a disposable read-only diff context": [
         "c333f6873adf",
         "c3c9617c559d"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Revocable narrow-scoped per-device grants require protected transport and explicit Mac approval": [
+        "ec0c8c8c00e8",
+        "4a669b680621"
+      ],
+      "Story: Prompt any agent on any machine through any other agent with approval gates and audit / Single-window Window Glass input fails closed on focus, Secure Input, screen lock, identity, and Accessibility": [
+        "1f7dc2826b63",
+        "806503fd6fd2"
       ]
     },
     "spec/core/index.md": {
@@ -253,6 +261,10 @@
         "e3b0c44298fc",
         "556c97c22c25",
         "1d09180ac4f7"
+      ],
+      "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Isolated per-account auth profiles keep credentials local and allow optional per-project pinning": [
+        "322437828282",
+        "27f06bcfea52"
       ]
     },
     "spec/core/session.md": {

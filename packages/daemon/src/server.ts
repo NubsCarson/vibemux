@@ -20,6 +20,8 @@ import {
   callerHasScope,
   classifyTransportSecurity,
   isScopedGrantAllowedChangeEvent,
+  redactAccountAuthProfileForScopedGrant,
+  redactAccountReauthRunForScopedGrant,
   redactSessionForScopedGrant,
   redactSnapshotForScopedGrant,
   sha256TokenHash,
@@ -1512,7 +1514,7 @@ async function routeApiRequest(
     return true;
   }
 
-  if (await routeAccountAuthRequest(daemon, req, res, method, path, authToken, loopbackOnly)) {
+  if (await routeAccountAuthRequest(daemon, req, res, method, path, caller, authToken, loopbackOnly)) {
     return true;
   }
 
@@ -1684,19 +1686,27 @@ async function routeAccountAuthRequest(
   res: ServerResponse,
   method: string,
   path: string,
+  caller: ApiCallerIdentity,
   authToken: string,
   loopbackOnly: boolean,
 ): Promise<boolean> {
+  const isScopedGrant = caller.kind === "device_grant";
   if (method === "GET" && path === "/api/accounts/auth-profiles") {
     const profiles = await daemon.listAccountAuthProfiles();
-    sendJson(res, 200, { ok: true, profiles });
+    sendJson(res, 200, {
+      ok: true,
+      profiles: isScopedGrant ? profiles.map(redactAccountAuthProfileForScopedGrant) : profiles,
+    });
     return true;
   }
   const authStatusMatch = /^\/api\/accounts\/([^/]+)\/auth-status$/.exec(path);
   if (method === "GET" && authStatusMatch) {
     const accountId = safeDecodeParam(authStatusMatch[1] ?? "");
     const profile = await daemon.getAccountAuthStatus(accountId);
-    sendJson(res, 200, { ok: true, profile });
+    sendJson(res, 200, {
+      ok: true,
+      profile: isScopedGrant ? redactAccountAuthProfileForScopedGrant(profile) : profile,
+    });
     return true;
   }
   const reauthMatch = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/.exec(path);
@@ -1705,7 +1715,11 @@ async function routeAccountAuthRequest(
   const action = reauthMatch[2] ?? "";
   if (method === "GET" && action === "status") {
     const result = await daemon.getAccountReauthStatus(accountId);
-    sendJson(res, 200, { ok: true, run: result.run, profile: result.profile });
+    sendJson(res, 200, {
+      ok: true,
+      run: isScopedGrant && result.run ? redactAccountReauthRunForScopedGrant(result.run) : result.run,
+      profile: isScopedGrant ? redactAccountAuthProfileForScopedGrant(result.profile) : result.profile,
+    });
     return true;
   }
   if (method === "POST" && action === "start") {
@@ -1723,6 +1737,7 @@ async function routeAccountAuthRequest(
     return true;
   }
   if (method === "POST" && action === "verify") {
+    if (!enforceAccountReauthAdminAccess(req, res, authToken, loopbackOnly)) return true;
     await readJsonBody(req);
     const result = await daemon.verifyAccountAuth(accountId);
     sendJson(res, 200, { ok: true, profile: result.profile });

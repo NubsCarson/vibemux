@@ -169,6 +169,33 @@ BUNDLE_ID="${VIBEMUX_BUNDLE_ID:-dev.vibemux.mac}"
 DEV_TEAM="${VIBEMUX_DEVELOPMENT_TEAM:-}"
 KEYCHAIN_GROUP_RAW="${VIBEMUX_KEYCHAIN_ACCESS_GROUP:-}"
 SIGN_IDENTITY="${VIBEMUX_SIGN_IDENTITY:-}"
+MAC_PROVISIONING_PROFILE="${VIBEMUX_MAC_PROVISIONING_PROFILE:-}"
+
+normalize_keychain_access_group() {
+  local group="$1"
+  local team="$2"
+  # Trim surrounding whitespace
+  group="${group#"${group%%[![:space:]]*}"}"
+  group="${group%"${group##*[![:space:]]}"}"
+  while true; do
+    local prev="$group"
+    group="${group#\$(AppIdentifierPrefix)}"
+    if [[ -n "$team" ]]; then
+      group="${group#${team}.}"
+    fi
+    group="${group#.}"
+    group="${group#"${group%%[![:space:]]*}"}"
+    group="${group%"${group##*[![:space:]]}"}"
+    if [[ "$group" == "$prev" ]]; then
+      break
+    fi
+  done
+  if [[ -z "$group" ]]; then
+    echo "dev.vibemux.shared"
+  else
+    echo "$group"
+  fi
+}
 
 echo "==> Writing Info.plist (bundle ID: $BUNDLE_ID)…"
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
@@ -237,12 +264,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 if [[ -n "$DEV_TEAM" ]]; then
-  SHARED_GROUP_SUFFIX="${KEYCHAIN_GROUP_RAW:-dev.vibemux.shared}"
-  if [[ "$SHARED_GROUP_SUFFIX" == "${DEV_TEAM}."* ]]; then
-    RESOLVED_KEYCHAIN_GROUP="$SHARED_GROUP_SUFFIX"
-  else
-    RESOLVED_KEYCHAIN_GROUP="${DEV_TEAM}.${SHARED_GROUP_SUFFIX}"
-  fi
+  SHARED_GROUP_SUFFIX="$(normalize_keychain_access_group "$KEYCHAIN_GROUP_RAW" "$DEV_TEAM")"
+  RESOLVED_KEYCHAIN_GROUP="${DEV_TEAM}.${SHARED_GROUP_SUFFIX}"
 
   if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v team="(${DEV_TEAM})" 'index($2, team) > 0 { print $2; exit }')"
@@ -251,18 +274,25 @@ if [[ -n "$DEV_TEAM" ]]; then
     fi
   fi
 
-  ENTITLEMENTS_TEMPLATE="$APPLE_DIR/Config/VibemuxSharedKeychain.entitlements.template"
-  RENDERED_ENTITLEMENTS="$(mktemp -t vibemux-entitlements).plist"
-  trap 'rm -f "$RENDERED_ENTITLEMENTS"' EXIT
+  if [[ -n "$MAC_PROVISIONING_PROFILE" ]]; then
+    if [[ ! -f "$MAC_PROVISIONING_PROFILE" ]]; then
+      echo "ERROR: VIBEMUX_MAC_PROVISIONING_PROFILE not found at $MAC_PROVISIONING_PROFILE" >&2
+      exit 1
+    fi
 
-  if [[ -f "$ENTITLEMENTS_TEMPLATE" ]]; then
-    sed \
-      -e "s|\$(AppIdentifierPrefix)\$(VIBEMUX_KEYCHAIN_ACCESS_GROUP)|${RESOLVED_KEYCHAIN_GROUP}|g" \
-      -e "s|\$(VIBEMUX_KEYCHAIN_ACCESS_GROUP)|${RESOLVED_KEYCHAIN_GROUP}|g" \
-      "$ENTITLEMENTS_TEMPLATE" > "$RENDERED_ENTITLEMENTS"
-    /usr/libexec/PlistBuddy -c "Add :com.apple.security.device.audio-input bool true" "$RENDERED_ENTITLEMENTS" >/dev/null 2>&1 || true
-  else
-    cat > "$RENDERED_ENTITLEMENTS" <<ENTITLEMENTS
+    cp "$MAC_PROVISIONING_PROFILE" "$CONTENTS_DIR/embedded.provisionprofile"
+
+    ENTITLEMENTS_TEMPLATE="$APPLE_DIR/Config/VibemuxMacSharedKeychain.entitlements.template"
+    RENDERED_ENTITLEMENTS="$(mktemp -t vibemux-entitlements).plist"
+    trap 'rm -f "$RENDERED_ENTITLEMENTS"' EXIT
+
+    if [[ -f "$ENTITLEMENTS_TEMPLATE" ]]; then
+      sed \
+        -e "s|\$(AppIdentifierPrefix)\$(VIBEMUX_KEYCHAIN_ACCESS_GROUP)|${RESOLVED_KEYCHAIN_GROUP}|g" \
+        -e "s|\$(VIBEMUX_KEYCHAIN_ACCESS_GROUP)|${RESOLVED_KEYCHAIN_GROUP}|g" \
+        "$ENTITLEMENTS_TEMPLATE" > "$RENDERED_ENTITLEMENTS"
+    else
+      cat > "$RENDERED_ENTITLEMENTS" <<ENTITLEMENTS
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -276,12 +306,20 @@ if [[ -n "$DEV_TEAM" ]]; then
 </dict>
 </plist>
 ENTITLEMENTS
-  fi
+    fi
 
-  echo "==> Signing Vibemux.app with Team ${DEV_TEAM} + shared keychain group ${RESOLVED_KEYCHAIN_GROUP}…"
-  codesign --force --deep --options runtime --entitlements "$RENDERED_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    plutil -lint "$RENDERED_ENTITLEMENTS" >/dev/null
+    echo "==> Signing Vibemux.app with Team ${DEV_TEAM}, embedded provisioning profile, + shared keychain group ${RESOLVED_KEYCHAIN_GROUP}…"
+    codesign --force --deep --options runtime --entitlements "$RENDERED_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  else
+    echo "WARN: VIBEMUX_MAC_PROVISIONING_PROFILE is unset; omitting restricted keychain-access-groups from raw codesign so macOS AMFI will not reject launch." >&2
+    echo "WARN: Provide VIBEMUX_MAC_PROVISIONING_PROFILE=/path/to/mac.provisionprofile (or build via Xcode with Automatic signing) to enable shared iCloud Keychain bootstrap sync (${RESOLVED_KEYCHAIN_GROUP})." >&2
+    MAC_BASE_ENTITLEMENTS="$APPLE_DIR/Config/VibemuxMac.entitlements"
+    echo "==> Signing Vibemux.app with Team ${DEV_TEAM} + base macOS entitlements (audio-input preserved, AMFI-safe)…"
+    codesign --force --deep --options runtime --entitlements "$MAC_BASE_ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  fi
 else
-  echo "==> Ad-hoc codesigning Vibemux.app (set VIBEMUX_DEVELOPMENT_TEAM + VIBEMUX_KEYCHAIN_ACCESS_GROUP for unified Team signing)…"
+  echo "==> Ad-hoc codesigning Vibemux.app (set VIBEMUX_DEVELOPMENT_TEAM + VIBEMUX_MAC_PROVISIONING_PROFILE for unified Team + shared keychain signing)…"
   codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 codesign --verify --verbose=2 "$APP_BUNDLE"

@@ -1,6 +1,6 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { X509Certificate, createHash, createPrivateKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
@@ -443,11 +443,29 @@ function readRegularPemFile(filePath: string, allowedDir: string): string | unde
   }
 }
 
-function writeFileAtomicallyNoFollow(filePath: string, allowedDir: string, content: string, mode: number): void {
-  const existing = existsSync(filePath) ? lstatSync(filePath) : undefined;
+function lstatIfExists(targetPath: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(targetPath);
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function assertSafeTlsTargetFile(filePath: string): void {
+  const existing = lstatIfExists(filePath);
   if (existing?.isSymbolicLink()) {
     throw new Error(`Refusing symlink TLS file at ${filePath}`);
   }
+  if (existing && !existing.isFile()) {
+    throw new Error(`Refusing non-regular TLS file at ${filePath}`);
+  }
+}
+
+function writeFileAtomicallyNoFollow(filePath: string, allowedDir: string, content: string, mode: number): void {
+  assertSafeTlsTargetFile(filePath);
   assertRealpathContained(filePath, [allowedDir]);
   const tmpPath = `${filePath}.${String(process.pid)}.${randomBytes(6).toString("hex")}.tmp`;
   const flags =
@@ -505,8 +523,8 @@ export function ensurePersistentHostTlsMaterial(options: EnsureHostTlsOptions): 
   chmodSync(rootDir, 0o700);
 
   const tlsDir = join(rootDir, HOST_TLS_DIR_NAME);
-  if (existsSync(tlsDir)) {
-    const dirStat = lstatSync(tlsDir);
+  const dirStat = lstatIfExists(tlsDir);
+  if (dirStat !== undefined) {
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
       throw new Error(`Refusing non-directory or symlink TLS directory at ${tlsDir}`);
     }
@@ -518,6 +536,8 @@ export function ensurePersistentHostTlsMaterial(options: EnsureHostTlsOptions): 
 
   const certPath = join(safeTlsDir, HOST_TLS_CERT_FILE);
   const keyPath = join(safeTlsDir, HOST_TLS_KEY_FILE);
+  assertSafeTlsTargetFile(keyPath);
+  assertSafeTlsTargetFile(certPath);
   const lanIps = collectHostTlsLanIpv4s(options.interfaces);
   const expected = normalizeSanSets(options.extraDnsSans ?? [], [...lanIps, ...(options.extraIpSans ?? [])]);
   const now = options.now ?? new Date();

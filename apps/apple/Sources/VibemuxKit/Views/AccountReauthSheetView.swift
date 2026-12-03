@@ -21,10 +21,13 @@ public final class IsolatedAuthWebController {
     public var pageTitle = ""
     public var loadError: String?
     public var blockedNavigationNotice: String?
+    public var allowedHosts: Set<String>?
 
     private var pendingURL: URL?
 
-    public init() {}
+    public init(allowedHosts: Set<String>? = nil) {
+        self.allowedHosts = allowedHosts
+    }
 
     public func load(_ url: URL) {
         loadError = nil
@@ -52,15 +55,20 @@ public final class IsolatedAuthWebController {
         webView?.goBack()
     }
 
-    public func reloadOrStop() {
+    public func reloadOrStop(allowedHosts overrideAllowedHosts: Set<String>? = nil) {
         guard let webView else { return }
         if webView.isLoading {
             webView.stopLoading()
         } else {
             loadError = nil
             blockedNavigationNotice = nil
-            if webView.url == nil, let url = OfficialAuthURLValidator.validatedURL(currentURLString) {
-                webView.load(URLRequest(url: url))
+            let effectiveAllowedHosts = overrideAllowedHosts ?? self.allowedHosts ?? OfficialAuthURLValidator.defaultAllowedHosts
+            if webView.url == nil {
+                if let url = OfficialAuthURLValidator.validatedURL(currentURLString, allowedHosts: effectiveAllowedHosts) {
+                    webView.load(URLRequest(url: url))
+                } else {
+                    blockedNavigationNotice = "Blocked non-official host. Use System Browser if your account requires custom corporate SSO."
+                }
             } else {
                 webView.reload()
             }
@@ -100,12 +108,14 @@ private struct NativeIsolatedAuthWebView: NSViewRepresentable {
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.setValue(false, forKey: "drawsBackground")
+        controller.allowedHosts = allowedHosts
         controller.attach(webView, fallbackInitialURL: initialURL)
         return webView
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.allowedHosts = allowedHosts
+        controller.allowedHosts = allowedHosts
         if controller.webView !== nsView {
             controller.attach(nsView, fallbackInitialURL: initialURL)
         }
@@ -130,12 +140,14 @@ private struct NativeIsolatedAuthWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         webView.backgroundColor = .clear
+        controller.allowedHosts = allowedHosts
         controller.attach(webView, fallbackInitialURL: initialURL)
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.allowedHosts = allowedHosts
+        controller.allowedHosts = allowedHosts
         if controller.webView !== uiView {
             controller.attach(uiView, fallbackInitialURL: initialURL)
         }
@@ -553,7 +565,7 @@ public struct AccountReauthSheetView: View {
                 .help("Back")
 
                 Button {
-                    webController.reloadOrStop()
+                    webController.reloadOrStop(allowedHosts: allowedHosts)
                 } label: {
                     Image(systemName: webController.isLoading ? "xmark" : "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
@@ -642,7 +654,7 @@ public struct AccountReauthSheetView: View {
                         .lineLimit(2)
                     Spacer()
                     Button("Retry") {
-                        webController.reloadOrStop()
+                        webController.reloadOrStop(allowedHosts: allowedHosts)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)

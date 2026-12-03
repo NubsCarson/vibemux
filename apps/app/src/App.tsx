@@ -1,13 +1,19 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"
 import { Alert, Button, Dialog, DialogContent, DialogTitle, cn } from "@repo/ui";
 import { type ManagedRuntime } from "effect";
-import { type Dispatch, type SetStateAction, Suspense, lazy, useCallback, useState, useSyncExternalStore } from "react";
+import { type Dispatch, type SetStateAction, useCallback, useState, useSyncExternalStore } from "react";
 import { type AppState, type ConnectionPhase, type Machine, type PanelView } from "../gen/app.effect.vibe";
 import { useMachine } from "../gen/app.react.ts";
 import { AddProjectDialog } from "./components/AddProjectDialog.tsx";
+import { CommandPaletteDialog } from "./components/CommandPaletteDialog.tsx";
+import { PairMobileDialog } from "./components/PairMobileDialog.tsx";
+import { PanelChats } from "./components/PanelChats.tsx";
 import { PanelCoordinator } from "./components/PanelCoordinator.tsx";
+import { PanelMesh } from "./components/PanelMesh.tsx";
+import { PanelQuotas } from "./components/PanelQuotas.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
-import { PanelLoadingFallback, StatusDot } from "./components/StatusPrimitives.tsx";
+import { PanelWorktrees } from "./components/PanelWorktrees.tsx";
+import { StatusDot } from "./components/StatusPrimitives.tsx";
 import { ProjectTreeList, StudioSidebar } from "./components/StudioSidebar.tsx";
 import { type ControlPlaneState, type ControlPlaneStore, defaultHttpTransport, useControlPlane } from "./controlPlaneStore.ts";
 import {
@@ -20,25 +26,6 @@ import {
   resolveActiveSession,
   resolveWorktreeStatus,
 } from "./types.ts";
-
-const LazyPanelChats = lazy(() =>
-  import("./components/PanelChats.tsx").then((m) => ({ default: m.PanelChats })),
-);
-const LazyPanelQuotas = lazy(() =>
-  import("./components/PanelQuotas.tsx").then((m) => ({ default: m.PanelQuotas })),
-);
-const LazyPanelWorktrees = lazy(() =>
-  import("./components/PanelWorktrees.tsx").then((m) => ({ default: m.PanelWorktrees })),
-);
-const LazyPanelMesh = lazy(() =>
-  import("./components/PanelMesh.tsx").then((m) => ({ default: m.PanelMesh })),
-);
-const LazyPairMobileDialog = lazy(() =>
-  import("./components/PairMobileDialog.tsx").then((m) => ({ default: m.PairMobileDialog })),
-);
-const LazyCommandPaletteDialog = lazy(() =>
-  import("./components/CommandPaletteDialog.tsx").then((m) => ({ default: m.CommandPaletteDialog })),
-);
 
 export interface AppProps {
   readonly runtime: ManagedRuntime.ManagedRuntime<Machine, unknown>;
@@ -323,14 +310,12 @@ function ActivePanelView({
       return <PanelCoordinator appState={appState} state={state} store={store} />;
     case "PanelChats":
       return (
-        <Suspense fallback={<PanelLoadingFallback label="Loading local chats" />}>
-          <LazyPanelChats
-            state={state}
-            store={store}
-            onResumedSession={onOpenSession}
-            onHandoffToCoordinator={onHandoffToCoordinator}
-          />
-        </Suspense>
+        <PanelChats
+          state={state}
+          store={store}
+          onResumedSession={onOpenSession}
+          onHandoffToCoordinator={onHandoffToCoordinator}
+        />
       );
     case "PanelWorkspace":
       return (
@@ -346,23 +331,11 @@ function ActivePanelView({
         />
       );
     case "PanelQuotas":
-      return (
-        <Suspense fallback={<PanelLoadingFallback label="Loading quotas panel" />}>
-          <LazyPanelQuotas state={state} store={store} />
-        </Suspense>
-      );
+      return <PanelQuotas state={state} store={store} />;
     case "PanelWorktrees":
-      return (
-        <Suspense fallback={<PanelLoadingFallback label="Loading worktrees panel" />}>
-          <LazyPanelWorktrees state={state} store={store} />
-        </Suspense>
-      );
+      return <PanelWorktrees state={state} store={store} />;
     case "PanelMesh":
-      return (
-        <Suspense fallback={<PanelLoadingFallback label="Loading mesh panel" />}>
-          <LazyPanelMesh state={state} store={store} onOpenSession={onOpenSession} />
-        </Suspense>
-      );
+      return <PanelMesh state={state} store={store} onOpenSession={onOpenSession} />;
     default: {
       const exhaustive: never = panel;
       return exhaustive;
@@ -514,32 +487,28 @@ function AppOverlays({
       />
 
       {paletteOpen ? (
-        <Suspense fallback={null}>
-          <LazyCommandPaletteDialog
-            open={paletteOpen}
-            onOpenChange={onPaletteOpenChange}
-            state={cpState}
-            store={store}
-            activePanel={state.activePanel}
-            onNavigatePanel={onSelectPanel}
-            onSelectProjectSession={onSelectProjectSession}
-            onSelectDiscoveredChat={onSelectDiscoveredChat}
-            onOpenSshHost={onOpenSshHost}
-            onOpenAddProject={() => onAddProjectOpenChange(true)}
-            onOpenPairMobile={onOpenPairMobile}
-          />
-        </Suspense>
+        <CommandPaletteDialog
+          open={paletteOpen}
+          onOpenChange={onPaletteOpenChange}
+          state={cpState}
+          store={store}
+          activePanel={state.activePanel}
+          onNavigatePanel={onSelectPanel}
+          onSelectProjectSession={onSelectProjectSession}
+          onSelectDiscoveredChat={onSelectDiscoveredChat}
+          onOpenSshHost={onOpenSshHost}
+          onOpenAddProject={() => onAddProjectOpenChange(true)}
+          onOpenPairMobile={onOpenPairMobile}
+        />
       ) : null}
 
       {pairOpen ? (
-        <Suspense fallback={<PanelLoadingFallback label="Loading pairing dialog" />}>
-          <LazyPairMobileDialog
-            open={pairOpen}
-            onOpenChange={onPairOpenChange}
-            state={cpState}
-            store={store}
-          />
-        </Suspense>
+        <PairMobileDialog
+          open={pairOpen}
+          onOpenChange={onPairOpenChange}
+          state={cpState}
+          store={store}
+        />
       ) : null}
     </>
   );
