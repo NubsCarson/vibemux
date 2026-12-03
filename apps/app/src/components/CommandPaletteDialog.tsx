@@ -217,7 +217,7 @@ function PaletteEntitiesSections({
           <button
             type="button"
             onClick={() => closeAndRun(() => onNavigatePanel("PanelCoordinator"))}
-            className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/8 px-2.5 py-2 text-left text-sm transition-colors hover:bg-primary/15 sm:min-h-0"
+            className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/5 px-2.5 py-2 text-left text-sm transition-colors hover:bg-foreground/10 sm:min-h-0"
           >
             <span className="flex min-w-0 items-center gap-2">
               <span className="truncate font-semibold text-foreground">Vibe Coordinator</span>
@@ -225,7 +225,7 @@ function PaletteEntitiesSections({
                 Omni-chat · ⌘0
               </span>
             </span>
-            <span className="shrink-0 rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
+            <span className="shrink-0 rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               {coordBadge}
             </span>
           </button>

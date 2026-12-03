@@ -5,6 +5,7 @@ import {
   type AntigravityConversationOutcome,
   type AntigravityCreateRequest,
   type AntigravityUpdateRequest,
+  type AttachmentRecord,
   type AttachmentUploadOutcome,
   type AttachmentUploadRequest,
   type ConfigResponse,
@@ -45,6 +46,8 @@ import {
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
+  type VaultItemDetailOutcome,
+  type VaultSearchKindFilter,
   type VaultSearchResponse,
   type VaultStatusResponse,
   type VoiceHealthResponse,
@@ -77,11 +80,13 @@ import {
   parsePreviewSession,
   parsePreviewUrls,
   parseSearchHits,
+  parseSessionAttachmentsList,
   parseSessionDiff,
   parseSessionResize,
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
+  parseVaultItemDetail,
   parseVaultSearch,
   parseVaultStatus,
   parseVoiceHealth,
@@ -776,6 +781,50 @@ async function updateConfigHttp(
   }
 }
 
+async function fetchSessionAttachmentsHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+): Promise<readonly AttachmentRecord[]> {
+  const trimmed = sessionId.trim();
+  if (!trimmed) return [];
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(trimmed)}/attachments`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return [];
+    }
+    if (!response.ok) return [];
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseSessionAttachmentsList(parsed.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchAttachmentBlobHttp(auth: HttpAuthContext, url: string): Promise<Blob | null> {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const response = await fetch(trimmed, {
+      method: "GET",
+      headers: auth.buildHeaders({}),
+      cache: "force-cache",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    return await response.blob();
+  } catch {
+    return null;
+  }
+}
+
 async function uploadAttachmentHttp(
   auth: HttpAuthContext,
   sessionId: string,
@@ -786,8 +835,9 @@ async function uploadAttachmentHttp(
     const copy = new Uint8Array(request.bytes.byteLength);
     copy.set(request.bytes);
     const encodedName = encodeURIComponent(request.filename);
+    const rawFlag = request.mimeType.trim().toLowerCase() === "application/json" ? "&raw=1" : "";
     const response = await fetch(
-      `/api/sessions/${encodeURIComponent(sessionId)}/attachments?filename=${encodedName}`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/attachments?filename=${encodedName}${rawFlag}`,
       {
         method: "POST",
         headers: auth.buildHeaders({
@@ -1189,12 +1239,17 @@ async function fetchVaultStatusHttp(auth: HttpAuthContext): Promise<VaultStatusR
 async function searchVaultHttp(
   auth: HttpAuthContext,
   query: string,
-  options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+  options?: {
+    readonly limit?: number;
+    readonly includeSecrets?: boolean;
+    readonly kind?: VaultSearchKindFilter;
+  },
 ): Promise<VaultSearchResponse | null> {
   const params = new URLSearchParams();
   params.set("q", query.trim());
   params.set("limit", String(options?.limit ?? 12));
   params.set("includeSecrets", String(options?.includeSecrets ?? true));
+  if (options?.kind) params.set("kind", options.kind);
   try {
     const response = await fetch(`/api/vault/search?${params.toString()}`, {
       method: "GET",
@@ -1210,6 +1265,37 @@ async function searchVaultHttp(
     return parsed.isJson ? parseVaultSearch(parsed.data) : null;
   } catch {
     return null;
+  }
+}
+
+async function fetchVaultItemDetailHttp(
+  auth: HttpAuthContext,
+  itemId: string,
+): Promise<VaultItemDetailOutcome> {
+  const trimmed = itemId.trim();
+  if (!trimmed) return { ok: false, code: "NOT_FOUND", error: "Vault item id is required" };
+  try {
+    const response = await fetch(`/api/vault/items/${encodeURIComponent(trimmed)}`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseVaultItemDetail(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
   }
 }
 
@@ -1338,12 +1424,15 @@ export function createHttpTransport(): ControlPlaneTransport {
     createPreviewSession: () => createPreviewSessionHttp(auth),
     fetchVaultStatus: () => fetchVaultStatusHttp(auth),
     searchVault: (query, options) => searchVaultHttp(auth, query, options),
+    fetchVaultItemDetail: (itemId) => fetchVaultItemDetailHttp(auth, itemId),
     createAntigravityChat: (request) => createAntigravityChatHttp(auth, request),
     updateAntigravityChat: (id, request) => updateAntigravityChatHttp(auth, id, request),
     fetchPosture: () => fetchPostureHttp(auth),
     updatePosture: (posture) => updatePostureHttp(auth, posture),
     fetchConfig: () => fetchConfigHttp(auth),
     updateConfig: (request) => updateConfigHttp(auth, request),
+    fetchSessionAttachments: (sessionId) => fetchSessionAttachmentsHttp(auth, sessionId),
+    fetchAttachmentBlob: (url) => fetchAttachmentBlobHttp(auth, url),
     uploadAttachment: (sessionId, request) => uploadAttachmentHttp(auth, sessionId, request),
     sendRawInput: (sessionId, text) => sendRawInputHttp(auth, sessionId, text),
     resizeSession: (sessionId, cols, rows) => resizeSessionHttp(auth, sessionId, cols, rows),

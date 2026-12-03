@@ -12,6 +12,9 @@ public struct VoiceModeOverlayView: View {
     @State private var showVoicePicker = false
     @State private var isVoicePillHovered = false
     @State private var hoveredVoiceId: String?
+    @State private var showTtsModelPicker = false
+    @State private var isTtsModelPillHovered = false
+    @State private var hoveredTtsModelId: String?
 
     private static let barCount = 24
 
@@ -942,6 +945,94 @@ public struct VoiceModeOverlayView: View {
             )
             .help("Switch between ultra-fast Paradee-8M and natural Kokoro-82M synthesis")
         } else {
+            #if os(macOS)
+            Button {
+                PlatformHaptics.lightImpact()
+                showTtsModelPicker.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(secondaryInk)
+                    Text(VoiceModeController.friendlyModelLabel(for: voice.selectedTtsModel))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(primaryInk)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(tertiaryInk)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isTtsModelPillHovered ? Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.08) : pillFill)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(pillBorder, lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .fixedSize()
+            .onHover { hovering in
+                withAnimation(VibemuxMotion.controlSpring) {
+                    isTtsModelPillHovered = hovering
+                }
+            }
+            .popover(isPresented: $showTtsModelPicker, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SYNTHESIS ENGINE")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 2)
+
+                    ForEach(models, id: \.self) { modelId in
+                        let isSelected = modelId == voice.selectedTtsModel
+                        let isHovered = hoveredTtsModelId == modelId
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            voice.selectedTtsModel = modelId
+                            showTtsModelPicker = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(VoiceModeController.friendlyModelLabel(for: modelId))
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .opacity(isSelected ? 1 : 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(
+                                        isSelected
+                                            ? VibemuxTheme.selectionFill(for: colorScheme)
+                                            : (isHovered ? Color.primary.opacity(0.07) : .clear)
+                                    )
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            hoveredTtsModelId = hovering ? modelId : (hoveredTtsModelId == modelId ? nil : hoveredTtsModelId)
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(width: 210)
+            }
+            #else
             Menu {
                 ForEach(models, id: \.self) { modelId in
                     Button {
@@ -960,7 +1051,7 @@ public struct VoiceModeOverlayView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.violet)
+                        .foregroundStyle(secondaryInk)
                     Text(VoiceModeController.friendlyModelLabel(for: voice.selectedTtsModel))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(primaryInk)
@@ -975,10 +1066,8 @@ public struct VoiceModeOverlayView: View {
                         .allowsHitTesting(false)
                 )
             }
-            #if os(macOS)
-            .menuStyle(.borderlessButton)
-            #endif
             .fixedSize()
+            #endif
         }
     }
 

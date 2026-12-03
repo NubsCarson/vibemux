@@ -93,11 +93,14 @@ export type DiscoveredChatHandoffOutcome =
       readonly offline?: boolean;
     };
 
+export type AttachmentKind = "image" | "video" | "audio" | "file";
+
 export interface AttachmentRecord {
   readonly id: string;
   readonly sessionId: string;
   readonly filename: string;
   readonly mimeType: string;
+  readonly kind?: AttachmentKind;
   readonly bytes: number;
   readonly path: string;
   readonly url: string;
@@ -422,15 +425,34 @@ export interface VaultStatusResponse {
   readonly peopleCount: number;
 }
 
+export type VaultSearchKindFilter = "all" | "notes" | "chats";
+
 export interface VaultItemRecord {
   readonly id: string;
   readonly title: string;
   readonly snippet: string;
   readonly kind: string;
+  readonly kindLabel?: string;
   readonly space: string;
   readonly sourceId: string;
   readonly logicalPath: string;
+  readonly threadId?: string;
+  readonly createdAt?: number;
 }
+
+export interface VaultItemDetailRecord extends VaultItemRecord {
+  readonly body: string;
+}
+
+export type VaultItemDetailOutcome =
+  | { readonly ok: true; readonly item: VaultItemDetailRecord }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
 
 export interface VaultSecretRecord {
   readonly credId: string;
@@ -855,8 +877,13 @@ export interface ControlPlaneTransport {
   readonly fetchVaultStatus?: () => Promise<VaultStatusResponse | null>;
   readonly searchVault?: (
     query: string,
-    options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+    options?: {
+      readonly limit?: number;
+      readonly includeSecrets?: boolean;
+      readonly kind?: VaultSearchKindFilter;
+    },
   ) => Promise<VaultSearchResponse | null>;
+  readonly fetchVaultItemDetail?: (itemId: string) => Promise<VaultItemDetailOutcome>;
   readonly createAntigravityChat?: (
     request: AntigravityCreateRequest,
   ) => Promise<AntigravityConversationOutcome>;
@@ -868,6 +895,8 @@ export interface ControlPlaneTransport {
   readonly updatePosture?: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
   readonly fetchConfig?: () => Promise<ConfigResponse | null>;
   readonly updateConfig?: (request: ConfigUpdateRequest) => Promise<ConfigUpdateOutcome>;
+  readonly fetchSessionAttachments?: (sessionId: string) => Promise<readonly AttachmentRecord[]>;
+  readonly fetchAttachmentBlob?: (url: string) => Promise<Blob | null>;
   readonly uploadAttachment?: (
     sessionId: string,
     request: AttachmentUploadRequest,
@@ -902,19 +931,67 @@ export const DEFAULT_VOICE_ID = "af_heart";
 export const DEFAULT_TTS_MODELS: readonly string[] = ["paradee-8m", "kokoro-82m"];
 export const DEFAULT_STT_MODELS: readonly string[] = ["phonon-2", "parakeet-v3", "faster-whisper"];
 export const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+export const MAX_AUDIO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const MAX_VIDEO_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const ALLOWED_ATTACHMENT_MIME_TYPES: readonly string[] = [
   "image/png",
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "image/heic",
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/wav",
+  "audio/x-m4a",
   "application/pdf",
   "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
 ];
 
 const ALLOWED_ATTACHMENT_MIME_SET = new Set(ALLOWED_ATTACHMENT_MIME_TYPES);
 
 export function isAllowedAttachmentMimeType(mimeType: string): boolean {
   return ALLOWED_ATTACHMENT_MIME_SET.has(mimeType.trim().toLowerCase());
+}
+
+export function inferAttachmentKind(mimeType: string): AttachmentKind {
+  const lower = mimeType.trim().toLowerCase();
+  if (lower.startsWith("image/")) return "image";
+  if (lower.startsWith("video/")) return "video";
+  if (lower.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+export function parseAttachmentKind(raw: unknown, fallbackMimeType: string): AttachmentKind {
+  if (raw === "image" || raw === "video" || raw === "audio" || raw === "file") return raw;
+  return inferAttachmentKind(fallbackMimeType);
+}
+
+export function resolveAttachmentKind(
+  attachment: Pick<AttachmentRecord, "kind" | "mimeType">,
+): AttachmentKind {
+  return parseAttachmentKind(attachment.kind, attachment.mimeType);
+}
+
+export function maxAttachmentBytesForKind(kind: AttachmentKind): number {
+  switch (kind) {
+    case "video":
+      return MAX_VIDEO_ATTACHMENT_BYTES;
+    case "audio":
+      return MAX_AUDIO_ATTACHMENT_BYTES;
+    case "image":
+    case "file":
+      return MAX_ATTACHMENT_BYTES;
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
 }
 
 export function parseSafetyPosture(raw: unknown): SafetyPosture {
@@ -1955,16 +2032,34 @@ function parseAttachmentRecord(raw: Record<string, unknown>): AttachmentRecord |
   const id = readString(raw, "id");
   const path = readString(raw, "path");
   if (!id || !path) return null;
+  const mimeType = readString(raw, "mimeType", "application/octet-stream");
   return {
     id,
     sessionId: readString(raw, "sessionId"),
     filename: readString(raw, "filename", formatPathBasename(path) || id),
-    mimeType: readString(raw, "mimeType", "application/octet-stream"),
+    mimeType,
+    kind: parseAttachmentKind(raw.kind, mimeType),
     bytes: readNumber(raw, "bytes"),
     path,
     url: readString(raw, "url"),
     createdAt: readNumber(raw, "createdAt"),
   };
+}
+
+export function parseSessionAttachmentsList(input: unknown): readonly AttachmentRecord[] {
+  const rawList = Array.isArray(input)
+    ? input
+    : isRecord(input) && input.ok !== false && !readBoolean(input, "offline")
+      ? input.attachments
+      : null;
+  if (!Array.isArray(rawList)) return [];
+  const items: AttachmentRecord[] = [];
+  for (const entry of rawList) {
+    if (!isRecord(entry)) continue;
+    const parsed = parseAttachmentRecord(entry);
+    if (parsed) items.push(parsed);
+  }
+  return items;
 }
 
 export function parseAttachmentUpload(
@@ -2011,12 +2106,64 @@ export function formatAttachmentBytes(bytes: number): string {
 
 export function formatAttachmentPromptLines(attachments: readonly AttachmentRecord[]): string {
   return attachments
-    .map((attachment) =>
-      attachment.mimeType.startsWith("image/")
-        ? `[Attached image: ${attachment.path}]`
-        : `[Attached file: ${attachment.path}]`,
-    )
+    .map((attachment) => `[Attached ${resolveAttachmentKind(attachment)}: ${attachment.path}]`)
     .join("\n");
+}
+
+export function resolveAttachmentMediaSrc(
+  attachment: Pick<AttachmentRecord, "id" | "url">,
+  blobUrlById?: Readonly<Record<string, string>>,
+): string {
+  return blobUrlById?.[attachment.id] || attachment.url;
+}
+
+export interface InlineAttachmentMatch {
+  readonly kind: AttachmentKind;
+  readonly rawPath: string;
+  readonly attachment: AttachmentRecord;
+}
+
+const INLINE_ATTACHMENT_MARKER_RE = /\[Attached\s+(image|video|audio|file):\s*([^\]]+?)\s*\]/gi;
+
+export function extractInlineAttachmentMatches(
+  text: string,
+  sessionAttachments: readonly AttachmentRecord[],
+): readonly InlineAttachmentMatch[] {
+  if (!text || sessionAttachments.length === 0 || !text.includes("[Attached ")) return [];
+  const matches: InlineAttachmentMatch[] = [];
+  const seenIds = new Set<string>();
+  INLINE_ATTACHMENT_MARKER_RE.lastIndex = 0;
+  let match = INLINE_ATTACHMENT_MARKER_RE.exec(text);
+  while (match !== null) {
+    const rawKind = (match[1] ?? "file").toLowerCase();
+    const rawPath = (match[2] ?? "").trim();
+    if (rawPath) {
+      const exact = sessionAttachments.find((att) => att.path === rawPath);
+      const base = formatPathBasename(rawPath);
+      const byBase =
+        exact ??
+        (base
+          ? sessionAttachments.find(
+              (att) => formatPathBasename(att.path) === base || att.filename === base,
+            )
+          : undefined);
+      if (byBase && !seenIds.has(byBase.id)) {
+        seenIds.add(byBase.id);
+        matches.push({
+          kind: parseAttachmentKind(rawKind, byBase.mimeType),
+          rawPath,
+          attachment: byBase,
+        });
+      }
+    }
+    match = INLINE_ATTACHMENT_MARKER_RE.exec(text);
+  }
+  return matches;
+}
+
+export function stripInlineAttachmentMarkers(text: string): string {
+  if (!text.includes("[Attached ")) return text;
+  return text.replace(INLINE_ATTACHMENT_MARKER_RE, "").trim();
 }
 
 function parseConfigHookEvent(raw: unknown): ConfigHookEvent | null {
@@ -2648,14 +2795,60 @@ export function parseVaultStatus(input: unknown): VaultStatusResponse | null {
 function parseVaultItemRecord(raw: Record<string, unknown>): VaultItemRecord | null {
   const id = readString(raw, "id").trim();
   if (!id) return null;
+  const kindLabel = readString(raw, "kindLabel").trim();
+  const threadId = readString(raw, "threadId").trim();
+  const createdAt = readNullableNumber(raw, "createdAt");
   return {
     id,
     title: readString(raw, "title", id),
     snippet: readString(raw, "snippet"),
     kind: readString(raw, "kind", "note"),
+    ...(kindLabel ? { kindLabel } : {}),
     space: readString(raw, "space"),
     sourceId: readString(raw, "sourceId"),
     logicalPath: readString(raw, "logicalPath"),
+    ...(threadId ? { threadId } : {}),
+    ...(createdAt !== null && createdAt > 0 ? { createdAt } : {}),
+  };
+}
+
+export function parseVaultItemDetail(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): VaultItemDetailOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected Vault item response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Vault item unavailable",
+    };
+  }
+  const itemObj = isRecord(input.item) ? input.item : input;
+  const base = parseVaultItemRecord(itemObj);
+  if (!base) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Vault item response missing item metadata",
+    };
+  }
+  return {
+    ok: true,
+    item: {
+      ...base,
+      body: readString(itemObj, "body", base.snippet),
+    },
   };
 }
 

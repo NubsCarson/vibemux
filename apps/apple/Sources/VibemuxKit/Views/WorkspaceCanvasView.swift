@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -94,6 +96,11 @@ public struct WorkspaceCanvasView: View {
     @State private var showRoutePicker = false
     @State private var isRoutePillHovered = false
     @State private var hoveredPopoverRoute: ComposerRoute?
+    @State private var showAttachPopover = false
+    @State private var hoveredAttachAction: String?
+    @State private var showPaneSessionPopover = false
+    @State private var isPaneSessionHovered = false
+    @State private var hoveredPaneSessionId: String?
     @State private var autoFollow = true
     @State private var dictatePulse = false
     @State private var isDropTargeted = false
@@ -102,8 +109,12 @@ public struct WorkspaceCanvasView: View {
     @State private var showVaultPicker = false
     @State private var vaultPickerQuery = ""
     @State private var dismissedVaultTrigger = false
+    @State private var lightboxAttachment: AttachmentRecord?
+    @State private var composerContainerWidth: CGFloat = 0
     #if os(iOS)
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
     #endif
     @FocusState private var composerFocused: Bool
 
@@ -176,9 +187,9 @@ public struct WorkspaceCanvasView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
                         isActivePane
-                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.72 : 0.62)
+                            ? (colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.18))
                             : VibemuxTheme.hairline(for: colorScheme),
-                        lineWidth: isActivePane ? 1.5 : 0.75
+                        lineWidth: isActivePane ? 1.25 : 0.75
                     )
                     .allowsHitTesting(false)
             }
@@ -248,7 +259,36 @@ public struct WorkspaceCanvasView: View {
             store.voice.pendingDraftTranscript = nil
             composerFocused = true
         }
+        .task(id: resolvedSession?.id) {
+            if let sid = resolvedSession?.id {
+                await store.refreshSessionAttachments(sessionId: sid)
+            }
+        }
+        .sheet(item: $lightboxAttachment) { attachment in
+            AttachmentLightboxSheet(store: store, attachment: attachment)
+        }
         #if os(iOS)
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $selectedPhotoItem,
+            matching: .any(of: [.images, .videos]),
+            photoLibrary: .shared()
+        )
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: Self.supportedAttachmentTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            guard let sessionId = resolvedSession?.id else { return }
+            switch result {
+            case .success(let urls):
+                for url in urls {
+                    uploadSecurityScopedFileURL(url, sessionId: sessionId)
+                }
+            case .failure(let error):
+                store.showBanner(.error, error.localizedDescription)
+            }
+        }
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item, let sessionId = resolvedSession?.id else { return }
             Task {
@@ -270,62 +310,48 @@ public struct WorkspaceCanvasView: View {
                 ? projectName
                 : "\(projectName) · \(session.branch.isEmpty ? session.id : session.branch)")
 
-        return HStack(spacing: 8) {
+        return HStack(alignment: .center, spacing: 8) {
             Circle()
-                .fill(isActivePane ? Color.accentColor : VibemuxTheme.slate.opacity(0.45))
-                .frame(width: 6.5, height: 6.5)
+                .fill(isActivePane ? VibemuxTheme.primaryInk(for: colorScheme).opacity(0.82) : VibemuxTheme.slate.opacity(0.38))
+                .frame(width: 6, height: 6)
 
-            Menu {
-                if let coord = store.coordinatorSession {
-                    Button {
-                        store.assignSession(coord.id, toPane: paneId)
-                        store.focusPane(paneId)
-                    } label: {
-                        let label = "Vibe Coordinator (\(store.coordinatorBrainBadge))"
-                        if coord.id == session.id {
-                            Label(label, systemImage: "checkmark")
-                        } else {
-                            Label(label, systemImage: "sparkles")
-                        }
-                    }
-                    Divider()
-                }
-                ForEach(store.orderedVisibleSessions) { candidate in
-                    let pName = store.displayTitle(for: candidate)
-                    let cLabel = candidate.isRoot
-                        ? "\(pName) (root · \(candidate.harness.displayName))"
-                        : "\(pName) · \(candidate.branch.isEmpty ? candidate.id : candidate.branch) (\(candidate.harness.displayName))"
-                    Button {
-                        store.assignSession(candidate.id, toPane: paneId)
-                        store.focusPane(paneId)
-                    } label: {
-                        if candidate.id == session.id {
-                            Label(cLabel, systemImage: "checkmark")
-                        } else {
-                            Text(cLabel)
-                        }
-                    }
-                }
+            Button {
+                PlatformHaptics.lightImpact()
+                showPaneSessionPopover.toggle()
             } label: {
-                HStack(spacing: 5) {
+                HStack(alignment: .center, spacing: 5) {
                     StatusDotView(status: status, size: 5)
                     Text(sessionLabel)
                         .font(.system(size: 11.5, weight: isActivePane ? .semibold : .medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(session.harness.displayName)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isPaneSessionHovered ? Color.primary.opacity(0.08) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .layoutPriority(1)
+            #if os(macOS)
+            .onHover { hovering in
+                withAnimation(VibemuxMotion.controlSpring) {
+                    isPaneSessionHovered = hovering
                 }
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize(horizontal: false, vertical: true)
+            #endif
+            .popover(isPresented: $showPaneSessionPopover, arrowEdge: .bottom) {
+                splitPaneSessionPopoverContent(paneId: paneId, currentSession: session)
+            }
 
             Spacer(minLength: 4)
 
@@ -346,7 +372,7 @@ public struct WorkspaceCanvasView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.mini)
-            .frame(width: 172)
+            .frame(width: 146)
 
             Button {
                 _ = store.closePane(paneId)
@@ -354,19 +380,127 @@ public struct WorkspaceCanvasView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help("Close Pane (⇧⌘W)")
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
         .background(
             isActivePane
-                ? Color.accentColor.opacity(colorScheme == .dark ? 0.11 : 0.08)
-                : VibemuxTheme.subtleFill(for: colorScheme).opacity(0.65)
+                ? VibemuxTheme.elevatedSurface(for: colorScheme)
+                : VibemuxTheme.canvasBackground(for: colorScheme)
         )
+    }
+
+    private func splitPaneSessionPopoverContent(paneId: UUID, currentSession: SessionRecord) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("ASSIGN PANE SESSION")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
+                if let coord = store.coordinatorSession {
+                    splitPaneSessionRow(
+                        id: coord.id,
+                        title: "Vibe Coordinator",
+                        detail: store.coordinatorBrainBadge,
+                        symbol: "sparkles",
+                        isSelected: coord.id == currentSession.id
+                    ) {
+                        store.assignSession(coord.id, toPane: paneId)
+                        store.focusPane(paneId)
+                        showPaneSessionPopover = false
+                    }
+
+                    Divider()
+                        .opacity(0.32)
+                        .padding(.vertical, 3)
+                }
+
+                ForEach(store.orderedVisibleSessions) { candidate in
+                    let pName = store.displayTitle(for: candidate)
+                    let title = candidate.isRoot
+                        ? pName
+                        : "\(pName) · \(candidate.branch.isEmpty ? candidate.id : candidate.branch)"
+                    splitPaneSessionRow(
+                        id: candidate.id,
+                        title: title,
+                        detail: candidate.harness.displayName,
+                        symbol: candidate.isRoot ? "folder" : "terminal",
+                        isSelected: candidate.id == currentSession.id
+                    ) {
+                        store.assignSession(candidate.id, toPane: paneId)
+                        store.focusPane(paneId)
+                        showPaneSessionPopover = false
+                    }
+                }
+            }
+            .padding(8)
+        }
+        .frame(width: 276)
+        .frame(maxHeight: 340)
+    }
+
+    private func splitPaneSessionRow(
+        id: String,
+        title: String,
+        detail: String,
+        symbol: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isHovered = hoveredPaneSessionId == id
+        return Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isSelected ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 15)
+
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                Text(detail)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    .lineLimit(1)
+
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 12)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? VibemuxTheme.selectionFill(for: colorScheme)
+                            : (isHovered ? Color.primary.opacity(0.07) : .clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredPaneSessionId = hovering ? id : (hoveredPaneSessionId == id ? nil : hoveredPaneSessionId)
+        }
+        #endif
     }
 
     // MARK: - Active Session Canvas
@@ -536,10 +670,10 @@ public struct WorkspaceCanvasView: View {
                 }
             }
         }
-        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isFindVisible)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: oscState)
-        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: store.voice.isLiveVoiceActive)
+        .animation(VibemuxMotion.panelSpring, value: isFindVisible)
+        .animation(VibemuxMotion.panelSpring, value: status)
+        .animation(VibemuxMotion.panelSpring, value: oscState)
+        .animation(VibemuxMotion.panelSpring, value: store.voice.isLiveVoiceActive)
         #if os(iOS)
         .sheet(
             isPresented: Binding(
@@ -560,142 +694,123 @@ public struct WorkspaceCanvasView: View {
         #endif
     }
 
-    // MARK: - Vibe Coordinator Header Strip (Auto | Claude | Codex Switcher + Control-Plane Context)
+    // MARK: - Vibe Coordinator Header Strip (Obsidian Monochrome + Single-Line Metadata)
 
     private func coordinatorHeaderStrip(status: SessionDisplayStatus) -> some View {
         let ctx = store.coordinatorContextSummary
-        let postureTint = VibemuxTheme.postureColor(for: ctx.posture)
+        let metadataText: String = {
+            var parts: [String] = [
+                "\(ctx.projects) repo\(ctx.projects == 1 ? "" : "s")",
+                "\(ctx.onlineNodes) online",
+            ]
+            if ctx.sshHosts > 0 {
+                parts.append("\(ctx.sshHosts) SSH")
+            }
+            if ctx.discoveredChats > 0 {
+                parts.append("\(ctx.discoveredChats) chats")
+            }
+            return parts.joined(separator: " · ")
+        }()
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                HStack(spacing: 8) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [VibemuxTheme.cyan.opacity(0.26), VibemuxTheme.violet.opacity(0.22)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "sparkles")
+        return HStack(alignment: .center, spacing: 10) {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                        .frame(width: 28, height: 28)
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Vibe Coordinator")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.cyan)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                        StatusDotView(status: status, size: 5.5)
+                        Text(store.coordinatorBrainBadge)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(1)
                     }
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 6) {
-                            Text("Vibe Coordinator")
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
-                            StatusDotView(status: status, size: 5.5)
-                        }
-                        Text("Active brain: \(store.coordinatorBrainBadge)")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        Text(metadataText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text("·")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+
+                        Text(ctx.posture.displayName)
+                            .font(.system(size: 11, weight: ctx.posture == .autonomous ? .semibold : .regular, design: .monospaced))
+                            .foregroundStyle(
+                                ctx.posture == .autonomous
+                                    ? VibemuxTheme.amber
+                                    : VibemuxTheme.secondaryInk(for: colorScheme)
+                            )
                             .lineLimit(1)
                     }
                 }
+            }
 
-                Spacer(minLength: 8)
+            Spacer(minLength: 8)
 
-                // Clean Auto | Claude | Codex Liquid Glass Brain Switcher Pill
-                HStack(spacing: 2) {
-                    ForEach(CoordinatorBrain.allCases) { brain in
-                        let isSelected = store.coordinatorBrain == brain
-                        Button {
-                            guard brain != store.coordinatorBrain else { return }
-                            PlatformHaptics.lightImpact()
-                            Task { _ = await store.setCoordinatorBrain(brain) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isSelected && store.isUpdatingCoordinatorBrain {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                }
-                                Text(brain.displayName)
-                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                    .lineLimit(1)
+            // Calm Obsidian Monochrome Auto | Claude | Codex Brain Switcher Pill
+            HStack(spacing: 2) {
+                ForEach(CoordinatorBrain.allCases) { brain in
+                    let isSelected = store.coordinatorBrain == brain
+                    Button {
+                        guard brain != store.coordinatorBrain else { return }
+                        PlatformHaptics.lightImpact()
+                        Task { _ = await store.setCoordinatorBrain(brain) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isSelected && store.isUpdatingCoordinatorBrain {
+                                ProgressView()
+                                    .controlSize(.mini)
                             }
-                            .foregroundStyle(
-                                isSelected
-                                    ? (colorScheme == .dark ? Color.white : Color.primary)
-                                    : (colorScheme == .dark ? Color.white.opacity(0.68) : Color.secondary)
-                            )
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(
-                                        isSelected
-                                            ? VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.28 : 0.20)
-                                            : .clear
-                                    )
-                            )
-                            .contentShape(Capsule())
+                            Text(brain.displayName)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(store.isUpdatingCoordinatorBrain)
-                    }
-                }
-                .padding(3)
-                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
-                .fixedSize()
-            }
-
-            // Live Control-Plane Context Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    coordinatorContextChip(
-                        symbol: "folder",
-                        text: "\(ctx.projects) repo\(ctx.projects == 1 ? "" : "s")",
-                        tint: .secondary
-                    )
-                    coordinatorContextChip(
-                        symbol: "network",
-                        text: "\(ctx.onlineNodes) online device\(ctx.onlineNodes == 1 ? "" : "s")",
-                        tint: ctx.onlineNodes > 0 ? VibemuxTheme.emerald : .secondary
-                    )
-                    if ctx.sshHosts > 0 {
-                        coordinatorContextChip(
-                            symbol: "apple.terminal",
-                            text: "\(ctx.sshHosts) SSH",
-                            tint: VibemuxTheme.cyan
+                        .foregroundStyle(
+                            isSelected
+                                ? VibemuxTheme.primaryInk(for: colorScheme)
+                                : VibemuxTheme.secondaryInk(for: colorScheme)
                         )
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.08))
+                                        : .clear
+                                )
+                        )
+                        .contentShape(Capsule())
                     }
-                    coordinatorContextChip(
-                        symbol: "bubble.left.and.text.bubble.right",
-                        text: "\(ctx.discoveredChats) chats",
-                        tint: VibemuxTheme.violet
-                    )
-                    coordinatorContextChip(
-                        symbol: ctx.posture.sfSymbol,
-                        text: "\(ctx.posture.displayName) posture",
-                        tint: postureTint
-                    )
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(store.isUpdatingCoordinatorBrain)
                 }
             }
+            .padding(3)
+            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+            .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.68))
-    }
-
-    private func coordinatorContextChip(symbol: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-        .fixedSize()
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.88))
     }
 
     // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
@@ -957,7 +1072,7 @@ public struct WorkspaceCanvasView: View {
                     let isActive = activeMatchTargetId == item.id
                     switch item {
                     case .block(let block):
-                        cleanBlockRow(block)
+                        cleanBlockRow(block, sessionId: session.id)
                             .padding(isMatch ? 6 : 0)
                             .background(
                                 isMatch
@@ -997,26 +1112,68 @@ public struct WorkspaceCanvasView: View {
     }
 
     @ViewBuilder
-    private func cleanBlockRow(_ block: AnsiCleanBlock) -> some View {
+    private func cleanBlockRow(_ block: AnsiCleanBlock, sessionId: String) -> some View {
+        let joinedText = block.lines.map(\.plainText).joined(separator: "\n")
+        let inlineAttachments = AttachmentReferenceParser.resolveAttachments(
+            from: joinedText,
+            available: store.sessionAttachments(for: sessionId)
+        )
+        let strippedInlineText = inlineAttachments.isEmpty
+            ? nil
+            : AttachmentReferenceParser.strippingReferences(from: joinedText)
+
         switch block.kind {
         case .command:
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.accentColor.opacity(0.85))
-                if let line = block.lines.first {
-                    Text(line.attributed)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                if inlineAttachments.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        if let line = block.lines.first {
+                            Text(line.attributed)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        VibemuxTheme.cardSurface(for: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    )
+                } else {
+                    if let remaining = strippedInlineText, !remaining.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            Text(remaining)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            VibemuxTheme.cardSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        )
+                    }
+                    inlineAttachmentStrip(inlineAttachments)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                VibemuxTheme.subtleFill(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
 
         case .statusSuccess, .statusWarning, .statusError:
             let accent: Color = switch block.kind {
@@ -1043,14 +1200,42 @@ public struct WorkspaceCanvasView: View {
             .padding(.vertical, 2)
 
         case .output:
-            VStack(alignment: .leading, spacing: 3.5) {
-                ForEach(block.lines) { line in
-                    Text(line.attributed)
-                        .lineSpacing(4.5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                if inlineAttachments.isEmpty {
+                    VStack(alignment: .leading, spacing: 3.5) {
+                        ForEach(block.lines) { line in
+                            Text(line.attributed)
+                                .lineSpacing(4.5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                } else {
+                    if let remaining = strippedInlineText, !remaining.isEmpty {
+                        Text(remaining)
+                            .font(.system(size: 13))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.92))
+                            .lineSpacing(4.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    inlineAttachmentStrip(inlineAttachments)
                 }
             }
+        }
+    }
+
+    private func inlineAttachmentStrip(_ attachments: [AttachmentRecord]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(attachments) { att in
+                    InlineAttachmentCardView(store: store, attachment: att) {
+                        PlatformHaptics.lightImpact()
+                        lightboxAttachment = att
+                    }
+                }
+            }
+            .padding(.vertical, 2)
         }
     }
 
@@ -1139,19 +1324,18 @@ public struct WorkspaceCanvasView: View {
                 }
                 #endif
 
-                // Pending uploaded attachment chips + Nubstack @vault memory & zero-leak secret pointer chips
+                // Pending uploaded attachment thumbnails/cards + Nubstack @vault memory & zero-leak secret pointer chips
                 if !attachments.isEmpty || !vaultAttachments.isEmpty || store.isUploadingAttachment {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             ForEach(vaultAttachments) { entry in
-                                let tint = entry.isSecret ? VibemuxTheme.emerald : VibemuxTheme.workingBlue
                                 HStack(spacing: 6) {
                                     Image(systemName: entry.isSecret ? "lock.shield.fill" : "cube.transparent")
                                         .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(tint)
+                                        .foregroundStyle(entry.isSecret ? VibemuxTheme.emerald : VibemuxTheme.secondaryInk(for: colorScheme))
                                     Text(entry.chipTitle)
                                         .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                         .lineLimit(1)
                                     Button {
                                         PlatformHaptics.lightImpact()
@@ -1159,47 +1343,29 @@ public struct WorkspaceCanvasView: View {
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.60) : Color.secondary)
+                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                     }
                                     .buttonStyle(.plain)
                                     .help(entry.isSecret ? "Remove secret pointer" : "Remove vault context")
                                 }
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 6)
                                 .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(tint.opacity(0.32), lineWidth: 0.75)
-                                        .allowsHitTesting(false)
-                                )
                             }
 
                             ForEach(attachments) { att in
-                                HStack(spacing: 6) {
-                                    Image(systemName: att.isImage ? "photo.fill" : "doc.fill")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(VibemuxTheme.cyan)
-                                    Text(att.filename)
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
-                                        .lineLimit(1)
-                                    Text(att.formattedBytes)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.58) : Color.secondary)
-                                    Button {
+                                ComposerAttachmentChipView(
+                                    store: store,
+                                    attachment: att,
+                                    onTapPreview: {
+                                        PlatformHaptics.lightImpact()
+                                        lightboxAttachment = att
+                                    },
+                                    onRemove: {
                                         PlatformHaptics.lightImpact()
                                         store.removePendingAttachment(id: att.id, sessionId: session.id)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.60) : Color.secondary)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Remove attachment")
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                                )
                             }
 
                             if store.isUploadingAttachment {
@@ -1210,10 +1376,11 @@ public struct WorkspaceCanvasView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 6)
                                 .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -1225,14 +1392,14 @@ public struct WorkspaceCanvasView: View {
                             HStack(spacing: 8) {
                                 Text("Queued")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.workingBlue)
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
                                 Text("·")
                                     .foregroundStyle(.tertiary)
 
                                 Text(queued.text)
                                     .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.primary.opacity(0.86))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.86))
                                     .lineLimit(1)
                                     .truncationMode(.tail)
 
@@ -1243,7 +1410,7 @@ public struct WorkspaceCanvasView: View {
                                     Task { await store.steerQueuedPrompt(queued.id, sessionId: session.id) }
                                 }
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(VibemuxTheme.workingBlue)
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                 .buttonStyle(.plain)
 
                                 Button {
@@ -1266,76 +1433,172 @@ public struct WorkspaceCanvasView: View {
                     }
                 }
 
-                // Main floating smoked Liquid Glass capsule (pixel-aligned 28pt centerline across all controls)
-                HStack(alignment: .bottom, spacing: 7) {
-                    routePickerPill(defaultHarness: session.harness, disabled: session.archived)
+                // Main floating smoked Obsidian Liquid Glass capsule (pixel-aligned 28pt centerline; stacks cleanly in narrow split panes)
+                let isCompactPane: Bool = {
+                    #if os(macOS)
+                    return composerContainerWidth > 0 && composerContainerWidth < 430
+                    #else
+                    return false
+                    #endif
+                }()
 
-                    attachComposerButton(sessionId: session.id, disabled: session.archived)
-
-                    vaultComposerButton(sessionId: session.id, disabled: session.archived)
-
-                    TextField(
-                        session.archived
-                            ? "Session archived"
-                            : (session.isCoordinator ? "Ask Vibe Coordinator across all repos & devices…" : "Message \(projectName)…"),
-                        text: $draft,
-                        axis: .vertical
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13.5))
-                    .lineLimit(1 ... 5)
-                    .focused($composerFocused)
-                    .disabled(session.archived)
-                    .padding(.vertical, 5)
-                    .frame(minHeight: 28, alignment: .center)
-                    .onSubmit {
-                        submitDraft(mode: .auto, sessionId: session.id)
-                    }
-
-                    if canSend && status == .working {
-                        Button {
-                            PlatformHaptics.lightImpact()
-                            submitDraft(mode: .immediate, sessionId: session.id)
-                        } label: {
-                            Text("Steer")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(VibemuxTheme.amber)
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
-                                .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .fixedSize()
-                        .help("Send immediately without queuing")
-                    }
-
-                    dictateComposerButton(disabled: session.archived)
-
-                    liveVoiceComposerButton(disabled: session.archived)
-
-                    Button {
-                        PlatformHaptics.lightImpact()
-                        submitDraft(mode: .auto, sessionId: session.id)
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.55))
-                            .frame(width: 28, height: 28)
-                            .background(
-                                canSend ? Color.accentColor : Color.primary.opacity(0.08),
-                                in: Circle()
+                Group {
+                    if isCompactPane {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField(
+                                session.archived
+                                    ? "Session archived"
+                                    : (session.isCoordinator ? "Ask Vibe Coordinator…" : "Message \(projectName)…"),
+                                text: $draft,
+                                axis: .vertical
                             )
-                            .contentShape(Circle())
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .lineLimit(1 ... 5)
+                            .focused($composerFocused)
+                            .disabled(session.archived)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 2)
+                            .onSubmit {
+                                submitDraft(mode: .auto, sessionId: session.id)
+                            }
+
+                            HStack(alignment: .center, spacing: 5) {
+                                routePickerPill(defaultHarness: session.harness, disabled: session.archived)
+
+                                #if os(macOS)
+                                attachComposerButton(sessionId: session.id, disabled: session.archived)
+
+                                vaultComposerButton(sessionId: session.id, disabled: session.archived)
+                                #endif
+
+                                Spacer(minLength: 4)
+
+                                if canSend && status == .working {
+                                    Button {
+                                        PlatformHaptics.lightImpact()
+                                        submitDraft(mode: .immediate, sessionId: session.id)
+                                    } label: {
+                                        Text("Steer")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(VibemuxTheme.amber)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: 28)
+                                            .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .focusEffectDisabled()
+                                    .fixedSize()
+                                }
+
+                                dictateComposerButton(disabled: session.archived)
+
+                                liveVoiceComposerButton(disabled: session.archived)
+
+                                ComposerCircleButton(
+                                    help: "Send Prompt (Return)",
+                                    accessibilityLabel: "Send Prompt",
+                                    disabled: !canSend,
+                                    customFill: canSend
+                                        ? (colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface)
+                                        : Color.primary.opacity(0.08),
+                                    action: {
+                                        PlatformHaptics.lightImpact()
+                                        submitDraft(mode: .auto, sessionId: session.id)
+                                    }
+                                ) {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .foregroundStyle(
+                                            canSend
+                                                ? (colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                                                : Color.secondary.opacity(0.45)
+                                        )
+                                }
+                            }
+                        }
+                    } else {
+                        HStack(alignment: .bottom, spacing: 6) {
+                            routePickerPill(defaultHarness: session.harness, disabled: session.archived)
+
+                            #if os(macOS)
+                            attachComposerButton(sessionId: session.id, disabled: session.archived)
+
+                            vaultComposerButton(sessionId: session.id, disabled: session.archived)
+                            #elseif os(iOS)
+                            iosPlusAttachMenu(sessionId: session.id, disabled: session.archived)
+                            #endif
+
+                            TextField(
+                                session.archived
+                                    ? "Session archived"
+                                    : (session.isCoordinator ? "Ask Vibe Coordinator across all repos & devices…" : "Message \(projectName)…"),
+                                text: $draft,
+                                axis: .vertical
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13.5))
+                            .lineLimit(1 ... 5)
+                            .focused($composerFocused)
+                            .disabled(session.archived)
+                            .padding(.vertical, 5.5)
+                            .frame(minHeight: 28, alignment: .center)
+                            .onSubmit {
+                                submitDraft(mode: .auto, sessionId: session.id)
+                            }
+
+                            if canSend && status == .working {
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    submitDraft(mode: .immediate, sessionId: session.id)
+                                } label: {
+                                    Text("Steer")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.amber)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 28)
+                                        .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .focusEffectDisabled()
+                                .fixedSize()
+                                .help("Send immediately without queuing")
+                            }
+
+                            dictateComposerButton(disabled: session.archived)
+
+                            liveVoiceComposerButton(disabled: session.archived)
+
+                            ComposerCircleButton(
+                                help: "Send Prompt (Return)",
+                                accessibilityLabel: "Send Prompt",
+                                disabled: !canSend,
+                                customFill: canSend
+                                    ? (colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface)
+                                    : Color.primary.opacity(0.08),
+                                action: {
+                                    PlatformHaptics.lightImpact()
+                                    submitDraft(mode: .auto, sessionId: session.id)
+                                }
+                            ) {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundStyle(
+                                        canSend
+                                            ? (colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                                            : Color.secondary.opacity(0.45)
+                                    )
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .disabled(!canSend)
-                    .help("Send Prompt (Return)")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    composerContainerWidth = width
+                }
                 .vibemuxSmokedGlassSurface(cornerRadius: 21, colorScheme: colorScheme, interactive: false)
                 .overlay(
                     RoundedRectangle(cornerRadius: 21, style: .continuous)
@@ -1345,13 +1608,37 @@ public struct WorkspaceCanvasView: View {
                         )
                         .allowsHitTesting(false)
                 )
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.11), radius: 22, y: 7)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.11), radius: 22, y: 8)
                 #if os(macOS)
-                .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+                .onDrop(of: [.image, .movie, .audio, .pdf, .fileURL], isTargeted: $isDropTargeted) { providers in
                     handleDroppedProviders(providers, sessionId: session.id)
                 }
                 .onPasteCommand(of: [.png, .tiff, .image, .fileURL]) { providers in
                     _ = handleDroppedProviders(providers, sessionId: session.id)
+                }
+                #elseif os(iOS)
+                .sheet(isPresented: $showVaultPicker) {
+                    VaultPickerPopover(
+                        store: store,
+                        initialQuery: vaultPickerQuery,
+                        isSheet: true,
+                        onSelectItem: { item in
+                            store.addPendingVaultItem(item, sessionId: session.id)
+                            draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                            showVaultPicker = false
+                            composerFocused = true
+                        },
+                        onSelectSecret: { secret in
+                            store.addPendingVaultSecret(secret, sessionId: session.id)
+                            draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                            showVaultPicker = false
+                            composerFocused = true
+                        },
+                        onDismiss: {
+                            showVaultPicker = false
+                        }
+                    )
+                    .presentationDetents([.medium, .large])
                 }
                 #endif
             }
@@ -1359,130 +1646,176 @@ public struct WorkspaceCanvasView: View {
         .frame(maxWidth: 780)
     }
 
-    @ViewBuilder
-    private func attachComposerButton(sessionId: String, disabled: Bool) -> some View {
-        #if os(macOS)
-        Menu {
+    #if os(iOS)
+    private func iosPlusAttachMenu(sessionId: String, disabled: Bool) -> some View {
+        let hasActiveVault = !store.pendingVaultAttachments(for: sessionId).isEmpty || showVaultPicker
+        return Menu {
             Button {
-                chooseAndUploadAttachment(sessionId: sessionId)
+                PlatformHaptics.lightImpact()
+                showPhotoPicker = true
             } label: {
-                Label("Attach Image or File…", systemImage: "paperclip")
+                Label("Photos & Videos", systemImage: "photo.on.rectangle")
             }
 
             Button {
-                pasteImageFromClipboard(sessionId: sessionId)
+                PlatformHaptics.lightImpact()
+                showFileImporter = true
             } label: {
-                Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+                Label("Choose Files…", systemImage: "folder")
+            }
+
+            Divider()
+
+            Button {
+                PlatformHaptics.lightImpact()
+                vaultPickerQuery = VaultTriggerDetector.extractTriggerQuery(from: draft) ?? ""
+                showVaultPicker = true
+            } label: {
+                Label("Nubstack @vault", systemImage: "cube.transparent")
             }
         } label: {
-            Image(systemName: "paperclip")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(disabled || store.isUploadingAttachment)
-        .help("Attach image/file or drop screenshots here (⌘V paste supported)")
-        #elseif os(iOS)
-        PhotosPicker(selection: $selectedPhotoItem, matching: .images, photoLibrary: .shared()) {
-            Image(systemName: "photo.badge.plus")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-        }
-        .disabled(disabled || store.isUploadingAttachment)
-        .accessibilityLabel("Attach Photo or Screenshot")
-        #endif
-    }
-
-    @ViewBuilder
-    private func vaultComposerButton(sessionId: String, disabled: Bool) -> some View {
-        let hasVaultItems = !store.pendingVaultAttachments(for: sessionId).isEmpty
-        let isVaultLive = store.vaultStatus?.available == true
-
-        let button = Button {
-            PlatformHaptics.lightImpact()
-            vaultPickerQuery = VaultTriggerDetector.extractTriggerQuery(from: draft) ?? ""
-            showVaultPicker.toggle()
-        } label: {
-            Image(systemName: "cube.transparent")
-                .font(.system(size: 13, weight: (showVaultPicker || hasVaultItems) ? .semibold : .medium))
-                .foregroundStyle(
-                    (showVaultPicker || hasVaultItems)
-                        ? VibemuxTheme.workingBlue
-                        : (isVaultLive ? VibemuxTheme.workingBlue.opacity(0.85) : .secondary)
-                )
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(hasActiveVault ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 28, height: 28)
                 .background(
-                    (showVaultPicker || hasVaultItems)
-                        ? VibemuxTheme.workingBlue.opacity(0.14)
-                        : Color.clear,
+                    hasActiveVault ? Color.primary.opacity(0.10) : Color.primary.opacity(0.05),
                     in: Circle()
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(disabled)
-        .help("Insert Nubstack @vault memory or safe secret pointer")
-        .accessibilityLabel("Nubstack Vault")
+        .disabled(disabled || store.isUploadingAttachment)
+        .fixedSize()
+        .accessibilityLabel("Attach Media, Files, or Nubstack Vault")
+    }
+    #endif
 
+    @ViewBuilder
+    private func attachComposerButton(sessionId: String, disabled: Bool) -> some View {
         #if os(macOS)
-        button
-            .popover(isPresented: $showVaultPicker, arrowEdge: .top) {
-                VaultPickerPopover(
-                    store: store,
-                    initialQuery: vaultPickerQuery,
-                    isSheet: false,
-                    onSelectItem: { item in
-                        store.addPendingVaultItem(item, sessionId: sessionId)
-                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
-                        showVaultPicker = false
-                        composerFocused = true
-                    },
-                    onSelectSecret: { secret in
-                        store.addPendingVaultSecret(secret, sessionId: sessionId)
-                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
-                        showVaultPicker = false
-                        composerFocused = true
-                    },
-                    onDismiss: {
-                        showVaultPicker = false
-                    }
-                )
+        ComposerCircleButton(
+            help: "Attach image, video, audio, or file (⌘V paste supported)",
+            accessibilityLabel: "Attach File or Media",
+            disabled: disabled || store.isUploadingAttachment,
+            customFill: showAttachPopover ? Color.primary.opacity(0.10) : nil,
+            action: {
+                PlatformHaptics.lightImpact()
+                showAttachPopover.toggle()
             }
-        #elseif os(iOS)
-        button
-            .sheet(isPresented: $showVaultPicker) {
-                VaultPickerPopover(
-                    store: store,
-                    initialQuery: vaultPickerQuery,
-                    isSheet: true,
-                    onSelectItem: { item in
-                        store.addPendingVaultItem(item, sessionId: sessionId)
-                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
-                        showVaultPicker = false
-                        composerFocused = true
-                    },
-                    onSelectSecret: { secret in
-                        store.addPendingVaultSecret(secret, sessionId: sessionId)
-                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
-                        showVaultPicker = false
-                        composerFocused = true
-                    },
-                    onDismiss: {
-                        showVaultPicker = false
-                    }
-                )
-                .presentationDetents([.medium, .large])
+        ) {
+            Image(systemName: "paperclip")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(showAttachPopover ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+        }
+        .popover(isPresented: $showAttachPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                attachPopoverRow(
+                    id: "file",
+                    title: "Attach Image, Video, or File…",
+                    symbol: "paperclip"
+                ) {
+                    showAttachPopover = false
+                    chooseAndUploadAttachment(sessionId: sessionId)
+                }
+
+                attachPopoverRow(
+                    id: "paste",
+                    title: "Paste Image from Clipboard",
+                    symbol: "doc.on.clipboard"
+                ) {
+                    showAttachPopover = false
+                    pasteImageFromClipboard(sessionId: sessionId)
+                }
             }
-        #else
-        button
+            .padding(8)
+            .frame(width: 248)
+        }
         #endif
+    }
+
+    #if os(macOS)
+    private func attachPopoverRow(
+        id: String,
+        title: String,
+        symbol: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isHovered = hoveredAttachAction == id
+        return Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? Color.primary.opacity(0.08) : .clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(VibemuxMotion.controlSpring) {
+                hoveredAttachAction = hovering ? id : (hoveredAttachAction == id ? nil : hoveredAttachAction)
+            }
+        }
+    }
+    #endif
+
+    @ViewBuilder
+    private func vaultComposerButton(sessionId: String, disabled: Bool) -> some View {
+        let hasVaultItems = !store.pendingVaultAttachments(for: sessionId).isEmpty
+        let isActive = showVaultPicker || hasVaultItems
+
+        ComposerCircleButton(
+            help: "Insert Nubstack @vault memory or safe secret pointer",
+            accessibilityLabel: "Nubstack Vault",
+            disabled: disabled,
+            customFill: isActive ? Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.09) : nil,
+            action: {
+                PlatformHaptics.lightImpact()
+                vaultPickerQuery = VaultTriggerDetector.extractTriggerQuery(from: draft) ?? ""
+                showVaultPicker.toggle()
+            }
+        ) {
+            Image(systemName: "cube.transparent")
+                .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(
+                    isActive
+                        ? VibemuxTheme.primaryInk(for: colorScheme)
+                        : VibemuxTheme.secondaryInk(for: colorScheme)
+                )
+        }
+        .popover(isPresented: $showVaultPicker, arrowEdge: .top) {
+            VaultPickerPopover(
+                store: store,
+                initialQuery: vaultPickerQuery,
+                isSheet: false,
+                onSelectItem: { item in
+                    store.addPendingVaultItem(item, sessionId: sessionId)
+                    draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                    showVaultPicker = false
+                    composerFocused = true
+                },
+                onSelectSecret: { secret in
+                    store.addPendingVaultSecret(secret, sessionId: sessionId)
+                    draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                    showVaultPicker = false
+                    composerFocused = true
+                },
+                onDismiss: {
+                    showVaultPicker = false
+                }
+            )
+        }
     }
 
     @ViewBuilder
@@ -1499,7 +1832,9 @@ public struct WorkspaceCanvasView: View {
         .disabled(disabled)
         .fixedSize()
         .onHover { hovering in
-            isRoutePillHovered = hovering
+            withAnimation(VibemuxMotion.controlSpring) {
+                isRoutePillHovered = hovering
+            }
         }
         .popover(isPresented: $showRoutePicker, arrowEdge: .top) {
             routePickerPopoverContent(defaultHarness: defaultHarness)
@@ -1520,7 +1855,7 @@ public struct WorkspaceCanvasView: View {
                 }
             }
 
-            Section("This Mac") {
+            Section(store.pairedHostDisplayName) {
                 ForEach([HarnessId.claude, .codex, .agy, .shell], id: \.self) { h in
                     let route = ComposerRoute.harness(h)
                     Button {
@@ -1583,31 +1918,29 @@ public struct WorkspaceCanvasView: View {
         let isDefault = selectedRoute == .direct
         let fillColor: Color = {
             if !isDefault {
-                return Color.accentColor.opacity(isRoutePillHovered ? 0.22 : 0.15)
+                return colorScheme == .dark
+                    ? Color.white.opacity(isRoutePillHovered ? 0.16 : 0.12)
+                    : Color.black.opacity(isRoutePillHovered ? 0.12 : 0.08)
             }
             if colorScheme == .dark {
-                return Color.white.opacity(isRoutePillHovered ? 0.13 : 0.08)
+                return Color.white.opacity(isRoutePillHovered ? 0.12 : 0.07)
             }
-            return Color.black.opacity(isRoutePillHovered ? 0.09 : 0.055)
+            return Color.black.opacity(isRoutePillHovered ? 0.08 : 0.05)
         }()
 
         return HStack(spacing: 4) {
             Text(selectedRoute.label(defaultHarness: defaultHarness))
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: isDefault ? .medium : .semibold))
                 .foregroundStyle(
                     isDefault
-                        ? (colorScheme == .dark ? Color.white.opacity(0.86) : Color.primary.opacity(0.84))
-                        : Color.accentColor
+                        ? VibemuxTheme.primaryInk(for: colorScheme).opacity(0.88)
+                        : VibemuxTheme.primaryInk(for: colorScheme)
                 )
                 .lineLimit(1)
 
             Image(systemName: "chevron.down")
                 .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(
-                    isDefault
-                        ? Color.secondary.opacity(0.75)
-                        : Color.accentColor.opacity(0.85)
-                )
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme).opacity(0.75))
         }
         .padding(.horizontal, 10)
         .frame(height: 28)
@@ -1616,8 +1949,8 @@ public struct WorkspaceCanvasView: View {
             Capsule(style: .continuous)
                 .strokeBorder(
                     isDefault
-                        ? Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09)
-                        : Color.accentColor.opacity(0.30),
+                        ? VibemuxTheme.hairline(for: colorScheme)
+                        : (colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.18)),
                     lineWidth: 0.75
                 )
                 .allowsHitTesting(false)
@@ -1800,87 +2133,84 @@ public struct WorkspaceCanvasView: View {
         let isListening = store.voice.inputMode == .dictate && store.voice.state == .listening
         let isTranscribing = store.voice.inputMode == .dictate && store.voice.state == .transcribing
         let isActive = isListening || isTranscribing
-        let accent = isListening ? VibemuxTheme.rose : VibemuxTheme.indigo
+        let accent = isListening ? VibemuxTheme.rose : VibemuxTheme.primaryInk(for: colorScheme)
 
-        return Button {
-            store.voice.toggleDictate()
-        } label: {
+        return ComposerCircleButton(
+            help: isListening ? "Stop dictating and insert text" : "Dictate into message box (local STT)",
+            accessibilityLabel: isListening ? "Stop Dictation" : "Dictate",
+            disabled: disabled,
+            action: {
+                store.voice.toggleDictate()
+            }
+        ) {
             ZStack {
                 if isListening {
                     Circle()
-                        .fill(accent.opacity(dictatePulse ? 0.14 : 0.30))
+                        .fill(accent.opacity(dictatePulse ? 0.14 : 0.28))
                         .frame(width: 28, height: 28)
-                        .scaleEffect(dictatePulse ? 1.16 : 0.94)
+                        .scaleEffect(dictatePulse ? 1.14 : 0.94)
                         .animation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true), value: dictatePulse)
                 }
                 if isActive {
                     Circle()
-                        .strokeBorder(accent.opacity(0.68), lineWidth: 1)
+                        .strokeBorder(accent.opacity(0.62), lineWidth: 1)
                         .frame(width: 28, height: 28)
                 }
 
                 if isTranscribing {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(accent)
                 } else {
                     Image(systemName: isListening ? "mic.fill" : "mic")
                         .font(.system(size: 13, weight: isListening ? .semibold : .medium))
-                        .foregroundStyle(isListening ? accent : .secondary)
+                        .foregroundStyle(isListening ? accent : VibemuxTheme.secondaryInk(for: colorScheme))
                 }
             }
-            .frame(width: 28, height: 28)
-            .shadow(color: isListening ? accent.opacity(0.42) : .clear, radius: 6)
-            .contentShape(Circle())
+            .shadow(color: isListening ? accent.opacity(0.35) : .clear, radius: 6)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(disabled)
         .onChange(of: isListening) { _, listening in
             dictatePulse = listening
         }
         .onAppear {
             dictatePulse = isListening
         }
-        .help(isListening ? "Stop dictating and insert text" : "Dictate into message box (local STT)")
     }
 
     /// Full two-way Conversational Live Voice Mode (talk to your agent and have it talk back via Bluebox).
     private func liveVoiceComposerButton(disabled: Bool) -> some View {
         let isActive = store.voice.isLiveVoiceActive
-        let accent = voiceButtonAccent
+        let accent: Color = {
+            if !isActive { return VibemuxTheme.secondaryInk(for: colorScheme) }
+            switch store.voice.state {
+            case .listening: return VibemuxTheme.emerald
+            case .error: return VibemuxTheme.rose
+            default: return VibemuxTheme.primaryInk(for: colorScheme)
+            }
+        }()
 
-        return Button {
-            composerFocused = false
-            store.voice.toggleLiveVoice(route: selectedRoute)
-        } label: {
+        return ComposerCircleButton(
+            help: isActive ? "Close Conversational Live Voice (⇧⌘V)" : "Start Conversational Live Voice (⇧⌘V)",
+            accessibilityLabel: isActive ? "Close Live Voice" : "Start Live Voice",
+            disabled: disabled,
+            customFill: isActive ? accent.opacity(colorScheme == .dark ? 0.20 : 0.14) : nil,
+            action: {
+                composerFocused = false
+                store.voice.toggleLiveVoice(route: selectedRoute)
+            }
+        ) {
             ZStack {
                 if isActive {
                     Circle()
-                        .fill(accent.opacity(colorScheme == .dark ? 0.24 : 0.16))
-                        .frame(width: 28, height: 28)
-                    Circle()
-                        .strokeBorder(accent.opacity(store.voice.state.isBusy ? 0.72 : 0.42), lineWidth: 1)
+                        .strokeBorder(accent.opacity(store.voice.state.isBusy ? 0.65 : 0.36), lineWidth: 1)
                         .frame(width: 28, height: 28)
                 }
 
                 Image(systemName: "waveform")
-                    .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
-                    .foregroundStyle(
-                        isActive
-                            ? accent
-                            : (hasBlueboxAttached ? VibemuxTheme.cyan : .secondary)
-                    )
+                    .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? accent : VibemuxTheme.secondaryInk(for: colorScheme))
             }
-            .frame(width: 28, height: 28)
-            .shadow(color: isActive && store.voice.state.isBusy ? accent.opacity(0.45) : .clear, radius: 6)
-            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(disabled)
-        .animation(.easeInOut(duration: 0.2), value: isActive)
-        .help(isActive ? "Close Conversational Live Voice (⇧⌘V)" : "Start Conversational Live Voice (⇧⌘V)")
+        .animation(VibemuxMotion.controlSpring, value: isActive)
     }
 
     private func submitDraft(mode: SendMode, sessionId: String) {
@@ -1898,17 +2228,43 @@ public struct WorkspaceCanvasView: View {
         }
     }
 
-    // MARK: - Attachment Upload Helpers (macOS Drop / Paste / File Picker & iOS PhotosPicker)
+    // MARK: - Attachment Upload Helpers (Full Media + Docs on macOS & iOS)
 
-    nonisolated private static func inferMimeType(for filename: String, fallback: String = "image/png") -> String {
+    private static var supportedAttachmentTypes: [UTType] {
+        var types: [UTType] = [
+            .png, .jpeg, .webP, .gif, .heic,
+            .mpeg4Movie, .quickTimeMovie, .movie,
+            .mp3, .mpeg4Audio, .wav, .audio,
+            .pdf, .plainText, .commaSeparatedText, .json,
+        ]
+        if let webm = UTType(filenameExtension: "webm") {
+            types.append(webm)
+        }
+        if let md = UTType(filenameExtension: "md") {
+            types.append(md)
+        }
+        return types
+    }
+
+    nonisolated private static func inferMimeType(for filename: String, fallback: String = "application/octet-stream") -> String {
         let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
         switch ext {
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
         case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/x-m4a"
+        case "wav": return "audio/wav"
         case "pdf": return "application/pdf"
-        case "txt", "md", "log", "json", "swift", "ts", "tsx", "lua": return "text/plain"
+        case "md", "markdown": return "text/markdown"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "txt", "log", "swift", "ts", "tsx", "lua": return "text/plain"
         default: return fallback
         }
     }
@@ -1940,7 +2296,7 @@ public struct WorkspaceCanvasView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif, .pdf, .plainText]
+        panel.allowedContentTypes = Self.supportedAttachmentTypes
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             uploadLocalFileURL(url, sessionId: sessionId)
@@ -2058,7 +2414,73 @@ public struct WorkspaceCanvasView: View {
         return accepted
     }
     #elseif os(iOS)
+    private struct PickedMovieTransferable: Transferable {
+        let url: URL
+
+        static var transferRepresentation: some TransferRepresentation {
+            FileRepresentation(contentType: .movie) { movie in
+                SentTransferredFile(movie.url)
+            } importing: { received in
+                let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("vibemux-pick-\(UUID().uuidString).\(ext)")
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try? FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: received.file, to: dest)
+                return Self(url: dest)
+            }
+        }
+    }
+
+    private func uploadSecurityScopedFileURL(_ url: URL, sessionId: String) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            store.showBanner(.error, "Could not read \(url.lastPathComponent)")
+            return
+        }
+        let filename = url.lastPathComponent
+        let mime = Self.inferMimeType(for: filename, fallback: "text/plain")
+        Task {
+            _ = await store.uploadAttachment(
+                sessionId: sessionId,
+                filename: filename,
+                mimeType: mime,
+                data: data
+            )
+        }
+    }
+
     private func handleSelectedPhotoItem(_ item: PhotosPickerItem, sessionId: String) async {
+        let isVideo = item.supportedContentTypes.contains(where: {
+            $0.conforms(to: .movie) || $0.conforms(to: .video)
+        })
+        if isVideo {
+            if let picked = try? await item.loadTransferable(type: PickedMovieTransferable.self) {
+                defer { try? FileManager.default.removeItem(at: picked.url) }
+                if let videoData = try? Data(contentsOf: picked.url), !videoData.isEmpty {
+                    let ext = picked.url.pathExtension.lowercased()
+                    let mime = ext == "mp4" ? "video/mp4" : (ext == "webm" ? "video/webm" : "video/quicktime")
+                    let finalExt = ext.isEmpty ? "mov" : ext
+                    let filename = "iphone-video-\(Int(Date().timeIntervalSince1970)).\(finalExt)"
+                    _ = await store.uploadAttachment(
+                        sessionId: sessionId,
+                        filename: filename,
+                        mimeType: mime,
+                        data: videoData
+                    )
+                    return
+                }
+            }
+            store.showBanner(.error, "Could not load selected video")
+            return
+        }
+
         guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
             store.showBanner(.error, "Could not load selected photo")
             return
@@ -2142,7 +2564,387 @@ public struct WorkspaceCanvasView: View {
     }
 }
 
-// MARK: - Structured Collapsible Tool-Call / Turn Card (T3 Code Clean Mode)
+// MARK: - Reusable Pixel-Centered 28×28 Composer Circle Button
+
+public struct ComposerCircleButton<Label: View>: View {
+    public let help: String
+    public let accessibilityLabel: String
+    public let disabled: Bool
+    public let customFill: Color?
+    public let action: () -> Void
+    private let label: Label
+
+    @State private var isHovered = false
+
+    public init(
+        help: String,
+        accessibilityLabel: String,
+        disabled: Bool = false,
+        customFill: Color? = nil,
+        action: @escaping () -> Void,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.help = help
+        self.accessibilityLabel = accessibilityLabel
+        self.disabled = disabled
+        self.customFill = customFill
+        self.action = action
+        self.label = label()
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            label
+                .frame(width: 28, height: 28)
+                .background(
+                    Circle().fill(
+                        customFill ?? Color.primary.opacity(isHovered && !disabled ? 0.08 : 0)
+                    )
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .fixedSize()
+        .animation(VibemuxMotion.controlSpring, value: isHovered)
+        #if os(macOS)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(help)
+        #endif
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+// MARK: - Authenticated Media Thumbnails, Inline Transcript Cards & Fullscreen Lightbox
+
+private struct AuthenticatedAttachmentImageView: View {
+    @Bindable var store: VibemuxStore
+    let attachment: AttachmentRecord
+    let contentMode: ContentMode
+
+    @State private var imageData: Data?
+    @State private var didAttempt = false
+
+    var body: some View {
+        Group {
+            if let data = imageData ?? store.attachmentDataCache[attachment.id],
+               let swiftUIImage = Self.decodeImage(from: data)
+            {
+                swiftUIImage
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else if !didAttempt {
+                ZStack {
+                    Color.primary.opacity(0.05)
+                    ProgressView().controlSize(.mini)
+                }
+            } else {
+                ZStack {
+                    Color.primary.opacity(0.05)
+                    Image(systemName: "photo")
+                        .font(.system(size: 14, weight: .light))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: attachment.id) {
+            if let cached = store.attachmentDataCache[attachment.id] {
+                imageData = cached
+                didAttempt = true
+                return
+            }
+            imageData = await store.loadAttachmentData(for: attachment)
+            didAttempt = true
+        }
+    }
+
+    private static func decodeImage(from data: Data) -> Image? {
+        #if os(macOS)
+        guard let ns = NSImage(data: data) else { return nil }
+        return Image(nsImage: ns)
+        #elseif os(iOS)
+        guard let ui = UIImage(data: data) else { return nil }
+        return Image(uiImage: ui)
+        #else
+        return nil
+        #endif
+    }
+}
+
+private struct ComposerAttachmentChipView: View {
+    @Bindable var store: VibemuxStore
+    let attachment: AttachmentRecord
+    let onTapPreview: () -> Void
+    let onRemove: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if attachment.isImage {
+            ZStack(alignment: .topTrailing) {
+                Button(action: onTapPreview) {
+                    AuthenticatedAttachmentImageView(
+                        store: store,
+                        attachment: attachment,
+                        contentMode: .fill
+                    )
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Preview \(attachment.filename)")
+
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(Color.white, Color.black.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 4, y: -4)
+                .help("Remove attachment")
+            }
+            .padding(.top, 4)
+            .padding(.trailing, 4)
+        } else {
+            HStack(spacing: 7) {
+                Button(action: onTapPreview) {
+                    HStack(spacing: 6) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                                .frame(width: 24, height: 24)
+                            Image(systemName: attachment.sfSymbol)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(attachment.filename)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .lineLimit(1)
+                            Text(attachment.formattedBytes)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+                .buttonStyle(.plain)
+                .help("Remove attachment")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .vibemuxSmokedGlassSurface(cornerRadius: 11, colorScheme: colorScheme, interactive: false)
+        }
+    }
+}
+
+private struct InlineAttachmentCardView: View {
+    @Bindable var store: VibemuxStore
+    let attachment: AttachmentRecord
+    let onTap: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: onTap) {
+            if attachment.isImage {
+                VStack(alignment: .leading, spacing: 0) {
+                    AuthenticatedAttachmentImageView(
+                        store: store,
+                        attachment: attachment,
+                        contentMode: .fill
+                    )
+                    .frame(width: 220, height: 148)
+                    .clipped()
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 10))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Text(attachment.filename)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(attachment.formattedBytes)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(VibemuxTheme.cardSurface(for: colorScheme))
+                }
+                .frame(width: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+            } else {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: attachment.isVideo ? "play.fill" : attachment.sfSymbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(attachment.filename)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(attachment.kind.rawValue.capitalized) · \(attachment.formattedBytes)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: attachment.isVideo ? "arrow.up.left.and.arrow.down.right" : "eye")
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .frame(minWidth: 210, maxWidth: 290)
+                .background(VibemuxTheme.cardSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct AttachmentLightboxSheet: View {
+    @Bindable var store: VibemuxStore
+    let attachment: AttachmentRecord
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: attachment.sfSymbol)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(attachment.filename)
+                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    Text("\(attachment.mimeType) · \(attachment.formattedBytes)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Copy Path") {
+                    PlatformClipboard.copy(attachment.path)
+                    store.showBanner(.info, "Copied attachment path")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            Group {
+                if attachment.isImage {
+                    ScrollView([.horizontal, .vertical]) {
+                        AuthenticatedAttachmentImageView(
+                            store: store,
+                            attachment: attachment,
+                            contentMode: .fit
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(16)
+                    }
+                } else if attachment.isVideo || attachment.isAudio {
+                    if let player {
+                        VideoPlayer(player: player)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ProgressView("Preparing media player…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text(attachment.filename)
+                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        Text(attachment.path)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 24)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        }
+        #if os(macOS)
+        .frame(minWidth: 640, idealWidth: 760, minHeight: 480, idealHeight: 560)
+        #endif
+        .onAppear {
+            if (attachment.isVideo || attachment.isAudio), let url = store.attachmentURL(for: attachment) {
+                var headers: [String: String] = [:]
+                let token = store.config.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !token.isEmpty {
+                    headers["Authorization"] = "Bearer \(token)"
+                }
+                let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                self.player = avPlayer
+                avPlayer.play()
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+}
+
+// MARK: - Structured Collapsible Tool-Call / Turn Card (Monochrome Obsidian Clean Mode)
 
 public struct CleanCollapsibleCardView: View {
     public let card: AnsiCleanCard
@@ -2162,17 +2964,26 @@ public struct CleanCollapsibleCardView: View {
         _isExpanded = State(initialValue: card.defaultExpanded || isActiveSearchMatch)
     }
 
-    private var accentColor: Color {
-        switch card.kind {
-        case .toolCall:
-            return VibemuxTheme.cyan
-        case .fileEdit:
-            return VibemuxTheme.violet
-        case .testSummary:
-            return card.badge?.lowercased() == "failed" ? VibemuxTheme.rose : VibemuxTheme.emerald
-        case .commandOutput:
-            return VibemuxTheme.workingBlue
+    private var isTestSummary: Bool {
+        card.kind == .testSummary
+    }
+
+    private var isFailedTest: Bool {
+        card.kind == .testSummary && card.badge?.lowercased() == "failed"
+    }
+
+    private var iconSymbol: String {
+        if isTestSummary {
+            return isFailedTest ? "xmark.circle.fill" : "checkmark.circle.fill"
         }
+        return card.kind.sfSymbol
+    }
+
+    private var iconColor: Color {
+        if isTestSummary {
+            return isFailedTest ? VibemuxTheme.rose : VibemuxTheme.emerald
+        }
+        return VibemuxTheme.secondaryInk(for: colorScheme)
     }
 
     public var body: some View {
@@ -2185,27 +2996,31 @@ public struct CleanCollapsibleCardView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         .frame(width: 12)
 
-                    Image(systemName: card.kind.sfSymbol)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(accentColor)
+                    Image(systemName: iconSymbol)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(iconColor)
 
                     Text(card.title)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
 
                     if let badge = card.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(accentColor)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(
+                                isTestSummary
+                                    ? (isFailedTest ? VibemuxTheme.rose : VibemuxTheme.emerald)
+                                    : VibemuxTheme.secondaryInk(for: colorScheme)
+                            )
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
-                            .background(accentColor.opacity(0.14), in: Capsule())
+                            .background(Color.primary.opacity(0.06), in: Capsule())
                             .fixedSize()
                     }
 
@@ -2214,14 +3029,14 @@ public struct CleanCollapsibleCardView: View {
                     if !isExpanded, let subtitle = card.subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: 260, alignment: .trailing)
                     } else {
                         Text("\(card.lines.count)L")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             .fixedSize()
                     }
                 }
@@ -2252,7 +3067,7 @@ public struct CleanCollapsibleCardView: View {
                 .fill(
                     isActiveSearchMatch
                         ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.16 : 0.14)
-                        : VibemuxTheme.subtleFill(for: colorScheme)
+                        : VibemuxTheme.cardSurface(for: colorScheme)
                 )
         )
         .overlay(
@@ -2262,9 +3077,7 @@ public struct CleanCollapsibleCardView: View {
                         ? VibemuxTheme.amber.opacity(0.85)
                         : (isSearchMatch
                             ? VibemuxTheme.amber.opacity(0.42)
-                            : (isExpanded
-                                ? accentColor.opacity(colorScheme == .dark ? 0.28 : 0.24)
-                                : VibemuxTheme.hairline(for: colorScheme))),
+                            : VibemuxTheme.hairline(for: colorScheme)),
                     lineWidth: isActiveSearchMatch ? 1.5 : (isSearchMatch ? 1.1 : 0.75)
                 )
                 .allowsHitTesting(false)

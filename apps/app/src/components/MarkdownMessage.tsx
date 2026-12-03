@@ -52,7 +52,7 @@ function renderInlines(
             href={token.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="underline decoration-primary/50 underline-offset-2 text-primary hover:decoration-primary"
+            className="text-foreground underline decoration-foreground/35 underline-offset-2 hover:decoration-foreground"
           >
             <HighlightedText text={token.label} query={highlightQuery} active={isActiveMatch} />
           </a>
@@ -141,7 +141,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
                     aria-label={copied ? "Copied code block" : "Copy code block"}
                     className={cn(
                       "h-6 shrink-0 rounded-md px-2 font-mono text-xs hover:bg-foreground/10",
-                      copied ? "text-ok" : "text-muted-foreground hover:text-foreground",
+                      copied ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                     )}
                     onClick={() => {
                       void copyToClipboard(block.code).then(() => {

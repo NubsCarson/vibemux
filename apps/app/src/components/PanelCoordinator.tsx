@@ -22,7 +22,6 @@ import {
 } from "../types.ts";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
-  HarnessTag,
   OfflinePanelState,
   OscStatusBadge,
   PanelLoadingFallback,
@@ -46,11 +45,20 @@ const BRAIN_OPTIONS: readonly { readonly id: CoordinatorBrainWire; readonly labe
   { id: "codex", label: "Codex" },
 ];
 
-const POSTURE_CHIP_CLASSES: Readonly<Record<SafetyPosture, string>> = {
-  paranoid: "border-warn/25 bg-warn/12 text-warn",
-  supervised: "border-primary/25 bg-primary/12 text-primary",
-  autonomous: "border-ok/25 bg-ok/12 text-ok",
-};
+function formatPostureLabel(posture: SafetyPosture): string {
+  switch (posture) {
+    case "paranoid":
+      return "Paranoid";
+    case "supervised":
+      return "Supervised";
+    case "autonomous":
+      return "Autonomous";
+    default: {
+      const exhaustive: never = posture;
+      return exhaustive;
+    }
+  }
+}
 
 function resolveContextSummary(state: ControlPlaneState): CoordinatorContextSummary {
   if (state.coordinatorStatus) {
@@ -84,27 +92,30 @@ function CoordinatorStatusStrip({ summary }: CoordinatorStatusStripProps) {
   return (
     <div
       aria-label="Control plane status summary"
-      className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-foreground/8 bg-card/45 px-4 py-1.5 font-mono text-xs backdrop-blur-sm sm:px-6"
+      className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-foreground/8 bg-background/60 px-4 py-1.5 font-mono text-xs tabular-nums text-muted-foreground sm:px-6"
     >
-      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-        {summary.projects} repos
+      <span>{summary.projects} repos</span>
+      <span aria-hidden className="text-muted-foreground/40">
+        ·
       </span>
-      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-        {summary.onlineNodes} online devices
+      <span>{summary.onlineNodes} online</span>
+      <span aria-hidden className="text-muted-foreground/40">
+        ·
       </span>
-      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-        {summary.sshHosts} SSH hosts
+      <span>{summary.sshHosts} SSH</span>
+      <span aria-hidden className="text-muted-foreground/40">
+        ·
       </span>
-      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-        {summary.discoveredChats} chats
+      <span>{summary.discoveredChats} chats</span>
+      <span aria-hidden className="text-muted-foreground/40">
+        ·
       </span>
       <span
-        className={cn(
-          "rounded-full border px-2.5 py-0.5 font-medium capitalize",
-          POSTURE_CHIP_CLASSES[summary.posture],
-        )}
+        className={
+          summary.posture === "autonomous" ? "font-medium text-warn" : "text-muted-foreground"
+        }
       >
-        Posture: {summary.posture}
+        {formatPostureLabel(summary.posture)}
       </span>
     </div>
   );
@@ -144,10 +155,10 @@ function CoordinatorHeader({
   onStop,
 }: CoordinatorHeaderProps) {
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-foreground/8 bg-background/70 px-4 py-2.5 backdrop-blur-md sm:px-6">
+    <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-foreground/8 bg-background/80 px-4 py-1.5 backdrop-blur-md sm:px-6">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <div className="flex items-center gap-2">
-          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/12 text-primary">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-foreground/10 bg-foreground/5 text-foreground/80">
             <svg
               aria-hidden
               width="13"
@@ -167,8 +178,7 @@ function CoordinatorHeader({
             Vibe Coordinator
           </h1>
         </div>
-        <HarnessTag harness={activeHarness} />
-        <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
+        <span className="rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
           {activeBrain === "auto"
             ? `Auto · ${formatHarnessDisplayName(activeHarness)}`
             : formatCoordinatorBrainLabel(activeBrain)}
@@ -180,7 +190,7 @@ function CoordinatorHeader({
         <div
           role="group"
           aria-label="Coordinator brain"
-          className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
+          className="inline-flex h-9 items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5 sm:h-7"
         >
           {BRAIN_OPTIONS.map((option) => {
             const active = activeBrain === option.id;
@@ -195,9 +205,9 @@ function CoordinatorHeader({
                 }}
                 className={cn(
                   focusRing,
-                  "min-h-9 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-6 sm:min-h-0",
+                  "inline-flex h-full items-center whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
                   active
-                    ? "bg-card/90 text-foreground shadow-sm"
+                    ? "bg-card/95 text-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -221,7 +231,7 @@ function CoordinatorHeader({
           aria-pressed={searchOpen}
           title="Find in coordinator transcript (⌘F)"
           className={cn(
-            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
+            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5",
             searchOpen && "bg-foreground/10 text-foreground",
           )}
           onClick={onToggleSearch}
@@ -236,7 +246,7 @@ function CoordinatorHeader({
           aria-pressed={previewOpen}
           title={previewOpen ? "Close live web preview (⌘B)" : "Open live web preview side-by-side (⌘B)"}
           className={cn(
-            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
+            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5",
             previewOpen && "bg-foreground/10 text-foreground",
           )}
           onClick={onTogglePreview}
@@ -248,7 +258,7 @@ function CoordinatorHeader({
           type="button"
           variant="ghost"
           size="sm"
-          className="min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-6 sm:min-h-0"
+          className="min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/8 hover:text-destructive sm:h-7 sm:min-h-0"
           disabled={!alive}
           loading={stopLoading}
           onClick={onStop}
@@ -365,7 +375,9 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
           role={oscState === "blocked" ? "alert" : "status"}
           className={cn(
             "flex shrink-0 items-center gap-2 border-b border-foreground/8 border-l-2 px-4 py-1.5 font-mono text-xs text-foreground backdrop-blur-sm sm:px-6",
-            oscState === "blocked" ? "border-l-warn bg-warn/10" : "border-l-primary bg-primary/5",
+            oscState === "blocked"
+              ? "border-l-warn bg-warn/10"
+              : "border-l-foreground/25 bg-foreground/5",
           )}
         >
           <span className="truncate">{session.oscMessage}</span>
@@ -401,6 +413,8 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
               alive={alive}
               viewMode={viewMode}
               searchOpen={searchOpen}
+              sessionAttachments={state.sessionAttachmentsBySession[coordSessionId] ?? []}
+              attachmentBlobUrlById={state.attachmentBlobUrlById}
               onCloseSearch={() => setSearchOpen(false)}
               ariaLabel="Vibe Coordinator output"
               onChangeViewMode={setViewMode}
@@ -409,7 +423,7 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
             />
           )}
 
-          <div className="shrink-0 px-4 pt-1 pb-4 sm:px-6 sm:pb-5">
+          <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6 sm:pb-5">
             <div className="mx-auto w-full max-w-3xl">
               <SessionComposerArea
                 key={`coord-composer:${coordSessionId}`}

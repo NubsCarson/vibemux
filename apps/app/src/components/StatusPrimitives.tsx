@@ -36,7 +36,7 @@ export function StatusDot({ tone, label, title, pulse = false, className }: Stat
       aria-label={label}
       title={title}
       className={cn(
-        "inline-block size-2 shrink-0 rounded-full",
+        "inline-block size-1.5 shrink-0 rounded-full",
         DOT_TONES[tone],
         pulse && "motion-safe:animate-pulse",
         className,
@@ -56,10 +56,10 @@ const OSC_META: Readonly<
     { readonly label: string; readonly tone: StatusDotProps["tone"]; readonly textClass: string }
   >
 > = {
-  working: { label: "Working", tone: "primary", textClass: "text-primary" },
-  idle: { label: "Idle", tone: "ok", textClass: "text-ok" },
+  working: { label: "Working", tone: "ok", textClass: "text-foreground" },
+  idle: { label: "Idle", tone: "muted", textClass: "text-muted-foreground" },
   blocked: { label: "Blocked", tone: "warn", textClass: "text-warn" },
-  done: { label: "Done", tone: "ok", textClass: "text-ok" },
+  done: { label: "Done", tone: "ok", textClass: "text-muted-foreground" },
   archived: { label: "Archived", tone: "muted", textClass: "text-muted-foreground" },
 };
 
@@ -88,7 +88,7 @@ export interface HarnessTagProps {
 
 export function HarnessTag({ harness }: HarnessTagProps) {
   return (
-    <span className="inline-flex items-center rounded-md border border-foreground/8 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+    <span className="inline-flex items-center rounded-md border border-foreground/10 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
       {harness}
     </span>
   );
@@ -98,21 +98,9 @@ export interface McpKindBadgeProps {
   readonly kind: McpAttachmentKind;
 }
 
-const MCP_KIND_TONES: Readonly<Record<McpAttachmentKind, string>> = {
-  bluebox: "border-info/25 bg-info/12 text-info",
-  nubstack: "border-primary/25 bg-primary/12 text-primary",
-  smthrs: "border-ok/25 bg-ok/12 text-ok",
-  custom: "border-foreground/10 bg-foreground/6 text-muted-foreground",
-};
-
 export function McpKindBadge({ kind }: McpKindBadgeProps) {
   return (
-    <span
-      className={cn(
-        "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
-        MCP_KIND_TONES[kind],
-      )}
-    >
+    <span className="inline-flex items-center rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground">
       {kind}
     </span>
   );

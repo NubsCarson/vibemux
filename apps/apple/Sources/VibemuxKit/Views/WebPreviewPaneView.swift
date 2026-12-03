@@ -407,18 +407,18 @@ public struct WebPreviewPaneView: View {
                                 .controlSize(.mini)
                         } else {
                             Image(systemName: "camera.viewfinder")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .medium))
                         }
                         Text(isSheet ? "Send Shot" : "Screenshot → Agent")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(canCaptureScreenshot ? VibemuxTheme.emerald : .secondary)
+                    .foregroundStyle(canCaptureScreenshot ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.tertiaryInk(for: colorScheme))
                     .padding(.horizontal, 10)
                     .frame(height: 28)
                     .background(
                         canCaptureScreenshot
-                            ? VibemuxTheme.emerald.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                            ? VibemuxTheme.hoverSurface(for: colorScheme)
                             : VibemuxTheme.subtleFill(for: colorScheme),
                         in: Capsule()
                     )
@@ -426,14 +426,15 @@ public struct WebPreviewPaneView: View {
                         Capsule()
                             .strokeBorder(
                                 canCaptureScreenshot
-                                    ? VibemuxTheme.emerald.opacity(0.38)
-                                    : VibemuxTheme.hairline(for: colorScheme),
+                                    ? AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
+                                    : AnyShapeStyle(VibemuxTheme.hairline(for: colorScheme)),
                                 lineWidth: 0.75
                             )
                     )
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .disabled(!canCaptureScreenshot)
                 .fixedSize()
                 .help("Capture live preview screenshot and attach directly above the active agent composer")
@@ -517,21 +518,21 @@ public struct WebPreviewPaneView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.workingBlue)
+                                .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.slate)
                                 .frame(width: 5.5, height: 5.5)
 
                             Text(entry.label)
                                 .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
-                                .foregroundStyle(isSelected ? .primary : .secondary)
+                                .foregroundStyle(isSelected ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
                                 .lineLimit(1)
 
                             if willProxy {
                                 Text("Proxy")
-                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.cyan)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                     .padding(.horizontal, 4.5)
                                     .padding(.vertical, 1)
-                                    .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
                             }
                         }
                         .padding(.horizontal, 9)
@@ -540,14 +541,16 @@ public struct WebPreviewPaneView: View {
                             Capsule(style: .continuous)
                                 .fill(
                                     isSelected
-                                        ? VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.22 : 0.16)
+                                        ? VibemuxTheme.hoverSurface(for: colorScheme)
                                         : VibemuxTheme.subtleFill(for: colorScheme)
                                 )
                         )
                         .overlay(
                             Capsule(style: .continuous)
                                 .strokeBorder(
-                                    isSelected ? VibemuxTheme.cyan.opacity(0.45) : VibemuxTheme.hairline(for: colorScheme),
+                                    isSelected
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.18))
+                                        : VibemuxTheme.hairline(for: colorScheme),
                                     lineWidth: 0.75
                                 )
                         )
@@ -610,20 +613,21 @@ public struct WebPreviewPaneView: View {
         VStack(spacing: 14) {
             Image(systemName: "globe")
                 .font(.system(size: 26, weight: .light))
-                .foregroundStyle(VibemuxTheme.cyan)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 54, height: 54)
                 .vibemuxGlassCircle(interactive: false)
 
             VStack(spacing: 5) {
                 Text("Live Web Preview")
                     .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Text(
                     store.isRemoteDaemonClient
                         ? "Preview Mac localhost dev servers over Tailscale or open any http(s):// URL."
                         : "Auto-detected localhost dev servers appear above, or enter any http(s):// URL."
                 )
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 300)
             }
@@ -637,11 +641,11 @@ public struct WebPreviewPaneView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.workingBlue)
+                                    .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.slate)
                                     .frame(width: 6, height: 6)
                                 Text(entry.label)
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -657,8 +661,12 @@ public struct WebPreviewPaneView: View {
                 } label: {
                     Label("Scan Session for Dev Servers", systemImage: "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
+                .buttonStyle(.plain)
             }
         }
         .padding(24)

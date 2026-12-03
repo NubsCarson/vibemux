@@ -118,7 +118,7 @@ function PairPeerCollapsibleForm({
       onSubmit={(event) => {
         void handleSubmit(event);
       }}
-      className="flex flex-col gap-3 rounded-xl border border-primary/20 bg-card/70 p-4 shadow-sm backdrop-blur-md"
+      className="flex flex-col gap-3 rounded-xl border border-foreground/12 bg-card/70 p-4 shadow-sm backdrop-blur-md"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
@@ -292,7 +292,7 @@ function BootstrapScriptDialog({
                   aria-label={copiedTarget === "command" ? "Copied install command" : "Copy install command"}
                   className={cn(
                     "min-h-9 rounded-full border-foreground/15 px-3 font-mono text-xs sm:h-7 sm:min-h-0",
-                    copiedTarget === "command" ? "text-ok" : "text-foreground",
+                    copiedTarget === "command" ? "text-foreground" : "text-muted-foreground",
                   )}
                   onClick={() => {
                     void copyTextToClipboard(script.installCommand).then(() => {
@@ -320,7 +320,7 @@ function BootstrapScriptDialog({
                   aria-label={copiedTarget === "unit" ? "Copied service unit" : "Copy service unit"}
                   className={cn(
                     "min-h-9 rounded-full border-foreground/15 px-3 font-mono text-xs sm:h-7 sm:min-h-0",
-                    copiedTarget === "unit" ? "text-ok" : "text-foreground",
+                    copiedTarget === "unit" ? "text-foreground" : "text-muted-foreground",
                   )}
                   onClick={() => {
                     void copyTextToClipboard(script.serviceContent).then(() => {
@@ -744,7 +744,7 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
       ? "ok"
       : statusLower.includes("fail") || statusLower.includes("reject")
         ? "destructive"
-        : "info";
+        : "muted";
 
   return (
     <li className="flex flex-col gap-2 px-4 py-3.5">
@@ -954,7 +954,7 @@ function NodeRow({
             {node.kind} · {node.id}
           </span>
           {node.hasToken ? (
-            <span className="inline-flex items-center rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
+            <span className="inline-flex items-center rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               Paired token
             </span>
           ) : null}
@@ -964,16 +964,19 @@ function NodeRow({
             <>
               <span
                 className={cn(
-                  "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+                  "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
                   pingResult.reachable
-                    ? "border-ok/30 bg-ok/15 text-ok"
-                    : "border-destructive/30 bg-destructive/15 text-destructive",
+                    ? "border-foreground/10 bg-foreground/5 text-foreground"
+                    : "border-destructive/25 bg-destructive/10 text-destructive",
                 )}
               >
-                {pingResult.reachable ? "Reachable" : "Unreachable"}
+                {pingResult.reachable ? (
+                  <StatusDot tone="ok" label={`Node ${node.name} reachable`} />
+                ) : null}
+                <span>{pingResult.reachable ? "Reachable" : "Unreachable"}</span>
               </span>
               {pingResult.reachable ? (
-                <span className="inline-flex items-center rounded-full border border-ok/25 bg-ok/10 px-2 py-0.5 font-mono text-xs tabular-nums text-ok">
+                <span className="inline-flex items-center rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs tabular-nums text-muted-foreground">
                   {pingResult.latencyMs} ms
                 </span>
               ) : null}
@@ -989,7 +992,7 @@ function NodeRow({
               variant="outline"
               size="sm"
               aria-label={`Open screen for ${node.name}`}
-              className="min-h-11 rounded-full border-primary/25 bg-primary/10 px-2.5 text-xs text-primary hover:bg-primary/15 sm:h-7 sm:min-h-0"
+              className="min-h-11 rounded-full border-foreground/15 bg-foreground/5 px-2.5 text-xs text-foreground hover:bg-foreground/10 sm:h-7 sm:min-h-0"
               onClick={() => onOpenScreenPreview(vncUrl, `${node.name} Screen`)}
             >
               Screen
@@ -1000,7 +1003,7 @@ function NodeRow({
               aria-label={`Open screen for ${node.name}`}
               className={cn(
                 focusRing,
-                "inline-flex min-h-11 items-center rounded-full border border-primary/25 bg-primary/10 px-2.5 text-xs font-medium text-primary transition-colors hover:bg-primary/15 sm:h-7 sm:min-h-0",
+                "inline-flex min-h-11 items-center rounded-full border border-foreground/15 bg-foreground/5 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-foreground/10 sm:h-7 sm:min-h-0",
               )}
             >
               Screen ↗
@@ -1063,7 +1066,7 @@ function NodeRow({
       </span>
 
       {vncUrl ? (
-        <span title={vncUrl} className="truncate font-mono text-xs text-info">
+        <span title={vncUrl} className="truncate font-mono text-xs text-muted-foreground">
           screen: {vncUrl}
         </span>
       ) : null}
@@ -1086,7 +1089,7 @@ function NodeRow({
 
       <div className="flex flex-wrap items-center gap-3 pt-0.5">
         {node.allowedCapabilities === undefined ? (
-          <span className="font-mono text-xs text-info">allow: * (unrestricted)</span>
+          <span className="font-mono text-xs text-muted-foreground">allow: * (unrestricted)</span>
         ) : node.allowedCapabilities.length === 0 ? (
           <span className="font-mono text-xs text-warn">allow: none (deny-by-default)</span>
         ) : (
@@ -1095,7 +1098,7 @@ function NodeRow({
             {node.allowedCapabilities.map((cap) => (
               <span
                 key={`allow:${cap}`}
-                className="inline-flex items-center rounded-sm bg-ok/15 px-1.5 py-0.5 font-mono text-xs text-ok"
+                className="inline-flex items-center rounded-md border border-foreground/10 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
               >
                 {cap}
               </span>
@@ -1116,7 +1119,7 @@ function NodeRow({
             {pingResult.detectedClis.map((cli) => (
               <span
                 key={`cli:${cli}`}
-                className="inline-flex items-center rounded-full border border-info/25 bg-info/12 px-2 py-0.5 font-mono text-xs text-info"
+                className="inline-flex items-center rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground"
               >
                 {cli}
               </span>
@@ -1199,8 +1202,8 @@ function McpAndAuditSection({ attachments, audit, onOpenAttachMcp }: McpAndAudit
                 className="flex items-start justify-between gap-3 px-4 py-2.5 text-xs"
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="font-mono font-medium text-primary">{entry.kind}</span>
-                  <span className="text-foreground">{entry.summary}</span>
+                  <span className="font-mono font-medium text-foreground">{entry.kind}</span>
+                  <span className="text-muted-foreground">{entry.summary}</span>
                 </div>
                 <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
                   {formatShortTime(entry.ts)}
@@ -1295,7 +1298,7 @@ function SshMachinesSection({
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusDot
-                      tone={alreadyRegistered ? "ok" : "info"}
+                      tone={alreadyRegistered ? "ok" : "muted"}
                       label={`SSH host ${host.alias}`}
                     />
                     <span className="truncate text-sm font-medium text-foreground">
@@ -1403,10 +1406,8 @@ function SafetyPostureSection({
             className={cn(
               "rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
               posture === "autonomous"
-                ? "border-warn/35 bg-warn/15 text-warn"
-                : posture === "paranoid"
-                  ? "border-info/30 bg-info/15 text-info"
-                  : "border-ok/30 bg-ok/15 text-ok",
+                ? "border-warn/30 bg-warn/12 text-warn"
+                : "border-foreground/10 bg-foreground/5 text-muted-foreground",
             )}
           >
             {activeMeta?.label ?? posture}
@@ -1746,7 +1747,7 @@ function MeshNodesSection({
             aria-expanded={pairPeerOpen}
             className={cn(
               "min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0",
-              pairPeerOpen && "border-primary/30 bg-primary/10 text-primary",
+              pairPeerOpen && "border-foreground/20 bg-foreground/10 text-foreground",
             )}
             onClick={onTogglePairPeer}
           >

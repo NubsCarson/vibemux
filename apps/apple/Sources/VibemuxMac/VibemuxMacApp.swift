@@ -17,6 +17,7 @@ struct VibemuxMacApp: App {
     var body: some Scene {
         WindowGroup("Vibemux", id: "main") {
             MacWorkspaceRootView(store: store)
+                .preferredColorScheme(store.appAppearance.colorScheme)
                 .frame(minWidth: 960, minHeight: 620)
                 .onOpenURL { url in
                     handleIncomingURL(url)
@@ -189,6 +190,7 @@ struct VibemuxMacApp: App {
             MacMenuBarHUDView(store: store) {
                 activateMainWindow()
             }
+            .preferredColorScheme(store.appAppearance.colorScheme)
         } label: {
             menuBarLabel
         }

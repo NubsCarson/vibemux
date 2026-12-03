@@ -492,6 +492,9 @@ public actor DaemonClient {
         if !cleanName.isEmpty {
             queryItems.append(URLQueryItem(name: "filename", value: cleanName))
         }
+        if mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "application/json" {
+            queryItems.append(URLQueryItem(name: "raw", value: "1"))
+        }
 
         var request = try Self.makeRequest(
             config: config,
@@ -500,7 +503,7 @@ public actor DaemonClient {
             queryItems: queryItems,
             accept: "application/json",
             includeAuthHeader: true,
-            timeoutInterval: 30
+            timeoutInterval: 90
         )
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
         if !cleanName.isEmpty {
@@ -519,6 +522,36 @@ public actor DaemonClient {
             path: "/api/sessions/\(encodedId)/attachments"
         )
         return response.attachments
+    }
+
+    public func fetchAttachmentData(urlPath: String) async throws -> Data {
+        let trimmed = urlPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPath = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+        let request = try Self.makeRequest(
+            config: config,
+            method: "GET",
+            path: normalizedPath,
+            queryItems: [],
+            accept: "*/*",
+            includeAuthHeader: true,
+            timeoutInterval: 30
+        )
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw DaemonClientError.httpError(status: status, code: nil, message: "Failed to load attachment")
+        }
+        return data
+    }
+
+    public func resolvedAttachmentURL(urlPath: String) -> URL? {
+        let trimmed = urlPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        let normalizedPath = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+        let base = DaemonConnectionConfig.normalizeBaseURL(config.baseURL)
+        return URL(string: "\(base)\(normalizedPath)")
     }
 
     public func cancelQueuedPrompt(sessionId: String, queueId: String) async throws -> CancelQueuedPromptResponse {
@@ -1186,15 +1219,24 @@ public actor DaemonClient {
     public func searchVault(
         query: String,
         limit: Int = 12,
-        includeSecrets: Bool = true
+        includeSecrets: Bool = true,
+        kind: VaultSearchKind = .all
     ) async throws -> VaultSearchResponse {
         let clampedLimit = min(max(limit, 1), 50)
-        let items = [
+        var items = [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: String(clampedLimit)),
             URLQueryItem(name: "includeSecrets", value: includeSecrets ? "true" : "false"),
         ]
+        if kind != .all {
+            items.append(URLQueryItem(name: "kind", value: kind.rawValue))
+        }
         return try await send(method: "GET", path: "/api/vault/search", queryItems: items, timeoutInterval: 10)
+    }
+
+    public func fetchVaultItemDetail(id: String) async throws -> VaultItemDetailResponse {
+        let encodedId = encodePathSegment(id)
+        return try await send(method: "GET", path: "/api/vault/items/\(encodedId)", timeoutInterval: 10)
     }
 
     public func setNodeScreenUrl(

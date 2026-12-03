@@ -25,7 +25,9 @@ import {
   isValidAttachmentId,
   parseAttachmentMimeType,
   readSessionAttachmentFile,
+  readSessionAttachmentRange,
   saveSessionAttachmentFile,
+  type AttachmentRangeReadResult,
   type AttachmentRecord,
 } from "./attachments.ts"
 import {
@@ -160,8 +162,11 @@ import {
   type WorktreeRecord,
 } from "./types.vibe"
 import {
+  getVaultItem,
   getVaultStatus,
   searchVault,
+  type VaultItemDetailResult,
+  type VaultKindFilter,
   type VaultSearchResult,
   type VaultStatusResult,
 } from "./vault.ts"
@@ -2332,6 +2337,47 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.readSessionAttachmentEffect(sessionId, attachmentId))
   }
 
+  effect readSessionAttachmentRangeEffect(
+    sessionId: string,
+    attachmentId: string,
+    rangeHeader: string | undefined,
+    headOnly = false,
+  ): { readonly attachment: AttachmentRecord; readonly range: AttachmentRangeReadResult }!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const validAttachmentId = try runSyncStep(() => isValidAttachmentId(attachmentId))
+    if (!validAttachmentId) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_ATTACHMENT_ID",
+        message: `Invalid attachment ID: ${JSON.stringify(attachmentId)}`,
+      })
+    }
+    const attachment = try runSyncStep(() => this.store.getSessionAttachment(existing.id, attachmentId))
+    if (!attachment) {
+      throw new DaemonError({
+        status: 404,
+        code: "ATTACHMENT_NOT_FOUND",
+        message: `Attachment "${attachmentId}" not found for session "${existing.id}"`,
+      })
+    }
+    const range = try runSyncStep(() =>
+      readSessionAttachmentRange(this.store.dataDir, attachment, rangeHeader, headOnly),
+    )
+    return { attachment, range }
+  }
+
+  async readSessionAttachmentRange(
+    sessionId: string,
+    attachmentId: string,
+    rangeHeader: string | undefined,
+    headOnly = false,
+  ): Promise<{ readonly attachment: AttachmentRecord; readonly range: AttachmentRangeReadResult }> {
+    return runDaemonPromise(this.readSessionAttachmentRangeEffect(sessionId, attachmentId, rangeHeader, headOnly))
+  }
+
   effect getConfigEffect(): VibemuxConfigResponse!DaemonError {
     return try runSyncStep(() => getVibemuxConfigResponse(this.store.dataDir))
   }
@@ -3645,6 +3691,7 @@ export class VibemuxDaemon {
     readonly query: string
     readonly limit?: number
     readonly includeSecrets?: boolean
+    readonly kind?: VaultKindFilter
   }): VaultSearchResult!DaemonError {
     return try runSyncStep(() =>
       searchVault(input.query, {
@@ -3652,6 +3699,7 @@ export class VibemuxDaemon {
         ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
         ...(input.includeSecrets !== undefined ? { includeSecrets: input.includeSecrets } : {}),
+        ...(input.kind !== undefined ? { kind: input.kind } : {}),
       }),
     )
   }
@@ -3660,8 +3708,30 @@ export class VibemuxDaemon {
     readonly query: string
     readonly limit?: number
     readonly includeSecrets?: boolean
+    readonly kind?: VaultKindFilter
   }): Promise<VaultSearchResult> {
     return runDaemonPromise(this.searchVaultEffect(input))
+  }
+
+  effect getVaultItemEffect(itemId: string): VaultItemDetailResult!DaemonError {
+    const item = try runSyncStep(() =>
+      getVaultItem(itemId, {
+        ...(this.nubstackDbPath !== undefined ? { dbPath: this.nubstackDbPath } : {}),
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+      }),
+    )
+    if (!item) {
+      throw new DaemonError({
+        status: 404,
+        code: "NOT_FOUND",
+        message: `Vault item "${itemId}" not found`,
+      })
+    }
+    return item
+  }
+
+  async getVaultItem(itemId: string): Promise<VaultItemDetailResult> {
+    return runDaemonPromise(this.getVaultItemEffect(itemId))
   }
 
   effect createAntigravityChatEffect(input: {

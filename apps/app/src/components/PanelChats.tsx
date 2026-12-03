@@ -34,12 +34,6 @@ const SOURCE_LABELS: Readonly<Record<DiscoveredChatSource, string>> = {
   codex: "Codex",
 };
 
-const SOURCE_BADGE_TONES: Readonly<Record<DiscoveredChatSource, string>> = {
-  antigravity: "border-info/25 bg-info/12 text-info",
-  claude: "border-primary/25 bg-primary/12 text-primary",
-  codex: "border-ok/25 bg-ok/12 text-ok",
-};
-
 const FILTER_OPTIONS: readonly { readonly id: DiscoveredChatFilter; readonly label: string }[] = [
   { id: "all", label: "All" },
   { id: "antigravity", label: "Antigravity" },
@@ -99,12 +93,12 @@ function NewAntigravityComposer({
         onSubmit={(event) => {
           void handleSubmit(event);
         }}
-        className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 rounded-xl border border-info/25 bg-background/75 p-3.5 shadow-sm"
+        className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 rounded-xl border border-foreground/12 bg-background/80 p-3.5 shadow-sm"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-foreground">New Antigravity Chat</span>
-            <span className="rounded-full border border-info/25 bg-info/12 px-2 py-0.5 font-mono text-xs text-info">
+            <span className="rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               Local LS
             </span>
           </div>
@@ -203,12 +197,7 @@ function NewAntigravityComposer({
 
 function SourceBadge({ source }: { readonly source: DiscoveredChatSource }) {
   return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
-        SOURCE_BADGE_TONES[source],
-      )}
-    >
+    <span className="inline-flex shrink-0 items-center rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground">
       {SOURCE_LABELS[source]}
     </span>
   );
@@ -240,7 +229,7 @@ function ChatListItem({ chat, selected, onSelect }: ChatListItemProps) {
           <div className="flex min-w-0 items-center gap-1.5">
             <SourceBadge source={chat.source} />
             {isLive ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-xs font-medium text-foreground">
                 <StatusDot tone="ok" label="Live chat activity" pulse />
                 <span>Live</span>
               </span>
@@ -347,7 +336,7 @@ function ChatTranscriptHeader({
           </Button>
           <SourceBadge source={summary.source} />
           {isLive ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-xs font-medium text-foreground">
               <StatusDot tone="ok" label="Live chat stream" pulse />
               <span>Live</span>
             </span>
@@ -610,10 +599,10 @@ function ChatTranscriptReader({
                       className={cn(
                         "flex max-w-[90%] flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-sm transition-shadow",
                         isUser
-                          ? "ml-auto border-primary/20 bg-primary/10 text-foreground"
+                          ? "ml-auto border-foreground/12 bg-foreground/8 text-foreground"
                           : "mr-auto border-foreground/10 bg-card/75 text-foreground backdrop-blur-md",
-                        isActive && "border-primary/60 ring-2 ring-primary/50",
-                        !isActive && isMatched && "border-warn/45 bg-warn/8",
+                        isActive && "border-foreground/30 ring-2 ring-ring/50",
+                        !isActive && isMatched && "border-foreground/20 bg-foreground/6",
                       )}
                     >
                       <div className="flex items-center justify-between gap-3 font-mono text-xs text-muted-foreground">

@@ -12,7 +12,7 @@ import {
   type RateLimitWindow,
   type Worktree,
 } from "@vibemux/core";
-import { parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
+import { getAttachmentKind, parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
 import {
   VIBE_COORDINATOR_ID,
   parseSafetyPostureId,
@@ -1139,6 +1139,7 @@ export class DaemonStore {
       sessionId: asString(row.session_id),
       filename: asString(row.filename),
       mimeType,
+      kind: getAttachmentKind(mimeType),
       bytes: asNumber(row.bytes),
       path: asString(row.path),
       url: asString(row.url),
@@ -1159,6 +1160,7 @@ export class DaemonStore {
         sessionId: asString(row.session_id),
         filename: asString(row.filename),
         mimeType,
+        kind: getAttachmentKind(mimeType),
         bytes: asNumber(row.bytes),
         path: asString(row.path),
         url: asString(row.url),

@@ -200,7 +200,7 @@ public struct DiscoveredChatView: View {
                 bottomComposerBar
             }
         }
-        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: store.showInChatFind)
+        .animation(VibemuxMotion.panelSpring, value: store.showInChatFind)
         .task(id: chat.compositeId) {
             autoFollow = true
             unreadCount = 0
@@ -284,17 +284,21 @@ public struct DiscoveredChatView: View {
         return HStack(alignment: .center, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(sourceColor.opacity(colorScheme == .dark ? 0.18 : 0.13))
+                    .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                    .frame(width: 34, height: 34)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
                     .frame(width: 34, height: 34)
                 Image(systemName: summary.source.sfSymbol)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(sourceColor)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Text(summary.cleanTitle)
                         .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -305,8 +309,8 @@ public struct DiscoveredChatView: View {
 
                 HStack(spacing: 6) {
                     Text(summary.source.displayName)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(sourceColor)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
                     if let project = summary.subtitleLabel {
                         Text("·")
@@ -831,13 +835,14 @@ public struct DiscoveredChatView: View {
                     }
                 } label: {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.cyan)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .frame(width: 28, height: 28)
-                        .background(VibemuxTheme.cyan.opacity(0.14), in: Circle())
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .disabled(busy)
                 .help("Continue in Vibe Coordinator")
 
@@ -851,15 +856,22 @@ public struct DiscoveredChatView: View {
                     } else {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(!trimmed.isEmpty ? Color.white : Color.secondary.opacity(0.55))
+                            .foregroundStyle(
+                                !trimmed.isEmpty
+                                    ? (colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                                    : Color.secondary.opacity(0.45)
+                            )
                             .frame(width: 28, height: 28)
                             .background(
-                                !trimmed.isEmpty ? sourceColor : Color.primary.opacity(0.08),
+                                !trimmed.isEmpty
+                                    ? (colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface)
+                                    : Color.primary.opacity(0.08),
                                 in: Circle()
                             )
                     }
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .disabled(trimmed.isEmpty || busy)
                 .help("Resume chat and send message")
             }

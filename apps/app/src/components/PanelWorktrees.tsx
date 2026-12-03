@@ -37,9 +37,9 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
       ? "muted"
       : status === "WtDirty"
         ? "warn"
-        : status === "WtMerged"
+        : status === "WtMerged" || status === "WtVerified"
           ? "ok"
-          : "info";
+          : "muted";
 
   const statusText =
     status === "WtPruned"
@@ -58,7 +58,6 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
     <li
       className={cn(
         "flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between",
-        wt.external && status !== "WtPruned" && "bg-warn/5",
         status === "WtPruned" && "opacity-60",
       )}
     >
@@ -70,7 +69,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           </span>
           <span className="font-mono text-xs text-muted-foreground">{statusText}</span>
           {wt.external ? (
-            <span className="rounded-full bg-warn/15 px-2 py-0.5 font-mono text-xs text-warn">
+            <span className="rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               external · {wt.source}
             </span>
           ) : (
@@ -92,7 +91,7 @@ function WorktreeRow({ wt, busyAction, onAction }: WorktreeRowProps) {
           ) : null}
           {unpushed > 0 ? <span className="shrink-0 text-warn">{unpushed} unpushed</span> : null}
           {wt.backedUp && wt.backupRef ? (
-            <span className="truncate text-info">backup:{wt.backupRef}</span>
+            <span className="truncate text-muted-foreground">backup:{wt.backupRef}</span>
           ) : null}
         </div>
       </div>

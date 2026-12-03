@@ -153,6 +153,28 @@ public struct SettingsSheetView: View {
 
                     Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
+                    // Appearance Preference (Obsidian Dark default + System / Light)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Appearance")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("Obsidian dark Liquid Glass is the default")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Picker("Appearance", selection: $store.appAppearance) {
+                            ForEach(AppAppearance.allCases) { appearance in
+                                Text(appearance.displayName).tag(appearance)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 196)
+                    }
+
+                    Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
                     // Wave E: Compact Local Ecosystem Status Row (Vibemux · Bluebox · Nubstack)
                     localEcosystemStatusRow
 
@@ -418,22 +440,19 @@ public struct SettingsSheetView: View {
                     name: "Vibemux",
                     detail: vibemuxDetail,
                     symbol: "terminal",
-                    online: vibemuxOnline,
-                    tint: VibemuxTheme.emerald
+                    online: vibemuxOnline
                 )
                 ecosystemStatusPill(
                     name: "Bluebox",
                     detail: blueboxDetail,
                     symbol: "waveform",
-                    online: blueboxAvailable,
-                    tint: VibemuxTheme.cyan
+                    online: blueboxAvailable
                 )
                 ecosystemStatusPill(
                     name: "Nubstack",
                     detail: nubstackDetail,
                     symbol: "cube.transparent",
-                    online: nubstackAvailable,
-                    tint: VibemuxTheme.workingBlue
+                    online: nubstackAvailable
                 )
             }
         }
@@ -443,18 +462,17 @@ public struct SettingsSheetView: View {
         name: String,
         detail: String,
         symbol: String,
-        online: Bool,
-        tint: Color
+        online: Bool
     ) -> some View {
         HStack(spacing: 6) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(online ? tint : .secondary)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(online ? tint : VibemuxTheme.slate.opacity(0.5))
+                        .fill(online ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
                         .frame(width: 5.5, height: 5.5)
                     Text(name)
                         .font(.system(size: 11, weight: .semibold))
@@ -472,15 +490,12 @@ public struct SettingsSheetView: View {
         .padding(.vertical, 6.5)
         .frame(maxWidth: .infinity)
         .background(
-            online ? tint.opacity(colorScheme == .dark ? 0.11 : 0.08) : VibemuxTheme.subtleFill(for: colorScheme),
+            VibemuxTheme.subtleFill(for: colorScheme),
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(
-                    online ? tint.opacity(0.28) : VibemuxTheme.hairline(for: colorScheme),
-                    lineWidth: 0.75
-                )
+                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
         )
     }
 

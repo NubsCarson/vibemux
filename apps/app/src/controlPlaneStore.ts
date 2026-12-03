@@ -41,7 +41,6 @@ import {
   type DiscoveredChatSource,
   type DiscoveredChatSummary,
   EMPTY_DISCOVERED_CHAT_COUNTS,
-  MAX_ATTACHMENT_BYTES,
   type NodeBootstrapKind,
   type NodeBootstrapScript,
   type NodeBootstrapScriptOutcome,
@@ -68,23 +67,30 @@ import {
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
   VIBE_COORDINATOR_SESSION_ID,
+  type VaultItemDetailOutcome,
+  type VaultItemDetailRecord,
   type VaultItemRecord,
+  type VaultSearchKindFilter,
   type VaultSearchResponse,
   type VaultSecretRecord,
   type VaultStatusResponse,
   type VoiceHealthResponse,
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
+  formatAttachmentBytes,
   hasPairFragmentParam,
+  inferAttachmentKind,
   isAllowedAttachmentMimeType,
   isCoordinatorSessionRecord,
   makeDiscoveredChatKey,
+  maxAttachmentBytesForKind,
   normalizeOscState,
   parseCoordinatorSend,
   parseNodePingResponse,
   parsePairPeerResponse,
   parsePairFragment,
   resolveActiveSession,
+  resolveAttachmentKind,
   validateNodeScreenUrl,
 } from "./types.ts";
 import { IDLE_VOICE_LEVELS, VoiceSessionController, extractSpokenReply } from "./voiceClient.ts";
@@ -163,6 +169,8 @@ export interface ControlPlaneState {
   readonly splitSessionId: string;
   readonly streamBuffers: Readonly<Record<string, StreamBufferEntry>>;
   readonly pendingAttachmentsBySession: Readonly<Record<string, readonly AttachmentRecord[]>>;
+  readonly sessionAttachmentsBySession: Readonly<Record<string, readonly AttachmentRecord[]>>;
+  readonly attachmentBlobUrlById: Readonly<Record<string, string>>;
   readonly attachmentUploadingBySession: Readonly<Record<string, boolean>>;
   readonly attachmentErrorBySession: Readonly<Record<string, string | null>>;
   readonly posture: SafetyPosture;
@@ -239,6 +247,9 @@ export interface ControlPlaneState {
   readonly vaultSearchLoading: boolean;
   readonly vaultSearchResult: VaultSearchResponse | null;
   readonly vaultSearchError: string | null;
+  readonly vaultItemPreview: VaultItemDetailRecord | null;
+  readonly vaultItemPreviewLoading: boolean;
+  readonly vaultItemPreviewError: string | null;
   readonly pendingVaultChipsBySession: Readonly<Record<string, readonly PendingVaultChip[]>>;
 }
 
@@ -277,6 +288,8 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly setSafetyPosture: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
   readonly loadConfig: () => Promise<ConfigResponse | null>;
   readonly saveConfig: (request: ConfigUpdateRequest) => Promise<ConfigUpdateOutcome>;
+  readonly loadSessionAttachments: (sessionId: string) => Promise<readonly AttachmentRecord[]>;
+  readonly ensureAttachmentMediaUrl: (attachment: AttachmentRecord) => void;
   readonly uploadAttachment: (
     sessionId: string,
     request: AttachmentUploadRequest,
@@ -378,8 +391,14 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly loadVaultStatus: () => Promise<VaultStatusResponse | null>;
   readonly searchVault: (
     query: string,
-    options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+    options?: {
+      readonly limit?: number;
+      readonly includeSecrets?: boolean;
+      readonly kind?: VaultSearchKindFilter;
+    },
   ) => Promise<VaultSearchResponse | null>;
+  readonly loadVaultItemDetail: (itemId: string) => Promise<VaultItemDetailOutcome>;
+  readonly clearVaultItemPreview: () => void;
   readonly addPendingVaultItem: (sessionId: string, item: VaultItemRecord) => void;
   readonly addPendingVaultSecret: (sessionId: string, secret: VaultSecretRecord) => void;
   readonly removePendingVaultChip: (sessionId: string, chipKey: string) => void;
@@ -524,6 +543,8 @@ function createInitialState(paired: boolean): ControlPlaneState {
     splitSessionId: "",
     streamBuffers: {},
     pendingAttachmentsBySession: {},
+    sessionAttachmentsBySession: {},
+    attachmentBlobUrlById: {},
     attachmentUploadingBySession: {},
     attachmentErrorBySession: {},
     posture: "supervised",
@@ -600,6 +621,9 @@ function createInitialState(paired: boolean): ControlPlaneState {
     vaultSearchLoading: false,
     vaultSearchResult: null,
     vaultSearchError: null,
+    vaultItemPreview: null,
+    vaultItemPreviewLoading: false,
+    vaultItemPreviewError: null,
     pendingVaultChipsBySession: {},
   };
 }
@@ -831,6 +855,7 @@ function applySnapshotToState(
     splitSessionId: nextSplitSessionId,
     streamBuffers: pruneRecordByIds(state.streamBuffers, validIds),
     pendingAttachmentsBySession: pruneRecordByIds(state.pendingAttachmentsBySession, validIds),
+    sessionAttachmentsBySession: pruneRecordByIds(state.sessionAttachmentsBySession, validIds),
     attachmentUploadingBySession: pruneRecordByIds(state.attachmentUploadingBySession, validIds),
     attachmentErrorBySession: pruneRecordByIds(state.attachmentErrorBySession, validIds),
     checkpointsBySession: pruneRecordByIds(state.checkpointsBySession, validIds),
@@ -1912,6 +1937,8 @@ function createPostureConfigSlice(host: DiscoverySliceHost): PostureConfigStoreM
 
 type AttachmentsTerminalStoreMethods = Pick<
   ControlPlaneStore,
+  | "loadSessionAttachments"
+  | "ensureAttachmentMediaUrl"
   | "uploadAttachment"
   | "removePendingAttachment"
   | "clearPendingAttachments"
@@ -1920,10 +1947,114 @@ type AttachmentsTerminalStoreMethods = Pick<
   | "resizeSession"
 >;
 
-function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTerminalStoreMethods {
-  const rawInputTailBySession = new Map<string, Promise<ActionResult>>();
+interface AttachmentsTerminalSlice {
+  readonly methods: AttachmentsTerminalStoreMethods;
+  readonly dispose: () => void;
+}
 
-  return {
+function mergeAttachmentRecords(
+  base: readonly AttachmentRecord[],
+  extra: readonly AttachmentRecord[],
+): readonly AttachmentRecord[] {
+  if (extra.length === 0) return base;
+  const byId = new Map<string, AttachmentRecord>();
+  for (const item of base) byId.set(item.id, item);
+  for (const item of extra) byId.set(item.id, item);
+  return Array.from(byId.values());
+}
+
+function createBlobObjectUrl(bytes: Uint8Array, mimeType: string): string | null {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+  try {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return URL.createObjectURL(new Blob([copy], { type: mimeType }));
+  } catch {
+    return null;
+  }
+}
+
+function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTerminalSlice {
+  const rawInputTailBySession = new Map<string, Promise<ActionResult>>();
+  const attachmentsSeqBySession = new Map<string, number>();
+  const inflightMediaIds = new Set<string>();
+  const createdObjectUrls = new Set<string>();
+
+  function cacheObjectUrl(attachmentId: string, objectUrl: string): void {
+    createdObjectUrls.add(objectUrl);
+    const current = host.getState();
+    if (current.attachmentBlobUrlById[attachmentId] === objectUrl) return;
+    host.emit({
+      ...current,
+      attachmentBlobUrlById: { ...current.attachmentBlobUrlById, [attachmentId]: objectUrl },
+    });
+  }
+
+  function ensureAttachmentMediaUrl(attachment: AttachmentRecord): void {
+    if (!attachment.id || !attachment.url) return;
+    const kind = resolveAttachmentKind(attachment);
+    if (kind === "file") return;
+    if (!host.transport.fetchAttachmentBlob || !host.transport.getAuthToken?.()) return;
+    const current = host.getState();
+    if (current.attachmentBlobUrlById[attachment.id] || inflightMediaIds.has(attachment.id)) return;
+    const token = host.getGeneration();
+    inflightMediaIds.add(attachment.id);
+    void host.transport
+      .fetchAttachmentBlob(attachment.url)
+      .then((blob) => {
+        inflightMediaIds.delete(attachment.id);
+        if (!blob || host.getGeneration() !== token) return;
+        if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+        const objectUrl = URL.createObjectURL(blob);
+        cacheObjectUrl(attachment.id, objectUrl);
+      })
+      .catch(() => {
+        inflightMediaIds.delete(attachment.id);
+      });
+  }
+
+  async function loadSessionAttachments(sessionId: string): Promise<readonly AttachmentRecord[]> {
+    const trimmed = sessionId.trim();
+    if (!trimmed || !host.transport.fetchSessionAttachments) {
+      return host.getState().sessionAttachmentsBySession[trimmed] ?? [];
+    }
+    const token = host.getGeneration();
+    const seq = (attachmentsSeqBySession.get(trimmed) ?? 0) + 1;
+    attachmentsSeqBySession.set(trimmed, seq);
+    const fetched = await host.transport.fetchSessionAttachments(trimmed);
+    if (host.getGeneration() !== token || attachmentsSeqBySession.get(trimmed) !== seq) {
+      return fetched;
+    }
+    const current = host.getState();
+    const pending = current.pendingAttachmentsBySession[trimmed] ?? [];
+    const merged = mergeAttachmentRecords(fetched, pending);
+    host.emit({
+      ...current,
+      sessionAttachmentsBySession: { ...current.sessionAttachmentsBySession, [trimmed]: merged },
+    });
+    for (const att of merged) {
+      ensureAttachmentMediaUrl(att);
+    }
+    return merged;
+  }
+
+  function dispose(): void {
+    inflightMediaIds.clear();
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      for (const objectUrl of createdObjectUrls) {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          return;
+        }
+      }
+    }
+    createdObjectUrls.clear();
+  }
+
+  const methods: AttachmentsTerminalStoreMethods = {
+    loadSessionAttachments,
+    ensureAttachmentMediaUrl,
     uploadAttachment: async (sessionId, request) => {
       if (!sessionId) return { ok: false, error: "No active session selected" };
       if (!isAllowedAttachmentMimeType(request.mimeType)) {
@@ -1935,8 +2066,10 @@ function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTe
         });
         return { ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error };
       }
-      if (request.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-        const error = "Attachment exceeds 12 MB limit";
+      const kind = inferAttachmentKind(request.mimeType);
+      const maxBytes = maxAttachmentBytesForKind(kind);
+      if (request.bytes.byteLength > maxBytes) {
+        const error = `Attachment exceeds ${formatAttachmentBytes(maxBytes)} limit`;
         const current = host.getState();
         host.emit({
           ...current,
@@ -1966,15 +2099,31 @@ function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTe
         });
         return outcome;
       }
-      const existing = current.pendingAttachmentsBySession[sessionId] ?? [];
+      const existingPending = current.pendingAttachmentsBySession[sessionId] ?? [];
+      const existingSession = current.sessionAttachmentsBySession[sessionId] ?? [];
+      const localUrl =
+        kind !== "file" ? createBlobObjectUrl(request.bytes, request.mimeType) : null;
+      if (localUrl) createdObjectUrls.add(localUrl);
       host.emit({
         ...current,
         attachmentUploadingBySession: { ...current.attachmentUploadingBySession, [sessionId]: false },
         attachmentErrorBySession: { ...current.attachmentErrorBySession, [sessionId]: null },
         pendingAttachmentsBySession: {
           ...current.pendingAttachmentsBySession,
-          [sessionId]: [...existing, outcome.attachment],
+          [sessionId]: [...existingPending, outcome.attachment],
         },
+        sessionAttachmentsBySession: {
+          ...current.sessionAttachmentsBySession,
+          [sessionId]: mergeAttachmentRecords(existingSession, [outcome.attachment]),
+        },
+        ...(localUrl
+          ? {
+              attachmentBlobUrlById: {
+                ...current.attachmentBlobUrlById,
+                [outcome.attachment.id]: localUrl,
+              },
+            }
+          : {}),
       });
       return outcome;
     },
@@ -2059,6 +2208,8 @@ function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTe
       return outcome;
     },
   };
+
+  return { methods, dispose };
 }
 
 type CoordinatorStoreMethods = Pick<
@@ -2620,22 +2771,24 @@ function createPreviewScreenSlice(host: DiscoverySliceHost): PreviewScreenStoreM
   };
 }
 
-type VaultAntigravityStoreMethods = Pick<
+type AntigravityChatStoreMethods = Pick<
   ControlPlaneStore,
-  | "createAntigravityChat"
-  | "updateAntigravityChat"
-  | "clearAntigravityCreateError"
+  "createAntigravityChat" | "updateAntigravityChat" | "clearAntigravityCreateError"
+>;
+
+type VaultStoreMethods = Pick<
+  ControlPlaneStore,
   | "loadVaultStatus"
   | "searchVault"
+  | "loadVaultItemDetail"
+  | "clearVaultItemPreview"
   | "addPendingVaultItem"
   | "addPendingVaultSecret"
   | "removePendingVaultChip"
   | "clearPendingVaultChips"
 >;
 
-function createVaultAntigravitySlice(host: WaveESliceHost): VaultAntigravityStoreMethods {
-  let vaultSearchSeq = 0;
-
+function createAntigravityChatSlice(host: WaveESliceHost): AntigravityChatStoreMethods {
   return {
     createAntigravityChat: async (request) => {
       const prompt = request.prompt.trim();
@@ -2719,6 +2872,14 @@ function createVaultAntigravitySlice(host: WaveESliceHost): VaultAntigravityStor
         host.emit({ ...current, antigravityCreateError: null });
       }
     },
+  };
+}
+
+function createVaultStoreSlice(host: DiscoverySliceHost): VaultStoreMethods {
+  let vaultSearchSeq = 0;
+  let vaultItemSeq = 0;
+
+  return {
     loadVaultStatus: async () => {
       if (!host.transport.fetchVaultStatus) return null;
       const token = host.getGeneration();
@@ -2765,6 +2926,81 @@ function createVaultAntigravitySlice(host: WaveESliceHost): VaultAntigravityStor
         vaultSearchError: null,
       });
       return result;
+    },
+    loadVaultItemDetail: async (itemId) => {
+      const trimmedId = itemId.trim();
+      if (!trimmedId) {
+        const error = "Vault item id is required";
+        host.emit({
+          ...host.getState(),
+          vaultItemPreviewLoading: false,
+          vaultItemPreviewError: error,
+        });
+        return { ok: false, code: "NOT_FOUND", error };
+      }
+      if (!host.transport.fetchVaultItemDetail) {
+        const fallback = host.getState().vaultSearchResult?.items.find((it) => it.id === trimmedId);
+        if (fallback) {
+          const detail: VaultItemDetailRecord = { ...fallback, body: fallback.snippet };
+          host.emit({
+            ...host.getState(),
+            vaultItemPreview: detail,
+            vaultItemPreviewLoading: false,
+            vaultItemPreviewError: null,
+          });
+          return { ok: true, item: detail };
+        }
+        const error = "Vault item preview unavailable";
+        host.emit({
+          ...host.getState(),
+          vaultItemPreviewLoading: false,
+          vaultItemPreviewError: error,
+        });
+        return { ok: false, offline: true, error };
+      }
+      const token = host.getGeneration();
+      const seq = ++vaultItemSeq;
+      host.emit({
+        ...host.getState(),
+        vaultItemPreviewLoading: true,
+        vaultItemPreviewError: null,
+      });
+      const outcome = await host.transport.fetchVaultItemDetail(trimmedId);
+      if (host.getGeneration() !== token || seq !== vaultItemSeq) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          vaultItemPreview: null,
+          vaultItemPreviewLoading: false,
+          vaultItemPreviewError: message,
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        vaultItemPreview: outcome.item,
+        vaultItemPreviewLoading: false,
+        vaultItemPreviewError: null,
+      });
+      return outcome;
+    },
+    clearVaultItemPreview: () => {
+      vaultItemSeq += 1;
+      const current = host.getState();
+      if (
+        current.vaultItemPreview !== null ||
+        current.vaultItemPreviewLoading ||
+        current.vaultItemPreviewError !== null
+      ) {
+        host.emit({
+          ...current,
+          vaultItemPreview: null,
+          vaultItemPreviewLoading: false,
+          vaultItemPreviewError: null,
+        });
+      }
     },
     addPendingVaultItem: (sessionId, item) => {
       if (!sessionId || !item.id) return;
@@ -2839,21 +3075,30 @@ function createVaultAntigravitySlice(host: WaveESliceHost): VaultAntigravityStor
   };
 }
 
-function createSuperpowersStoreSlice(
-  host: WaveESliceHost,
-): PostureConfigStoreMethods &
-  AttachmentsTerminalStoreMethods &
-  CoordinatorStoreMethods &
-  FleetStoreMethods &
-  PreviewScreenStoreMethods &
-  VaultAntigravityStoreMethods {
+interface SuperpowersStoreSlice {
+  readonly methods: PostureConfigStoreMethods &
+    AttachmentsTerminalStoreMethods &
+    CoordinatorStoreMethods &
+    FleetStoreMethods &
+    PreviewScreenStoreMethods &
+    AntigravityChatStoreMethods &
+    VaultStoreMethods;
+  readonly dispose: () => void;
+}
+
+function createSuperpowersStoreSlice(host: WaveESliceHost): SuperpowersStoreSlice {
+  const attachments = createAttachmentsTerminalSlice(host);
   return {
-    ...createPostureConfigSlice(host),
-    ...createAttachmentsTerminalSlice(host),
-    ...createCoordinatorStoreSlice(host),
-    ...createFleetStoreSlice(host),
-    ...createPreviewScreenSlice(host),
-    ...createVaultAntigravitySlice(host),
+    methods: {
+      ...createPostureConfigSlice(host),
+      ...attachments.methods,
+      ...createCoordinatorStoreSlice(host),
+      ...createFleetStoreSlice(host),
+      ...createPreviewScreenSlice(host),
+      ...createAntigravityChatSlice(host),
+      ...createVaultStoreSlice(host),
+    },
+    dispose: attachments.dispose,
   };
 }
 
@@ -2866,6 +3111,7 @@ interface SessionPaneSliceHost {
   readonly getGeneration: () => number;
   readonly hasListeners: () => boolean;
   readonly loadCoordinator: ControlPlaneStore["loadCoordinator"];
+  readonly loadSessionAttachments: ControlPlaneStore["loadSessionAttachments"];
 }
 
 type SessionPaneMethods = Pick<
@@ -2897,6 +3143,10 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
     const next = { ...current, coordinatorActive: active };
     host.emit(next);
     syncActiveStreams(next);
+    if (active && next.snapshot.connected) {
+      const coordId = next.snapshot.coordinator?.sessionId ?? VIBE_COORDINATOR_SESSION_ID;
+      void host.loadSessionAttachments(coordId);
+    }
   };
 
   return {
@@ -2927,6 +3177,9 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       const next = { ...current, selectedSessionId: sessionId, rollbackError: null };
       host.emit(next);
       syncActiveStreams(next);
+      if (next.snapshot.connected && sessionId) {
+        void host.loadSessionAttachments(sessionId);
+      }
     },
     openSplit: (sessionId) => {
       const current = host.getState();
@@ -3032,11 +3285,12 @@ export function createControlPlaneStore(
   };
   const discovery = createDiscoveryStoreSlice(sharedHost);
   const utility = createUtilityStoreSlice(sharedHost);
-  const superpowers = createSuperpowersStoreSlice({
+  const superpowersSlice = createSuperpowersStoreSlice({
     ...sharedHost,
     refreshDiscoveredChats: () =>
       discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true }),
   });
+  const superpowers = superpowersSlice.methods;
 
   const streams = createStreamController(
     transport,
@@ -3089,6 +3343,7 @@ export function createControlPlaneStore(
     getGeneration: () => generation,
     hasListeners: () => listeners.size > 0,
     loadCoordinator: superpowers.loadCoordinator,
+    loadSessionAttachments: superpowers.loadSessionAttachments,
   });
 
   async function executeRefresh(): Promise<void> {
@@ -3113,7 +3368,13 @@ export function createControlPlaneStore(
     emit(nextState);
     voice.maybeTriggerAutoSpeak(nextState);
     if (nextState.snapshot.connected && listeners.size > 0) {
-      streams.ensureEvents(token, true, collectActiveStreamSessionIds(nextState));
+      const activeIds = collectActiveStreamSessionIds(nextState);
+      streams.ensureEvents(token, true, activeIds);
+      if (transport.fetchSessionAttachments) {
+        for (const activeId of activeIds) {
+          void superpowers.loadSessionAttachments(activeId);
+        }
+      }
       if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
         void discovery.methods.loadDiscoveredChats(nextState.discoveredChatFilter);
       }
@@ -3171,6 +3432,7 @@ export function createControlPlaneStore(
           generation += 1;
           refreshQueued = false;
           voice.dispose();
+          superpowersSlice.dispose();
           streams.closeAll();
         }
       };

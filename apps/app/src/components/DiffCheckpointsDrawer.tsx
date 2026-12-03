@@ -76,9 +76,9 @@ function DiffPatchReviewList({
                 title={`Comment on ${line.file}:${line.lineNumber}`}
                 className={cn(
                   focusRing,
-                  "group flex w-full items-start gap-2 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-primary/10",
+                  "group flex w-full items-start gap-2 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-foreground/8",
                   line.className,
-                  isEditing && "ring-1 ring-primary/50",
+                  isEditing && "ring-1 ring-ring/50",
                 )}
               >
                 <span
@@ -90,7 +90,7 @@ function DiffPatchReviewList({
                 <span className="min-w-0 flex-1 whitespace-pre">{line.text || "\u00a0"}</span>
                 <span
                   aria-hidden
-                  className="shrink-0 font-mono text-xs text-primary opacity-0 transition-opacity group-hover:opacity-100"
+                  className="shrink-0 font-mono text-xs text-foreground opacity-0 transition-opacity group-hover:opacity-100"
                 >
                   +
                 </span>
@@ -109,13 +109,13 @@ function DiffPatchReviewList({
                 {lineComments.map((comment) => (
                   <li
                     key={comment.id}
-                    className="flex items-start justify-between gap-2 rounded-lg border border-primary/25 bg-primary/10 px-2.5 py-1.5 font-sans text-xs text-foreground"
+                    className="flex items-start justify-between gap-2 rounded-lg border border-foreground/12 bg-foreground/6 px-2.5 py-1.5 font-sans text-xs text-foreground"
                   >
                     <div className="flex min-w-0 flex-col gap-0.5">
-                      <span className="font-mono text-xs font-semibold text-primary">
+                      <span className="font-mono text-xs font-semibold text-foreground">
                         {comment.file}:{comment.lineNumber}
                       </span>
-                      <span className="break-words text-foreground">{comment.note}</span>
+                      <span className="break-words text-muted-foreground">{comment.note}</span>
                     </div>
                     <button
                       type="button"
@@ -136,10 +136,10 @@ function DiffPatchReviewList({
             {isEditing && line.lineNumber !== null ? (
               <form
                 onSubmit={(event) => onSubmitComment(event, line)}
-                className="my-1.5 ml-6 flex flex-col gap-2 rounded-lg border border-primary/30 bg-card/90 p-2.5 font-sans shadow-sm"
+                className="my-1.5 ml-6 flex flex-col gap-2 rounded-lg border border-foreground/15 bg-card/90 p-2.5 font-sans shadow-sm"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-medium text-primary">
+                  <span className="font-mono text-xs font-medium text-foreground">
                     {line.file}:{line.lineNumber}
                   </span>
                   <span className="truncate font-mono text-xs text-muted-foreground">

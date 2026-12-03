@@ -8,66 +8,154 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Apple Liquid Glass Adaptive Palette (macOS 26 Tahoe & iOS 26)
+// MARK: - App Appearance Preference (Dark Obsidian Default + System / Light)
+
+public enum AppAppearance: String, CaseIterable, Identifiable, Codable, Sendable {
+    case dark
+    case system
+    case light
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .dark: "Dark"
+        case .system: "System"
+        case .light: "Light"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .dark: .dark
+        case .system: nil
+        case .light: .light
+        }
+    }
+
+    public static let defaultsKey = "vibemux.appAppearance"
+
+    public static func load(from defaults: UserDefaults = .standard) -> AppAppearance {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let parsed = AppAppearance(rawValue: raw)
+        else {
+            return .dark
+        }
+        return parsed
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
+public enum VibemuxMotion {
+    public static let panelSpring = Animation.spring(response: 0.28, dampingFraction: 0.86)
+    public static let controlSpring = Animation.spring(response: 0.22, dampingFraction: 0.82)
+}
+
+// MARK: - Apple Liquid Glass Obsidian Monochrome Palette (macOS 26 Tahoe & iOS 26)
 
 public enum VibemuxTheme {
-    /// Native system window canvas so macOS Tahoe / iOS 26 translucency & vibrancy shine through.
+    // Deep Obsidian Neutral Surfaces (#0B0C0E / #111215 / #17191D)
+    public static let obsidianCanvas = Color(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0)
+    public static let obsidianSurface = Color(red: 17.0 / 255.0, green: 18.0 / 255.0, blue: 21.0 / 255.0)
+    public static let obsidianElevated = Color(red: 23.0 / 255.0, green: 25.0 / 255.0, blue: 29.0 / 255.0)
+
+    // Clean Neutral Ink Hierarchy (#F4F5F7 / #8E929B / #5C606A)
+    public static func primaryInk(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 244.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
+            : Color.primary
+    }
+
+    public static func secondaryInk(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 142.0 / 255.0, green: 146.0 / 255.0, blue: 155.0 / 255.0)
+            : Color.secondary
+    }
+
+    public static func tertiaryInk(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 92.0 / 255.0, green: 96.0 / 255.0, blue: 106.0 / 255.0)
+            : Color.secondary.opacity(0.68)
+    }
+
+    /// Deep obsidian window canvas in dark mode; native system surface in light mode.
     public static func canvasBackground(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            return obsidianCanvas
+        }
         #if os(macOS)
-        Color(nsColor: .windowBackgroundColor)
+        return Color(nsColor: .windowBackgroundColor)
         #elseif os(iOS)
-        Color(uiColor: .systemBackground)
+        return Color(uiColor: .systemBackground)
         #else
-        scheme == .dark ? Color.black : Color.white
+        return Color.white
         #endif
     }
 
-    /// Deep calm reading surface layered subtly over system chrome (zero muddy opaque #101218 slabs).
+    /// Calm obsidian reading surface layered cleanly under cards and transcripts.
     public static func terminalSurface(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            return obsidianCanvas
+        }
         #if os(macOS)
-        scheme == .dark
-            ? Color(nsColor: .textBackgroundColor).opacity(0.42)
-            : Color(nsColor: .textBackgroundColor).opacity(0.65)
+        return Color(nsColor: .textBackgroundColor).opacity(0.68)
         #elseif os(iOS)
-        scheme == .dark
-            ? Color(uiColor: .secondarySystemBackground).opacity(0.55)
-            : Color(uiColor: .secondarySystemGroupedBackground)
+        return Color(uiColor: .secondarySystemGroupedBackground)
         #else
-        scheme == .dark ? Color.black.opacity(0.5) : Color.white
+        return Color.white
         #endif
     }
 
     public static func elevatedSurface(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            return obsidianSurface
+        }
         #if os(macOS)
-        Color(nsColor: .controlBackgroundColor).opacity(scheme == .dark ? 0.55 : 0.78)
+        return Color(nsColor: .controlBackgroundColor).opacity(0.82)
         #elseif os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
+        return Color(uiColor: .secondarySystemGroupedBackground)
         #else
-        scheme == .dark ? Color.white.opacity(0.06) : Color.white
+        return Color.white
         #endif
+    }
+
+    public static func cardSurface(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? obsidianSurface
+            : Color.black.opacity(0.032)
+    }
+
+    public static func hoverSurface(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? obsidianElevated
+            : Color.black.opacity(0.055)
     }
 
     public static func hairline(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.09)
+            ? Color.white.opacity(0.08)
             : Color.black.opacity(0.08)
     }
 
+    /// Subtle 1pt top-lit Liquid Glass specular rim (0.18 -> 0.04 in dark mode).
     public static func specularBorder(for scheme: ColorScheme) -> LinearGradient {
         LinearGradient(
             colors: scheme == .dark
-                ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
-                : [Color.white.opacity(0.85), Color.black.opacity(0.08)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
+                ? [Color.white.opacity(0.18), Color.white.opacity(0.04)]
+                : [Color.white.opacity(0.88), Color.black.opacity(0.08)],
+            startPoint: .top,
+            endPoint: .bottom
         )
     }
 
-    /// Subtle smoked dark glass backing so translucent Tahoe / iOS 26 chrome stays high-contrast over bright windows.
+    /// Obsidian smoked glass backing so translucent Tahoe / iOS 26 chrome stays calm and high-contrast.
     public static func smokedGlassFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.09, green: 0.10, blue: 0.135).opacity(0.86)
-            : Color.white.opacity(0.88)
+            ? obsidianSurface.opacity(0.90)
+            : Color.white.opacity(0.90)
     }
 
     public static func diffAdditionForeground(for scheme: ColorScheme) -> Color {
@@ -80,29 +168,32 @@ public enum VibemuxTheme {
 
     public static func subtleFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.06)
+            ? obsidianElevated.opacity(0.76)
             : Color.black.opacity(0.045)
     }
 
     public static func selectionFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.11)
-            : Color.accentColor.opacity(0.12)
+            ? Color.white.opacity(0.09)
+            : Color.black.opacity(0.07)
     }
 
+    // Earned Semantic Colors ONLY: Emerald (Live/Connected/Passed), Amber (Blocked/Approval/Warning), Rose (Failed/Error/Destructive)
     public static let emerald = Color(red: 0.22, green: 0.78, blue: 0.52)
-    public static let workingBlue = Color(red: 0.26, green: 0.58, blue: 0.98)
-    public static let cyan = Color(red: 0.20, green: 0.76, blue: 0.88)
-    public static let indigo = Color(red: 0.44, green: 0.46, blue: 0.96)
-    public static let violet = Color(red: 0.64, green: 0.44, blue: 0.96)
-    public static let amber = Color(red: 0.95, green: 0.66, blue: 0.22)
-    public static let rose = Color(red: 0.92, green: 0.36, blue: 0.42)
-    public static let slate = Color(red: 0.54, green: 0.58, blue: 0.66)
+    public static let amber = Color(red: 0.94, green: 0.66, blue: 0.24)
+    public static let rose = Color(red: 0.90, green: 0.36, blue: 0.40)
+    public static let slate = Color(red: 142.0 / 255.0, green: 146.0 / 255.0, blue: 155.0 / 255.0)
+
+    // Restrained secondary tokens retained for API compatibility (monochrome/neutral or voice audio accents)
+    public static let workingBlue = Color(red: 0.56, green: 0.60, blue: 0.68)
+    public static let cyan = Color(red: 0.68, green: 0.72, blue: 0.78)
+    public static let indigo = Color(red: 0.58, green: 0.60, blue: 0.68)
+    public static let violet = Color(red: 0.64, green: 0.66, blue: 0.72)
 
     public static func statusColor(for status: SessionDisplayStatus) -> Color {
         switch status {
         case .idle: emerald
-        case .working: workingBlue
+        case .working: emerald
         case .blocked: amber
         case .done: slate
         case .archived: slate.opacity(0.55)
@@ -112,7 +203,7 @@ public enum VibemuxTheme {
     public static func oscColor(for state: Osc7501State) -> Color {
         switch state {
         case .idle: emerald
-        case .working: workingBlue
+        case .working: emerald
         case .blocked: amber
         case .done: slate
         }
@@ -121,41 +212,38 @@ public enum VibemuxTheme {
     public static func quotaColor(for fraction: Double) -> Color {
         if fraction >= 0.90 { return rose }
         if fraction >= 0.72 { return amber }
-        return emerald
+        return slate
     }
 
     public static func worktreeColor(for status: WorktreeStatus) -> Color {
         switch status {
-        case .active: workingBlue
+        case .active: slate
         case .dirty: amber
         case .verified: emerald
         case .merged: emerald
-        case .backedUp: Color(red: 0.46, green: 0.66, blue: 0.96)
-        case .pruned: slate
+        case .backedUp: slate
+        case .pruned: slate.opacity(0.65)
         }
     }
 
     public static func mcpColor(for kind: McpAttachmentKind) -> Color {
         switch kind {
-        case .bluebox: cyan
-        case .nubstack: workingBlue
-        case .smthrs: emerald
-        case .custom: slate
+        case .bluebox, .nubstack, .smthrs, .custom:
+            slate
         }
     }
 
     public static func chatSourceColor(for source: DiscoveredChatSource) -> Color {
         switch source {
-        case .antigravity: violet
-        case .claude: amber
-        case .codex: emerald
+        case .antigravity, .claude, .codex:
+            slate
         }
     }
 
     public static func postureColor(for posture: SafetyPosture) -> Color {
         switch posture {
-        case .paranoid: workingBlue
-        case .supervised: emerald
+        case .paranoid: slate
+        case .supervised: slate
         case .autonomous: amber
         }
     }
@@ -211,7 +299,7 @@ public extension View {
         }
     }
 
-    /// Applies smoked dark/light backing layered cleanly with Liquid Glass and specular border (prevents background text bleed).
+    /// Applies smoked obsidian/light backing layered cleanly with Liquid Glass and a 1pt top-lit specular rim.
     @ViewBuilder
     func vibemuxSmokedGlassSurface(
         cornerRadius: CGFloat = 22,
@@ -226,7 +314,7 @@ public extension View {
                 .background(shape.fill(fill))
                 .glassEffect(base, in: shape)
                 .overlay(
-                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
         } else {
@@ -234,13 +322,13 @@ public extension View {
                 .background(.ultraThinMaterial, in: shape)
                 .background(shape.fill(fill))
                 .overlay(
-                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                    shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
         }
     }
 
-    /// Applies smoked dark/light capsule backing layered cleanly with Liquid Glass and specular border.
+    /// Applies smoked obsidian/light capsule backing layered cleanly with Liquid Glass and a 1pt top-lit specular rim.
     @ViewBuilder
     func vibemuxSmokedGlassCapsule(
         colorScheme: ColorScheme,
@@ -254,7 +342,7 @@ public extension View {
                 .glassEffect(base, in: .capsule)
                 .overlay(
                     Capsule()
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
         } else {
@@ -263,7 +351,7 @@ public extension View {
                 .background(Capsule().fill(fill))
                 .overlay(
                     Capsule()
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
         }

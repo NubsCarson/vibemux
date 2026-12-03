@@ -270,7 +270,7 @@ function SidebarUtilityRail({
                 <span
                   className={cn(
                     "block h-full rounded-full transition-all",
-                    quotaPct >= 85 ? "bg-warn" : "bg-primary",
+                    quotaPct >= 85 ? "bg-warn" : "bg-foreground/45",
                   )}
                   style={{ width: `${quotaPct}%` }}
                 />
@@ -429,7 +429,7 @@ export function StudioSidebar({
     connection === "ConnLive" && snapshot
       ? "ok"
       : connection === "ConnConnecting"
-        ? "info"
+        ? "muted"
         : "warn";
   const daemonLabel =
     connection === "ConnLive" && snapshot
@@ -439,7 +439,7 @@ export function StudioSidebar({
         : "Daemon Offline";
 
   return (
-    <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-foreground/8 bg-card/55 backdrop-blur-xl">
+    <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-foreground/8 bg-card/45 backdrop-blur-xl">
       <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-foreground/8 px-3">
         <div title={daemonTooltip} className="flex shrink-0 items-center gap-2">
           <svg
@@ -450,7 +450,7 @@ export function StudioSidebar({
             fill="none"
             stroke="currentColor"
             strokeWidth="2"
-            className="size-4 shrink-0 text-primary"
+            className="size-4 shrink-0 text-foreground"
           >
             <rect x="3" y="3" width="7" height="18" rx="1.5" />
             <rect x="14" y="3" width="7" height="7" rx="1.5" />
@@ -464,7 +464,7 @@ export function StudioSidebar({
             label={daemonLabel}
             title={daemonTooltip}
             pulse={state.refreshing || connection === "ConnConnecting"}
-            className={connected ? "ring-2 ring-ok/25 shadow-sm" : "ring-2 ring-warn/25"}
+            className={connected ? "ring-2 ring-ok/20" : "ring-2 ring-warn/20"}
           />
         </div>
 
@@ -508,8 +508,11 @@ export function StudioSidebar({
       </div>
 
       {state.paired ? (
-        <div className="flex shrink-0 items-center justify-between border-b border-foreground/8 bg-ok/5 px-3 py-1 text-xs">
-          <span className="font-mono font-medium text-ok">Paired</span>
+        <div className="flex shrink-0 items-center justify-between border-b border-foreground/8 bg-foreground/5 px-3 py-1 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-mono font-medium text-foreground">
+            <StatusDot tone="ok" label="Paired session" />
+            <span>Paired</span>
+          </span>
           <span className="font-mono text-muted-foreground">Bearer session</span>
         </div>
       ) : null}
@@ -522,23 +525,23 @@ export function StudioSidebar({
           onClick={() => onSelectPanel("PanelCoordinator")}
           className={cn(
             focusRing,
-            "flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors",
+            "flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors",
             coordActive
-              ? "border-primary/35 bg-primary/12 text-foreground shadow-sm"
-              : "border-foreground/10 bg-card/70 text-foreground hover:border-primary/25 hover:bg-foreground/5",
+              ? "border-foreground/15 bg-foreground/8 text-foreground"
+              : "border-foreground/8 bg-transparent text-muted-foreground hover:border-foreground/12 hover:bg-foreground/5 hover:text-foreground",
           )}
         >
           <span className="flex min-w-0 items-center gap-2">
             {coordSession ? (
               <OscStatusBadge state={normalizeOscState(coordSession)} dotOnly />
             ) : (
-              <StatusDot tone={connected ? "primary" : "muted"} label="Vibe Coordinator status" />
+              <StatusDot tone={connected ? "ok" : "muted"} label="Vibe Coordinator status" />
             )}
             <span className="truncate text-xs font-semibold tracking-tight text-foreground">
               Vibe Coordinator
             </span>
           </span>
-          <span className="shrink-0 rounded-full border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-xs text-primary">
+          <span className="shrink-0 rounded-full border border-foreground/10 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
             {coordBrainBadge}
           </span>
         </button>

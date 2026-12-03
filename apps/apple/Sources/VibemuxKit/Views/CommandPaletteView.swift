@@ -220,13 +220,13 @@ public struct CommandPaletteView: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(
                         colorScheme == .dark
-                            ? Color(red: 0.09, green: 0.10, blue: 0.135).opacity(0.94)
-                            : Color.white.opacity(0.94)
+                            ? VibemuxTheme.obsidianSurface.opacity(0.96)
+                            : Color.white.opacity(0.95)
                     )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .shadow(color: .black.opacity(colorScheme == .dark ? 0.52 : 0.18), radius: 34, y: 16)
@@ -266,40 +266,37 @@ public struct CommandPaletteView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [VibemuxTheme.cyan.opacity(0.30), VibemuxTheme.violet.opacity(0.24)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                        .frame(width: 24, height: 24)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
                         .frame(width: 24, height: 24)
                     Image(systemName: "sparkles")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.cyan)
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 }
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
                         Text("Vibe Coordinator")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         StatusDotView(status: status, size: 5)
                     }
                     Text("\(ctx.projects) repos · \(ctx.onlineNodes) online · \(ctx.discoveredChats) chats · \(ctx.posture.displayName)")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 6)
 
                 Text(store.coordinatorBrainBadge)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.cyan)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background(VibemuxTheme.cyan.opacity(0.15), in: Capsule())
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
 
                 Text("⌘0")
                     .font(.system(size: 10, design: .monospaced))
@@ -311,12 +308,12 @@ public struct CommandPaletteView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
-                VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                VibemuxTheme.cardSurface(for: colorScheme),
                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(VibemuxTheme.cyan.opacity(0.28), lineWidth: 0.75)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
             )
             .contentShape(Rectangle())
         }
@@ -324,7 +321,6 @@ public struct CommandPaletteView: View {
     }
 
     private func discoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {
-        let tint = VibemuxTheme.chatSourceColor(for: chat.source)
         let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return Button {
@@ -333,37 +329,34 @@ public struct CommandPaletteView: View {
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: chat.source.sfSymbol)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
                         Text(chat.cleanTitle)
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         if isLive {
-                            Text("Live")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(VibemuxTheme.emerald)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(VibemuxTheme.emerald.opacity(0.15), in: Capsule())
+                            Circle()
+                                .fill(VibemuxTheme.emerald)
+                                .frame(width: 5.5, height: 5.5)
                         }
                     }
 
                     HStack(spacing: 5) {
                         Text(chat.source.displayName)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(tint)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         if let proj = chat.subtitleLabel {
                             Text("·")
                                 .foregroundStyle(.tertiary)
                             Text(proj)
                                 .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                 .lineLimit(1)
                         }
                     }
@@ -391,8 +384,8 @@ public struct CommandPaletteView: View {
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: "apple.terminal")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(VibemuxTheme.cyan)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .frame(width: 20)
                 Text(host.alias)
                     .font(.system(size: 13, weight: .medium))
@@ -403,11 +396,11 @@ public struct CommandPaletteView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text("SSH")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.cyan)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)

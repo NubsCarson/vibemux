@@ -64,33 +64,30 @@ public struct MacMenuBarHUDView: View {
                 HStack(spacing: 10) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [VibemuxTheme.cyan.opacity(0.30), VibemuxTheme.violet.opacity(0.24)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
+                            .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                            .frame(width: 28, height: 28)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                             .frame(width: 28, height: 28)
                         Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.cyan)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     }
 
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text("Open Vibe Coordinator")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.94) : Color.primary)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         Text(store.coordinatorBrainBadge)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.cyan)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
 
                     Spacer()
 
                     Text("⌘0")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.66) : Color.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
@@ -282,7 +279,7 @@ public struct MacMenuBarHUDView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                .tint(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : .primary)
                 .controlSize(.regular)
                 .disabled(store.selectedSession == nil && store.coordinatorSession == nil)
 

@@ -69,15 +69,15 @@ function PreviewUrlChips({
               focusRing,
               "inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-xs transition-colors sm:min-h-6",
               selected
-                ? "border-primary/35 bg-primary/15 text-primary"
-                : "border-foreground/12 bg-background/70 text-foreground hover:border-foreground/25 hover:bg-foreground/8",
+                ? "border-foreground/20 bg-foreground/10 text-foreground"
+                : "border-foreground/10 bg-foreground/5 text-muted-foreground hover:border-foreground/20 hover:bg-foreground/8 hover:text-foreground",
             )}
           >
             <span
               aria-hidden
               className={cn(
                 "size-1.5 shrink-0 rounded-full",
-                entry.isLoopback ? "bg-ok" : "bg-info",
+                entry.isLoopback ? "bg-ok" : "bg-muted-foreground/60",
               )}
             />
             <span className="truncate">{entry.label}</span>
@@ -177,7 +177,7 @@ export function WebPreviewPane({
             {label || "Web Preview"}
           </span>
           {isProxied ? (
-            <span className="shrink-0 rounded-full border border-info/25 bg-info/12 px-2 py-0.5 font-mono text-xs text-info">
+            <span className="shrink-0 rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               Tailscale Proxy
             </span>
           ) : null}

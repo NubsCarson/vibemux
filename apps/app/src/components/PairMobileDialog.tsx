@@ -23,9 +23,9 @@ export interface PairMobileDialogProps {
 }
 
 const NETWORK_TONES = {
-  tailscale: "bg-ok/15 text-ok",
-  lan: "bg-info/15 text-info",
-  loopback: "bg-warn/15 text-warn",
+  tailscale: "border border-foreground/10 bg-foreground/5 text-foreground",
+  lan: "border border-foreground/10 bg-foreground/5 text-muted-foreground",
+  loopback: "border border-warn/25 bg-warn/12 text-warn",
 } as const;
 
 interface BaseUrlOverrideFormProps {

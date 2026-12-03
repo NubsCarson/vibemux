@@ -1670,11 +1670,14 @@ it("pins Vibe Coordinator, switches brains, and routes sends + raw Terminal", as
   await userEvent.click(coordSidebarBtn);
   await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelCoordinator");
   await expect.element(page.getByRole("status", { name: "Coordinator brain" })).toHaveTextContent("BrainAuto");
+  const statusStrip = document.querySelector<HTMLElement>('div[aria-label="Control plane status summary"]');
+  expect(statusStrip).toBeTruthy();
+  expect(statusStrip?.querySelectorAll(".rounded-full").length).toBe(0);
   await expect.element(page.getByText("2 repos")).toBeVisible();
-  await expect.element(page.getByText("2 online devices")).toBeVisible();
-  await expect.element(page.getByText("1 SSH hosts")).toBeVisible();
+  await expect.element(page.getByText("2 online")).toBeVisible();
+  await expect.element(page.getByText("1 SSH")).toBeVisible();
   await expect.element(page.getByText("9 chats")).toBeVisible();
-  await expect.element(page.getByText("Posture: supervised")).toBeVisible();
+  await expect.element(page.getByText("Supervised")).toBeVisible();
 
   const brainGroup = page.getByRole("group", { name: "Coordinator brain" });
   await userEvent.click(brainGroup.getByRole("button", { name: "Claude", exact: true }));
@@ -2585,6 +2588,212 @@ it("configures PanelMesh Screen/VNC URLs and creates or updates Antigravity chat
   await userEvent.click(page.getByRole("button", { name: "Pin Antigravity chat" }));
   await expect.poll(() => agyPatchCalls.length).toBe(1);
   expect(agyPatchCalls[0]).toEqual({ id: "agy-wave-e-1", request: { pinned: true } });
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("renders composer image thumbnails, inline embedded media with lightbox, and Vault filter tabs + tap-to-preview", async () => {
+  await page.viewport(1440, 900);
+  const base = makeLiveSnapshot();
+  const tinyPngDataUri =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+  const preloadedAttachments = [
+    {
+      id: "att-inline-img",
+      sessionId: "vibemux",
+      filename: "diagram.png",
+      mimeType: "image/png",
+      kind: "image" as const,
+      bytes: 1024,
+      path: "/tmp/vibemux/attachments/vibemux/att-inline-img-diagram.png",
+      url: tinyPngDataUri,
+      createdAt: 1700000001000,
+    },
+    {
+      id: "att-inline-vid",
+      sessionId: "vibemux",
+      filename: "demo.mp4",
+      mimeType: "video/mp4",
+      kind: "video" as const,
+      bytes: 20480,
+      path: "/tmp/vibemux/attachments/vibemux/att-inline-vid-demo.mp4",
+      url: "/api/sessions/vibemux/attachments/att-inline-vid",
+      createdAt: 1700000002000,
+    },
+  ];
+  const snapshot: ConnectedSnapshot = {
+    ...base,
+    sessions: base.sessions.map((s) =>
+      s.id === "vibemux"
+        ? {
+            ...s,
+            recentOutput: [
+              "Reviewing architecture media",
+              "[Attached image: /tmp/vibemux/attachments/vibemux/att-inline-img-diagram.png]",
+              "[Attached video: /tmp/vibemux/attachments/vibemux/att-inline-vid-demo.mp4]",
+              "",
+            ].join("\n"),
+          }
+        : s,
+    ),
+  };
+
+  const sentPayloads: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+  const vaultKindsRequested: (string | undefined)[] = [];
+  const vaultDetailsRequested: string[] = [];
+  let uploadSeq = 0;
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: (path, body) => {
+      sentPayloads.push({ path, body });
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    fetchSessionAttachments: () => Promise.resolve(preloadedAttachments),
+    uploadAttachment: (sessionId, request) => {
+      uploadSeq += 1;
+      const id = `att-up-${uploadSeq}`;
+      const isVideo = request.mimeType.startsWith("video/");
+      return Promise.resolve({
+        ok: true,
+        attachment: {
+          id,
+          sessionId,
+          filename: request.filename,
+          mimeType: request.mimeType,
+          kind: isVideo ? "video" : "image",
+          bytes: request.bytes.byteLength,
+          path: `/tmp/vibemux/attachments/${sessionId}/${id}-${request.filename}`,
+          url: isVideo ? `/api/sessions/${sessionId}/attachments/${id}` : tinyPngDataUri,
+          createdAt: 1700000003000 + uploadSeq,
+        },
+      });
+    },
+    searchVault: (_query, options) => {
+      vaultKindsRequested.push(options?.kind);
+      const kind = options?.kind ?? "all";
+      const noteItem = {
+        id: "vault-note-1",
+        title: "Architecture Guidelines",
+        snippet: "Keep UI calm monochrome obsidian.",
+        kind: "NoteItem",
+        kindLabel: "Note",
+        space: "Notes",
+        sourceId: "src-notes",
+        logicalPath: "/notes/arch.md",
+        createdAt: Date.now() - 60_000,
+      };
+      const chatItem = {
+        id: "vault-chat-1",
+        title: "Verify formal proofs on develop",
+        snippet: "All 307 Dafny proofs passed cleanly.",
+        kind: "CodingSessionItem",
+        kindLabel: "Antigravity",
+        space: "Chats",
+        sourceId: "src-agy",
+        logicalPath: "/chats/1",
+        threadId: "thread-1",
+        createdAt: Date.now() - 120_000,
+      };
+      const items =
+        kind === "notes" ? [noteItem] : kind === "chats" ? [chatItem] : [noteItem, chatItem];
+      return Promise.resolve({
+        available: true,
+        items,
+        secrets: [
+          {
+            credId: "cred-key-1",
+            label: "Signing Key",
+            pointerTag:
+              "[Nubstack Secret: Signing Key (cred_id: cred-key-1) — resolve via nubstack MCP secret_handle; never print raw secret]",
+          },
+        ],
+      });
+    },
+    fetchVaultItemDetail: (itemId) => {
+      vaultDetailsRequested.push(itemId);
+      return Promise.resolve({
+        ok: true,
+        item: {
+          id: itemId,
+          title: "Architecture Guidelines",
+          snippet: "Keep UI calm monochrome obsidian.",
+          body: "## Monochrome Craft\n\nUse neutral surfaces and earned status dots.",
+          kind: "NoteItem",
+          kindLabel: "Note",
+          space: "Notes",
+          sourceId: "src-notes",
+          logicalPath: "/notes/arch.md",
+          createdAt: Date.now() - 60_000,
+        },
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await expect.element(page.getByRole("button", { name: "Zoom image diagram.png" })).toBeVisible();
+  await expect.element(page.getByLabelText("Video attachment demo.mp4")).toBeVisible();
+  await expect
+    .element(page.getByText(/\/tmp\/vibemux\/attachments\/vibemux\/att-inline-img-diagram\.png/))
+    .not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: "Zoom image diagram.png" }));
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Done", exact: true }));
+
+  const fileInput = document.querySelector<HTMLInputElement>(
+    'input[aria-label="Upload image or file attachment"]',
+  );
+  expect(fileInput).toBeTruthy();
+  if (fileInput) {
+    const imgFile = new File([new Uint8Array([137, 80, 78, 71])], "thumb.png", {
+      type: "image/png",
+    });
+    const vidFile = new File([new Uint8Array([0, 0, 0, 24])], "clip.mp4", {
+      type: "video/mp4",
+    });
+    const dt = new DataTransfer();
+    dt.items.add(imgFile);
+    dt.items.add(vidFile);
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  await expect.element(page.getByRole("button", { name: "Preview attachment thumb.png" })).toBeVisible();
+  const thumbImg = document.querySelector<HTMLImageElement>(
+    'button[aria-label="Preview attachment thumb.png"] img',
+  );
+  expect(thumbImg).toBeTruthy();
+  expect(thumbImg?.className).toContain("size-11");
+  await expect.element(page.getByRole("button", { name: "Preview attachment clip.mp4" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Vault" }));
+  const vaultDialog = page.getByRole("dialog", { name: "Nubstack Vault picker" });
+  await expect.element(vaultDialog).toBeVisible();
+  const vaultGroup = vaultDialog.getByRole("group", { name: "Vault category filter" });
+  await userEvent.click(vaultGroup.getByRole("button", { name: "Notes", exact: true }));
+  await expect.poll(() => vaultKindsRequested.includes("notes")).toBe(true);
+  await expect.element(page.getByText("Architecture Guidelines")).toBeVisible();
+
+  await userEvent.click(vaultDialog.getByRole("button", { name: "Preview", exact: true }));
+  await expect.poll(() => vaultDetailsRequested).toEqual(["vault-note-1"]);
+  await expect.element(page.getByRole("region", { name: "Vault memory preview" })).toBeVisible();
+  await expect.element(page.getByText("Monochrome Craft")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Attach to Chat" }));
+  await expect.element(page.getByText("Vault: Architecture Guidelines")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Send" }));
+  await expect.poll(() => sentPayloads.some((p) => p.path.endsWith("/send"))).toBe(true);
+  const sent = sentPayloads.find((p) => p.path.endsWith("/send"));
+  const sentText = typeof sent?.body.text === "string" ? sent.body.text : "";
+  expect(sentText).toContain("[Attached image: /tmp/vibemux/attachments/vibemux/att-up-1-thumb.png]");
+  expect(sentText).toContain("[Attached video: /tmp/vibemux/attachments/vibemux/att-up-2-clip.mp4]");
+  expect(sentText).toContain("[Vault: Architecture Guidelines (Notes)]");
 
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   await page.viewport(390, 844);

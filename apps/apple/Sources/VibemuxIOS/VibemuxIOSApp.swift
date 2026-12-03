@@ -12,6 +12,7 @@ public struct VibemuxIOSApp: App {
     public var body: some Scene {
         WindowGroup {
             IOSRootView(store: store)
+                .preferredColorScheme(store.appAppearance.colorScheme)
                 .onOpenURL { url in
                     let raw = url.absoluteString
                     guard raw.contains("#pair=") || url.scheme?.lowercased() == "vibemux" else { return }

@@ -26,7 +26,7 @@ export function HighlightedText({ text, query, active = false }: HighlightedText
             key={segment.id}
             className={cn(
               "rounded-sm px-0.5 text-foreground",
-              active ? "bg-primary/35 font-medium" : "bg-warn/30",
+              active ? "bg-foreground/25 font-medium ring-1 ring-ring/50" : "bg-foreground/12",
             )}
           >
             {segment.text}
@@ -142,7 +142,7 @@ export function TranscriptSearchBar({
           className={cn(
             "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-xs tabular-nums",
             matchCount > 0
-              ? "border-primary/25 bg-primary/10 text-primary"
+              ? "border-foreground/10 bg-foreground/5 text-foreground"
               : "border-warn/25 bg-warn/10 text-warn",
           )}
         >
@@ -182,7 +182,7 @@ export function TranscriptSearchBar({
               focusRing,
               "min-h-9 whitespace-nowrap rounded-md border px-2 font-mono text-xs transition-colors sm:h-7 sm:min-h-0",
               filterOnly
-                ? "border-primary/30 bg-primary/15 text-primary"
+                ? "border-foreground/20 bg-foreground/10 text-foreground"
                 : "border-foreground/10 bg-background/50 text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
             )}
           >

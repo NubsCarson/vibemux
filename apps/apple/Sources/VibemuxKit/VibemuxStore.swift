@@ -95,6 +95,12 @@ public final class VibemuxStore {
     public var showCommandPalette = false
     public var activeSheet: VibemuxSheet?
     public var banner: VibemuxBanner?
+    public var appAppearance: AppAppearance = .dark {
+        didSet {
+            appAppearance.save(to: appearanceDefaults)
+        }
+    }
+    @ObservationIgnored private let appearanceDefaults: UserDefaults
 
     // Safety Posture & User Config / init.lua
     public var safetyPosture: SafetyPosture = .supervised
@@ -142,10 +148,26 @@ public final class VibemuxStore {
         TerminalEngineCapabilities(preference: terminalEnginePreference)
     }
 
-    // Composer Attachments & Inline Diff Review Comments
+    // Composer Attachments, Session Attachment Catalog & Inline Diff Review Comments
     public var pendingAttachmentsBySession: [String: [AttachmentRecord]] = [:]
+    public var sessionAttachmentsBySession: [String: [AttachmentRecord]] = [:]
+    public var attachmentDataCache: [String: Data] = [:]
     public var isUploadingAttachment = false
     public var diffCommentsBySession: [String: [DiffReviewComment]] = [:]
+
+    /// Display name for the paired Mac daemon host (never hardcodes "This Mac" on iPhone).
+    public var pairedHostDisplayName: String {
+        if let localNode = nodes.first(where: { $0.id == "local" }),
+           !localNode.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return localNode.name
+        }
+        #if os(macOS)
+        return "This Mac"
+        #else
+        return "Paired Mac"
+        #endif
+    }
 
     // Discovered Local Chats & SSH Hosts
     public var discoveredChats: [DiscoveredChatSummary] = []
@@ -190,9 +212,15 @@ public final class VibemuxStore {
 
     private static let maxBufferChars = 220_000
 
-    public init(config: DaemonConnectionConfig = .loadDefault(), client: DaemonClient? = nil) {
+    public init(
+        config: DaemonConnectionConfig = .loadDefault(),
+        client: DaemonClient? = nil,
+        defaults: UserDefaults = .standard
+    ) {
         self.config = config
         self.client = client ?? DaemonClient(config: config)
+        self.appearanceDefaults = defaults
+        self.appAppearance = AppAppearance.load(from: defaults)
         self.voice = VoiceModeController()
         self.bonjour = BonjourDiscovery()
         self.voice.store = self
@@ -232,7 +260,7 @@ public final class VibemuxStore {
     }
 
     public func openInChatFind() {
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showInChatFind = true
         }
         inChatFindFocusTrigger &+= 1
@@ -247,7 +275,7 @@ public final class VibemuxStore {
     }
 
     public func closeInChatFind() {
-        withAnimation(.easeIn(duration: 0.14)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showInChatFind = false
         }
     }
@@ -1030,7 +1058,7 @@ public final class VibemuxStore {
     }
 
     public func toggleDiffInspector() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showDiffInspector.toggle()
         }
         if showDiffInspector {
@@ -1346,10 +1374,58 @@ public final class VibemuxStore {
         }
     }
 
-    // MARK: - Composer Attachments
+    // MARK: - Composer Attachments & Authenticated Media Cache
 
     public func pendingAttachments(for sessionId: String) -> [AttachmentRecord] {
         pendingAttachmentsBySession[sessionId] ?? []
+    }
+
+    public func sessionAttachments(for sessionId: String) -> [AttachmentRecord] {
+        let historical = sessionAttachmentsBySession[sessionId] ?? []
+        let pending = pendingAttachmentsBySession[sessionId] ?? []
+        if pending.isEmpty { return historical }
+        var seen = Set(historical.map(\.id))
+        var merged = historical
+        for item in pending where seen.insert(item.id).inserted {
+            merged.append(item)
+        }
+        return merged
+    }
+
+    public func refreshSessionAttachments(sessionId explicitSessionId: String? = nil) async {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
+        do {
+            let list = try await client.listAttachments(sessionId: sessionId)
+            sessionAttachmentsBySession[sessionId] = list
+        } catch {
+            // Non-fatal on older daemons or offline state
+        }
+    }
+
+    public func loadAttachmentData(for attachment: AttachmentRecord) async -> Data? {
+        if let cached = attachmentDataCache[attachment.id] {
+            return cached
+        }
+        do {
+            let data = try await client.fetchAttachmentData(urlPath: attachment.url)
+            if attachmentDataCache.count >= 48, let firstKey = attachmentDataCache.keys.first {
+                attachmentDataCache.removeValue(forKey: firstKey)
+            }
+            attachmentDataCache[attachment.id] = data
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    public func attachmentURL(for attachment: AttachmentRecord) -> URL? {
+        let trimmed = attachment.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        let normalizedPath = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+        let base = DaemonConnectionConfig.normalizeBaseURL(config.baseURL)
+        return URL(string: "\(base)\(normalizedPath)")
     }
 
     @discardableResult
@@ -1370,6 +1446,12 @@ public final class VibemuxStore {
                 data: data
             )
             pendingAttachmentsBySession[sessionId, default: []].append(uploaded)
+            if !(sessionAttachmentsBySession[sessionId]?.contains(where: { $0.id == uploaded.id }) ?? false) {
+                sessionAttachmentsBySession[sessionId, default: []].append(uploaded)
+            }
+            if uploaded.isImage && data.count <= 12_582_912 {
+                attachmentDataCache[uploaded.id] = data
+            }
             showBanner(.success, "Attached \(uploaded.filename) (\(uploaded.formattedBytes))")
             return uploaded
         } catch {
@@ -2053,7 +2135,7 @@ public final class VibemuxStore {
     }
 
     public func toggleWebPreview() {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showWebPreview.toggle()
         }
         if showWebPreview {
@@ -2083,17 +2165,17 @@ public final class VibemuxStore {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard let self else { return }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                withAnimation(VibemuxMotion.panelSpring) {
                     self.showWebPreview = true
                 }
             }
         } else {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            withAnimation(VibemuxMotion.panelSpring) {
                 showWebPreview = true
             }
         }
         #else
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showWebPreview = true
         }
         #endif
@@ -2103,7 +2185,7 @@ public final class VibemuxStore {
     }
 
     public func closeWebPreview() {
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+        withAnimation(VibemuxMotion.panelSpring) {
             showWebPreview = false
         }
     }
@@ -2343,10 +2425,20 @@ public final class VibemuxStore {
     public func searchVault(
         query: String,
         limit: Int = 12,
-        includeSecrets: Bool = true
+        includeSecrets: Bool = true,
+        kind: VaultSearchKind = .all
     ) async -> VaultSearchResponse? {
         do {
-            return try await client.searchVault(query: query, limit: limit, includeSecrets: includeSecrets)
+            return try await client.searchVault(query: query, limit: limit, includeSecrets: includeSecrets, kind: kind)
+        } catch {
+            return nil
+        }
+    }
+
+    public func fetchVaultItemDetail(id: String) async -> VaultItemDetailRecord? {
+        do {
+            let res = try await client.fetchVaultItemDetail(id: id)
+            return res.item
         } catch {
             return nil
         }

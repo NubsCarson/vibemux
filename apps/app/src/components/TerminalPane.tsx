@@ -4,15 +4,22 @@ import { memo, useCallback, useMemo, useState } from "react";
 import {
   type AnsiLine,
   type CleanCardKind,
-  type CleanCardStatus,
   type CleanOutputBlock,
   filterCleanAnsiLines,
   groupCleanAnsiBlocks,
   parseAnsiLines,
 } from "../ansi.ts";
 import { textMatchesQuery, wrapMatchIndex } from "../transcriptSearch.ts";
-import { type TerminalViewMode } from "../types.ts";
+import {
+  type AttachmentRecord,
+  type TerminalViewMode,
+  extractInlineAttachmentMatches,
+  resolveAttachmentMediaSrc,
+  stripInlineAttachmentMarkers,
+} from "../types.ts";
 import { useStickyBottomScroll } from "../useStickyScroll.ts";
+import { AttachmentLightboxDialog, InlineAttachmentCardList } from "./AttachmentMedia.tsx";
+import { StatusDot } from "./StatusPrimitives.tsx";
 import { HighlightedText, TranscriptSearchBar } from "./TranscriptSearchBar.tsx";
 
 export type { TerminalViewMode };
@@ -25,6 +32,8 @@ export interface TerminalPaneProps {
   readonly viewMode?: Exclude<TerminalViewMode, "terminal">;
   readonly ariaLabel?: string;
   readonly searchOpen?: boolean;
+  readonly sessionAttachments?: readonly AttachmentRecord[];
+  readonly attachmentBlobUrlById?: Readonly<Record<string, string>>;
   readonly onCloseSearch?: () => void;
   readonly onChangeViewMode?: (mode: TerminalViewMode) => void;
   readonly onBrowseHistory?: () => void;
@@ -36,13 +45,6 @@ const CARD_KIND_LABEL: Readonly<Record<CleanCardKind, string>> = {
   edit: "Edit",
   test: "Tests",
   command: "Command",
-};
-
-const CARD_STATUS_BADGE_CLASS: Readonly<Record<CleanCardStatus, string>> = {
-  ok: "border-ok/25 bg-ok/15 text-ok",
-  warn: "border-warn/25 bg-warn/15 text-warn",
-  destructive: "border-destructive/25 bg-destructive/15 text-destructive",
-  info: "border-info/25 bg-info/15 text-info",
 };
 
 function ansiLinePlainText(line: AnsiLine): string {
@@ -74,8 +76,8 @@ function AnsiLineRow({
       data-search-match={isActiveMatch ? "active" : isMatched ? "hit" : undefined}
       className={cn(
         "min-h-5 rounded-sm",
-        isActiveMatch && "bg-primary/15 ring-1 ring-primary/45",
-        !isActiveMatch && isMatched && "bg-warn/12",
+        isActiveMatch && "bg-foreground/12 ring-1 ring-ring/45",
+        !isActiveMatch && isMatched && "bg-foreground/6",
       )}
     >
       {line.segments.length === 0
@@ -109,6 +111,9 @@ interface TerminalCleanBlocksListProps {
   readonly trimmedQuery: string;
   readonly matchingLineSet: ReadonlySet<number>;
   readonly activeLineNumber: number;
+  readonly sessionAttachments: readonly AttachmentRecord[];
+  readonly attachmentBlobUrlById?: Readonly<Record<string, string>>;
+  readonly onPreviewAttachment: (attachment: AttachmentRecord) => void;
   readonly activeMatchRef: (node: HTMLDivElement | null) => void;
 }
 
@@ -117,27 +122,67 @@ function TerminalCleanBlocksList({
   trimmedQuery,
   matchingLineSet,
   activeLineNumber,
+  sessionAttachments,
+  attachmentBlobUrlById,
+  onPreviewAttachment,
   activeMatchRef,
 }: TerminalCleanBlocksListProps) {
   return (
     <div className="flex flex-col gap-1.5">
       {blocks.map((block) =>
         block.kind === "text" ? (
-          <pre
-            key={block.id}
-            className="m-0 whitespace-pre-wrap break-words font-mono leading-6"
-          >
-            {block.lines.map((line) => (
-              <AnsiLineRow
-                key={line.number}
-                line={line}
-                {...(trimmedQuery ? { highlightQuery: trimmedQuery } : {})}
-                isMatched={matchingLineSet.has(line.number)}
-                isActiveMatch={line.number === activeLineNumber}
-                activeRef={activeMatchRef}
-              />
-            ))}
-          </pre>
+          <div key={block.id} className="flex flex-col font-mono leading-6">
+            {block.lines.map((line) => {
+              const plain = ansiLinePlainText(line);
+              const inlineMatches =
+                sessionAttachments.length > 0
+                  ? extractInlineAttachmentMatches(plain, sessionAttachments)
+                  : [];
+              if (inlineMatches.length > 0) {
+                const remainder = stripInlineAttachmentMarkers(plain);
+                const isMatched = matchingLineSet.has(line.number);
+                const isActiveMatch = line.number === activeLineNumber;
+                return (
+                  <div
+                    key={line.number}
+                    ref={isActiveMatch ? activeMatchRef : undefined}
+                    data-search-match={isActiveMatch ? "active" : isMatched ? "hit" : undefined}
+                    className={cn(
+                      "flex flex-col gap-1 rounded-sm",
+                      isActiveMatch && "bg-foreground/12 ring-1 ring-ring/45",
+                      !isActiveMatch && isMatched && "bg-foreground/6",
+                    )}
+                  >
+                    {remainder.length > 0 ? (
+                      <div className="whitespace-pre-wrap break-words">
+                        <HighlightedText
+                          text={remainder}
+                          {...(trimmedQuery ? { query: trimmedQuery } : {})}
+                          active={isActiveMatch}
+                        />
+                      </div>
+                    ) : null}
+                    <InlineAttachmentCardList
+                      attachments={inlineMatches.map((entry) => entry.attachment)}
+                      {...(attachmentBlobUrlById ? { blobUrlById: attachmentBlobUrlById } : {})}
+                      onPreview={onPreviewAttachment}
+                    />
+                  </div>
+                );
+              }
+              return (
+                <div key={line.number} className="whitespace-pre-wrap break-words">
+                  <AnsiLineRow
+                    line={line}
+                    {...(trimmedQuery ? { highlightQuery: trimmedQuery } : {})}
+                    isMatched={matchingLineSet.has(line.number)}
+                    isActiveMatch={line.number === activeLineNumber}
+                    activeRef={activeMatchRef}
+                  />
+                </div>
+              );
+            })}
+          </div>
         ) : (
           <details
             key={block.id}
@@ -165,14 +210,14 @@ function TerminalCleanBlocksList({
                 >
                   <path d="m6 4 4 4-4 4" />
                 </svg>
-                <span
-                  className={cn(
-                    "shrink-0 rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
-                    CARD_STATUS_BADGE_CLASS[block.status],
-                  )}
-                >
+                <span className="shrink-0 rounded-md border border-foreground/10 bg-foreground/5 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
                   {CARD_KIND_LABEL[block.cardKind]}
                 </span>
+                {block.cardKind === "test" && block.status === "ok" ? (
+                  <StatusDot tone="ok" label="Tests passed" />
+                ) : block.cardKind === "test" && block.status === "destructive" ? (
+                  <StatusDot tone="destructive" label="Tests failed" />
+                ) : null}
                 <span className="truncate font-mono text-xs font-medium text-foreground">
                   <HighlightedText
                     text={block.title}
@@ -180,7 +225,14 @@ function TerminalCleanBlocksList({
                   />
                 </span>
               </div>
-              <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+              <span
+                className={cn(
+                  "shrink-0 font-mono text-xs tabular-nums",
+                  block.cardKind === "test" && block.status === "destructive"
+                    ? "text-destructive"
+                    : "text-muted-foreground",
+                )}
+              >
                 {block.subtitle}
               </span>
             </summary>
@@ -230,8 +282,8 @@ function TerminalRawLinesList({
             data-search-match={isActiveMatch ? "active" : isMatched ? "hit" : undefined}
             className={cn(
               "flex gap-3 rounded-sm",
-              isActiveMatch && "bg-primary/15 ring-1 ring-primary/45",
-              !isActiveMatch && isMatched && "bg-warn/12",
+              isActiveMatch && "bg-foreground/12 ring-1 ring-ring/45",
+              !isActiveMatch && isMatched && "bg-foreground/6",
             )}
           >
             <span
@@ -260,6 +312,8 @@ function TerminalRawLinesList({
   );
 }
 
+const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
+
 export const TerminalPane = memo(function TerminalPane({
   output,
   lineCount,
@@ -268,6 +322,8 @@ export const TerminalPane = memo(function TerminalPane({
   viewMode = "clean",
   ariaLabel = "Session terminal output",
   searchOpen = false,
+  sessionAttachments = EMPTY_ATTACHMENTS,
+  attachmentBlobUrlById,
   onCloseSearch,
   onChangeViewMode,
   onBrowseHistory,
@@ -277,6 +333,7 @@ export const TerminalPane = memo(function TerminalPane({
   const [rawMatchIndex, setRawMatchIndex] = useState(0);
   const [filterOnly, setFilterOnly] = useState(false);
   const [navSeq, setNavSeq] = useState(0);
+  const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentRecord | null>(null);
 
   const { containerRef, browsingHistory, jumpToLatest, scrollTargetIntoView } =
     useStickyBottomScroll({
@@ -391,7 +448,7 @@ export const TerminalPane = memo(function TerminalPane({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="h-7 rounded-full px-2.5 font-mono text-xs text-primary hover:bg-foreground/8 hover:text-primary"
+                    className="h-7 rounded-full px-2.5 font-mono text-xs text-foreground transition-colors hover:bg-foreground/8"
                     onClick={() => onChangeViewMode("raw")}
                   >
                     Inspect Raw
@@ -411,6 +468,9 @@ export const TerminalPane = memo(function TerminalPane({
               trimmedQuery={trimmedQuery}
               matchingLineSet={matchingLineSet}
               activeLineNumber={activeLineNumber}
+              sessionAttachments={sessionAttachments}
+              {...(attachmentBlobUrlById ? { attachmentBlobUrlById } : {})}
+              onPreviewAttachment={setLightboxAttachment}
               activeMatchRef={activeMatchRef}
             />
           ) : (
@@ -457,6 +517,16 @@ export const TerminalPane = memo(function TerminalPane({
           <span>{alive ? "PTY live" : "Session halted"}</span>
         </span>
       </div>
+
+      <AttachmentLightboxDialog
+        attachment={lightboxAttachment}
+        mediaSrc={
+          lightboxAttachment
+            ? resolveAttachmentMediaSrc(lightboxAttachment, attachmentBlobUrlById)
+            : ""
+        }
+        onClose={() => setLightboxAttachment(null)}
+      />
     </div>
   );
 });

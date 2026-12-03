@@ -7,9 +7,9 @@ import { extname, join, resolve } from "node:path";
 import { Duration, Effect, Fiber, Schedule } from "effect";
 import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core";
 import {
-  MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_JSON_BYTES,
   decodeAttachmentBase64,
+  getMaxAttachmentBytes,
   parseAttachmentMimeType,
 } from "./attachments.ts";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
@@ -28,6 +28,7 @@ import {
   type McpTransportKind,
   type PairingNetworkInfo,
 } from "./types.vibe";
+import { parseVaultKindFilter } from "./vault.ts";
 import {
   MAX_VOICE_AUDIO_BYTES,
   MAX_VOICE_TRANSCRIBE_JSON_BYTES,
@@ -574,18 +575,50 @@ async function routePostureConfigAndAttachmentRequest(
   }
 
   const attachmentItemMatch = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
-  if (method === "GET" && attachmentItemMatch) {
+  if ((method === "GET" || method === "HEAD") && attachmentItemMatch) {
     const sessionId = safeDecodeParam(attachmentItemMatch[1] ?? "");
     const attachmentId = safeDecodeParam(attachmentItemMatch[2] ?? "");
-    const { attachment, data } = await daemon.readSessionAttachment(sessionId, attachmentId);
+    const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : undefined;
+    const isHead = method === "HEAD";
+    const { attachment, range } = await daemon.readSessionAttachmentRange(
+      sessionId,
+      attachmentId,
+      rangeHeader,
+      isHead,
+    );
+    if (range.status === 416) {
+      res.writeHead(416, {
+        ...buildSecurityHeaders(false),
+        "accept-ranges": "bytes",
+        "content-range": `bytes */${String(range.totalBytes)}`,
+        "cache-control": "private, no-store",
+      });
+      res.end();
+      return true;
+    }
+    if (range.status === 206 && range.start !== undefined && range.end !== undefined) {
+      const chunkLen = range.end - range.start + 1;
+      res.writeHead(206, {
+        ...buildSecurityHeaders(false),
+        "content-type": attachment.mimeType,
+        "accept-ranges": "bytes",
+        "content-range": `bytes ${String(range.start)}-${String(range.end)}/${String(range.totalBytes)}`,
+        "content-length": String(chunkLen),
+        "content-disposition": `inline; filename="${attachment.filename}"`,
+        "cache-control": "private, no-store",
+      });
+      res.end(isHead ? undefined : range.data);
+      return true;
+    }
     res.writeHead(200, {
       ...buildSecurityHeaders(false),
       "content-type": attachment.mimeType,
-      "content-length": String(data.length),
+      "accept-ranges": "bytes",
+      "content-length": String(range.totalBytes),
       "content-disposition": `inline; filename="${attachment.filename}"`,
       "cache-control": "private, no-store",
     });
-    res.end(data);
+    res.end(isHead ? undefined : range.data);
     return true;
   }
 
@@ -599,7 +632,9 @@ async function routePostureConfigAndAttachmentRequest(
     if (method === "POST") {
       const rawContentType = (req.headers["content-type"] ?? "").trim();
       const lowerContentType = rawContentType.toLowerCase();
-      if (lowerContentType.includes("application/json")) {
+      const rawFlag = url.searchParams.get("raw")?.trim().toLowerCase();
+      const forceRaw = rawFlag === "1" || rawFlag === "true";
+      if (lowerContentType.includes("application/json") && !forceRaw) {
         const body = await readJsonBody(req, MAX_ATTACHMENT_JSON_BYTES);
         const rawMime = asOptionalString(body, "mimeType", "contentType") ?? "";
         const mimeType = parseAttachmentMimeType(rawMime);
@@ -611,7 +646,7 @@ async function routePostureConfigAndAttachmentRequest(
           });
         }
         const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64 : "";
-        const data = decodeAttachmentBase64(dataBase64);
+        const data = decodeAttachmentBase64(dataBase64, getMaxAttachmentBytes(mimeType));
         const filename = asOptionalString(body, "filename");
         const attachment = await daemon.saveSessionAttachment(sessionId, {
           ...(filename !== undefined ? { filename } : {}),
@@ -628,10 +663,10 @@ async function routePostureConfigAndAttachmentRequest(
           status: 415,
           code: "UNSUPPORTED_MEDIA_TYPE",
           message:
-            "POST /api/sessions/:id/attachments accepts image/png, image/jpeg, image/webp, image/gif, application/pdf, text/plain, or application/json",
+            "POST /api/sessions/:id/attachments accepts allowed image, video, audio, pdf, markdown, csv, text, or json payloads",
         });
       }
-      const data = await readRawBody(req, MAX_ATTACHMENT_BYTES);
+      const data = await readRawBody(req, getMaxAttachmentBytes(parsedMime));
       const queryFilename = url.searchParams.get("filename")?.trim() || undefined;
       const headerFilename =
         typeof req.headers["x-filename"] === "string" && req.headers["x-filename"].trim().length > 0
@@ -678,12 +713,22 @@ async function routeVaultAndAntigravityRequest(
       rawIncludeSecrets === null
         ? true
         : rawIncludeSecrets.trim().toLowerCase() !== "false" && rawIncludeSecrets.trim() !== "0";
+    const kind = parseVaultKindFilter(url.searchParams.get("kind"));
     const result = await daemon.searchVault({
       query,
       ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
       includeSecrets,
+      kind,
     });
     sendJson(res, 200, { ok: true, ...result });
+    return true;
+  }
+
+  const vaultItemMatch = /^\/api\/vault\/items\/([^/]+)$/.exec(path);
+  if (method === "GET" && vaultItemMatch) {
+    const itemId = safeDecodeParam(vaultItemMatch[1] ?? "");
+    const item = await daemon.getVaultItem(itemId);
+    sendJson(res, 200, { ok: true, item });
     return true;
   }
 

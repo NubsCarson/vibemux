@@ -34,6 +34,7 @@ public struct IOSRootView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.banner?.id)
+        .preferredColorScheme(store.appAppearance.colorScheme)
         .sheet(item: $store.activeSheet) { sheet in
             NavigationStack {
                 switch sheet {
@@ -190,7 +191,7 @@ public struct IOSRootView: View {
                                         } label: {
                                             Label("New", systemImage: "sparkles")
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(VibemuxTheme.violet)
+                                                .foregroundStyle(.secondary)
                                         }
                                         .textCase(nil)
                                     }
@@ -489,46 +490,46 @@ public struct IOSRootView: View {
     private var iosCoordinatorPinnedCard: some View {
         let status = store.coordinatorSession.map { store.effectiveStatus(for: $0) } ?? .idle
         let ctx = store.coordinatorContextSummary
+        let subtitle: String = {
+            var parts = [
+                store.coordinatorBrainBadge,
+                "\(ctx.projects) repo\(ctx.projects == 1 ? "" : "s")",
+                "\(ctx.onlineNodes) online",
+            ]
+            if ctx.sshHosts > 0 {
+                parts.append("\(ctx.sshHosts) SSH")
+            }
+            parts.append(ctx.posture.displayName)
+            return parts.joined(separator: " · ")
+        }()
 
         return HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [VibemuxTheme.cyan.opacity(0.32), VibemuxTheme.violet.opacity(0.26)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                    .frame(width: 40, height: 40)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                     .frame(width: 40, height: 40)
                 Image(systemName: "sparkles")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(VibemuxTheme.cyan)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text("Vibe Coordinator")
                         .font(.headline)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                     StatusDotView(status: status, size: 6)
                 }
 
-                HStack(spacing: 6) {
-                    Text(store.coordinatorBrainBadge)
-                        .font(.caption2.weight(.semibold).monospaced())
-                        .foregroundStyle(VibemuxTheme.cyan)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.cyan.opacity(0.16), in: Capsule())
-                        .fixedSize()
-
-                    Text("\(ctx.projects) repos · \(ctx.onlineNodes) online")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text(subtitle)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
             Spacer(minLength: 4)
@@ -539,17 +540,16 @@ public struct IOSRootView: View {
     }
 
     private func iosDiscoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {
-        let tint = VibemuxTheme.chatSourceColor(for: chat.source)
         let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return HStack(alignment: .center, spacing: 11) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(0.14))
+                    .fill(VibemuxTheme.subtleFill(for: colorScheme))
                     .frame(width: 28, height: 28)
                 Image(systemName: chat.source.sfSymbol)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -566,14 +566,14 @@ public struct IOSRootView: View {
                     }
                     Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                         .font(.caption2)
-                        .foregroundStyle(isLive ? AnyShapeStyle(VibemuxTheme.emerald) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(.tertiary)
                         .fixedSize()
                 }
 
                 HStack(spacing: 5) {
                     Text(chat.source.displayName)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(tint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                     if let project = chat.subtitleLabel {
                         Text("·")
                             .font(.caption2)
@@ -620,10 +620,10 @@ public struct IOSRootView: View {
             if !session.queuedPrompts.isEmpty {
                 Text("\(session.queuedPrompts.count)")
                     .font(.caption2.weight(.semibold).monospaced())
-                    .foregroundStyle(VibemuxTheme.workingBlue)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(VibemuxTheme.workingBlue.opacity(0.14), in: Capsule())
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
                     .fixedSize()
             }
 
@@ -1179,7 +1179,7 @@ private struct IOSSessionDetailView: View {
                         store.toggleWebPreview()
                     } label: {
                         Image(systemName: "globe")
-                            .foregroundStyle(store.showWebPreview ? VibemuxTheme.cyan : .primary)
+                            .foregroundStyle(.primary)
                     }
                     .accessibilityLabel("Live Web Preview")
 
@@ -1197,7 +1197,7 @@ private struct IOSSessionDetailView: View {
                         store.voice.toggleLiveVoice()
                     } label: {
                         Image(systemName: store.voice.isLiveVoiceActive ? "waveform.circle.fill" : "waveform")
-                            .foregroundStyle(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                            .foregroundStyle(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : .primary)
                     }
                     .accessibilityLabel(store.voice.isLiveVoiceActive ? "Close Live Voice" : "Open Live Voice")
 

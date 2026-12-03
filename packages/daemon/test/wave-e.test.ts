@@ -1,5 +1,5 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,12 +7,20 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  MAX_VAULT_BODY_CHARS,
+  MAX_VAULT_SYNTHESIZED_TITLE_CHARS,
+  deriveVaultTitle,
   extractPreviewUrls,
   formatVaultSecretPointerTag,
+  getVaultItem,
   getVaultStatus,
+  parseByteRangeHeader,
   searchVault,
   startDaemonServer,
+  type AttachmentRecord,
   type NodeRecord,
+  type VaultItemDetailResult,
+  type VaultItemResult,
 } from "../src/index.vibe";
 
 const tempDirs: string[] = [];
@@ -288,6 +296,401 @@ describe("Wave E: Nubstack read-only vault integration", () => {
     } finally {
       await running.close();
       await mockNubstack.close();
+    }
+  });
+
+  test("synthesizes clean human titles, strips XML noise, ranks NoteItems first, deduplicates threads, and serves GET /api/vault/items/:id", async () => {
+    const dir = createTempDir("vibemux-vault-quality-");
+    const dbPath = join(dir, "nubstack.db");
+    const canaries = createSyntheticNubstackDb(dbPath);
+    const db = new DatabaseSync(dbPath);
+    try {
+      const baseTs = Date.now();
+      const insertItem = db.prepare(
+        `INSERT INTO items (item_id, thread_id, space, kind, source_id, title, body, logical_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertFts = db.prepare(
+        `INSERT INTO items_fts (item_id, title, body, author_name, source_id, space, logical_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      const noteBody =
+        `# Release Architecture\n\nKeep secret ${canaries.rawSecretCanary} out of previews.\n\n` +
+        "A".repeat(MAX_VAULT_BODY_CHARS + 500);
+      insertItem.run(
+        "note-human-1",
+        "thr-notes-1",
+        "Notes",
+        "NoteItem",
+        "antigravity",
+        "release-architecture.md",
+        noteBody,
+        "notes/release-architecture.md",
+        baseTs - 10_000,
+      );
+      insertFts.run(
+        "note-human-1",
+        "release-architecture.md",
+        noteBody,
+        "Operator",
+        "antigravity",
+        "Notes",
+        "notes/release-architecture.md",
+      );
+
+      for (let i = 0; i < 6; i += 1) {
+        const turnBody =
+          `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n` +
+          `<SYSTEM_MESSAGE>hidden system block ${String(i)}</SYSTEM_MESSAGE>\n` +
+          `<USER_REQUEST>\nFix HTTP range streaming for mobile playback turn ${String(i)}. Additional context here.\n</USER_REQUEST>\n` +
+          `<ADDITIONAL_METADATA>The current local time is 2026-12-01.</ADDITIONAL_METADATA>\n` +
+          `<CONTEXT_SUMMARY>internal summary</CONTEXT_SUMMARY>\n` +
+          `<tool_call>{"name":"read_file"}</tool_call>`;
+        insertItem.run(
+          `agy-turn-${String(i)}`,
+          "antigravity:6603ef1f-thread",
+          "Dev",
+          "CodingSessionItem",
+          "antigravity",
+          `Antigravity 6603ef1f #${String(1250 + i)}`,
+          turnBody,
+          "antigravity/6603ef1f/transcript.jsonl",
+          baseTs + 1000 + i,
+        );
+        insertFts.run(
+          `agy-turn-${String(i)}`,
+          `Antigravity 6603ef1f #${String(1250 + i)}`,
+          turnBody,
+          "Operator",
+          "antigravity",
+          "Dev",
+          "antigravity/6603ef1f/transcript.jsonl",
+        );
+      }
+
+      const codexBody =
+        `<CONTEXT_SUMMARY>ignored summary</CONTEXT_SUMMARY>\n` +
+        `Verified Tailscale relay with token ${canaries.rawSecretCanary} across all worker nodes. Next step is deployment.`;
+      insertItem.run(
+        "codex-turn-1",
+        "codex:01a1a8e4-thread",
+        "Dev",
+        "CodingSessionItem",
+        "codex",
+        "Codex 01a1a8e4-61c (user)",
+        codexBody,
+        "codex/2026/12/rollout-2026-12-01.jsonl",
+        baseTs + 500,
+      );
+      insertFts.run(
+        "codex-turn-1",
+        "Codex 01a1a8e4-61c (user)",
+        codexBody,
+        "Operator",
+        "codex",
+        "Dev",
+        "codex/2026/12/rollout-2026-12-01.jsonl",
+      );
+
+      insertItem.run(
+        "claude-stub-fallback",
+        "claude:99aabbcc-thread",
+        "Dev",
+        "CodingSessionItem",
+        "claude",
+        "Claude 99aabbcc #4",
+        "<SYSTEM_MESSAGE>only internal noise</SYSTEM_MESSAGE>",
+        "docs/audio-guide.md",
+        baseTs + 100,
+      );
+      insertFts.run(
+        "claude-stub-fallback",
+        "Claude 99aabbcc #4",
+        "<SYSTEM_MESSAGE>only internal noise</SYSTEM_MESSAGE>",
+        "Operator",
+        "claude",
+        "Dev",
+        "docs/audio-guide.md",
+      );
+    } finally {
+      db.close();
+    }
+
+    expect(
+      deriveVaultTitle(
+        "Antigravity 6603ef1f #1250",
+        "<SYSTEM_MESSAGE>drop</SYSTEM_MESSAGE>\n<USER_REQUEST>\nShip clean vault search titles.\n</USER_REQUEST>",
+        "antigravity/6603ef1f/transcript.jsonl",
+        "Antigravity",
+        "fallback-id",
+      ),
+    ).toBe("Ship clean vault search titles.");
+    expect(
+      deriveVaultTitle("Claude 99aabbcc #4", "<SYSTEM_MESSAGE>drop</SYSTEM_MESSAGE>", "docs/audio-guide.md", "Claude", "id"),
+    ).toBe("audio-guide.md");
+    expect(
+      deriveVaultTitle(
+        "Codex 01a1a8e4-61c (user)",
+        "<SYSTEM_MESSAGE>drop</SYSTEM_MESSAGE>",
+        "codex/2026/12/rollout-2026-12-01-abc.jsonl",
+        "Codex",
+        "id",
+      ),
+    ).toBe("Codex");
+
+    const token = "vault-preview-bearer-token-42";
+    const running = await startDaemonServer({
+      dataDir: join(dir, "daemon"),
+      host: "0.0.0.0",
+      port: 0,
+      token,
+      harnessesOverride: [{ id: "shell", available: true }],
+      nubstackDbPath: dbPath,
+      probeNubstackDaemon: false,
+    });
+    const baseUrl = `http://127.0.0.1:${String(running.port)}`;
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    try {
+      const browseAllRes = await fetch(`${baseUrl}/api/vault/search?kind=all&limit=12`, { headers: authHeaders });
+      expect(browseAllRes.status).toBe(200);
+      const browseAll = (await browseAllRes.json()) as {
+        readonly ok: true;
+        readonly items: readonly VaultItemResult[];
+      };
+
+      expect(browseAll.items.length).toBeGreaterThanOrEqual(4);
+      expect(browseAll.items[0]?.kindLabel).toBe("Note");
+      expect(browseAll.items[1]?.kindLabel).toBe("Note");
+
+      const agyItems = browseAll.items.filter((item) => item.threadId === "antigravity:6603ef1f-thread");
+      expect(agyItems).toHaveLength(1);
+      expect(agyItems[0]?.kindLabel).toBe("Antigravity");
+      expect(agyItems[0]?.title).not.toMatch(/^Antigravity\s+6603ef1f/i);
+      expect(agyItems[0]?.title).toContain("Fix HTTP range streaming for mobile playback");
+      expect((agyItems[0]?.title ?? "").length).toBeLessThanOrEqual(MAX_VAULT_SYNTHESIZED_TITLE_CHARS);
+      expect(agyItems[0]?.snippet).not.toContain("<SYSTEM_MESSAGE>");
+      expect(agyItems[0]?.snippet).not.toContain("<USER_REQUEST>");
+      expect(agyItems[0]?.snippet).not.toContain("<ADDITIONAL_METADATA>");
+      expect(agyItems[0]?.snippet).not.toContain("<CONTEXT_SUMMARY>");
+      expect(agyItems[0]?.snippet).not.toContain("<tool_call>");
+      expect(agyItems[0]?.createdAt).toBeTypeOf("number");
+
+      const codexItem = browseAll.items.find((item) => item.id === "codex-turn-1");
+      expect(codexItem?.kindLabel).toBe("Codex");
+      expect(codexItem?.title).not.toMatch(/^Codex\s+01a1a8e4/i);
+      expect(codexItem?.title).toContain("Verified Tailscale relay");
+      expect(codexItem?.title).not.toContain(canaries.rawSecretCanary);
+      expect(codexItem?.snippet).not.toContain(canaries.rawSecretCanary);
+
+      const notesOnlyRes = await fetch(`${baseUrl}/api/vault/search?kind=notes&limit=12`, { headers: authHeaders });
+      expect(notesOnlyRes.status).toBe(200);
+      const notesOnly = (await notesOnlyRes.json()) as { readonly items: readonly VaultItemResult[] };
+      expect(notesOnly.items).toHaveLength(2);
+      expect(notesOnly.items.every((item) => item.kindLabel === "Note")).toBe(true);
+
+      const chatsOnlyRes = await fetch(`${baseUrl}/api/vault/search?kind=chats&limit=12`, { headers: authHeaders });
+      expect(chatsOnlyRes.status).toBe(200);
+      const chatsOnly = (await chatsOnlyRes.json()) as { readonly items: readonly VaultItemResult[] };
+      expect(chatsOnly.items.every((item) => item.kind === "CodingSessionItem")).toBe(true);
+      expect(chatsOnly.items.filter((item) => item.threadId === "antigravity:6603ef1f-thread")).toHaveLength(1);
+
+      const searchDedupRes = await fetch(`${baseUrl}/api/vault/search?q=range%20streaming&kind=chats&limit=12`, {
+        headers: authHeaders,
+      });
+      expect(searchDedupRes.status).toBe(200);
+      const searchDedup = (await searchDedupRes.json()) as { readonly items: readonly VaultItemResult[] };
+      expect(searchDedup.items.length).toBeGreaterThanOrEqual(1);
+      expect(searchDedup.items.length).toBeLessThanOrEqual(2);
+
+      const unauthItemRes = await fetch(`${baseUrl}/api/vault/items/note-human-1`);
+      expect(unauthItemRes.status).toBe(401);
+
+      const itemRes = await fetch(`${baseUrl}/api/vault/items/note-human-1`, { headers: authHeaders });
+      expect(itemRes.status).toBe(200);
+      const itemRawText = await itemRes.text();
+      expect(itemRawText).not.toContain(canaries.ivCanary);
+      expect(itemRawText).not.toContain(canaries.tagCanary);
+      expect(itemRawText).not.toContain(canaries.ciphertextCanary);
+      expect(itemRawText).not.toContain(canaries.rawSecretCanary);
+      const itemPayload = JSON.parse(itemRawText) as { readonly ok: true; readonly item: VaultItemDetailResult };
+      expect(itemPayload.ok).toBe(true);
+      expect(itemPayload.item.id).toBe("note-human-1");
+      expect(itemPayload.item.kindLabel).toBe("Note");
+      expect(itemPayload.item.threadId).toBe("thr-notes-1");
+      expect(itemPayload.item.body.length).toBeLessThanOrEqual(MAX_VAULT_BODY_CHARS);
+      expect(itemPayload.item.body).toContain("# Release Architecture");
+
+      const chatPreviewRes = await fetch(`${baseUrl}/api/vault/items/agy-turn-5`, { headers: authHeaders });
+      expect(chatPreviewRes.status).toBe(200);
+      const chatPreview = (await chatPreviewRes.json()) as { readonly ok: true; readonly item: VaultItemDetailResult };
+      expect(chatPreview.item.title).toContain("Fix HTTP range streaming for mobile playback turn 5.");
+      expect(chatPreview.item.body).not.toContain("<SYSTEM_MESSAGE>");
+      expect(chatPreview.item.body).not.toContain("<tool_call>");
+      expect(chatPreview.item.body).toContain("Fix HTTP range streaming for mobile playback turn 5.");
+
+      const missingItemRes = await fetch(`${baseUrl}/api/vault/items/does-not-exist`, { headers: authHeaders });
+      expect(missingItemRes.status).toBe(404);
+      const missingBody = (await missingItemRes.json()) as { readonly code?: string };
+      expect(missingBody.code).toBe("NOT_FOUND");
+      expect(getVaultItem("cred-tailscale-oauth", { dbPath })).toBeUndefined();
+    } finally {
+      await running.close();
+    }
+  });
+});
+
+describe("Wave E: Rich Media Video/Audio/Document Attachments & HTTP Range Streaming", () => {
+  test("parses RFC 9110 byte ranges strictly", () => {
+    expect(parseByteRangeHeader(undefined, 100)).toEqual({ kind: "none" });
+    expect(parseByteRangeHeader("bytes=0-1", 100)).toEqual({ kind: "range", start: 0, end: 1 });
+    expect(parseByteRangeHeader("bytes=10-", 100)).toEqual({ kind: "range", start: 10, end: 99 });
+    expect(parseByteRangeHeader("bytes=-12", 100)).toEqual({ kind: "range", start: 88, end: 99 });
+    expect(parseByteRangeHeader("bytes=90-500", 100)).toEqual({ kind: "range", start: 90, end: 99 });
+    expect(parseByteRangeHeader("bytes=100-120", 100)).toEqual({ kind: "unsatisfiable" });
+    expect(parseByteRangeHeader("bytes=50-20", 100)).toEqual({ kind: "unsatisfiable" });
+    expect(parseByteRangeHeader("bytes=abc-def", 100)).toEqual({ kind: "unsatisfiable" });
+  });
+
+  test("uploads video/audio/heic/docs with kind labels, serves 206 Partial Content and HEAD, and rejects executables with 415", async () => {
+    const dir = createTempDir("vibemux-media-attach-");
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const token = "media-range-bearer-token-99";
+    const running = await startDaemonServer({
+      dataDir: join(dir, "daemon"),
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      harnessesOverride: [{ id: "shell", available: true }],
+    });
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    try {
+      await running.daemon.registerProject({ id: "media-proj", name: "Media Proj", rootPath: repoDir, harness: "shell" });
+
+      const videoPayload = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "utf8");
+      const videoRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?filename=demo-clip.mp4`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "video/mp4" },
+        body: videoPayload,
+      });
+      expect(videoRes.status).toBe(201);
+      const uploadedVideo = (await videoRes.json()) as { readonly ok: true; readonly attachment: AttachmentRecord };
+      expect(uploadedVideo.attachment.kind).toBe("video");
+      expect(uploadedVideo.attachment.mimeType).toBe("video/mp4");
+      expect(uploadedVideo.attachment.filename).toBe("demo-clip.mp4");
+      expect(uploadedVideo.attachment.bytes).toBe(videoPayload.length);
+
+      const headRes = await fetch(`${running.url}${uploadedVideo.attachment.url}`, {
+        method: "HEAD",
+        headers: authHeaders,
+      });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+      expect(headRes.headers.get("content-length")).toBe(String(videoPayload.length));
+      expect(headRes.headers.get("content-type")).toBe("video/mp4");
+      expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+      const probeRangeRes = await fetch(`${running.url}${uploadedVideo.attachment.url}`, {
+        method: "GET",
+        headers: { ...authHeaders, range: "bytes=0-1" },
+      });
+      expect(probeRangeRes.status).toBe(206);
+      expect(probeRangeRes.headers.get("accept-ranges")).toBe("bytes");
+      expect(probeRangeRes.headers.get("content-range")).toBe(`bytes 0-1/${String(videoPayload.length)}`);
+      expect(probeRangeRes.headers.get("content-length")).toBe("2");
+      expect(await probeRangeRes.text()).toBe("01");
+
+      const midRangeRes = await fetch(`${running.url}${uploadedVideo.attachment.url}`, {
+        method: "GET",
+        headers: { ...authHeaders, range: "bytes=10-15" },
+      });
+      expect(midRangeRes.status).toBe(206);
+      expect(midRangeRes.headers.get("content-range")).toBe(`bytes 10-15/${String(videoPayload.length)}`);
+      expect(await midRangeRes.text()).toBe("ABCDEF");
+
+      const suffixRangeRes = await fetch(`${running.url}${uploadedVideo.attachment.url}`, {
+        method: "GET",
+        headers: { ...authHeaders, range: "bytes=-6" },
+      });
+      expect(suffixRangeRes.status).toBe(206);
+      expect(suffixRangeRes.headers.get("content-range")).toBe(
+        `bytes ${String(videoPayload.length - 6)}-${String(videoPayload.length - 1)}/${String(videoPayload.length)}`,
+      );
+      expect(await suffixRangeRes.text()).toBe("uvwxyz");
+
+      const badRangeRes = await fetch(`${running.url}${uploadedVideo.attachment.url}`, {
+        method: "GET",
+        headers: { ...authHeaders, range: "bytes=9999-10000" },
+      });
+      expect(badRangeRes.status).toBe(416);
+      expect(badRangeRes.headers.get("content-range")).toBe(`bytes */${String(videoPayload.length)}`);
+
+      const audioRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?filename=voice.mp3`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "audio/mpeg" },
+        body: Buffer.from("ID3mockmp3data", "utf8"),
+      });
+      expect(audioRes.status).toBe(201);
+      expect(((await audioRes.json()) as { readonly attachment: AttachmentRecord }).attachment.kind).toBe("audio");
+
+      const heicRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?filename=photo.heic`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "image/heic" },
+        body: Buffer.from("heic-bytes", "utf8"),
+      });
+      expect(heicRes.status).toBe(201);
+      expect(((await heicRes.json()) as { readonly attachment: AttachmentRecord }).attachment.kind).toBe("image");
+
+      const mdRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?filename=readme.md`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "text/markdown" },
+        body: Buffer.from("# Spec\n", "utf8"),
+      });
+      expect(mdRes.status).toBe(201);
+      expect(((await mdRes.json()) as { readonly attachment: AttachmentRecord }).attachment.kind).toBe("file");
+
+      const jsonEnvelopeFileRes = await fetch(`${running.url}/api/sessions/media-proj/attachments`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          filename: "config.json",
+          mimeType: "application/json",
+          dataBase64: Buffer.from('{"ok":true}', "utf8").toString("base64"),
+        }),
+      });
+      expect(jsonEnvelopeFileRes.status).toBe(201);
+      const uploadedJsonDoc = (await jsonEnvelopeFileRes.json()) as { readonly attachment: AttachmentRecord };
+      expect(uploadedJsonDoc.attachment.kind).toBe("file");
+      expect(uploadedJsonDoc.attachment.mimeType).toBe("application/json");
+
+      const rawJsonFileRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?raw=1&filename=raw.json`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: '{"raw":1}',
+      });
+      expect(rawJsonFileRes.status).toBe(201);
+      expect(((await rawJsonFileRes.json()) as { readonly attachment: AttachmentRecord }).attachment.kind).toBe("file");
+
+      const listRes = await fetch(`${running.url}/api/sessions/media-proj/attachments`, { headers: authHeaders });
+      expect(listRes.status).toBe(200);
+      const listed = (await listRes.json()) as { readonly attachments: readonly AttachmentRecord[] };
+      expect(listed.attachments.map((entry) => entry.kind)).toEqual(["video", "audio", "image", "file", "file", "file"]);
+
+      for (const forbiddenMime of ["application/x-msdownload", "application/x-sh", "text/html", "image/svg+xml"]) {
+        const rejectedRes = await fetch(`${running.url}/api/sessions/media-proj/attachments?filename=bad.bin`, {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": forbiddenMime },
+          body: Buffer.from("forbidden", "utf8"),
+        });
+        expect(rejectedRes.status).toBe(415);
+        const rejectedBody = (await rejectedRes.json()) as { readonly code?: string };
+        expect(rejectedBody.code).toBe("UNSUPPORTED_MEDIA_TYPE");
+      }
+    } finally {
+      await running.close();
     }
   });
 });

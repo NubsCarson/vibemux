@@ -61,28 +61,28 @@ function resolveStatusMeta(
         label: interrupted ? "Interrupted · Listening…" : "Listening…",
         tone: "ok",
         pulse: true,
-        pillClass: "border-ok/25 bg-ok/12 text-ok",
+        pillClass: "border-foreground/10 bg-foreground/5 text-foreground",
       };
     case "VoiceLiveThinking":
       return {
         label: "Thinking…",
-        tone: "info",
+        tone: "muted",
         pulse: true,
-        pillClass: "border-info/25 bg-info/12 text-info",
+        pillClass: "border-foreground/10 bg-foreground/5 text-foreground",
       };
     case "VoiceLiveSpeaking":
       return {
         label: "Speaking…",
-        tone: "primary",
+        tone: "ok",
         pulse: true,
-        pillClass: "border-primary/25 bg-primary/12 text-primary",
+        pillClass: "border-foreground/10 bg-foreground/5 text-foreground",
       };
     case "VoiceDictating":
       return {
         label: "Dictating…",
         tone: "ok",
         pulse: true,
-        pillClass: "border-ok/25 bg-ok/12 text-ok",
+        pillClass: "border-foreground/10 bg-foreground/5 text-foreground",
       };
     case "VoiceIdle": {
       if (error) {
@@ -90,13 +90,13 @@ function resolveStatusMeta(
           label: "Attention",
           tone: "destructive",
           pulse: false,
-          pillClass: "border-destructive/25 bg-destructive/12 text-destructive",
+          pillClass: "border-destructive/25 bg-destructive/10 text-destructive",
         };
       }
       if (healthLoading && !health) {
         return {
           label: "Connecting…",
-          tone: "info",
+          tone: "muted",
           pulse: true,
           pillClass: "border-foreground/10 bg-foreground/5 text-muted-foreground",
         };
@@ -106,10 +106,15 @@ function resolveStatusMeta(
           label: "Offline",
           tone: "warn",
           pulse: false,
-          pillClass: "border-warn/25 bg-warn/12 text-warn",
+          pillClass: "border-warn/25 bg-warn/10 text-warn",
         };
       }
-      return { label: "Ready", tone: "ok", pulse: false, pillClass: "border-ok/20 bg-ok/10 text-ok" };
+      return {
+        label: "Ready",
+        tone: "ok",
+        pulse: false,
+        pillClass: "border-foreground/10 bg-foreground/5 text-muted-foreground",
+      };
     }
     default: {
       const exhaustive: never = voicePhase;
@@ -122,11 +127,10 @@ function resolveMeterToneClass(voicePhase: VoicePhase, hasError: boolean): strin
   switch (voicePhase) {
     case "VoiceLiveListening":
     case "VoiceDictating":
-      return "text-ok";
-    case "VoiceLiveThinking":
-      return "text-info motion-safe:animate-pulse";
     case "VoiceLiveSpeaking":
-      return "text-primary";
+      return "text-foreground/80";
+    case "VoiceLiveThinking":
+      return "text-muted-foreground motion-safe:animate-pulse";
     case "VoiceIdle":
       return hasError ? "text-destructive/55" : "text-foreground/25";
     default: {
@@ -285,7 +289,7 @@ function VoiceModeControlsRow({
             focusRing,
             "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
             handsFree
-              ? "border-info/30 bg-info/15 text-info"
+              ? "border-foreground/15 bg-foreground/10 text-foreground"
               : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
           )}
         >
@@ -293,7 +297,7 @@ function VoiceModeControlsRow({
             aria-hidden
             className={cn(
               "size-1.5 shrink-0 rounded-full transition-colors",
-              handsFree ? "bg-info" : "bg-muted-foreground/45",
+              handsFree ? "bg-foreground" : "bg-muted-foreground/45",
             )}
           />
           <span>Hands-Free</span>
@@ -307,7 +311,7 @@ function VoiceModeControlsRow({
             focusRing,
             "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
             autoSend
-              ? "border-primary/30 bg-primary/15 text-primary"
+              ? "border-foreground/15 bg-foreground/10 text-foreground"
               : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
           )}
         >
@@ -315,7 +319,7 @@ function VoiceModeControlsRow({
             aria-hidden
             className={cn(
               "size-1.5 shrink-0 rounded-full transition-colors",
-              autoSend ? "bg-primary" : "bg-muted-foreground/45",
+              autoSend ? "bg-foreground" : "bg-muted-foreground/45",
             )}
           />
           <span>Auto-Send</span>
@@ -329,7 +333,7 @@ function VoiceModeControlsRow({
             focusRing,
             "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7",
             autoSpeakReplies
-              ? "border-ok/30 bg-ok/15 text-ok"
+              ? "border-foreground/15 bg-foreground/10 text-foreground"
               : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
           )}
         >
@@ -337,7 +341,7 @@ function VoiceModeControlsRow({
             aria-hidden
             className={cn(
               "size-1.5 shrink-0 rounded-full transition-colors",
-              autoSpeakReplies ? "bg-ok" : "bg-muted-foreground/45",
+              autoSpeakReplies ? "bg-foreground" : "bg-muted-foreground/45",
             )}
           />
           <span>Speak Replies</span>

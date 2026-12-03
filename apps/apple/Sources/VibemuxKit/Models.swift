@@ -1739,18 +1739,55 @@ public struct SessionResizeResponse: Codable, Sendable, Hashable {
     }
 }
 
+public enum AttachmentKind: String, Codable, Sendable, Hashable {
+    case image
+    case video
+    case audio
+    case file
+
+    public static func infer(from mimeType: String) -> AttachmentKind {
+        let lower = mimeType.lowercased()
+        if lower.hasPrefix("image/") { return .image }
+        if lower.hasPrefix("video/") { return .video }
+        if lower.hasPrefix("audio/") { return .audio }
+        return .file
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .image: "photo"
+        case .video: "video"
+        case .audio: "waveform"
+        case .file: "doc"
+        }
+    }
+}
+
 public struct AttachmentRecord: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let sessionId: String
     public let filename: String
     public let mimeType: String
+    public let kind: AttachmentKind
     public let bytes: Int
     public let path: String
     public let url: String
     public let createdAt: Double
 
     public var isImage: Bool {
-        mimeType.lowercased().hasPrefix("image/")
+        kind == .image || mimeType.lowercased().hasPrefix("image/")
+    }
+
+    public var isVideo: Bool {
+        kind == .video || mimeType.lowercased().hasPrefix("video/")
+    }
+
+    public var isAudio: Bool {
+        kind == .audio || mimeType.lowercased().hasPrefix("audio/")
+    }
+
+    public var sfSymbol: String {
+        kind.sfSymbol
     }
 
     public var formattedBytes: String {
@@ -1764,7 +1801,12 @@ public struct AttachmentRecord: Codable, Sendable, Hashable, Identifiable {
     }
 
     public var promptTag: String {
-        "[Attached image: \(path)]"
+        switch kind {
+        case .image: "[Attached image: \(path)]"
+        case .video: "[Attached video: \(path)]"
+        case .audio: "[Attached audio: \(path)]"
+        case .file: "[Attached file: \(path)]"
+        }
     }
 
     public init(
@@ -1775,16 +1817,109 @@ public struct AttachmentRecord: Codable, Sendable, Hashable, Identifiable {
         bytes: Int,
         path: String,
         url: String,
-        createdAt: Double
+        createdAt: Double,
+        kind: AttachmentKind? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
         self.filename = filename
         self.mimeType = mimeType
+        self.kind = kind ?? AttachmentKind.infer(from: mimeType)
         self.bytes = bytes
         self.path = path
         self.url = url
         self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sessionId
+        case filename
+        case mimeType
+        case kind
+        case bytes
+        case path
+        case url
+        case createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.filename = try c.decode(String.self, forKey: .filename)
+        let mime = try c.decode(String.self, forKey: .mimeType)
+        self.mimeType = mime
+        self.kind = (try? c.decodeIfPresent(AttachmentKind.self, forKey: .kind)) ?? AttachmentKind.infer(from: mime)
+        self.bytes = try c.decode(Int.self, forKey: .bytes)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.url = try c.decode(String.self, forKey: .url)
+        self.createdAt = try c.decode(Double.self, forKey: .createdAt)
+    }
+}
+
+public struct AttachmentReferenceMatch: Sendable, Equatable, Hashable {
+    public let kindLabel: String
+    public let path: String
+    public let rawTag: String
+
+    public init(kindLabel: String, path: String, rawTag: String) {
+        self.kindLabel = kindLabel
+        self.path = path
+        self.rawTag = rawTag
+    }
+}
+
+public enum AttachmentReferenceParser {
+    private static let pattern = #"\[Attached\s+(image|video|audio|file):\s*([^\]]+)\]"#
+
+    public static func extractReferences(from text: String) -> [AttachmentReferenceMatch] {
+        guard text.contains("[Attached "),
+              let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        else { return [] }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        return matches.compactMap { match in
+            guard match.numberOfRanges >= 3 else { return nil }
+            let kindLabel = nsText.substring(with: match.range(at: 1)).lowercased()
+            let path = nsText.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTag = nsText.substring(with: match.range)
+            guard !path.isEmpty else { return nil }
+            return AttachmentReferenceMatch(kindLabel: kindLabel, path: path, rawTag: rawTag)
+        }
+    }
+
+    public static func strippingReferences(from text: String) -> String {
+        guard text.contains("[Attached "),
+              let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        return stripped
+            .replacingOccurrences(of: "\n\n\n", with: "\n\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func resolveAttachments(
+        from text: String,
+        available: [AttachmentRecord]
+    ) -> [AttachmentRecord] {
+        let refs = extractReferences(from: text)
+        guard !refs.isEmpty, !available.isEmpty else { return [] }
+        var seen = Set<String>()
+        var resolved: [AttachmentRecord] = []
+        for ref in refs {
+            let refBasename = URL(fileURLWithPath: ref.path).lastPathComponent
+            if let match = available.first(where: {
+                $0.path == ref.path
+                    || (!refBasename.isEmpty && ($0.filename == refBasename || URL(fileURLWithPath: $0.path).lastPathComponent == refBasename))
+            }) {
+                if seen.insert(match.id).inserted {
+                    resolved.append(match)
+                }
+            }
+        }
+        return resolved
     }
 }
 
@@ -2943,21 +3078,43 @@ public struct VaultStatusResponse: Codable, Sendable, Hashable {
     }
 }
 
+public enum VaultSearchKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case all
+    case notes
+    case chats
+
+    public var id: String { rawValue }
+}
+
 public struct VaultItemRecord: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let title: String
     public let snippet: String
     public let kind: String
+    public let kindLabel: String?
     public let space: String
     public let sourceId: String
     public let logicalPath: String
+    public let threadId: String?
+    public let createdAt: Double?
 
     public var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         let pathTrimmed = logicalPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pathTrimmed.isEmpty { return pathTrimmed }
+        if !pathTrimmed.isEmpty { return URL(fileURLWithPath: pathTrimmed).lastPathComponent }
         return id
+    }
+
+    public var displayKindLabel: String {
+        if let label = kindLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        let lower = kind.lowercased()
+        if lower.contains("note") { return "Note" }
+        if lower.contains("codingsession") || lower.contains("chat") { return "Chat" }
+        if lower.contains("file") || lower.contains("doc") { return "File" }
+        return kind.isEmpty ? "Memory" : kind
     }
 
     public var contextPromptLine: String {
@@ -2982,15 +3139,21 @@ public struct VaultItemRecord: Codable, Sendable, Hashable, Identifiable {
         kind: String,
         space: String,
         sourceId: String,
-        logicalPath: String
+        logicalPath: String,
+        kindLabel: String? = nil,
+        threadId: String? = nil,
+        createdAt: Double? = nil
     ) {
         self.id = id
         self.title = title
         self.snippet = snippet
         self.kind = kind
+        self.kindLabel = kindLabel
         self.space = space
         self.sourceId = sourceId
         self.logicalPath = logicalPath
+        self.threadId = threadId
+        self.createdAt = createdAt
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2998,9 +3161,12 @@ public struct VaultItemRecord: Codable, Sendable, Hashable, Identifiable {
         case title
         case snippet
         case kind
+        case kindLabel
         case space
         case sourceId
         case logicalPath
+        case threadId
+        case createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -3009,9 +3175,111 @@ public struct VaultItemRecord: Codable, Sendable, Hashable, Identifiable {
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
         self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.kindLabel = try c.decodeIfPresent(String.self, forKey: .kindLabel)
         self.space = try c.decodeIfPresent(String.self, forKey: .space) ?? ""
         self.sourceId = try c.decodeIfPresent(String.self, forKey: .sourceId) ?? ""
         self.logicalPath = try c.decodeIfPresent(String.self, forKey: .logicalPath) ?? ""
+        self.threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
+    }
+}
+
+public struct VaultItemDetailRecord: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let body: String
+    public let snippet: String
+    public let kind: String
+    public let kindLabel: String?
+    public let space: String
+    public let sourceId: String
+    public let logicalPath: String
+    public let threadId: String?
+    public let createdAt: Double?
+
+    public var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let pathTrimmed = logicalPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pathTrimmed.isEmpty { return URL(fileURLWithPath: pathTrimmed).lastPathComponent }
+        return id
+    }
+
+    public var displayKindLabel: String {
+        if let label = kindLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        return asVaultItemRecord.displayKindLabel
+    }
+
+    public var asVaultItemRecord: VaultItemRecord {
+        VaultItemRecord(
+            id: id,
+            title: title,
+            snippet: snippet.isEmpty ? String(body.prefix(240)) : snippet,
+            kind: kind,
+            space: space,
+            sourceId: sourceId,
+            logicalPath: logicalPath,
+            kindLabel: kindLabel,
+            threadId: threadId,
+            createdAt: createdAt
+        )
+    }
+
+    public init(
+        id: String,
+        title: String,
+        body: String,
+        snippet: String = "",
+        kind: String = "",
+        kindLabel: String? = nil,
+        space: String = "",
+        sourceId: String = "",
+        logicalPath: String = "",
+        threadId: String? = nil,
+        createdAt: Double? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.snippet = snippet
+        self.kind = kind
+        self.kindLabel = kindLabel
+        self.space = space
+        self.sourceId = sourceId
+        self.logicalPath = logicalPath
+        self.threadId = threadId
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, body, snippet, kind, kindLabel, space, sourceId, logicalPath, threadId, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        self.snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.kindLabel = try c.decodeIfPresent(String.self, forKey: .kindLabel)
+        self.space = try c.decodeIfPresent(String.self, forKey: .space) ?? ""
+        self.sourceId = try c.decodeIfPresent(String.self, forKey: .sourceId) ?? ""
+        self.logicalPath = try c.decodeIfPresent(String.self, forKey: .logicalPath) ?? ""
+        self.threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
+    }
+}
+
+public struct VaultItemDetailResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let item: VaultItemDetailRecord
+
+    public init(ok: Bool = true, item: VaultItemDetailRecord) {
+        self.ok = ok
+        self.item = item
     }
 }
 

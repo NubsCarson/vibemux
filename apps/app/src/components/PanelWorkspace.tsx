@@ -82,7 +82,7 @@ function PromptQueueStrip({
               variant="ghost"
               size="sm"
               aria-label={`Steer queued prompt ${index + 1}`}
-              className="min-h-11 whitespace-nowrap rounded-full px-2 text-xs text-primary hover:bg-foreground/8 hover:text-primary sm:h-6 sm:min-h-0"
+              className="min-h-11 whitespace-nowrap rounded-full px-2 text-xs text-foreground transition-colors hover:bg-foreground/8 sm:h-6 sm:min-h-0"
               loading={busyAction === `steer:${sessionId}:${item.id}`}
               onClick={() => onSteer(item.id)}
             >
@@ -211,6 +211,8 @@ function SecondarySplitPane({
           alive={session.alive}
           viewMode={splitViewMode}
           ariaLabel="Split session terminal output"
+          sessionAttachments={state.sessionAttachmentsBySession[session.id] ?? []}
+          attachmentBlobUrlById={state.attachmentBlobUrlById}
           onChangeViewMode={setSplitViewMode}
           onBrowseHistory={store.markBrowsingHistory}
           onFollowBottom={store.markFollowBottom}
@@ -505,6 +507,8 @@ function PrimaryWorkspacePane({
           alive={activeSession.alive}
           viewMode={viewMode}
           searchOpen={searchOpen}
+          sessionAttachments={state.sessionAttachmentsBySession[activeSession.id] ?? []}
+          attachmentBlobUrlById={state.attachmentBlobUrlById}
           onCloseSearch={onCloseSearch}
           onChangeViewMode={onChangeViewMode}
           onBrowseHistory={store.markBrowsingHistory}
@@ -512,7 +516,7 @@ function PrimaryWorkspacePane({
         />
       )}
 
-      <div className="shrink-0 px-4 pt-1 pb-4 sm:px-6 sm:pb-5">
+      <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6 sm:pb-5">
         <div className="mx-auto w-full max-w-3xl">
           <PromptQueueStrip
             sessionId={activeSession.id}
@@ -698,7 +702,9 @@ export function PanelWorkspace({
           role={oscState === "blocked" ? "alert" : "status"}
           className={cn(
             "flex shrink-0 items-center gap-2 border-b border-foreground/8 border-l-2 px-4 py-1.5 font-mono text-xs text-foreground backdrop-blur-sm sm:px-6",
-            oscState === "blocked" ? "border-l-warn bg-warn/10" : "border-l-warn bg-warn/5",
+            oscState === "blocked"
+              ? "border-l-warn bg-warn/10"
+              : "border-l-foreground/25 bg-foreground/5",
           )}
         >
           <span className="truncate">{activeSession.oscMessage}</span>

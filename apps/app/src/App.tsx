@@ -138,7 +138,7 @@ function MobileTopBar({
         ) : (
           <div className="flex items-center gap-2">
             <StatusDot
-              tone={connecting ? "info" : "warn"}
+              tone={connecting ? "muted" : "warn"}
               label={connecting ? "Daemon Connecting" : "Daemon Offline"}
               pulse={refreshing || connecting}
             />
@@ -146,8 +146,9 @@ function MobileTopBar({
           </div>
         )}
         {paired ? (
-          <span className="shrink-0 rounded-full bg-ok/15 px-2 py-0.5 font-mono text-xs text-ok">
-            Paired
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-foreground/10 bg-foreground/5 px-2 py-0.5 font-mono text-xs text-muted-foreground">
+            <StatusDot tone="ok" label="Paired session" />
+            <span>Paired</span>
           </span>
         ) : null}
       </div>
@@ -660,7 +661,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     <div
       ref={shortcutRef}
       className={cn(
-        "flex h-dvh overflow-hidden bg-background bg-linear-to-br from-primary/5 via-background to-info/5 text-foreground",
+        "flex h-dvh overflow-hidden bg-background text-foreground",
         isDesktop ? "flex-row" : "flex-col",
       )}
     >

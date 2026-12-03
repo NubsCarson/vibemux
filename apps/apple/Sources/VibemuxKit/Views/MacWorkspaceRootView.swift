@@ -38,15 +38,21 @@ public struct MacWorkspaceRootView: View {
                         HSplitView {
                             detailMainContent
                                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                                .background(VibemuxTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
 
                             WebPreviewPaneView(store: store, isSheet: false)
                                 .frame(minWidth: 340, idealWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                                .background(VibemuxTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     } else {
                         detailMainContent
+                            .background(VibemuxTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
                     }
                 }
+                .animation(VibemuxMotion.panelSpring, value: store.showWebPreview)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(VibemuxTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
                 .navigationTitle(detailTitle)
                 .navigationSubtitle(detailSubtitle)
                 .toolbar {
@@ -106,7 +112,6 @@ public struct MacWorkspaceRootView: View {
                                     systemImage: store.splitState.isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
                                 )
                             }
-                            .tint(store.splitState.isSplit ? .accentColor : nil)
                             .help("Split Workspace Panes (⌘\\ Split Right, ⇧⌘\\ Split Down, ⇧⌘W Close)")
 
                             if store.selectedSession?.isCoordinator != true {
@@ -115,117 +120,116 @@ public struct MacWorkspaceRootView: View {
                                 } label: {
                                     Label("Diff", systemImage: "doc.text.magnifyingglass")
                                 }
-                                .tint(store.showDiffInspector ? .accentColor : nil)
                                 .help("Toggle Diff & Checkpoints Inspector (⌘D)")
                             }
                         }
 
-                            Button {
-                                store.toggleWebPreview()
-                            } label: {
-                                Label("Preview", systemImage: store.showWebPreview ? "globe.badge.chevron.backward" : "globe")
-                            }
-                            .tint(store.showWebPreview ? .accentColor : nil)
-                            .help("Toggle Live Web Preview & noVNC Pane (⌘B)")
+                        Button {
+                            store.toggleWebPreview()
+                        } label: {
+                            Label("Preview", systemImage: store.showWebPreview ? "globe.badge.chevron.backward" : "globe")
+                        }
+                        .help("Toggle Live Web Preview & noVNC Pane (⌘B)")
 
+                        Button {
+                            store.showCommandPalette.toggle()
+                        } label: {
+                            Label("Command Palette", systemImage: "magnifyingglass")
+                        }
+                        .help("Command Palette (⌘K)")
+
+                        Menu {
                             Button {
                                 store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
                             } label: {
-                                Label("Sub-Agent", systemImage: "plus")
+                                Label("New Sub-Agent… (⌘T)", systemImage: "plus.rectangle.on.rectangle")
                             }
                             .disabled(store.projects.isEmpty)
-                            .help("Spawn Sub-Agent (⌘T)")
 
                             Button {
                                 store.toggleInChatFind()
                             } label: {
-                                Label("Find", systemImage: "text.magnifyingglass")
+                                Label(store.showInChatFind ? "Hide Find in Chat (⌘F)" : "Find in Chat… (⌘F)", systemImage: "text.magnifyingglass")
                             }
-                            .tint(store.showInChatFind ? .accentColor : nil)
                             .disabled(store.selectedSession == nil && store.selectedDiscoveredChat == nil)
-                            .help("Find in Chat / Output (⌘F)")
-
-                            Button {
-                                store.showCommandPalette.toggle()
-                            } label: {
-                                Label("Command Palette", systemImage: "magnifyingglass")
-                            }
-                            .help("Command Palette (⌘K)")
 
                             Button {
                                 store.activeSheet = .pair
                             } label: {
-                                Label("Pair", systemImage: "qrcode")
+                                Label("Pair Device… (⌘P)", systemImage: "qrcode")
                             }
-                            .help("Pair iPhone or Remote Device (⌘P)")
 
                             if let session = store.selectedSession {
-                                Menu {
-                                    Button {
-                                        Task { await store.sendKey(.ctrlC) }
-                                    } label: {
-                                        Label("Send Ctrl-C", systemImage: "stop.circle")
-                                    }
-                                    Button {
-                                        Task { await store.sendKey(.escape) }
-                                    } label: {
-                                        Label("Send Escape", systemImage: "escape")
-                                    }
-                                    Button {
-                                        Task { await store.sendKey(.enter) }
-                                    } label: {
-                                        Label("Send Enter", systemImage: "return")
-                                    }
+                                Divider()
 
-                                    Divider()
+                                Button {
+                                    Task { await store.sendKey(.ctrlC) }
+                                } label: {
+                                    Label("Send Ctrl-C", systemImage: "stop.circle")
+                                }
+                                Button {
+                                    Task { await store.sendKey(.escape) }
+                                } label: {
+                                    Label("Send Escape", systemImage: "escape")
+                                }
+                                Button {
+                                    Task { await store.sendKey(.enter) }
+                                } label: {
+                                    Label("Send Enter", systemImage: "return")
+                                }
 
-                                    Button {
-                                        Task { await store.stopSession(session.id) }
-                                    } label: {
-                                        Label("Stop Session", systemImage: "power")
-                                    }
+                                Divider()
 
-                                    if !session.isRoot {
-                                        if session.archived {
-                                            Button {
-                                                Task { await store.reopenSession(session.id) }
-                                            } label: {
-                                                Label("Reopen Session", systemImage: "arrow.uturn.backward")
-                                            }
-                                        } else {
-                                            Button {
-                                                Task { await store.archiveSession(session.id) }
-                                            } label: {
-                                                Label("Archive Session", systemImage: "archivebox")
-                                            }
+                                Button {
+                                    Task { await store.stopSession(session.id) }
+                                } label: {
+                                    Label("Stop Session", systemImage: "power")
+                                }
+
+                                if !session.isRoot {
+                                    if session.archived {
+                                        Button {
+                                            Task { await store.reopenSession(session.id) }
+                                        } label: {
+                                            Label("Reopen Session", systemImage: "arrow.uturn.backward")
+                                        }
+                                    } else {
+                                        Button {
+                                            Task { await store.archiveSession(session.id) }
+                                        } label: {
+                                            Label("Archive Session", systemImage: "archivebox")
                                         }
                                     }
-
-                                    Divider()
-
-                                    Button {
-                                        PlatformClipboard.copy(session.id)
-                                        store.showBanner(.info, "Copied session ID")
-                                    } label: {
-                                        Label("Copy Session ID", systemImage: "doc.on.doc")
-                                    }
-
-                                    Button {
-                                        store.activeSheet = .settings
-                                    } label: {
-                                        Label("Connection Settings…", systemImage: "gearshape")
-                                    }
-                                } label: {
-                                    Label("Session Actions", systemImage: "ellipsis.circle")
                                 }
-                                .help("Session Actions")
+
+                                Divider()
+
+                                Button {
+                                    PlatformClipboard.copy(session.id)
+                                    store.showBanner(.info, "Copied session ID")
+                                } label: {
+                                    Label("Copy Session ID", systemImage: "doc.on.doc")
+                                }
                             }
+
+                            Divider()
+
+                            Button {
+                                store.activeSheet = .settings
+                            } label: {
+                                Label("Settings… (⌘,)", systemImage: "gearshape")
+                            }
+                        } label: {
+                            Label("Session Menu", systemImage: "ellipsis.circle")
                         }
+                        .help("Session Actions, New Sub-Agent (⌘T), Find (⌘F) & Pair (⌘P)")
                     }
-                    .inspector(isPresented: inspectorBinding) {
-                        DiffInspectorView(store: store, embeddedInInspector: true)
-                            .inspectorColumnWidth(min: 340, ideal: 400, max: 520)
-                    }
+                }
+                .inspector(isPresented: inspectorBinding) {
+                    DiffInspectorView(store: store, embeddedInInspector: true)
+                        .inspectorColumnWidth(min: 340, ideal: 400, max: 520)
+                }
+                .animation(VibemuxMotion.panelSpring, value: store.showDiffInspector)
             }
             .navigationSplitViewStyle(.balanced)
 
@@ -406,7 +410,7 @@ public struct MacWorkspaceRootView: View {
 
     private func bannerToast(_ banner: VibemuxBanner) -> some View {
         let accent: Color = switch banner.kind {
-        case .info: VibemuxTheme.workingBlue
+        case .info: .secondary
         case .success: VibemuxTheme.emerald
         case .warning: VibemuxTheme.amber
         case .error: VibemuxTheme.rose

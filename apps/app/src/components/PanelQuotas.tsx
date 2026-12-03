@@ -182,7 +182,7 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
   const pct5h = Math.min(100, Math.round((account.used5h / Math.max(1, account.cap5h)) * 100));
   const pctWeekly = Math.min(100, Math.round((account.usedWeekly / Math.max(1, account.capWeekly)) * 100));
 
-  const statusTone = account.disabled ? "muted" : inCooldown ? "warn" : isActive ? "primary" : "ok";
+  const statusTone = account.disabled ? "muted" : inCooldown ? "warn" : isActive ? "ok" : "muted";
   const statusLabel = account.disabled ? "Disabled" : inCooldown ? "Cooldown" : isActive ? "Active" : "Ready";
 
   return (
@@ -194,12 +194,12 @@ function AccountRow({ account, nowMs, isActive, busy, onSimulateRateLimit }: Acc
           <span className="font-mono text-xs text-muted-foreground">{account.id}</span>
           <span
             className={cn(
-              "rounded-full px-2 py-0.5 font-mono text-xs",
-              isActive
-                ? "bg-primary/15 text-primary"
-                : inCooldown
-                  ? "bg-warn/15 text-warn"
-                  : "bg-foreground/6 text-muted-foreground",
+              "rounded-full border px-2 py-0.5 font-mono text-xs",
+              inCooldown
+                ? "border-warn/25 bg-warn/12 text-warn"
+                : isActive
+                  ? "border-foreground/15 bg-foreground/8 text-foreground"
+                  : "border-foreground/10 bg-foreground/5 text-muted-foreground",
             )}
           >
             {statusLabel}

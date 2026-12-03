@@ -33,6 +33,7 @@ import {
   type VoiceSpeakRequest,
   buildComposerRouteGroups,
   extractBootstrapHostAlias,
+  extractInlineAttachmentMatches,
   extractVaultMentionTrigger,
   formatAttachmentBytes,
   formatAttachmentPromptLines,
@@ -40,6 +41,7 @@ import {
   formatRelativeTime,
   formatVaultContextPromptLines,
   hasPairFragmentParam,
+  inferAttachmentKind,
   inferBootstrapKindFromNodeKind,
   isDiscoveredChatLive,
   isHttpPreviewUrl,
@@ -50,6 +52,7 @@ import {
   isWorktreeBackupable,
   isWorktreePruneSafe,
   isWorktreeVerifiable,
+  maxAttachmentBytesForKind,
   normalizeMcpAttachmentKind,
   normalizePermissionMode,
   normalizePreviewUrl,
@@ -77,17 +80,20 @@ import {
   parsePostureUpdate,
   parsePreviewSession,
   parsePreviewUrls,
+  parseSessionAttachmentsList,
   parseSessionDiff,
   parseSessionResize,
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
+  parseVaultItemDetail,
   parseVaultSearch,
   parseVaultStatus,
   parseVoiceHealth,
   parseVoiceTranscribe,
   resolveActiveSession,
   resolvePreviewIframeUrl,
+  stripInlineAttachmentMarkers,
   stripVaultMentionTrigger,
   validateNodeScreenUrl,
 } from "../src/types.ts"
@@ -1889,6 +1895,81 @@ it.effect("Verify Wave D fleet ping, peer pairing, bootstrap script parsers/stor
       assert.strictEqual(waveEStoreCheck.agyModel, "pro")
       assert.strictEqual(waveEStoreCheck.agyPatchOk, true)
       assert.strictEqual(waveEStoreCheck.agyPinned, true)
+
+      const parsedMediaList = parseSessionAttachmentsList({
+        ok: true,
+        attachments: [
+          {
+            id: "att-vid-1",
+            sessionId: "s1",
+            filename: "clip.mp4",
+            mimeType: "video/mp4",
+            kind: "video",
+            bytes: 102400,
+            path: "/tmp/vibemux/attachments/s1/att-vid-1-clip.mp4",
+            url: "/api/sessions/s1/attachments/att-vid-1",
+            createdAt: 1700000000000,
+          },
+          {
+            id: "att-aud-1",
+            sessionId: "s1",
+            filename: "memo.m4a",
+            mimeType: "audio/x-m4a",
+            bytes: 4096,
+            path: "/tmp/vibemux/attachments/s1/att-aud-1-memo.m4a",
+            url: "/api/sessions/s1/attachments/att-aud-1",
+            createdAt: 1700000000001,
+          },
+        ],
+      })
+      assert.strictEqual(parsedMediaList.length, 2)
+      assert.strictEqual(parsedMediaList[0]?.kind, "video")
+      assert.strictEqual(parsedMediaList[1]?.kind, "audio")
+      assert.strictEqual(inferAttachmentKind("video/quicktime"), "video")
+      assert.strictEqual(inferAttachmentKind("audio/wav"), "audio")
+      assert.strictEqual(maxAttachmentBytesForKind("video"), 50 * 1024 * 1024)
+      assert.strictEqual(maxAttachmentBytesForKind("audio"), 25 * 1024 * 1024)
+      assert.strictEqual(
+        formatAttachmentPromptLines(parsedMediaList),
+        "[Attached video: /tmp/vibemux/attachments/s1/att-vid-1-clip.mp4]\n[Attached audio: /tmp/vibemux/attachments/s1/att-aud-1-memo.m4a]",
+      )
+      const inlineMatches = extractInlineAttachmentMatches(
+        "Check this [Attached video: /tmp/vibemux/attachments/s1/att-vid-1-clip.mp4]",
+        parsedMediaList,
+      )
+      assert.strictEqual(inlineMatches.length, 1)
+      assert.strictEqual(inlineMatches[0]?.attachment.id, "att-vid-1")
+      assert.strictEqual(
+        stripInlineAttachmentMarkers(
+          "Check this [Attached video: /tmp/vibemux/attachments/s1/att-vid-1-clip.mp4]",
+        ),
+        "Check this",
+      )
+      const parsedVaultDetail = parseVaultItemDetail(
+        {
+          ok: true,
+          item: {
+            id: "v-1",
+            title: "Architecture Guidelines",
+            body: "## Clean UI\nMonochrome obsidian.",
+            snippet: "Monochrome obsidian.",
+            kind: "NoteItem",
+            kindLabel: "Note",
+            space: "Notes",
+            sourceId: "src-1",
+            logicalPath: "/arch.md",
+            createdAt: 1700000000000,
+          },
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(parsedVaultDetail.ok, true)
+      assert.strictEqual(parsedVaultDetail.ok ? parsedVaultDetail.item.kindLabel : "", "Note")
+      assert.strictEqual(
+        parsedVaultDetail.ok ? parsedVaultDetail.item.body.includes("Monochrome obsidian") : false,
+        true,
+      )
     })
   }
 })

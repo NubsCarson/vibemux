@@ -2290,14 +2290,43 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       const vaultSearch = await runJson<{
         readonly ok: true;
         readonly available: boolean;
-        readonly items: readonly { readonly id: string; readonly title: string }[];
+        readonly items: readonly { readonly id: string; readonly title: string; readonly kindLabel: string }[];
         readonly secrets: readonly { readonly credId: string; readonly label: string; readonly pointerTag: string }[];
-      }>(["vault", "search", "VNC", "--url", running.url]);
+      }>(["vault", "search", "VNC", "--kind", "notes", "--url", running.url]);
       expect(vaultSearch.code).toBe(0);
       expect(JSON.stringify(vaultSearch.payload)).not.toContain(ciphertextCanary);
       expect(vaultSearch.payload.data?.items[0]?.id).toBe("i1");
+      expect(vaultSearch.payload.data?.items[0]?.kindLabel).toBe("Note");
       expect(vaultSearch.payload.data?.secrets[0]?.credId).toBe("cred-vnc-key");
       expect(vaultSearch.payload.data?.secrets[0]?.pointerTag).toContain("secret_handle");
+
+      const vaultRead = await runJson<{
+        readonly ok: true;
+        readonly item: {
+          readonly id: string;
+          readonly title: string;
+          readonly body: string;
+          readonly kindLabel: string;
+          readonly threadId?: string;
+        };
+      }>(["vault", "read", "i1", "--url", running.url]);
+      expect(vaultRead.code).toBe(0);
+      expect(JSON.stringify(vaultRead.payload)).not.toContain(ciphertextCanary);
+      expect(vaultRead.payload.data?.item.id).toBe("i1");
+      expect(vaultRead.payload.data?.item.kindLabel).toBe("Note");
+      expect(vaultRead.payload.data?.item.threadId).toBe("t1");
+      expect(vaultRead.payload.data?.item.body).toContain("vnc://mac-studio.local:5900");
+
+      const vaultReadMissing = await runJson<{ readonly status?: number; readonly code?: string }>([
+        "vault",
+        "read",
+        "missing-item",
+        "--url",
+        running.url,
+      ]);
+      expect(vaultReadMissing.code).toBe(1);
+      expect(vaultReadMissing.payload.data?.status).toBe(404);
+      expect(vaultReadMissing.payload.data?.code).toBe("NOT_FOUND");
 
       const setScreen = await runJson<{
         readonly ok: true;

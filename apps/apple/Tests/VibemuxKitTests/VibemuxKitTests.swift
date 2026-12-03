@@ -2631,4 +2631,174 @@ struct VibemuxKitTests {
         )
         #expect(manualBlockedInternalPort?.absoluteString == "http://127.0.0.1:4390/api/snapshot")
     }
+
+    @Test("AppAppearance defaults to dark obsidian and persists selection cleanly in UserDefaults")
+    @MainActor
+    func appAppearanceDefaultsAndPersistence() {
+        let suite = UserDefaults(suiteName: "dev.vibemux.test.appearance.\(UUID().uuidString)")!
+        #expect(AppAppearance.load(from: suite) == .dark)
+        #expect(AppAppearance.dark.colorScheme == .dark)
+        #expect(AppAppearance.system.colorScheme == nil)
+        #expect(AppAppearance.light.colorScheme == .light)
+
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"),
+            defaults: suite
+        )
+        #expect(store.appAppearance == .dark)
+        store.appAppearance = .light
+        #expect(AppAppearance.load(from: suite) == .light)
+        store.appAppearance = .system
+        #expect(AppAppearance.load(from: suite) == .system)
+    }
+
+    @Test("Rich media attachments decode kind/promptTag and resolve inline transcript cards cleanly")
+    func richMediaAttachmentDecodingAndInlineParser() throws {
+        let videoJSON = #"""
+        {
+          "id": "att-vid-1",
+          "sessionId": "sess-root-1",
+          "filename": "demo.mp4",
+          "mimeType": "video/mp4",
+          "kind": "video",
+          "bytes": 4194304,
+          "path": "/tmp/attachments/demo.mp4",
+          "url": "/api/sessions/sess-root-1/attachments/att-vid-1",
+          "createdAt": 1764650000000
+        }
+        """#
+        let video = try JSONDecoder().decode(AttachmentRecord.self, from: Data(videoJSON.utf8))
+        #expect(video.kind == .video)
+        #expect(video.isVideo == true)
+        #expect(video.promptTag == "[Attached video: /tmp/attachments/demo.mp4]")
+
+        // Backward-compatible decode without `kind` infers from MIME
+        let pdfJSON = #"""
+        {
+          "id": "att-pdf-2",
+          "sessionId": "sess-root-1",
+          "filename": "spec.pdf",
+          "mimeType": "application/pdf",
+          "bytes": 24576,
+          "path": "/tmp/attachments/spec.pdf",
+          "url": "/api/sessions/sess-root-1/attachments/att-pdf-2",
+          "createdAt": 1764650001000
+        }
+        """#
+        let pdf = try JSONDecoder().decode(AttachmentRecord.self, from: Data(pdfJSON.utf8))
+        #expect(pdf.kind == .file)
+        #expect(pdf.promptTag == "[Attached file: /tmp/attachments/spec.pdf]")
+
+        let transcript = "Check this clip:\n[Attached video: /tmp/attachments/demo.mp4]\n[Attached file: /tmp/attachments/spec.pdf]"
+        let refs = AttachmentReferenceParser.extractReferences(from: transcript)
+        #expect(refs.count == 2)
+        #expect(refs[0].kindLabel == "video")
+        #expect(refs[1].kindLabel == "file")
+
+        let resolved = AttachmentReferenceParser.resolveAttachments(from: transcript, available: [video, pdf])
+        #expect(resolved.map(\.id) == ["att-vid-1", "att-pdf-2"])
+        #expect(AttachmentReferenceParser.strippingReferences(from: transcript) == "Check this clip:")
+    }
+
+    @Test("Vault search kind filter, cleaned kindLabel, full item preview, and paired host display name")
+    @MainActor
+    func vaultPreviewDetailAndPairedHostLabel() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/vault/search" {
+                let query = request.url?.query ?? ""
+                #expect(query.contains("kind=notes"))
+                let body = #"""
+                {
+                  "ok": true,
+                  "available": true,
+                  "items": [
+                    {
+                      "id": "note-1",
+                      "title": "Release Checklist",
+                      "snippet": "Verify zero rainbow colors and pixel-centered icons.",
+                      "kind": "NoteItem",
+                      "kindLabel": "Note",
+                      "space": "Notes",
+                      "sourceId": "obsidian",
+                      "logicalPath": "/notes/release.md",
+                      "createdAt": 1764650000000
+                    }
+                  ],
+                  "secrets": []
+                }
+                """#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+            if request.url?.path == "/api/vault/items/note-1" {
+                let body = #"""
+                {
+                  "ok": true,
+                  "item": {
+                    "id": "note-1",
+                    "title": "Release Checklist",
+                    "body": "Full cleaned release checklist body with zero XML noise.",
+                    "snippet": "Verify zero rainbow colors",
+                    "kind": "NoteItem",
+                    "kindLabel": "Note",
+                    "space": "Notes",
+                    "sourceId": "obsidian",
+                    "logicalPath": "/notes/release.md",
+                    "createdAt": 1764650000000
+                  }
+                }
+                """#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let searchRes = try await client.searchVault(query: "release", limit: 10, includeSecrets: false, kind: .notes)
+        #expect(searchRes.items.count == 1)
+        #expect(searchRes.items[0].displayKindLabel == "Note")
+
+        let detailRes = try await client.fetchVaultItemDetail(id: "note-1")
+        #expect(detailRes.ok == true)
+        #expect(detailRes.item.body.contains("zero XML noise"))
+        #expect(detailRes.item.asVaultItemRecord.id == "note-1")
+
+        let store = VibemuxStore(config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390"), client: client)
+        let data = try #require(sampleSnapshotJSON.data(using: .utf8))
+        var snap = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: data)
+        let localNode = NodeRecord(
+            id: "local",
+            name: "Studio Mac",
+            kind: .mac,
+            endpoint: "http://127.0.0.1:4390",
+            online: true,
+            capabilities: ["claude", "codex"],
+            lastSeenAt: 1764650050000
+        )
+        snap = ControlPlaneSnapshot(
+            connected: snap.connected,
+            version: snap.version,
+            daemon: snap.daemon,
+            projects: snap.projects,
+            sessions: snap.sessions,
+            accounts: snap.accounts,
+            quotaPolicy: snap.quotaPolicy,
+            worktrees: snap.worktrees,
+            disk: snap.disk,
+            nodes: [localNode] + snap.nodes,
+            tasks: snap.tasks,
+            mcpAttachments: snap.mcpAttachments,
+            audit: snap.audit
+        )
+        store.snapshot = snap
+        #expect(store.pairedHostDisplayName == "Studio Mac")
+    }
 }
