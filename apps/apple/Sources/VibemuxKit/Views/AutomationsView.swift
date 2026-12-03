@@ -109,55 +109,46 @@ public struct AutomationsView: View {
             .layoutPriority(1)
             Spacer(minLength: 4)
 
-            Button {
-                PlatformHaptics.lightImpact()
-                if let pid = selectedProjectId {
-                    Task { _ = await store.refreshAutomations(projectId: pid, silent: false) }
-                }
-            } label: {
-                if store.isLoadingAutomations {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .frame(width: 26, height: 26)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .frame(width: 26, height: 26)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Circle())
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(selectedProjectId == nil || store.isLoadingAutomations)
-            .help("Refresh Automations")
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    if store.isLoadingAutomations {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 26, height: 26)
+                    } else {
+                        VibemuxGlassIconButton(
+                            systemImage: "arrow.clockwise",
+                            size: 26,
+                            iconSize: 11.5,
+                            accessibilityLabel: "Refresh Automations"
+                        ) {
+                            if let pid = selectedProjectId {
+                                Task { _ = await store.refreshAutomations(projectId: pid, silent: false) }
+                            }
+                        }
+                        .disabled(selectedProjectId == nil || store.isLoadingAutomations)
+                        .help("Refresh Automations")
+                    }
 
-            Button {
-                PlatformHaptics.lightImpact()
-                showRegisterSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .bold))
-                    #if os(macOS)
-                    Text("Register Flow…")
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    #endif
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        showRegisterSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10.5, weight: .bold))
+                            #if os(macOS)
+                            Text("Register Flow…")
+                                .lineLimit(1)
+                            #endif
+                        }
+                    }
+                    .vibemuxPillButton(prominent: true, compact: true)
+                    .disabled(selectedProject == nil || response?.smithers.available != true)
+                    .accessibilityLabel("Register Flow")
+                    .fixedSize()
                 }
-                .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    (response?.smithers.available == true && selectedProject != nil)
-                        ? (colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface)
-                        : Color.primary.opacity(0.12),
-                    in: Capsule()
-                )
             }
-            .buttonStyle(.plain)
-            .disabled(selectedProject == nil || response?.smithers.available != true)
-            .accessibilityLabel("Register Flow")
-            .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -174,12 +165,9 @@ public struct AutomationsView: View {
             } description: {
                 Text("Register a workspace project first to inspect and manage local Smithers automations.")
             } actions: {
-                Button {
+                VibemuxGlassButton("Add Project", systemImage: "folder.badge.plus", prominent: true) {
                     store.activeSheet = .newProject
-                } label: {
-                    Label("Add Project", systemImage: "folder.badge.plus")
                 }
-                .vibemuxGlassButtonStyle(prominent: true)
             }
         } else if selectedProjectId == nil {
             ContentUnavailableView {
@@ -224,12 +212,11 @@ public struct AutomationsView: View {
             } description: {
                 Text(error)
             } actions: {
-                Button("Retry") {
+                VibemuxGlassButton("Retry", systemImage: "arrow.clockwise") {
                     if let pid = selectedProjectId {
                         Task { _ = await store.refreshAutomations(projectId: pid, silent: false) }
                     }
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
             }
         } else {
             ProgressView("Loading Smithers schedules…")
@@ -258,112 +245,93 @@ public struct AutomationsView: View {
                 }
             }
         } actions: {
-            Button("Check Again") {
+            VibemuxGlassButton("Check Again", systemImage: "arrow.clockwise") {
                 if let pid = selectedProjectId {
                     Task { _ = await store.refreshAutomations(projectId: pid, silent: false) }
                 }
             }
-            .vibemuxGlassButtonStyle(prominent: false)
         }
     }
 
     private func smithersStatusBanner(_ res: AutomationsResponse) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(res.schedulerRunning ? VibemuxTheme.emerald : VibemuxTheme.amber)
-                    .frame(width: 7, height: 7)
+        VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(res.schedulerRunning ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                        .frame(width: 7, height: 7)
 
-                Text(res.schedulerRunning ? "Scheduler Running" : "Scheduler Stopped")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Text(res.schedulerRunning ? "Scheduler Running" : "Scheduler Stopped")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
 
-                Text("·")
-                    .foregroundStyle(.tertiary)
-
-                Text(res.smithers.versionBadgeLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-
-                if let tick = res.schedulerLastTickAt, tick > 0 {
                     Text("·")
                         .foregroundStyle(.tertiary)
-                    Text("Tick \(VibemuxFormat.relativeTime(fromEpochMs: tick))")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                }
 
-                Spacer(minLength: 4)
+                    Text(res.smithers.versionBadgeLabel)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
-                if res.pendingApprovalsCount > 0 {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(VibemuxTheme.amber)
-                            .frame(width: 5.5, height: 5.5)
-                        Text("\(res.pendingApprovalsCount) waiting approval")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.amber)
+                    if let tick = res.schedulerLastTickAt, tick > 0 {
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("Tick \(VibemuxFormat.relativeTime(fromEpochMs: tick))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(VibemuxTheme.amber.opacity(0.14), in: Capsule())
+
+                    Spacer(minLength: 4)
+
+                    if res.pendingApprovalsCount > 0 {
+                        VibemuxGlassBadge(
+                            "\(res.pendingApprovalsCount) waiting approval",
+                            dotColor: VibemuxTheme.amber,
+                            tint: VibemuxTheme.amber
+                        )
+                    }
+                }
+
+                if !res.schedulerRunning {
+                    Text("Runs queue durably until smthrs triggers serve is started")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.amber)
                 }
             }
-
-            if !res.schedulerRunning {
-                Text("Runs queue durably until smthrs triggers serve is started")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VibemuxTheme.amber)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(VibemuxTheme.cardSurface(for: colorScheme)))
-        .overlay(
-            shape.strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-        )
     }
 
     private func emptySchedulesCard(_ res: AutomationsResponse) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(spacing: 10) {
-            Image(systemName: "calendar.badge.clock")
-                .font(.system(size: 24, weight: .light))
+        VibemuxGlassCard(cornerRadius: 16, padding: 24) {
+            VStack(spacing: 12) {
+                Image(systemName: "calendar.badge.clock")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 52, height: 52)
+                    .vibemuxGlassCircle(interactive: false)
+
+                Text("No Scheduled Flows Yet")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+
+                Text(
+                    res.flows.isEmpty
+                        ? "Register a Smithers flow schedule (paused by default) for \(selectedProject?.name ?? res.projectId)."
+                        : "\(res.flows.count) flow\(res.flows.count == 1 ? "" : "s") discovered in this project. Register one to schedule or trigger on demand."
+                )
+                .font(.system(size: 12))
                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
 
-            Text("No Scheduled Flows Yet")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-
-            Text(
-                res.flows.isEmpty
-                    ? "Register a Smithers flow schedule (paused by default) for \(selectedProject?.name ?? res.projectId)."
-                    : "\(res.flows.count) flow\(res.flows.count == 1 ? "" : "s") discovered in this project. Register one to schedule or trigger on demand."
-            )
-            .font(.system(size: 12))
-            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 380)
-
-            Button {
-                PlatformHaptics.lightImpact()
-                showRegisterSheet = true
-            } label: {
-                Label("Register Flow…", systemImage: "plus")
-                    .font(.system(size: 12.5, weight: .semibold))
+                VibemuxGlassButton("Register Flow…", systemImage: "plus", prominent: true) {
+                    showRegisterSheet = true
+                }
+                .padding(.top, 2)
             }
-            .vibemuxGlassButtonStyle(prominent: true)
-            .padding(.top, 4)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.vertical, 32)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity)
-        .background(shape.fill(VibemuxTheme.cardSurface(for: colorScheme)))
-        .overlay(
-            shape.strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-        )
     }
 
     // MARK: - Schedule Trigger Card
@@ -373,205 +341,173 @@ public struct AutomationsView: View {
         projectId: String,
         schedulerRunning: Bool
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let isBusy = store.isMutatingAutomationId == trigger.id
         let hasPendingRetry = store.automationRunNowTracker.hasPendingRetry(projectId: projectId, triggerId: trigger.id)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // Header: Trigger ID + Status + Queued badge
-            HStack(alignment: .center, spacing: 8) {
-                Circle()
-                    .fill(trigger.enabled ? VibemuxTheme.emerald : VibemuxTheme.slate)
-                    .frame(width: 7, height: 7)
+        return VibemuxGlassCard(cornerRadius: 16, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Header: Trigger ID + Status + Queued badge
+                HStack(alignment: .center, spacing: 8) {
+                    Circle()
+                        .fill(trigger.enabled ? VibemuxTheme.emerald : VibemuxTheme.slate)
+                        .frame(width: 7, height: 7)
 
-                Text(trigger.id)
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Text(trigger.enabled ? "Enabled" : "Paused")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(trigger.enabled ? VibemuxTheme.emerald : VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        (trigger.enabled ? VibemuxTheme.emerald : VibemuxTheme.slate).opacity(0.14),
-                        in: Capsule()
-                    )
-                    .fixedSize()
-
-                if trigger.isQueued {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(VibemuxTheme.amber)
-                            .frame(width: 5, height: 5)
-                        Text(schedulerRunning ? "Queued" : "Queued (stopped)")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.amber)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.amber.opacity(0.15), in: Capsule())
-                    .fixedSize()
-                }
-
-                Spacer(minLength: 4)
-
-                // Actions: Run Now + Pause/Resume
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task { _ = await store.fireAutomation(projectId: projectId, id: trigger.id) }
-                } label: {
-                    HStack(spacing: 4) {
-                        if isBusy && store.automationRunNowTracker.isInFlight(projectId: projectId, triggerId: trigger.id) {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                        }
-                        Text(hasPendingRetry ? "Retry Run" : "Run Now")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-                .fixedSize()
-
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task {
-                        if trigger.enabled {
-                            _ = await store.pauseAutomation(projectId: projectId, id: trigger.id)
-                        } else {
-                            _ = await store.resumeAutomation(projectId: projectId, id: trigger.id)
-                        }
-                    }
-                } label: {
-                    Text(trigger.enabled ? "Pause" : "Resume")
-                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(trigger.id)
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    VibemuxGlassBadge(
+                        trigger.enabled ? "Enabled" : "Paused",
+                        tint: trigger.enabled ? VibemuxTheme.emerald : nil,
+                        monospaced: false
+                    )
+
+                    if trigger.isQueued {
+                        VibemuxGlassBadge(
+                            schedulerRunning ? "Queued" : "Queued (stopped)",
+                            dotColor: VibemuxTheme.amber,
+                            tint: VibemuxTheme.amber,
+                            monospaced: false
                         )
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-                .fixedSize()
-            }
-
-            // Flow + Cron + Timezone metadata line
-            HStack(spacing: 6) {
-                Label(trigger.flowId, systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Text("·")
-                    .foregroundStyle(.tertiary)
-
-                Text(trigger.cron)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.86))
-                    .fixedSize()
-
-                Text("·")
-                    .foregroundStyle(.tertiary)
-
-                Text(trigger.timezone)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                    .lineLimit(1)
-            }
-
-            // Next run + Last run + Approval / Budget badges
-            HStack(spacing: 12) {
-                if let nextRun = trigger.nextRunAt, nextRun > 0 {
-                    HStack(spacing: 4) {
-                        Text("Next")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                        Text(Self.formatScheduledTimestamp(nextRun, timezoneId: trigger.timezone))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
-                }
 
-                if let last = trigger.lastFire {
-                    let outcomeColor = Self.outcomeColor(for: last.status)
-                    HStack(spacing: 5) {
-                        Text("Last")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                        Circle()
-                            .fill(outcomeColor)
-                            .frame(width: 5.5, height: 5.5)
-                        Text(last.status)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(outcomeColor)
-                        if let ts = last.effectiveTimestampMs, ts > 0 {
-                            Text(VibemuxFormat.relativeTime(fromEpochMs: ts))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    Spacer(minLength: 4)
+
+                    // Actions: Run Now + Pause/Resume
+                    LiquidGlassGroup(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                Task { _ = await store.fireAutomation(projectId: projectId, id: trigger.id) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isBusy && store.automationRunNowTracker.isInFlight(projectId: projectId, triggerId: trigger.id) {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                    }
+                                    Text(hasPendingRetry ? "Retry Run" : "Run Now")
+                                        .lineLimit(1)
+                                }
+                            }
+                            .vibemuxPillButton(prominent: true, compact: true)
+                            .disabled(isBusy)
+                            .fixedSize()
+
+                            VibemuxGlassButton(trigger.enabled ? "Pause" : "Resume", compact: true) {
+                                Task {
+                                    if trigger.enabled {
+                                        _ = await store.pauseAutomation(projectId: projectId, id: trigger.id)
+                                    } else {
+                                        _ = await store.resumeAutomation(projectId: projectId, id: trigger.id)
+                                    }
+                                }
+                            }
+                            .disabled(isBusy)
+                            .fixedSize()
                         }
                     }
                 }
 
-                Spacer(minLength: 4)
-            }
+                // Flow + Cron + Timezone metadata line
+                HStack(spacing: 6) {
+                    Label(trigger.flowId, systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-            if let approvalStatus = trigger.approvalStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !approvalStatus.isEmpty,
-               approvalStatus.lowercased() != "none"
-            {
-                let isWaiting = trigger.isWaitingApproval
-                let isDenied = approvalStatus.lowercased().contains("reject") || approvalStatus.lowercased().contains("den")
-                let badgeColor: Color = isDenied ? VibemuxTheme.rose : (isWaiting ? VibemuxTheme.amber : VibemuxTheme.slate)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
 
-                HStack(spacing: 7) {
-                    Image(systemName: isWaiting ? "hand.raised.fill" : (isDenied ? "xmark.shield.fill" : "checkmark.shield"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(badgeColor)
+                    Text(trigger.cron)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.86))
+                        .fixedSize()
 
-                    Text(approvalStatus)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(badgeColor)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
 
-                    if let summary = trigger.approvalSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        Text(summary)
-                            .font(.system(size: 11))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            .lineLimit(2)
+                    Text(trigger.timezone)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                }
+
+                // Next run + Last run + Approval / Budget badges
+                HStack(spacing: 12) {
+                    if let nextRun = trigger.nextRunAt, nextRun > 0 {
+                        HStack(spacing: 4) {
+                            Text("Next")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            Text(Self.formatScheduledTimestamp(nextRun, timezoneId: trigger.timezone))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        }
+                    }
+
+                    if let last = trigger.lastFire {
+                        let outcomeColor = Self.outcomeColor(for: last.status)
+                        HStack(spacing: 5) {
+                            Text("Last")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            Circle()
+                                .fill(outcomeColor)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(last.status)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(outcomeColor)
+                            if let ts = last.effectiveTimestampMs, ts > 0 {
+                                Text(VibemuxFormat.relativeTime(fromEpochMs: ts))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            }
+                        }
                     }
 
                     Spacer(minLength: 4)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(badgeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                if let approvalStatus = trigger.approvalStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !approvalStatus.isEmpty,
+                   approvalStatus.lowercased() != "none"
+                {
+                    let isWaiting = trigger.isWaitingApproval
+                    let isDenied = approvalStatus.lowercased().contains("reject") || approvalStatus.lowercased().contains("den")
+                    let badgeColor: Color = isDenied ? VibemuxTheme.rose : (isWaiting ? VibemuxTheme.amber : VibemuxTheme.slate)
+
+                    HStack(spacing: 7) {
+                        Image(systemName: isWaiting ? "hand.raised.fill" : (isDenied ? "xmark.shield.fill" : "checkmark.shield"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(badgeColor)
+
+                        Text(approvalStatus)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(badgeColor)
+
+                        if let summary = trigger.approvalSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(summary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .lineLimit(2)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(badgeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
-        .background(shape.fill(VibemuxTheme.cardSurface(for: colorScheme)))
-        .overlay(
-            shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.9)
-        )
     }
 
     private static func outcomeColor(for status: String) -> Color {
@@ -603,10 +539,29 @@ public struct AutomationsView: View {
 // MARK: - Register Flow Sheet (Paused by Default: enabled = false)
 
 private struct RegisterAutomationSheetView: View {
+    private enum OverlapPolicy: String, CaseIterable, Identifiable {
+        case skip
+        case queue
+        case allow
+
+        var id: String { rawValue }
+        var title: String { rawValue.capitalized }
+    }
+
+    private enum CatchUpPolicy: String, CaseIterable, Identifiable {
+        case none
+        case latest
+        case all
+
+        var id: String { rawValue }
+        var title: String { rawValue.capitalized }
+    }
+
     @Bindable var store: VibemuxStore
     let project: ProjectRecord
     let flows: [AutomationFlowOption]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedFlowId: String = ""
     @State private var useManualFlowId = false
@@ -614,8 +569,8 @@ private struct RegisterAutomationSheetView: View {
     @State private var triggerId = ""
     @State private var cron = "0 9 * * *"
     @State private var timezone = TimeZone.current.identifier
-    @State private var overlap = "skip"
-    @State private var catchUp = "none"
+    @State private var overlap: OverlapPolicy = .skip
+    @State private var catchUp: CatchUpPolicy = .none
     @State private var maxCatchUpText = ""
     @State private var enabled = false
 
@@ -639,110 +594,218 @@ private struct RegisterAutomationSheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("Target Project") {
-                    LabeledContent("Project", value: project.name)
-                    LabeledContent("Root", value: project.rootPath)
-                }
+        VStack(spacing: 0) {
+            VibemuxSheetHeader(
+                "Register Flow",
+                subtitle: project.name,
+                onDismiss: { dismiss() }
+            )
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme))
 
-                Section("Flow") {
-                    if !flows.isEmpty {
-                        Picker("Discovered Flow", selection: $selectedFlowId) {
-                            ForEach(flows) { flow in
-                                Text(flow.displayName).tag(flow.id)
-                            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VibemuxGlassSection("Target Project", icon: "folder") {
+                        HStack {
+                            Text("Project")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Spacer()
+                            Text(project.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         }
-                        .disabled(useManualFlowId)
-
-                        Toggle("Enter Flow ID manually", isOn: $useManualFlowId)
+                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                        HStack(alignment: .top) {
+                            Text("Root")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Spacer(minLength: 10)
+                            Text(project.rootPath)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .multilineTextAlignment(.trailing)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
                     }
 
-                    if useManualFlowId || flows.isEmpty {
-                        TextField("Flow ID (e.g. nightly-check)", text: $manualFlowId)
+                    VibemuxGlassSection("Flow", icon: "point.3.connected.trianglepath.dotted") {
+                        if !flows.isEmpty {
+                            HStack {
+                                Text("Discovered Flow")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                Spacer()
+                                Picker("Discovered Flow", selection: $selectedFlowId) {
+                                    ForEach(flows) { flow in
+                                        Text(flow.displayName).tag(flow.id)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .disabled(useManualFlowId)
+                            }
+
+                            Toggle("Enter Flow ID manually", isOn: $useManualFlowId)
+                                .font(.system(size: 12.5))
+                        }
+
+                        if useManualFlowId || flows.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Flow ID")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                VibemuxGlassTextField(
+                                    "e.g. nightly-check",
+                                    text: $manualFlowId,
+                                    monospaced: true,
+                                    compact: true
+                                )
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                #endif
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Trigger ID")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            VibemuxGlassTextField(
+                                "e.g. nightly-check-9am",
+                                text: $triggerId,
+                                monospaced: true,
+                                compact: true
+                            )
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             #endif
-                    }
-
-                    TextField("Trigger ID (e.g. nightly-check-9am)", text: $triggerId)
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
-                }
-
-                Section("Schedule") {
-                    TextField("Cron Expression", text: $cron)
-                        .font(.system(.body, design: .monospaced))
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(cronPresets, id: \.expr) { preset in
-                                Button(preset.label) {
-                                    cron = preset.expr
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
                         }
                     }
 
-                    TextField("IANA Timezone", text: $timezone)
-                        .font(.system(.body, design: .monospaced))
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
-                }
-
-                Section("Execution Policy") {
-                    Picker("Overlap", selection: $overlap) {
-                        Text("Skip").tag("skip")
-                        Text("Queue").tag("queue")
-                        Text("Allow").tag("allow")
-                    }
-
-                    Picker("Catch-Up", selection: $catchUp) {
-                        Text("None").tag("none")
-                        Text("Latest").tag("latest")
-                        Text("All").tag("all")
-                    }
-
-                    if catchUp != "none" {
-                        TextField("Max Catch-Up (optional)", text: $maxCatchUpText)
+                    VibemuxGlassSection("Schedule", icon: "calendar.badge.clock") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Cron Expression")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            VibemuxGlassTextField(
+                                "0 9 * * *",
+                                text: $cron,
+                                monospaced: true,
+                                compact: true
+                            )
                             #if os(iOS)
-                            .keyboardType(.numberPad)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                             #endif
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LiquidGlassGroup(spacing: 6) {
+                                HStack(spacing: 6) {
+                                    ForEach(cronPresets, id: \.expr) { preset in
+                                        let isSelected = cron.trimmingCharacters(in: .whitespacesAndNewlines) == preset.expr
+                                        VibemuxGlassButton(
+                                            preset.label,
+                                            prominent: isSelected,
+                                            compact: true
+                                        ) {
+                                            cron = preset.expr
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("IANA Timezone")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            VibemuxGlassTextField(
+                                TimeZone.current.identifier,
+                                text: $timezone,
+                                monospaced: true,
+                                compact: true
+                            )
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                        }
                     }
 
-                    Toggle("Enable schedule immediately", isOn: $enabled)
+                    VibemuxGlassSection("Execution Policy", icon: "slider.horizontal.3") {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Overlap")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            VibemuxGlassSegmentedControl(
+                                options: OverlapPolicy.allCases,
+                                selection: $overlap,
+                                size: .compact,
+                                fullWidth: true
+                            ) { $0.title }
+                        }
 
-                    Text(
-                        enabled
-                            ? "Warning: Schedule will become active immediately when smthrs triggers serve is running."
-                            : "Starts paused by default. You can inspect or trigger Run Now before enabling."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(enabled ? VibemuxTheme.amber : .secondary)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Catch-Up")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            VibemuxGlassSegmentedControl(
+                                options: CatchUpPolicy.allCases,
+                                selection: $catchUp,
+                                size: .compact,
+                                fullWidth: true
+                            ) { $0.title }
+                        }
+
+                        if catchUp != .none {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Max Catch-Up (optional)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                VibemuxGlassTextField(
+                                    "e.g. 3",
+                                    text: $maxCatchUpText,
+                                    monospaced: true,
+                                    compact: true
+                                )
+                                #if os(iOS)
+                                .keyboardType(.numberPad)
+                                #endif
+                            }
+                        }
+
+                        Toggle("Enable schedule immediately", isOn: $enabled)
+                            .font(.system(size: 12.5))
+
+                        Text(
+                            enabled
+                                ? "Warning: Schedule will become active immediately when smthrs triggers serve is running."
+                                : "Starts paused by default. You can inspect or trigger Run Now before enabling."
+                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(enabled ? VibemuxTheme.amber : VibemuxTheme.secondaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .padding(16)
             }
-            .formStyle(.grouped)
-            .navigationTitle("Register Flow")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    VibemuxGlassButton("Cancel") {
+                        dismiss()
+                    }
+
+                    Spacer()
+
                     Button {
+                        PlatformHaptics.lightImpact()
                         Task {
                             let parsedMaxCatchUp = Int(maxCatchUpText.trimmingCharacters(in: .whitespacesAndNewlines))
                             let ok = await store.registerAutomation(
@@ -751,8 +814,8 @@ private struct RegisterAutomationSheetView: View {
                                 flowId: resolvedFlowId,
                                 cron: cron,
                                 timezone: timezone,
-                                overlap: overlap,
-                                catchUp: catchUp,
+                                overlap: overlap.rawValue,
+                                catchUp: catchUp.rawValue,
                                 maxCatchUp: parsedMaxCatchUp,
                                 enabled: enabled
                             )
@@ -761,24 +824,30 @@ private struct RegisterAutomationSheetView: View {
                             }
                         }
                     } label: {
-                        if store.isRegisteringAutomation {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text("Register")
+                        HStack(spacing: 5) {
+                            if store.isRegisteringAutomation {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(store.isRegisteringAutomation ? "Registering…" : "Register")
                         }
                     }
+                    .vibemuxPillButton(prominent: true)
                     .disabled(!canSubmit)
                 }
             }
-            #if os(macOS)
-            .frame(minWidth: 460, minHeight: 500)
-            #endif
-            .onAppear {
-                if selectedFlowId.isEmpty, let first = flows.first {
-                    selectedFlowId = first.id
-                    if triggerId.isEmpty {
-                        triggerId = "\(first.id)-schedule"
-                    }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme))
+        }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 540)
+        #endif
+        .onAppear {
+            if selectedFlowId.isEmpty, let first = flows.first {
+                selectedFlowId = first.id
+                if triggerId.isEmpty {
+                    triggerId = "\(first.id)-schedule"
                 }
             }
         }

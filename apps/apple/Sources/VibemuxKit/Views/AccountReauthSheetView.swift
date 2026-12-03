@@ -433,46 +433,36 @@ public struct AccountReauthSheetView: View {
                 HStack(spacing: 8) {
                     Text(profile.label)
                         .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
 
-                    Text(profile.provider.cliLabel)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                    VibemuxGlassBadge(profile.provider.cliLabel)
 
                     authStatePill(profile.authState)
                 }
 
                 Text("Isolated Per-Account Auth · \(profile.accountId)")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
             }
 
             Spacer(minLength: 10)
 
-            Button {
+            VibemuxGlassButton("Verify Status", systemImage: "checkmark.shield", compact: true) {
                 Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-            } label: {
-                Label("Verify Status", systemImage: "checkmark.shield")
-                    .font(.system(size: 11.5, weight: .medium))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
             .disabled(isBusy)
             .accessibilityIdentifier("account.reauth.verify")
 
-            Button {
+            VibemuxGlassIconButton(
+                systemImage: "xmark",
+                size: 24,
+                iconSize: 9.5,
+                accessibilityLabel: "Close"
+            ) {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -483,25 +473,25 @@ public struct AccountReauthSheetView: View {
 
     #if os(iOS)
     private var iosMacHostBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "desktopcomputer.and.macbook")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                .padding(.top, 2)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Mac Hosts Your CLI Accounts — No Phone Sign-In Required")
-                    .font(.system(size: 12.5, weight: .semibold))
+        VibemuxGlassCard(cornerRadius: 14, padding: 12, useGlass: true) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "desktopcomputer.and.macbook")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                Text("CLI credentials live strictly on \(store.pairedHostDisplayName). Check status, trigger or monitor Mac re-auth, or optionally sign in via an isolated local mobile browser profile.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Mac Hosts Your CLI Accounts — No Phone Sign-In Required")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Text("CLI credentials live strictly on \(store.pairedHostDisplayName). Check status, trigger or monitor Mac re-auth, or optionally sign in via an isolated local mobile browser profile.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .vibemuxSmokedGlassSurface(cornerRadius: 14, colorScheme: colorScheme)
         .accessibilityIdentifier("account.reauth.ios.macHostBanner")
     }
     #endif
@@ -509,42 +499,35 @@ public struct AccountReauthSheetView: View {
     // MARK: - Method Picker & Isolation Summary
 
     private var methodPickerBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("Re-Auth Method", selection: $selectedMethod) {
-                ForEach(profile.supportedMethods.isEmpty ? AccountReauthMethod.allCases : profile.supportedMethods) { method in
-                    Text(method.title).tag(method)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+        let methods = profile.supportedMethods.isEmpty ? AccountReauthMethod.allCases : profile.supportedMethods
+
+        return VStack(alignment: .leading, spacing: 8) {
+            VibemuxGlassSegmentedControl(
+                options: methods,
+                selection: $selectedMethod,
+                fullWidth: true
+            ) { $0.title }
             .accessibilityIdentifier("account.reauth.methodPicker")
 
             HStack(spacing: 8) {
-                Label("Isolated Profile · \(shortUUID) · Local Only", systemImage: "lock.rectangle.stack")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                    .accessibilityIdentifier("account.reauth.profileBadge")
+                VibemuxGlassBadge(
+                    "Isolated Profile · \(shortUUID) · Local Only",
+                    icon: "lock.rectangle.stack"
+                )
+                .accessibilityIdentifier("account.reauth.profileBadge")
 
                 Spacer(minLength: 4)
 
                 #if os(iOS)
-                Button {
+                VibemuxGlassButton("Verify", systemImage: "checkmark.shield", compact: true) {
                     Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-                } label: {
-                    Label("Verify", systemImage: "checkmark.shield")
-                        .font(.system(size: 11, weight: .medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
                 .disabled(isBusy)
                 .accessibilityIdentifier("account.reauth.verify")
                 #else
                 Text(profile.storageIsolationNote)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 #endif
@@ -557,127 +540,122 @@ public struct AccountReauthSheetView: View {
     private var inAppIsolatedProfilePane: some View {
         VStack(spacing: 10) {
             // Browser controls bar
-            HStack(spacing: 8) {
-                Button {
-                    webController.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!webController.canGoBack || isClearingProfile)
-                .help("Back")
-
-                Button {
-                    webController.reloadOrStop(allowedHosts: allowedHosts)
-                } label: {
-                    Image(systemName: webController.isLoading ? "xmark" : "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isClearingProfile)
-                .help(webController.isLoading ? "Stop Loading" : "Reload")
-
+            LiquidGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(VibemuxTheme.emerald)
-                    Text(currentValidatedURL?.host ?? profile.validatedOfficialLoginURL?.host ?? "Official HTTPS")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    if webController.isLoading {
-                        ProgressView()
-                            .controlSize(.mini)
+                    VibemuxGlassIconButton(
+                        systemImage: "chevron.left",
+                        size: 26,
+                        iconSize: 11,
+                        accessibilityLabel: "Back"
+                    ) {
+                        webController.goBack()
                     }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                    .disabled(!webController.canGoBack || isClearingProfile)
+                    .help("Back")
 
-                Button {
-                    if let target = currentValidatedURL {
-                        openURL(target)
+                    VibemuxGlassIconButton(
+                        systemImage: webController.isLoading ? "xmark" : "arrow.clockwise",
+                        size: 26,
+                        iconSize: 11,
+                        accessibilityLabel: webController.isLoading ? "Stop Loading" : "Reload"
+                    ) {
+                        webController.reloadOrStop(allowedHosts: allowedHosts)
                     }
-                } label: {
-                    #if os(iOS)
-                    Image(systemName: "safari")
-                        .font(.system(size: 12, weight: .medium))
-                    #else
-                    Label("Browser", systemImage: "safari")
-                        .font(.system(size: 11.5, weight: .medium))
-                    #endif
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(currentValidatedURL == nil)
-                .accessibilityLabel("Open in System Browser")
-                .help("Open in System Browser")
+                    .disabled(isClearingProfile)
+                    .help(webController.isLoading ? "Stop Loading" : "Reload")
 
-                Button(role: .destructive) {
-                    showClearConfirmation = true
-                } label: {
-                    #if os(iOS)
-                    Image(systemName: "trash")
-                        .font(.system(size: 12, weight: .medium))
-                    #else
-                    Label("Clear Profile", systemImage: "trash")
-                        .font(.system(size: 11.5, weight: .medium))
-                    #endif
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(VibemuxTheme.emerald)
+                        Text(currentValidatedURL?.host ?? profile.validatedOfficialLoginURL?.host ?? "Official HTTPS")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if webController.isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(VibemuxTheme.fieldSurface(for: colorScheme), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+
+                    Button {
+                        if let target = currentValidatedURL {
+                            openURL(target)
+                        }
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: "safari")
+                        #else
+                        Label("Browser", systemImage: "safari")
+                        #endif
+                    }
+                    .vibemuxPillButton(compact: true)
+                    .disabled(currentValidatedURL == nil)
+                    .accessibilityLabel("Open in System Browser")
+                    .help("Open in System Browser")
+
+                    Button(role: .destructive) {
+                        showClearConfirmation = true
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: "trash")
+                        #else
+                        Label("Clear Profile", systemImage: "trash")
+                        #endif
+                    }
+                    .vibemuxPillButton(destructive: true, compact: true)
+                    .disabled(isClearingProfile)
+                    .accessibilityLabel("Clear Profile")
+                    .accessibilityIdentifier("account.reauth.clearProfile")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isClearingProfile)
-                .accessibilityLabel("Clear Profile")
-                .accessibilityIdentifier("account.reauth.clearProfile")
             }
 
             if let blocked = webController.blockedNavigationNotice {
-                HStack(spacing: 8) {
-                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                        .foregroundStyle(VibemuxTheme.amber)
-                    Text(blocked)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 6)
-                    if let official = profile.validatedOfficialLoginURL {
-                        Button("System Browser") {
-                            openURL(official)
+                VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.amber) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text(blocked)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        if let official = profile.validatedOfficialLoginURL {
+                            Button("System Browser") {
+                                openURL(official)
+                            }
+                            .vibemuxPillButton(compact: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                 }
-                .padding(10)
-                .background(VibemuxTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(VibemuxTheme.amber.opacity(0.32), lineWidth: 1)
-                )
             }
 
             if let loadError = webController.loadError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(VibemuxTheme.amber)
-                    Text(loadError)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("Retry") {
-                        webController.reloadOrStop(allowedHosts: allowedHosts)
+                VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.amber) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text(loadError)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Retry") {
+                            webController.reloadOrStop(allowedHosts: allowedHosts)
+                        }
+                        .vibemuxPillButton(compact: true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
-                .padding(10)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             ZStack {
@@ -686,7 +664,7 @@ public struct AccountReauthSheetView: View {
                         ProgressView()
                         Text("Clearing isolated browser profile \(shortUUID)…")
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -704,7 +682,8 @@ public struct AccountReauthSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
+                    .allowsHitTesting(false)
             )
         }
     }
@@ -714,101 +693,104 @@ public struct AccountReauthSheetView: View {
     private var systemBrowserPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Official System Browser Sign-In", systemImage: "safari")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("Opens the official HTTPS provider sign-in page in your default browser. Best when using passkeys, hardware keys, or corporate SSO identity providers.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Official Login Destination")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(VibemuxTheme.emerald)
-                        Text(profile.validatedOfficialLoginURL?.absoluteString ?? profile.officialLoginUrl)
-                            .font(.system(size: 12, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button(copiedOfficialURL ? "Copied" : "Copy") {
-                            if let url = profile.validatedOfficialLoginURL {
-                                PlatformClipboard.copy(url.absoluteString)
-                                scheduleCopyFeedback(isDeviceCode: false)
-                            }
+                VibemuxGlassCard(cornerRadius: 16, padding: 14, useGlass: true) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Official System Browser Sign-In", systemImage: "safari")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text("Opens the official HTTPS provider sign-in page in your default browser. Best when using passkeys, hardware keys, or corporate SSO identity providers.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                    .padding(10)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            Text("Allowed hosts:")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                            ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
-                                Text(host)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                                    .fixedSize()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("OFFICIAL LOGIN DESTINATION")
+                                .font(.system(size: 10, weight: .semibold))
+                                .tracking(0.6)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                Text(profile.validatedOfficialLoginURL?.absoluteString ?? profile.officialLoginUrl)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button(copiedOfficialURL ? "Copied" : "Copy") {
+                                    if let url = profile.validatedOfficialLoginURL {
+                                        PlatformClipboard.copy(url.absoluteString)
+                                        scheduleCopyFeedback(isDeviceCode: false)
+                                    }
+                                }
+                                .vibemuxPillButton(compact: true, tint: copiedOfficialURL ? VibemuxTheme.emerald : nil)
                             }
-                        }
-                    }
-                }
+                            .padding(10)
+                            .background(VibemuxTheme.fieldSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                            )
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        Button {
-                            if let url = activeRun?.validatedDetectedAuthURL(allowedHosts: allowedHosts) ?? profile.validatedOfficialLoginURL {
-                                openURL(url)
-                            }
-                        } label: {
-                            Label("Open Official Login", systemImage: "arrow.up.right.square")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .vibemuxGlassButtonStyle(prominent: true)
-                        .disabled(profile.validatedOfficialLoginURL == nil)
-                        .accessibilityIdentifier("account.reauth.openSystemBrowser")
-
-                        Button {
-                            Task {
-                                if let res = await store.startAccountReauth(accountId: accountId, method: .systemBrowser) {
-                                    activeRunOverride = res.run ?? res.profile.activeReauth
-                                    if let detected = res.run?.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
-                                        openURL(detected)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    Text("Allowed hosts:")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .fixedSize()
+                                    ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
+                                        VibemuxGlassBadge(host)
                                     }
                                 }
                             }
-                        } label: {
-                            Label("Start Mac CLI Callback", systemImage: "terminal")
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy || isPollingActiveRun)
 
-                        Button {
-                            Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-                        } label: {
-                            Label("Verify Status", systemImage: "checkmark.shield")
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LiquidGlassGroup(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if let url = activeRun?.validatedDetectedAuthURL(allowedHosts: allowedHosts) ?? profile.validatedOfficialLoginURL {
+                                            openURL(url)
+                                        }
+                                    } label: {
+                                        Label("Open Official Login", systemImage: "arrow.up.right.square")
+                                            .lineLimit(1)
+                                    }
+                                    .vibemuxPillButton(prominent: true)
+                                    .disabled(profile.validatedOfficialLoginURL == nil)
+                                    .accessibilityIdentifier("account.reauth.openSystemBrowser")
+
+                                    Button {
+                                        Task {
+                                            if let res = await store.startAccountReauth(accountId: accountId, method: .systemBrowser) {
+                                                activeRunOverride = res.run ?? res.profile.activeReauth
+                                                if let detected = res.run?.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
+                                                    openURL(detected)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        Label("Start Mac CLI Callback", systemImage: "terminal")
+                                            .lineLimit(1)
+                                    }
+                                    .vibemuxPillButton()
+                                    .disabled(isBusy || isPollingActiveRun)
+
+                                    Button {
+                                        Task { _ = await store.verifyAccountAuth(accountId: accountId) }
+                                    } label: {
+                                        Label("Verify Status", systemImage: "checkmark.shield")
+                                            .lineLimit(1)
+                                    }
+                                    .vibemuxPillButton()
+                                    .disabled(isBusy)
+                                }
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
                     }
                 }
 
@@ -816,8 +798,6 @@ public struct AccountReauthSheetView: View {
                     reauthRunCard(run)
                 }
             }
-            .padding(14)
-            .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
         }
     }
 
@@ -826,91 +806,95 @@ public struct AccountReauthSheetView: View {
     private var cliDeviceCodePane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Label("Official CLI / Device Code Re-Auth", systemImage: "terminal")
-                            .font(.system(size: 14, weight: .semibold))
-                        Spacer()
-                        authStatePill(profile.authState)
-                    }
-
-                    if !profile.authStateReason.isEmpty {
-                        Text(profile.authStateReason)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        metadataRow(label: "CLI Command", value: profile.cliLoginCommand.isEmpty ? "Official provider CLI" : profile.cliLoginCommand)
-                        metadataRow(
-                            label: "Config Dir",
-                            value: profile.profileDir.isEmpty ? "Default provider directory" : profile.profileDir
-                        )
-                        metadataRow(
-                            label: "Browser Profile",
-                            value: profile.browserProfileUuid
-                        )
-                        if let lastReauthAt = profile.lastReauthAt, lastReauthAt > 0 {
-                            metadataRow(
-                                label: "Last Re-Auth",
-                                value: VibemuxFormat.relativeTime(fromEpochMs: lastReauthAt)
-                            )
-                        }
-                    }
-                    .padding(10)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    ScrollView(.horizontal, showsIndicators: false) {
+                VibemuxGlassCard(cornerRadius: 16, padding: 14, useGlass: true) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Button {
-                                Task {
-                                    if let res = await store.startAccountReauth(accountId: accountId, method: .cliLogin) {
-                                        activeRunOverride = res.run ?? res.profile.activeReauth
-                                    }
-                                }
-                            } label: {
-                                Label(
-                                    isPollingActiveRun ? "CLI Login Running…" : "Start Official CLI Login",
-                                    systemImage: "play.fill"
+                            Label("Official CLI / Device Code Re-Auth", systemImage: "terminal")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Spacer()
+                            authStatePill(profile.authState)
+                        }
+
+                        if !profile.authStateReason.isEmpty {
+                            Text(profile.authStateReason)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            metadataRow(label: "CLI Command", value: profile.cliLoginCommand.isEmpty ? "Official provider CLI" : profile.cliLoginCommand)
+                            metadataRow(
+                                label: "Config Dir",
+                                value: profile.profileDir.isEmpty ? "Default provider directory" : profile.profileDir
+                            )
+                            metadataRow(
+                                label: "Browser Profile",
+                                value: profile.browserProfileUuid
+                            )
+                            if let lastReauthAt = profile.lastReauthAt, lastReauthAt > 0 {
+                                metadataRow(
+                                    label: "Last Re-Auth",
+                                    value: VibemuxFormat.relativeTime(fromEpochMs: lastReauthAt)
                                 )
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
                             }
-                            .vibemuxGlassButtonStyle(prominent: true)
-                            .disabled(isBusy || isPollingActiveRun)
-                            .accessibilityIdentifier("account.reauth.startCLI")
+                        }
+                        .padding(10)
+                        .background(VibemuxTheme.fieldSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                        )
 
-                            if isPollingActiveRun {
-                                Button(role: .destructive) {
-                                    Task {
-                                        if let res = await store.cancelAccountReauth(accountId: accountId) {
-                                            activeRunOverride = res.run ?? res.profile.activeReauth
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LiquidGlassGroup(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        Task {
+                                            if let res = await store.startAccountReauth(accountId: accountId, method: .cliLogin) {
+                                                activeRunOverride = res.run ?? res.profile.activeReauth
+                                            }
                                         }
-                                    }
-                                } label: {
-                                    Label("Cancel", systemImage: "stop.fill")
-                                        .font(.system(size: 12, weight: .medium))
+                                    } label: {
+                                        Label(
+                                            isPollingActiveRun ? "CLI Login Running…" : "Start Official CLI Login",
+                                            systemImage: "play.fill"
+                                        )
                                         .lineLimit(1)
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(isBusy)
-                                .accessibilityIdentifier("account.reauth.cancelCLI")
-                            }
+                                    }
+                                    .vibemuxPillButton(prominent: true)
+                                    .disabled(isBusy || isPollingActiveRun)
+                                    .accessibilityIdentifier("account.reauth.startCLI")
 
-                            Button {
-                                Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-                            } label: {
-                                Label("Verify Status", systemImage: "checkmark.shield")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .lineLimit(1)
+                                    if isPollingActiveRun {
+                                        Button(role: .destructive) {
+                                            Task {
+                                                if let res = await store.cancelAccountReauth(accountId: accountId) {
+                                                    activeRunOverride = res.run ?? res.profile.activeReauth
+                                                }
+                                            }
+                                        } label: {
+                                            Label("Cancel", systemImage: "stop.fill")
+                                                .lineLimit(1)
+                                        }
+                                        .vibemuxPillButton(destructive: true)
+                                        .disabled(isBusy)
+                                        .accessibilityIdentifier("account.reauth.cancelCLI")
+                                    }
+
+                                    Button {
+                                        Task { _ = await store.verifyAccountAuth(accountId: accountId) }
+                                    } label: {
+                                        Label("Verify Status", systemImage: "checkmark.shield")
+                                            .lineLimit(1)
+                                    }
+                                    .vibemuxPillButton()
+                                    .disabled(isBusy)
+                                }
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(isBusy)
                         }
                     }
                 }
-                .padding(14)
-                .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
 
                 if let run = activeRun {
                     reauthRunCard(run)
@@ -922,150 +906,137 @@ public struct AccountReauthSheetView: View {
     // MARK: - Live Re-Auth Run Card (Detected Official URL, Device Code, Redacted Tail)
 
     private func reauthRunCard(_ run: AccountReauthRunPublic) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(run.status.tintColor)
-                    .frame(width: 8, height: 8)
-                Text("CLI Re-Auth Run · \(run.status.label)")
-                    .font(.system(size: 12.5, weight: .semibold))
-                if run.status.isActive {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
-                Spacer()
-                if let exitCode = run.exitCode {
-                    Text("exit \(exitCode)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let detectedURL = run.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Verified Official Auth URL Detected", systemImage: "checkmark.shield.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.emerald)
-
-                    Text(detectedURL.absoluteString)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            selectedMethod = .inAppProfile
-                            webController.load(detectedURL)
-                        } label: {
-                            Label("Open in Isolated Profile", systemImage: "lock.rectangle.stack")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .vibemuxGlassButtonStyle(prominent: true)
-                        .accessibilityIdentifier("account.reauth.openDetectedInIsolatedProfile")
-
-                        Button {
-                            openURL(detectedURL)
-                        } label: {
-                            Label("System Browser", systemImage: "safari")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-                .padding(10)
-                .background(VibemuxTheme.emerald.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(VibemuxTheme.emerald.opacity(0.28), lineWidth: 1)
-                )
-            }
-
-            if let code = run.deviceCode, !code.isEmpty {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Device Code")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Text(code)
-                            .font(.system(size: 18, weight: .bold, design: .monospaced))
-                            .textSelection(.enabled)
+        VibemuxGlassCard(cornerRadius: 16, padding: 14, useGlass: true) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(run.status.tintColor)
+                        .frame(width: 8, height: 8)
+                    Text("CLI Re-Auth Run · \(run.status.label)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    if run.status.isActive {
+                        ProgressView()
+                            .controlSize(.mini)
                     }
                     Spacer()
-                    Button {
-                        PlatformClipboard.copy(code)
-                        PlatformHaptics.success()
-                        scheduleCopyFeedback(isDeviceCode: true)
-                    } label: {
-                        Label(copiedDeviceCode ? "Copied" : "Copy Device Code", systemImage: copiedDeviceCode ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11.5, weight: .medium))
+                    if let exitCode = run.exitCode {
+                        VibemuxGlassBadge("exit \(exitCode)")
                     }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("account.reauth.copyDeviceCode")
                 }
-                .padding(12)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
 
-            if let err = run.error, !err.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(VibemuxTheme.rose)
-                    Text(err)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(VibemuxTheme.rose)
+                if let detectedURL = run.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
+                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.emerald) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Verified Official Auth URL Detected", systemImage: "checkmark.shield.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.emerald)
+
+                            Text(detectedURL.absoluteString)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+
+                            LiquidGlassGroup(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        selectedMethod = .inAppProfile
+                                        webController.load(detectedURL)
+                                    } label: {
+                                        Label("Open in Isolated Profile", systemImage: "lock.rectangle.stack")
+                                    }
+                                    .vibemuxPillButton(prominent: true, compact: true)
+                                    .accessibilityIdentifier("account.reauth.openDetectedInIsolatedProfile")
+
+                                    Button {
+                                        openURL(detectedURL)
+                                    } label: {
+                                        Label("System Browser", systemImage: "safari")
+                                    }
+                                    .vibemuxPillButton(compact: true)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
 
-            if !run.safeOutputTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Redacted CLI Output")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(run.safeOutputTail)
-                            .font(.system(size: 11, design: .monospaced))
+                if let code = run.deviceCode, !code.isEmpty {
+                    VibemuxGlassCard(cornerRadius: 11, padding: 12) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("DEVICE CODE")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .tracking(0.5)
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                Text(code)
+                                    .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button {
+                                PlatformClipboard.copy(code)
+                                PlatformHaptics.success()
+                                scheduleCopyFeedback(isDeviceCode: true)
+                            } label: {
+                                Label(copiedDeviceCode ? "Copied" : "Copy Device Code", systemImage: copiedDeviceCode ? "checkmark" : "doc.on.doc")
+                            }
+                            .vibemuxPillButton(compact: true, tint: copiedDeviceCode ? VibemuxTheme.emerald : nil)
+                            .accessibilityIdentifier("account.reauth.copyDeviceCode")
+                        }
+                    }
+                }
+
+                if let err = run.error, !err.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(VibemuxTheme.rose)
+                        Text(err)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.rose)
+                    }
+                }
+
+                if !run.safeOutputTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("REDACTED CLI OUTPUT")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .tracking(0.5)
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        ScrollView {
+                            Text(run.safeOutputTail)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 130)
+                        .padding(10)
+                        .background(VibemuxTheme.terminalSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                        )
                     }
-                    .frame(maxHeight: 130)
-                    .padding(10)
-                    .background(VibemuxTheme.terminalSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                    )
                 }
             }
         }
-        .padding(14)
-        .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
     }
 
     // MARK: - Helpers
 
     private func authStatePill(_ state: AccountAuthState) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: state.systemImage)
-                .font(.system(size: 9.5, weight: .semibold))
-            Text(state.label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        }
-        .foregroundStyle(state.tintColor)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(state.tintColor.opacity(0.14), in: Capsule())
-        .fixedSize()
+        VibemuxGlassBadge(state.label, icon: state.systemImage, tint: state.tintColor)
     }
 
     private func metadataRow(label: String, value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 96, alignment: .leading)
             Text(value)
                 .font(.system(size: 11, design: .monospaced))

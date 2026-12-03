@@ -114,7 +114,7 @@ public struct DiscoveredChatView: View {
     @State private var isCheckingEligibility = false
     @FocusState private var composerFocused: Bool
 
-    // Wave D: In-Chat ⌘F Find state
+    // In-Chat ⌘F Find state
     @State private var findQuery = ""
     @State private var activeMatchIndex = 0
 
@@ -376,30 +376,24 @@ public struct DiscoveredChatView: View {
             Spacer(minLength: 6)
 
             if let mode = eligibility?.bridgeMode, !mode.isEmpty, mode != "unavailable" {
-                Text(mode == "sidecar_socket" ? "sidecar" : mode)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                    .fixedSize()
+                VibemuxGlassBadge(mode == "sidecar_socket" ? "sidecar" : mode)
             }
 
-            Button {
-                PlatformHaptics.lightImpact()
-                Task { await refreshAntigravityEligibility(silent: false) }
-            } label: {
-                if isCheckingEligibility {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+            if isCheckingEligibility {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 22, height: 22)
+            } else {
+                VibemuxGlassIconButton(
+                    systemImage: "arrow.clockwise",
+                    size: 22,
+                    iconSize: 9.5,
+                    accessibilityLabel: "Re-verify Antigravity continuation eligibility"
+                ) {
+                    Task { await refreshAntigravityEligibility(silent: false) }
                 }
+                .help("Re-verify Antigravity continuation eligibility")
             }
-            .buttonStyle(.plain)
-            .help("Re-verify Antigravity continuation eligibility")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 7)
@@ -473,72 +467,49 @@ public struct DiscoveredChatView: View {
 
             Spacer(minLength: 8)
 
-            if summary.source == .antigravity {
-                let isPinned = store.antigravityPinnedIds.contains(summary.id)
-                let isStarred = store.antigravityStarredIds.contains(summary.id)
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    if summary.source == .antigravity {
+                        let isPinned = store.antigravityPinnedIds.contains(summary.id)
+                        let isStarred = store.antigravityStarredIds.contains(summary.id)
 
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task { _ = await store.updateAntigravityChat(id: summary.id, pinned: !isPinned) }
-                } label: {
-                    Image(systemName: isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isPinned ? VibemuxTheme.violet : .secondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            isPinned
-                                ? VibemuxTheme.violet.opacity(0.16)
-                                : VibemuxTheme.subtleFill(for: colorScheme),
-                            in: Circle()
-                        )
-                        .contentShape(Circle())
+                        VibemuxGlassIconButton(
+                            systemImage: isPinned ? "pin.fill" : "pin",
+                            size: 28,
+                            iconSize: 11.5,
+                            tint: isPinned ? VibemuxTheme.primaryInk(for: colorScheme) : nil,
+                            accessibilityLabel: isPinned ? "Unpin Chat" : "Pin Chat"
+                        ) {
+                            Task { _ = await store.updateAntigravityChat(id: summary.id, pinned: !isPinned) }
+                        }
+                        .help(isPinned ? "Unpin Antigravity Chat" : "Pin Antigravity Chat")
+
+                        VibemuxGlassIconButton(
+                            systemImage: isStarred ? "star.fill" : "star",
+                            size: 28,
+                            iconSize: 11.5,
+                            tint: isStarred ? VibemuxTheme.amber : nil,
+                            accessibilityLabel: isStarred ? "Unstar Chat" : "Star Chat"
+                        ) {
+                            Task { _ = await store.updateAntigravityChat(id: summary.id, starred: !isStarred) }
+                        }
+                        .help(isStarred ? "Unstar Antigravity Chat" : "Star Antigravity Chat")
+                    }
+
+                    VibemuxGlassIconButton(
+                        systemImage: "magnifyingglass",
+                        size: 28,
+                        iconSize: 12,
+                        tint: store.showInChatFind ? VibemuxTheme.amber : nil,
+                        accessibilityLabel: "Find in Chat"
+                    ) {
+                        store.toggleInChatFind()
+                    }
+                    .help("Find in Chat (⌘F)")
+
+                    primaryActionButton(for: summary)
                 }
-                .buttonStyle(.plain)
-                .help(isPinned ? "Unpin Antigravity Chat" : "Pin Antigravity Chat")
-                .accessibilityLabel(isPinned ? "Unpin Chat" : "Pin Chat")
-
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task { _ = await store.updateAntigravityChat(id: summary.id, starred: !isStarred) }
-                } label: {
-                    Image(systemName: isStarred ? "star.fill" : "star")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isStarred ? VibemuxTheme.amber : .secondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            isStarred
-                                ? VibemuxTheme.amber.opacity(0.16)
-                                : VibemuxTheme.subtleFill(for: colorScheme),
-                            in: Circle()
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(isStarred ? "Unstar Antigravity Chat" : "Star Antigravity Chat")
-                .accessibilityLabel(isStarred ? "Unstar Chat" : "Star Chat")
             }
-
-            Button {
-                PlatformHaptics.lightImpact()
-                store.toggleInChatFind()
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(store.showInChatFind ? Color.accentColor : .secondary)
-                    .frame(width: 28, height: 28)
-                    .background(
-                        store.showInChatFind
-                            ? Color.accentColor.opacity(0.16)
-                            : VibemuxTheme.subtleFill(for: colorScheme),
-                        in: Circle()
-                    )
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Find in Chat (⌘F)")
-            .accessibilityLabel("Find in Chat")
-
-            primaryActionButton(for: summary)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -575,34 +546,30 @@ public struct DiscoveredChatView: View {
     private func primaryActionButton(for summary: DiscoveredChatSummary) -> some View {
         if summary.source == .antigravity {
             // Separate explicit Handoff to Coordinator action (NEVER triggered by same-ID composer).
-            HStack(spacing: 6) {
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task {
-                        if let session = await store.handoffDiscoveredChatToCoordinator(summary) {
-                            onOpenLiveSession?(session)
-                        }
+            Button {
+                PlatformHaptics.lightImpact()
+                Task {
+                    if let session = await store.handoffDiscoveredChatToCoordinator(summary) {
+                        onOpenLiveSession?(session)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isHandingOffDiscoveredChat {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        Text(store.isHandingOffDiscoveredChat ? "Handing off…" : "Handoff to Coordinator")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
-                .disabled(store.isHandingOffDiscoveredChat)
-                .fixedSize()
-                .help("Explicitly hand off summary context to Vibe Coordinator (separate from same-ID Antigravity continuation)")
+            } label: {
+                HStack(spacing: 5) {
+                    if store.isHandingOffDiscoveredChat {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    Text(store.isHandingOffDiscoveredChat ? "Handing off…" : "Handoff to Coordinator")
+                        .lineLimit(1)
+                }
             }
+            .vibemuxPillButton(prominent: false, compact: true)
+            .disabled(store.isHandingOffDiscoveredChat)
+            .fixedSize()
+            .help("Hand off summary context to Vibe Coordinator")
         } else if summary.resumable {
             Button {
                 PlatformHaptics.lightImpact()
@@ -612,39 +579,29 @@ public struct DiscoveredChatView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if store.isResumingDiscoveredChat {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                     }
                     Text(store.isResumingDiscoveredChat ? "Resuming…" : "Resume in Vibemux")
-                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                 }
             }
-            .vibemuxGlassButtonStyle(prominent: true)
-            .tint(sourceColor)
+            .vibemuxPillButton(prominent: true, compact: true)
             .disabled(store.isResumingDiscoveredChat)
             .fixedSize()
         } else {
-            Button {
-                PlatformHaptics.lightImpact()
+            VibemuxGlassButton("Open Workspace", systemImage: "folder", compact: true) {
                 Task {
                     if let session = await store.openWorkspaceForDiscoveredChat(summary) {
                         onOpenLiveSession?(session)
                     }
                 }
-            } label: {
-                Label("Open Workspace", systemImage: "folder")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.90) : Color.primary)
-                    .lineLimit(1)
             }
-            .vibemuxGlassButtonStyle(prominent: false)
-            .tint(sourceColor)
             .fixedSize()
         }
     }
@@ -674,10 +631,9 @@ public struct DiscoveredChatView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
-                Button("Retry") {
+                VibemuxGlassButton("Retry", systemImage: "arrow.clockwise") {
                     Task { await loadDetailLocally(silent: false) }
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1106,7 +1062,7 @@ public struct DiscoveredChatView: View {
                     .help(
                         isTurnActive && !agDraft.allowWhileActive
                             ? "Turn in progress — enable Queue While Running to send"
-                            : "Send directly to original Antigravity conversation ID (agentapi)"
+                            : "Send directly to this Antigravity conversation"
                     )
                 }
                 .padding(.horizontal, 12)
@@ -1254,17 +1210,13 @@ public struct DiscoveredChatView: View {
                                 .controlSize(.mini)
                         } else {
                             Image(systemName: "sparkles")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                         }
                         Text(busy ? "Handing off…" : "Continue in Vibe Coordinator")
-                            .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
                 }
-                .vibemuxGlassButtonStyle(prominent: true)
-                .tint(VibemuxTheme.cyan)
+                .vibemuxPillButton(prominent: true, compact: true)
                 .disabled(busy)
                 .fixedSize()
             }

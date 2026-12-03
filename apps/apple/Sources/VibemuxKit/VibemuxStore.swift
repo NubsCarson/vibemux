@@ -2024,6 +2024,64 @@ public final class VibemuxStore {
         }
     }
 
+    @discardableResult
+    public func deleteProject(_ project: ProjectRecord) async -> Bool {
+        let projectSessionIds = Set(
+            sessions
+                .filter { $0.projectId == project.id }
+                .map(\.id)
+                + [project.rootSessionId]
+        )
+        do {
+            let deleted = try await client.deleteProject(projectId: project.id)
+            if let currentSelected = selectedSessionId, projectSessionIds.contains(currentSelected) {
+                selectedSessionId = nil
+                splitState.setSession(nil)
+                diffFromTurn = nil
+                diffToTurn = nil
+                diffError = nil
+                currentDiff = nil
+                checkpoints = []
+            }
+            for idx in splitState.panes.indices {
+                if let paneSessionId = splitState.panes[idx].sessionId, projectSessionIds.contains(paneSessionId) {
+                    splitState.panes[idx].sessionId = nil
+                }
+            }
+            for sid in projectSessionIds {
+                sessionBuffers.removeValue(forKey: sid)
+                sessionBufferEpochs.removeValue(forKey: sid)
+                liveOscStates.removeValue(forKey: sid)
+                liveOscMessages.removeValue(forKey: sid)
+                liveStatuses.removeValue(forKey: sid)
+                pendingAttachmentsBySession.removeValue(forKey: sid)
+                sessionAttachmentsBySession.removeValue(forKey: sid)
+                pendingVaultAttachmentsBySession.removeValue(forKey: sid)
+                diffCommentsBySession.removeValue(forKey: sid)
+                previewUrlsBySession.removeValue(forKey: sid)
+                sessionControls.removeValue(forKey: sid)
+                activeControlEpochs.removeValue(forKey: sid)
+                isUpdatingControlSessionIds.remove(sid)
+                controlHeartbeatTasks.removeValue(forKey: sid)?.cancel()
+                resizeDebounceTasks.removeValue(forKey: sid)?.cancel()
+                rawInputTasks.removeValue(forKey: sid)?.cancel()
+            }
+            automationsByProject.removeValue(forKey: project.id)
+            if selectedAutomationsProjectId == project.id {
+                selectedAutomationsProjectId = nil
+            }
+            reconcileSessionStreams()
+            await refreshSnapshot()
+            let displayName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = displayName.isEmpty ? deleted.projectId : displayName
+            showBanner(.success, "Removed workspace \(label)")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
     public func spawnSubAgent(
         projectId: String,
         harness: HarnessId,

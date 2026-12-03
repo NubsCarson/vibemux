@@ -113,11 +113,7 @@ public struct VoiceModeOverlayView: View {
         .background {
             ZStack {
                 cardShape
-                    .fill(
-                        colorScheme == .dark
-                            ? Color(red: 0.088, green: 0.098, blue: 0.132).opacity(0.92)
-                            : Color.white.opacity(0.92)
-                    )
+                    .fill(VibemuxTheme.smokedGlassFill(for: colorScheme))
 
                 // Subtle Apple-style ambient luminance radiating from the live audio orb
                 cardShape
@@ -311,19 +307,7 @@ public struct VoiceModeOverlayView: View {
                 .truncationMode(.tail)
 
             if let badgeText = statusTelemetryBadge {
-                Text(badgeText)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(accentSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(accentSecondary.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(accentSecondary.opacity(0.28), lineWidth: 0.6)
-                            .allowsHitTesting(false)
-                    )
-                    .lineLimit(1)
-                    .fixedSize()
+                VibemuxGlassBadge(badgeText, tint: accentSecondary)
             }
 
             if voice.isLoadingHealth {
@@ -446,32 +430,18 @@ public struct VoiceModeOverlayView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    if voice.micPermissionDenied {
-                        Button {
-                            voice.openMicrophoneSettings()
-                        } label: {
-                            Label("Open Mic Settings", systemImage: "gearshape.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4.5)
-                                .background(VibemuxTheme.workingBlue, in: Capsule())
+                LiquidGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if voice.micPermissionDenied {
+                            VibemuxGlassButton("Open Mic Settings", systemImage: "gearshape.fill", prominent: true, compact: true) {
+                                voice.openMicrophoneSettings()
+                            }
                         }
-                        .buttonStyle(.plain)
-                    }
 
-                    Button {
-                        Task { _ = await voice.refreshHealth() }
-                    } label: {
-                        Label("Retry", systemImage: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(primaryInk)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(pillFill, in: Capsule())
+                        VibemuxGlassButton("Retry", systemImage: "arrow.clockwise", compact: true) {
+                            Task { _ = await voice.refreshHealth() }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
             }
         } else if voice.state.isSpeaking && !voice.lastSpokenReply.isEmpty {
@@ -627,23 +597,14 @@ public struct VoiceModeOverlayView: View {
     }
 
     private var dismissButton: some View {
-        Button {
+        VibemuxGlassIconButton(
+            systemImage: "xmark",
+            size: 28,
+            iconSize: 10.5,
+            accessibilityLabel: "Close Voice Mode"
+        ) {
             voice.close()
-        } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(secondaryInk)
-                .frame(width: 28, height: 28)
-                .background(pillFill, in: Circle())
-                .overlay(
-                    Circle()
-                        .strokeBorder(pillBorder, lineWidth: 0.65)
-                        .allowsHitTesting(false)
-                )
-                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
         .help("Close Voice Mode (Esc)")
     }
 
@@ -692,51 +653,25 @@ public struct VoiceModeOverlayView: View {
                 Spacer(minLength: 6)
             }
 
-            Button {
-                voice.speakLatestReply()
-            } label: {
-                Image(systemName: "text.bubble")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(secondaryInk)
-                    .frame(width: 26, height: 26)
-                    .background(pillFill, in: Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(pillBorder, lineWidth: 0.65)
-                            .allowsHitTesting(false)
-                    )
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help("Speak latest agent reply")
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    VibemuxGlassIconButton(
+                        systemImage: "text.bubble",
+                        size: 26,
+                        iconSize: 11,
+                        accessibilityLabel: "Speak latest agent reply"
+                    ) {
+                        voice.speakLatestReply()
+                    }
+                    .help("Speak latest agent reply")
 
-            Button {
-                voice.testVoice()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(VibemuxTheme.cyan)
-                    Text("Test")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(primaryInk)
-                        .lineLimit(1)
+                    VibemuxGlassButton("Test", systemImage: "play.fill", compact: true) {
+                        voice.testVoice()
+                    }
+                    .fixedSize()
+                    .help("Play a quick Bluebox voice check")
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(pillFill, in: Capsule(style: .continuous))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(pillBorder, lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                )
-                .contentShape(Capsule(style: .continuous))
             }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .fixedSize()
-            .help("Play a quick Bluebox voice check")
         }
     }
 
@@ -1427,21 +1362,17 @@ public struct IOSLiveVoiceSheetView: View {
                     .foregroundStyle(VibemuxTheme.rose)
                     .multilineTextAlignment(.center)
 
-                HStack(spacing: 10) {
-                    if voice.micPermissionDenied {
-                        Button {
-                            voice.openMicrophoneSettings()
-                        } label: {
-                            Label("Mic Settings", systemImage: "gearshape.fill")
+                LiquidGlassGroup(spacing: 10) {
+                    HStack(spacing: 10) {
+                        if voice.micPermissionDenied {
+                            VibemuxGlassButton("Mic Settings", systemImage: "gearshape.fill", prominent: true) {
+                                voice.openMicrophoneSettings()
+                            }
                         }
-                        .vibemuxGlassButtonStyle(prominent: true)
+                        VibemuxGlassButton("Retry", systemImage: "arrow.clockwise") {
+                            Task { _ = await voice.refreshHealth() }
+                        }
                     }
-                    Button {
-                        Task { _ = await voice.refreshHealth() }
-                    } label: {
-                        Label("Retry", systemImage: "arrow.clockwise")
-                    }
-                    .vibemuxGlassButtonStyle(prominent: false)
                 }
             }
             .padding(16)
@@ -1496,36 +1427,39 @@ public struct IOSLiveVoiceSheetView: View {
     }
 
     private var bottomControlDock: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Toggle(isOn: $voice.handsFreeLoop) {
-                    Label("Hands-Free", systemImage: "infinity")
-                        .font(.caption.weight(.semibold))
-                }
-                .toggleStyle(.button)
-                .tint(VibemuxTheme.emerald)
-                .controlSize(.small)
+        LiquidGlassGroup(spacing: 10) {
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    VibemuxGlassButton(
+                        "Hands-Free",
+                        systemImage: "infinity",
+                        prominent: voice.handsFreeLoop,
+                        compact: true,
+                        tint: voice.handsFreeLoop ? VibemuxTheme.emerald : nil
+                    ) {
+                        voice.handsFreeLoop.toggle()
+                    }
 
-                Toggle(isOn: $voice.autoSpeakReplies) {
-                    Label("Speak Back", systemImage: voice.autoSpeakReplies ? "speaker.wave.2" : "speaker.slash")
-                        .font(.caption.weight(.semibold))
+                    VibemuxGlassButton(
+                        "Speak Back",
+                        systemImage: voice.autoSpeakReplies ? "speaker.wave.2" : "speaker.slash",
+                        prominent: voice.autoSpeakReplies,
+                        compact: true,
+                        tint: voice.autoSpeakReplies ? VibemuxTheme.violet : nil
+                    ) {
+                        voice.autoSpeakReplies.toggle()
+                    }
                 }
-                .toggleStyle(.button)
-                .tint(VibemuxTheme.violet)
-                .controlSize(.small)
-            }
 
-            HStack(spacing: 12) {
-                Button {
+                VibemuxGlassButton(
+                    primaryButtonTitle,
+                    systemImage: primaryButtonSymbol,
+                    prominent: true,
+                    tint: accentPrimary,
+                    fullWidth: true
+                ) {
                     voice.primaryActionTapped()
-                } label: {
-                    Label(primaryButtonTitle, systemImage: primaryButtonSymbol)
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
                 }
-                .vibemuxGlassButtonStyle(prominent: true)
-                .tint(accentPrimary)
             }
         }
     }

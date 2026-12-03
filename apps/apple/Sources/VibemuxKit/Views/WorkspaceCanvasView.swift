@@ -359,36 +359,28 @@ public struct WorkspaceCanvasView: View {
 
             Spacer(minLength: 4)
 
-            Picker(
-                "Pane Mode",
+            VibemuxGlassSegmentedControl(
+                options: TerminalRenderMode.allCases,
                 selection: Binding(
                     get: { resolvedTerminalMode },
                     set: { next in
                         store.focusPane(paneId)
                         updateTerminalMode(next)
                     }
-                )
-            ) {
-                ForEach(TerminalRenderMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
+                ),
+                size: .compact
+            ) { mode in
+                mode.rawValue
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.mini)
-            .frame(width: 146)
 
-            Button {
+            VibemuxGlassIconButton(
+                systemImage: "xmark",
+                size: 22,
+                iconSize: 9.5,
+                accessibilityLabel: "Close Pane"
+            ) {
                 _ = store.closePane(paneId)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
             .help("Close Pane (⇧⌘W)")
         }
         .padding(.horizontal, 10)
@@ -790,48 +782,27 @@ public struct WorkspaceCanvasView: View {
 
             Spacer(minLength: 8)
 
-            // Calm Obsidian Monochrome Auto | Claude | Codex Brain Switcher Pill
-            HStack(spacing: 2) {
-                ForEach(CoordinatorBrain.allCases) { brain in
-                    let isSelected = store.coordinatorBrain == brain
-                    Button {
-                        guard brain != store.coordinatorBrain else { return }
-                        PlatformHaptics.lightImpact()
-                        Task { _ = await store.setCoordinatorBrain(brain) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isSelected && store.isUpdatingCoordinatorBrain {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-                            Text(brain.displayName)
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(
-                            isSelected
-                                ? VibemuxTheme.primaryInk(for: colorScheme)
-                                : VibemuxTheme.secondaryInk(for: colorScheme)
-                        )
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    isSelected
-                                        ? (colorScheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.08))
-                                        : .clear
-                                )
-                        )
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .disabled(store.isUpdatingCoordinatorBrain)
+            // Calm Obsidian Monochrome Auto | Claude | Codex Brain Switcher
+            HStack(spacing: 6) {
+                if store.isUpdatingCoordinatorBrain {
+                    ProgressView()
+                        .controlSize(.mini)
                 }
+                VibemuxGlassSegmentedControl(
+                    options: CoordinatorBrain.allCases,
+                    selection: Binding(
+                        get: { store.coordinatorBrain },
+                        set: { brain in
+                            guard brain != store.coordinatorBrain else { return }
+                            Task { _ = await store.setCoordinatorBrain(brain) }
+                        }
+                    ),
+                    size: .compact
+                ) { brain in
+                    brain.displayName
+                }
+                .disabled(store.isUpdatingCoordinatorBrain)
             }
-            .padding(3)
-            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
             .fixedSize()
         }
         .padding(.horizontal, 16)
@@ -839,7 +810,7 @@ public struct WorkspaceCanvasView: View {
         .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.88))
     }
 
-    // MARK: - Wave G: Multi-Client PTY Control Banner (iOS Watch/Controlling & macOS Reclaim)
+    // MARK: - Multi-Client PTY Control Banner (iOS Watch/Controlling & macOS Reclaim)
 
     private func triggerTakeOver(for session: SessionRecord) {
         let fontSize = Double(store.daemonConfig?.config.terminal.fontSize ?? 13)
@@ -897,19 +868,10 @@ public struct WorkspaceCanvasView: View {
                                     ProgressView().controlSize(.mini)
                                 }
                                 Text("Release Control")
-                                    .font(.system(size: 11, weight: .semibold))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
-                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .vibemuxPillButton(prominent: false, compact: true)
                         .disabled(isUpdating)
                         .fixedSize()
                     } else {
@@ -922,18 +884,10 @@ public struct WorkspaceCanvasView: View {
                                     ProgressView().controlSize(.mini)
                                 }
                                 Text("Take Over")
-                                    .font(.system(size: 11, weight: .semibold))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
-                            .background(
-                                colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
-                                in: Capsule()
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .vibemuxPillButton(prominent: true, compact: true)
                         .disabled(isUpdating || session.archived)
                         .fixedSize()
                     }
@@ -970,19 +924,10 @@ public struct WorkspaceCanvasView: View {
                                 ProgressView().controlSize(.mini)
                             }
                             Text("Reclaim Control")
-                                .font(.system(size: 11.5, weight: .semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
-                            in: Capsule()
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
+                    .vibemuxPillButton(prominent: true, compact: true)
                     .disabled(isUpdating)
                     .fixedSize()
                 }
@@ -1018,17 +963,10 @@ public struct WorkspaceCanvasView: View {
                         ProgressView().controlSize(.mini)
                     }
                     Text("Take Over")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
-                    in: Capsule()
-                )
             }
-            .buttonStyle(.plain)
+            .vibemuxPillButton(prominent: true, compact: true)
             .disabled(isUpdating || session.archived)
             .fixedSize()
         }
@@ -2836,33 +2774,31 @@ public struct WorkspaceCanvasView: View {
     private var emptyWorkspace: some View {
         VStack(spacing: 14) {
             Image(systemName: "terminal")
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .frame(width: 56, height: 56)
+                .vibemuxGlassCircle(interactive: false)
 
             Text("No active session")
                 .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
 
             Text("Add a repository to launch its root agent session, or open the Command Palette.")
                 .font(.system(size: 13))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
 
-            HStack(spacing: 10) {
-                Button {
-                    store.activeSheet = .newProject
-                } label: {
-                    Label("New Project", systemImage: "plus")
-                }
-                .vibemuxGlassButtonStyle(prominent: true)
+            LiquidGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    VibemuxGlassButton("New Project", systemImage: "plus", prominent: true) {
+                        store.activeSheet = .newProject
+                    }
 
-                Button {
-                    store.showCommandPalette = true
-                } label: {
-                    Text("⌘K Palette")
-                        .foregroundStyle(.primary)
+                    VibemuxGlassButton("⌘K Palette") {
+                        store.showCommandPalette = true
+                    }
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
             }
             .padding(.top, 4)
         }
@@ -3155,39 +3091,17 @@ private struct AttachmentLightboxSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: attachment.sfSymbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(attachment.filename)
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                        .lineLimit(1)
-                    Text("\(attachment.mimeType) · \(attachment.formattedBytes)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Copy Path") {
+            VibemuxSheetHeader(
+                attachment.filename,
+                subtitle: "\(attachment.mimeType) · \(attachment.formattedBytes)",
+                onDismiss: { dismiss() }
+            ) {
+                VibemuxGlassButton("Copy Path", systemImage: "doc.on.doc", compact: true) {
                     PlatformClipboard.copy(attachment.path)
                     store.showBanner(.info, "Copied attachment path")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme))
 
             Group {
                 if attachment.isImage {
@@ -3461,31 +3375,17 @@ public struct OfflineEmptyStateView: View {
 
             LiquidGlassGroup(spacing: 10) {
                 HStack(spacing: 10) {
-                    Button {
+                    VibemuxGlassButton("Retry", systemImage: "arrow.clockwise", prominent: true) {
                         store.retryConnection()
-                    } label: {
-                        Label("Retry", systemImage: "arrow.clockwise")
-                            .lineLimit(1)
                     }
-                    .vibemuxGlassButtonStyle(prominent: true)
 
-                    Button {
+                    VibemuxGlassButton("Pair", systemImage: "qrcode") {
                         store.activeSheet = .pair
-                    } label: {
-                        Label("Pair", systemImage: "qrcode")
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
                     }
-                    .vibemuxGlassButtonStyle(prominent: false)
 
-                    Button {
+                    VibemuxGlassButton("Settings") {
                         store.activeSheet = .settings
-                    } label: {
-                        Text("Settings")
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
                     }
-                    .vibemuxGlassButtonStyle(prominent: false)
                 }
             }
         }

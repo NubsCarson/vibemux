@@ -5,7 +5,6 @@ public struct MacWorkspaceRootView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.openWindow) private var openWindow
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     public init(store: VibemuxStore) {
@@ -32,8 +31,10 @@ public struct MacWorkspaceRootView: View {
     public var body: some View {
         ZStack {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                SidebarView(store: store)
-                    .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 340)
+                SidebarView(store: store) { project in
+                    Task { _ = await store.deleteProject(project) }
+                }
+                .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 340)
             } detail: {
                 Group {
                     if store.showWebPreview {
@@ -60,14 +61,13 @@ public struct MacWorkspaceRootView: View {
                 .toolbar {
                     if !store.showAutomations && store.selectedSession != nil && store.selectedDiscoveredChat == nil {
                         ToolbarItem(placement: .principal) {
-                            Picker("Output Mode", selection: $store.terminalMode) {
-                                ForEach(TerminalRenderMode.allCases) { mode in
-                                    Text(mode.rawValue).tag(mode)
-                                }
+                            VibemuxGlassSegmentedControl(
+                                options: TerminalRenderMode.allCases,
+                                selection: $store.terminalMode,
+                                size: .compact
+                            ) { mode in
+                                mode.rawValue
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 204)
                             .help("Switch between Clean cards, Raw ANSI stream, and Interactive VT100 Terminal (⌥⌘R)")
                         }
                     }
@@ -162,15 +162,9 @@ public struct MacWorkspaceRootView: View {
                             }
 
                             Button {
-                                openWindow(id: "window-glass-demo")
-                            } label: {
-                                Label("Window Glass Demo", systemImage: "macwindow.on.rectangle")
-                            }
-
-                            Button {
                                 store.activeSheet = .windowGlass
                             } label: {
-                                Label("Window Glass Viewer…", systemImage: "rectangle.inset.filled.on.rectangle")
+                                Label("Window Glass…", systemImage: "rectangle.inset.filled.on.rectangle")
                             }
 
                             if let session = store.selectedSession {

@@ -8,7 +8,7 @@ public enum GlassSourceKind: String, Codable, Sendable, Hashable {
 
     public var displayName: String {
         switch self {
-        case .syntheticInApp: "Synthetic In-App Window"
+        case .syntheticInApp: "Interactive Sandbox"
         case .externalWindow: "External Window"
         }
     }

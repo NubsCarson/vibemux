@@ -25,24 +25,23 @@ public struct QuotasSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            sheetHeader(title: "Quotas & Failover", subtitle: "Official CLI profile pools & 5h / weekly caps") {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
-                } label: {
-                    Label(showAddForm ? "Close" : "Add", systemImage: showAddForm ? "xmark" : "plus")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
+            VibemuxSheetHeader(
+                "Quotas & Failover",
+                subtitle: "Official CLI profile pools & 5h / weekly caps",
+                showCloseButton: !isPopover
+            ) {
+                VibemuxGlassButton(
+                    showAddForm ? "Close" : "Add",
+                    systemImage: showAddForm ? "xmark" : "plus",
+                    compact: true
+                ) {
+                    withAnimation(VibemuxMotion.panelSpring) { showAddForm.toggle() }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
             }
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             #endif
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     if let policy = store.snapshot?.quotaPolicy {
                         policyCard(policy)
                     }
@@ -54,9 +53,11 @@ public struct QuotasSheetView: View {
                     if store.accounts.isEmpty {
                         emptyState
                     } else {
-                        VStack(spacing: 8) {
-                            ForEach(store.accounts) { account in
-                                accountRow(account)
+                        VibemuxGlassSection("CLI Profiles (\(store.accounts.count))", icon: "person.2", card: false) {
+                            VStack(spacing: 8) {
+                                ForEach(store.accounts) { account in
+                                    accountRow(account)
+                                }
                             }
                         }
                     }
@@ -65,18 +66,19 @@ public struct QuotasSheetView: View {
                         projectAccountPinningSection
                     }
                 }
-                .padding(14)
+                .padding(16)
             }
         }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: isPopover ? 480 : 560, height: isPopover ? 450 : 500)
+        .frame(width: isPopover ? 492 : 580, height: isPopover ? 470 : 530)
         #else
         .navigationTitle("Quotas & Failover")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(showAddForm ? "Close" : "Add") {
-                    withAnimation(.easeInOut(duration: 0.16)) { showAddForm.toggle() }
+                    withAnimation(VibemuxMotion.panelSpring) { showAddForm.toggle() }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -99,53 +101,50 @@ public struct QuotasSheetView: View {
     }
 
     private func policyCard(_ policy: QuotaPolicySnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Cross-Provider Failover")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("Allow switching between Claude, Codex, and Antigravity when all same-provider accounts hit cooldown.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 12)
-                Toggle(
-                    "",
-                    isOn: Binding(
-                        get: { policy.allowCrossProviderFailover },
-                        set: { next in Task { await store.setCrossProviderFailover(next) } }
+        VibemuxGlassCard(cornerRadius: 13, padding: 12) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cross-Provider Failover")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        Text("Allow switching between Claude, Codex, and Antigravity when all same-provider accounts hit cooldown.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { policy.allowCrossProviderFailover },
+                            set: { next in Task { await store.setCrossProviderFailover(next) } }
+                        )
                     )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-            }
-
-            if !policy.blockedReason.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(VibemuxTheme.amber)
-                    Text("Blocked: \(policy.blockedReason)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.amber)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                 }
-                .padding(.top, 2)
-            }
 
-            HStack(spacing: 14) {
-                Text("Failovers: \(policy.failoverCount)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                if !policy.activeAccountId.isEmpty {
-                    Text("Active: \(policy.activeAccountId)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                if !policy.blockedReason.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text("Blocked: \(policy.blockedReason)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    VibemuxGlassBadge("Failovers: \(policy.failoverCount)")
+                    if !policy.activeAccountId.isEmpty {
+                        VibemuxGlassBadge("Active: \(policy.activeAccountId)", dotColor: VibemuxTheme.emerald)
+                    }
                 }
             }
         }
-        .padding(12)
-        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func accountRow(_ account: AccountRecord) -> some View {
@@ -155,123 +154,86 @@ public struct QuotasSheetView: View {
         let authState = authProfile.authState
         let shortUUID = authProfile.shortProfileUUID
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(inCooldown ? VibemuxTheme.amber : (account.active ? VibemuxTheme.emerald : VibemuxTheme.slate))
-                    .frame(width: 7, height: 7)
+        return VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(inCooldown ? VibemuxTheme.amber : (account.active ? VibemuxTheme.emerald : VibemuxTheme.slate))
+                        .frame(width: 7, height: 7)
 
-                Text(account.label.isEmpty ? account.id : account.label)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    Text(account.label.isEmpty ? account.id : account.label)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                Text(account.provider.cliLabel)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                    .fixedSize()
+                    VibemuxGlassBadge(account.provider.cliLabel)
 
-                if account.active {
-                    Text("ACTIVE")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.emerald)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.emerald.opacity(0.14), in: Capsule())
-                        .fixedSize()
-                }
-
-                Spacer(minLength: 6)
-
-                if inCooldown {
-                    Text("Cooldown \(remainingSec)s")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.amber)
-                        .fixedSize()
-                } else {
-                    Button("Rate-Limit 60s") {
-                        Task { await store.markAccountRateLimited(account.id, cooldownSeconds: 60, window: .fiveHour) }
+                    if account.active {
+                        VibemuxGlassBadge("ACTIVE", tint: VibemuxTheme.emerald)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .fixedSize()
-                }
-            }
 
-            // Live auth status badge + isolated browser profile UUID pill + crisp Re-Auth trigger
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: authState.systemImage)
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(authState.label)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                }
-                .foregroundStyle(authState.tintColor)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(authState.tintColor.opacity(0.14), in: Capsule())
-                .fixedSize()
-                .accessibilityIdentifier("account.authState.\(account.id)")
+                    Spacer(minLength: 6)
 
-                HStack(spacing: 4) {
-                    Image(systemName: "lock.rectangle.stack")
-                        .font(.system(size: 9))
-                    Text(shortUUID)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                .fixedSize()
-                .help("Isolated local browser profile UUID: \(authProfile.browserProfileUuid)")
-                .accessibilityIdentifier("account.profileUuid.\(account.id)")
-
-                Spacer(minLength: 6)
-
-                Button {
-                    #if os(macOS)
-                    if isPopover {
-                        dismiss()
-                        store.activeSheet = .accountReauth(accountId: account.id)
+                    if inCooldown {
+                        VibemuxGlassBadge("Cooldown \(remainingSec)s", tint: VibemuxTheme.amber)
                     } else {
-                        reauthTargetAccount = account
+                        Button("Rate-Limit 60s") {
+                            Task { await store.markAccountRateLimited(account.id, cooldownSeconds: 60, window: .fiveHour) }
+                        }
+                        .vibemuxPillButton(compact: true)
+                        .fixedSize()
                     }
-                    #else
-                    reauthTargetAccount = account
-                    #endif
-                } label: {
-                    Label("Re-Auth", systemImage: "person.badge.key")
-                        .font(.system(size: 10.5, weight: .medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .fixedSize()
-                .accessibilityIdentifier("account.reauth.\(account.id)")
-            }
 
-            HStack(spacing: 14) {
-                quotaBar(
-                    title: "5h Window",
-                    fraction: account.fiveHourFraction,
-                    detail: "\(Int(account.used5h))/\(Int(account.cap5h)) (\(account.fiveHourPercent)%)"
-                )
-                quotaBar(
-                    title: "Weekly",
-                    fraction: account.weeklyFraction,
-                    detail: "\(Int(account.usedWeekly))/\(Int(account.capWeekly)) (\(account.weeklyPercent)%)"
-                )
+                // Live auth status badge + isolated browser profile UUID pill + Re-Auth trigger
+                HStack(spacing: 6) {
+                    VibemuxGlassBadge(
+                        authState.label,
+                        icon: authState.systemImage,
+                        tint: authState.tintColor
+                    )
+                    .accessibilityIdentifier("account.authState.\(account.id)")
+
+                    VibemuxGlassBadge(
+                        shortUUID,
+                        icon: "lock.rectangle.stack"
+                    )
+                    .help("Isolated local browser profile UUID: \(authProfile.browserProfileUuid)")
+                    .accessibilityIdentifier("account.profileUuid.\(account.id)")
+
+                    Spacer(minLength: 6)
+
+                    VibemuxGlassButton("Re-Auth", systemImage: "person.badge.key", compact: true) {
+                        #if os(macOS)
+                        if isPopover {
+                            dismiss()
+                            store.activeSheet = .accountReauth(accountId: account.id)
+                        } else {
+                            reauthTargetAccount = account
+                        }
+                        #else
+                        reauthTargetAccount = account
+                        #endif
+                    }
+                    .fixedSize()
+                    .accessibilityIdentifier("account.reauth.\(account.id)")
+                }
+
+                HStack(spacing: 14) {
+                    quotaBar(
+                        title: "5h Window",
+                        fraction: account.fiveHourFraction,
+                        detail: "\(Int(account.used5h))/\(Int(account.cap5h)) (\(account.fiveHourPercent)%)"
+                    )
+                    quotaBar(
+                        title: "Weekly",
+                        fraction: account.weeklyFraction,
+                        detail: "\(Int(account.usedWeekly))/\(Int(account.capWeekly)) (\(account.weeklyPercent)%)"
+                    )
+                }
             }
         }
-        .padding(12)
-        .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-        )
     }
 
     private func quotaBar(title: String, fraction: Double, detail: String) -> some View {
@@ -279,12 +241,12 @@ public struct QuotasSheetView: View {
             HStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(detail)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
@@ -297,57 +259,70 @@ public struct QuotasSheetView: View {
                         .frame(width: clamped > 0 ? max(4, geo.size.width * clamped) : 0)
                 }
             }
-            .frame(height: 4)
+            .frame(height: 4.5)
         }
     }
 
     private var addAccountDisclosure: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Register CLI Profile")
-                .font(.system(size: 12.5, weight: .semibold))
-
+        VibemuxGlassSection("Register CLI Profile", icon: "person.badge.plus") {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    Text("ID").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("e.g. claude-work", text: $accountId)
-                        .textFieldStyle(.roundedBorder)
+                    Text("ID")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    VibemuxGlassTextField("e.g. claude-work", text: $accountId, monospaced: true, compact: true)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                 }
                 GridRow {
-                    Text("Provider").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("Provider")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     Picker("Provider", selection: $provider) {
                         ForEach(ProviderId.allCases) { p in
                             Text("\(p.cliLabel) (\(p.displayName))").tag(p)
                         }
                     }
                     .labelsHidden()
+                    .pickerStyle(.menu)
                 }
                 GridRow {
-                    Text("Label").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("e.g. Claude Max Work", text: $label)
-                        .textFieldStyle(.roundedBorder)
+                    Text("Label")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    VibemuxGlassTextField("e.g. Claude Max Work", text: $label, compact: true)
                 }
                 GridRow {
-                    Text("Profile Dir").font(.system(size: 12)).foregroundStyle(.secondary)
-                    TextField("Optional config directory", text: $profileDir)
-                        .textFieldStyle(.roundedBorder)
+                    Text("Profile Dir")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    VibemuxGlassTextField("Optional config directory", text: $profileDir, monospaced: true, compact: true)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                 }
                 GridRow {
-                    Text("Caps (5h / wk)").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("Caps (5h / wk)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     HStack(spacing: 8) {
-                        TextField("5h cap", text: $cap5hText)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("Weekly cap", text: $capWeeklyText)
-                            .textFieldStyle(.roundedBorder)
+                        VibemuxGlassTextField("5h cap", text: $cap5hText, monospaced: true, compact: true)
+                        VibemuxGlassTextField("Weekly cap", text: $capWeeklyText, monospaced: true, compact: true)
                     }
                 }
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button("Cancel") { showAddForm = false }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                Button("Register") {
+                Button("Cancel") {
+                    withAnimation(VibemuxMotion.panelSpring) { showAddForm = false }
+                }
+                .vibemuxPillButton(compact: true)
+
+                Button(isSubmitting ? "Registering…" : "Register") {
                     Task {
                         isSubmitting = true
                         let ok = await store.registerAccount(
@@ -368,132 +343,99 @@ public struct QuotasSheetView: View {
                         }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .vibemuxPillButton(prominent: true, compact: true)
                 .disabled(accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
             }
+            .padding(.top, 2)
         }
-        .padding(12)
-        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var projectAccountPinningSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("PER-PROJECT ACCOUNT PINNING")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .tracking(0.5)
-                    .foregroundStyle(.secondary)
+        VibemuxGlassSection("Per-Project Account Pinning", icon: "pin", card: false) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Optionally pin a project to a specific CLI profile. Falls back to the quota pool if disabled or in cooldown.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
-            }
 
-            VStack(spacing: 6) {
-                ForEach(store.projects) { project in
-                    let selectionBinding = Binding<String>(
-                        get: { project.pinnedAccountId ?? "" },
-                        set: { next in
-                            let current = project.pinnedAccountId ?? ""
-                            guard next != current else { return }
-                            Task {
-                                pinningProjectId = project.id
-                                _ = await store.setProjectPinnedAccount(
-                                    projectId: project.id,
-                                    accountId: next.isEmpty ? nil : next
-                                )
-                                pinningProjectId = nil
+                VStack(spacing: 6) {
+                    ForEach(store.projects) { project in
+                        let selectionBinding = Binding<String>(
+                            get: { project.pinnedAccountId ?? "" },
+                            set: { next in
+                                let current = project.pinnedAccountId ?? ""
+                                guard next != current else { return }
+                                Task {
+                                    pinningProjectId = project.id
+                                    _ = await store.setProjectPinnedAccount(
+                                        projectId: project.id,
+                                        accountId: next.isEmpty ? nil : next
+                                    )
+                                    pinningProjectId = nil
+                                }
+                            }
+                        )
+
+                        VibemuxGlassCard(cornerRadius: 11, padding: 10) {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(project.name)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                        .lineLimit(1)
+                                    Text(project.defaultBranch)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                if pinningProjectId == project.id {
+                                    ProgressView().controlSize(.mini)
+                                }
+
+                                Picker("Pinned Account", selection: selectionBinding) {
+                                    Text("Auto (Quota Pool)").tag("")
+                                    if let pinnedId = project.pinnedAccountId,
+                                       !pinnedId.isEmpty,
+                                       !store.accounts.contains(where: { $0.id == pinnedId })
+                                    {
+                                        Text("\(pinnedId) (missing)").tag(pinnedId)
+                                    }
+                                    ForEach(store.accounts) { account in
+                                        let display = account.label.isEmpty ? account.id : account.label
+                                        Text("\(display) (\(account.provider.cliLabel))").tag(account.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .controlSize(.small)
+                                .disabled(pinningProjectId == project.id || store.accounts.isEmpty)
+                                .accessibilityIdentifier("project.accountPin.\(project.id)")
                             }
                         }
-                    )
-
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(project.name)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .lineLimit(1)
-                            Text(project.defaultBranch)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if pinningProjectId == project.id {
-                            ProgressView().controlSize(.mini)
-                        }
-
-                        Picker("Pinned Account", selection: selectionBinding) {
-                            Text("Auto (Quota Pool)").tag("")
-                            if let pinnedId = project.pinnedAccountId,
-                               !pinnedId.isEmpty,
-                               !store.accounts.contains(where: { $0.id == pinnedId })
-                            {
-                                Text("\(pinnedId) (missing)").tag(pinnedId)
-                            }
-                            ForEach(store.accounts) { account in
-                                let display = account.label.isEmpty ? account.id : account.label
-                                Text("\(display) (\(account.provider.cliLabel))").tag(account.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .controlSize(.small)
-                        .disabled(pinningProjectId == project.id || store.accounts.isEmpty)
-                        .accessibilityIdentifier("project.accountPin.\(project.id)")
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                    )
                 }
             }
         }
-        .padding(.top, 4)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Text("No quota profiles registered")
-                .font(.system(size: 13, weight: .medium))
-            Text("Add official CLI profiles (Claude, Codex, Antigravity) to track 5h/weekly caps and automatic failover.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-    }
-
-    private func sheetHeader<Trailing: View>(
-        title: String,
-        subtitle: String,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 15, weight: .semibold))
-                Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary)
+        VibemuxGlassCard(cornerRadius: 14, padding: 24) {
+            VStack(spacing: 8) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                Text("No quota profiles registered")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Text("Add official CLI profiles (Claude, Codex, Antigravity) to track 5h/weekly caps and automatic failover.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .multilineTextAlignment(.center)
             }
-            Spacer()
-            trailing()
-            if !isPopover {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 }

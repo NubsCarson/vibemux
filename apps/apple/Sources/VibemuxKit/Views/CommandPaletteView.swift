@@ -88,6 +88,7 @@ public struct CommandPaletteView: View {
     @State private var searchHits: [SearchHit] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var hoveredRowId: String?
     @FocusState private var fieldFocused: Bool
 
     public init(store: VibemuxStore, initialQuery: String = "") {
@@ -106,7 +107,7 @@ public struct CommandPaletteView: View {
 
     public var body: some View {
         ZStack {
-            Color.black.opacity(colorScheme == .dark ? 0.55 : 0.28)
+            Color.black.opacity(colorScheme == .dark ? 0.58 : 0.26)
                 .ignoresSafeArea()
                 .onTapGesture {
                     dismiss()
@@ -117,11 +118,16 @@ public struct CommandPaletteView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(
+                            fieldFocused
+                                ? VibemuxTheme.primaryInk(for: colorScheme)
+                                : VibemuxTheme.secondaryInk(for: colorScheme)
+                        )
 
                     TextField("Search Vibe Coordinator, local chats, workspaces, SSH hosts, or commands…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .focused($fieldFocused)
                         .onSubmit {
                             runTopMatch()
@@ -136,20 +142,16 @@ public struct CommandPaletteView: View {
                             searchHits = []
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 13))
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         }
                         .buttonStyle(.plain)
                     }
 
-                    Text("ESC")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
+                    VibemuxGlassBadge("ESC")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
 
                 Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -204,32 +206,27 @@ public struct CommandPaletteView: View {
                             && searchHits.isEmpty
                             && !isSearching
                         {
-                            Text("No matches for “\(query)”")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 28)
+                            VStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 18, weight: .light))
+                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                Text("No matches for “\(query)”")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 32)
                         }
                     }
                     .padding(10)
                 }
-                .frame(maxHeight: 420)
+                .clipped()
+                .frame(maxHeight: 430)
             }
-            .frame(maxWidth: 600)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        colorScheme == .dark
-                            ? VibemuxTheme.obsidianSurface.opacity(0.96)
-                            : Color.white.opacity(0.95)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
-            )
+            .frame(maxWidth: 610)
+            .vibemuxSmokedGlassSurface(cornerRadius: 18, colorScheme: colorScheme)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.52 : 0.18), radius: 34, y: 16)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.56 : 0.18), radius: 36, y: 18)
             .padding(24)
         }
         .onAppear {
@@ -249,13 +246,15 @@ public struct CommandPaletteView: View {
         Text(title.uppercased())
             .font(.system(size: 10, weight: .semibold))
             .tracking(0.6)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
             .padding(.horizontal, 8)
-            .padding(.top, 6)
+            .padding(.top, 7)
             .padding(.bottom, 2)
     }
 
     private var coordinatorRow: some View {
+        let rowId = "coordinator"
+        let isHovered = hoveredRowId == rowId
         let status = store.coordinatorSession.map { store.effectiveStatus(for: $0) } ?? .idle
         let ctx = store.coordinatorContextSummary
 
@@ -267,12 +266,12 @@ public struct CommandPaletteView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 26, height: 26)
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-                        .frame(width: 24, height: 24)
+                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                        .frame(width: 26, height: 26)
                     Image(systemName: "sparkles")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 }
 
@@ -291,36 +290,33 @@ public struct CommandPaletteView: View {
 
                 Spacer(minLength: 6)
 
-                Text(store.coordinatorBrainBadge)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-
-                Text("⌘0")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
+                VibemuxGlassBadge(store.coordinatorBrainBadge)
+                VibemuxGlassBadge("⌘0")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 8.5)
             .background(
-                VibemuxTheme.cardSurface(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                isHovered ? VibemuxTheme.hoverSurface(for: colorScheme) : VibemuxTheme.cardSurface(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.9)
+                    .allowsHitTesting(false)
             )
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
     }
 
     private func discoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {
+        let rowId = "chat:\(chat.compositeId)"
+        let isHovered = hoveredRowId == rowId
         let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return Button {
@@ -353,7 +349,7 @@ public struct CommandPaletteView: View {
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         if let proj = chat.subtitleLabel {
                             Text("·")
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             Text(proj)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
@@ -366,19 +362,30 @@ public struct CommandPaletteView: View {
 
                 Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .fixedSize()
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
+            .padding(.vertical, 7.5)
+            .background(
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
     }
 
     private func sshHostRow(_ host: SshHostRecord) -> some View {
-        Button {
+        let rowId = "ssh:\(host.alias)"
+        let isHovered = hoveredRowId == rowId
+
+        return Button {
             dismiss()
             Task { _ = await store.openSshSession(host: host.alias) }
         } label: {
@@ -389,28 +396,34 @@ public struct CommandPaletteView: View {
                     .frame(width: 20)
                 Text(host.alias)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Spacer()
                 Text(host.connectionSummary)
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("SSH")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                VibemuxGlassBadge("SSH")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
+            .padding(.vertical, 7.5)
+            .background(
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
     }
 
     private func sessionRow(_ session: SessionRecord) -> some View {
+        let rowId = "session:\(session.id)"
+        let isHovered = hoveredRowId == rowId
         let projectName = store.displayTitle(for: session)
         let status = store.effectiveStatus(for: session)
 
@@ -422,63 +435,87 @@ public struct CommandPaletteView: View {
                 StatusDotView(status: status, size: 6)
                 Text(projectName)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Text("/")
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                 Text(session.isRoot ? "root" : session.id)
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 Spacer()
                 Text("\(session.harness.rawValue) · \(session.branch)")
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
+            .padding(.vertical, 7.5)
+            .background(
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
     }
 
     private func commandRow(_ cmd: QuickCommand) -> some View {
-        Button {
+        let rowId = "cmd:\(cmd.id)"
+        let isHovered = hoveredRowId == rowId
+
+        return Button {
             dismiss()
             cmd.action()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: cmd.symbol)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18)
+                    .foregroundStyle(
+                        isHovered
+                            ? VibemuxTheme.primaryInk(for: colorScheme)
+                            : VibemuxTheme.secondaryInk(for: colorScheme)
+                    )
+                    .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(cmd.title)
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     Text(cmd.subtitle)
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
 
                 if let shortcut = cmd.shortcut {
-                    Text(shortcut)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
+                    VibemuxGlassBadge(shortcut)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
+            .padding(.vertical, 7.5)
+            .background(
+                isHovered ? VibemuxTheme.hoverSurface(for: colorScheme) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
     }
 
     private func transcriptHitRow(_ hit: SearchHit) -> some View {
+        let rowId = "hit:\(hit.id)"
+        let isHovered = hoveredRowId == rowId
         let projectName = store.projects.first(where: { $0.id == hit.projectId })?.name ?? hit.projectId
         let cleanSnippet = AnsiParser.stripANSI(hit.snippet)
 
@@ -493,22 +530,37 @@ public struct CommandPaletteView: View {
                         .foregroundStyle(VibemuxTheme.workingBlue)
                     Text("\(projectName) · \(hit.sessionId)")
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     Spacer()
                     Text(VibemuxFormat.relativeTime(fromEpochMs: hit.updatedAt))
                         .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                 }
                 Text(cleanSnippet)
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(2)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
+            .padding(.vertical, 7.5)
+            .background(
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
+    }
+
+    private func rowBackground(isHovered: Bool) -> Color {
+        isHovered
+            ? VibemuxTheme.hoverSurface(for: colorScheme)
+            : VibemuxTheme.subtleFill(for: colorScheme).opacity(0.45)
     }
 
     // MARK: - Filtering & Live FTS5 Search
@@ -609,7 +661,7 @@ public struct CommandPaletteView: View {
             QuickCommand(
                 id: "toggle-preview",
                 title: "Toggle Live Web Preview",
-                subtitle: "Open embedded WKWebView dev-server preview & 1-click Screenshot → Agent",
+                subtitle: "Open embedded live web preview & 1-click Screenshot → Agent",
                 symbol: "globe",
                 shortcut: "⌘B",
                 action: { store.toggleWebPreview() }

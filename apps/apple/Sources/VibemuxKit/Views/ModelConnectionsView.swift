@@ -12,6 +12,7 @@ private enum ModelEditorTarget: Identifiable {
 struct ModelConnectionsSection: View {
     let client: DaemonClient
     let host: String
+    @Environment(\.colorScheme) private var colorScheme
     @State private var connections: [ModelConnection] = []
     @State private var loading = true
     @State private var error: String?
@@ -21,53 +22,130 @@ struct ModelConnectionsSection: View {
     @State private var results: [String: String] = [:]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Model Connections").font(.headline)
-                Spacer()
-                Button("Add Connection") { editor = .add }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("models.add")
-            }
-            Text("OpenCode CLI connects from the daemon host. For a model running on another device, use that device’s LAN address.")
-                .font(.footnote).foregroundStyle(.secondary)
-            if loading { ProgressView("Loading connections…").font(.footnote) }
-            if let error {
-                Text(error).font(.footnote).accessibilityIdentifier("models.error")
-                Button("Reload connections") { Task { await load() } }
-            }
-            ForEach(connections) { connection in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(connection.name).font(.subheadline.weight(.semibold))
-                        .accessibilityIdentifier("models.name.\(connection.id)")
-                    Text(connection.modelId).font(.caption.monospaced())
-                    Text(connection.baseUrl).font(.caption).foregroundStyle(.secondary)
-                    Text(connection.hasApiKey ? "API key saved on host" : "Keyless")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Edit") { editor = .edit(connection) }
-                            .accessibilityIdentifier("models.edit.\(connection.id)")
-                        Button(testing.contains(connection.id) ? "Checking…" : "Test Connection") {
-                            Task { await test(connection) }
-                        }
-                        .disabled(testing.contains(connection.id))
-                        .accessibilityIdentifier("models.test.\(connection.id)")
-                        Spacer()
-                        Button(role: .destructive) { deletion = connection } label: {
-                            Image(systemName: "trash")
-                        }
-                        .accessibilityLabel("Delete " + connection.name)
-                        .accessibilityIdentifier("models.delete.\(connection.id)")
+        VibemuxGlassSection("Model Connections", icon: "cpu", card: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("OpenCode CLI connects from the daemon host. For a model running on another device, use that device’s LAN address.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if loading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading connections…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    if let result = results[connection.id] {
-                        Text(result).font(.footnote)
-                            .accessibilityIdentifier("models.testStatus.\(connection.id)")
+                    .padding(.vertical, 4)
+                }
+
+                if let error {
+                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.rose) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.rose)
+                            Text(error)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("models.error")
+                            Spacer(minLength: 6)
+                            VibemuxGlassButton("Reload", compact: true) {
+                                Task { await load() }
+                            }
+                        }
                     }
                 }
-                .padding(.vertical, 4)
+
+                if !loading && error == nil && connections.isEmpty {
+                    VibemuxGlassCard(cornerRadius: 11, padding: 12) {
+                        Text("No custom model endpoints configured.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                ForEach(connections) { connection in
+                    VibemuxGlassCard(cornerRadius: 12, padding: 11) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(connection.name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                    .accessibilityIdentifier("models.name.\(connection.id)")
+
+                                Spacer(minLength: 6)
+
+                                VibemuxGlassBadge(
+                                    connection.hasApiKey ? "API Key Saved" : "Keyless",
+                                    icon: connection.hasApiKey ? "key.fill" : nil,
+                                    tint: connection.hasApiKey ? VibemuxTheme.emerald : nil
+                                )
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(connection.modelId)
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(connection.baseUrl)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            LiquidGlassGroup(spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Button("Edit") { editor = .edit(connection) }
+                                        .vibemuxPillButton(compact: true)
+                                        .accessibilityIdentifier("models.edit.\(connection.id)")
+
+                                    Button(testing.contains(connection.id) ? "Checking…" : "Test Connection") {
+                                        Task { await test(connection) }
+                                    }
+                                    .vibemuxPillButton(compact: true)
+                                    .disabled(testing.contains(connection.id))
+                                    .accessibilityIdentifier("models.test.\(connection.id)")
+
+                                    Spacer()
+
+                                    Button(role: .destructive) { deletion = connection } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .vibemuxPillButton(destructive: true, compact: true)
+                                    .accessibilityLabel("Delete " + connection.name)
+                                    .accessibilityIdentifier("models.delete.\(connection.id)")
+                                }
+                            }
+
+                            if let result = results[connection.id] {
+                                let isVerified = result.hasPrefix("Verified")
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: isVerified ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(isVerified ? VibemuxTheme.emerald : VibemuxTheme.rose)
+                                        .padding(.top, 1)
+                                    Text(result)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(isVerified ? VibemuxTheme.emerald : VibemuxTheme.rose)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("models.testStatus.\(connection.id)")
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        } trailing: {
+            VibemuxGlassButton("Add Connection", systemImage: "plus", compact: true) {
+                editor = .add
+            }
+            .accessibilityIdentifier("models.add")
         }
         .task { await load() }
         .sheet(item: $editor) { target in
@@ -132,6 +210,7 @@ private struct ModelConnectionEditor: View {
     let host: String
     let saved: (ModelConnection) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draft: ModelConnectionDraft
     @State private var saving = false
     @State private var error: String?
@@ -143,72 +222,180 @@ private struct ModelConnectionEditor: View {
         _draft = State(initialValue: ModelConnectionDraft(original))
     }
 
+    private var titleText: String {
+        draft.original == nil ? "Add Model Connection" : "Edit Model Connection"
+    }
+
+    private var validationErrorText: String? {
+        if let error { return error }
+        if !draft.baseUrl.isEmpty && !draft.name.isEmpty && !draft.modelId.isEmpty {
+            return draft.validationMessage(daemonURL: host)
+        }
+        return nil
+    }
+
+    private var canSave: Bool {
+        !saving && draft.validationMessage(daemonURL: host) == nil
+    }
+
     var body: some View {
+        #if os(iOS)
         NavigationStack {
-            Form {
-                Section("OpenAI-compatible endpoint") {
-                    LabeledContent("Name") {
-                        TextField("Local model", text: $draft.name)
-                            .accessibilityIdentifier("models.name")
+            editorContent
+                .navigationTitle(titleText)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }.disabled(saving)
                     }
-                    LabeledContent("Base URL") {
-                        TextField("http://192.168.1.10:8080/v1", text: $draft.baseUrl)
-                            #if os(iOS)
-                            .keyboardType(.URL).textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                            .accessibilityIdentifier("models.baseURL")
-                    }
-                    LabeledContent("Model ID") {
-                        TextField("Model ID from the server", text: $draft.modelId)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                            .accessibilityIdentifier("models.modelId")
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(saving ? "Saving…" : "Save") {
+                            saveConnection()
+                        }
+                        .disabled(!canSave)
+                        .accessibilityIdentifier("models.save")
                     }
                 }
-                Section("Credentials") {
-                    SecureField(draft.original?.hasApiKey == true ? "Replacement API key (optional)" : "API key (optional)", text: $draft.apiKey)
-                        .disabled(draft.removeKey)
-                        .accessibilityIdentifier("models.apiKey")
+        }
+        .interactiveDismissDisabled(saving)
+        #else
+        VStack(spacing: 0) {
+            VibemuxSheetHeader(
+                titleText,
+                subtitle: "OpenAI-compatible endpoint reached from the daemon host",
+                showCloseButton: !saving
+            )
+
+            editorContent
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .vibemuxPillButton()
+                    .disabled(saving)
+                Button(saving ? "Saving…" : "Save") {
+                    saveConnection()
+                }
+                .vibemuxPillButton(prominent: true)
+                .disabled(!canSave)
+                .accessibilityIdentifier("models.save")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        .interactiveDismissDisabled(saving)
+        .frame(minWidth: 460, idealWidth: 480, minHeight: 420)
+        #endif
+    }
+
+    private var editorContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VibemuxGlassSection("OpenAI-Compatible Endpoint", icon: "network") {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Name")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        VibemuxGlassTextField("Local model", text: $draft.name)
+                            .accessibilityIdentifier("models.name")
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Base URL")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        VibemuxGlassTextField(
+                            "http://192.168.1.10:8080/v1",
+                            text: $draft.baseUrl,
+                            icon: "link",
+                            monospaced: true
+                        )
+                        #if os(iOS)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("models.baseURL")
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Model ID")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        VibemuxGlassTextField(
+                            "Model ID from the server",
+                            text: $draft.modelId,
+                            icon: "cpu",
+                            monospaced: true
+                        )
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("models.modelId")
+                    }
+                }
+
+                VibemuxGlassSection("Credentials", icon: "key") {
+                    VibemuxGlassTextField(
+                        draft.original?.hasApiKey == true ? "Replacement API key (optional)" : "API key (optional)",
+                        text: $draft.apiKey,
+                        isSecure: true,
+                        icon: "lock",
+                        monospaced: true
+                    )
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                    .disabled(draft.removeKey)
+                    .accessibilityIdentifier("models.apiKey")
+
                     if draft.original?.hasApiKey == true {
                         Toggle("Remove saved key", isOn: $draft.removeKey)
+                            .font(.system(size: 12))
                             .accessibilityIdentifier("models.clearKey")
                     }
                 }
-                if let message = error ?? (!draft.baseUrl.isEmpty && !draft.name.isEmpty && !draft.modelId.isEmpty
-                                             ? draft.validationMessage(daemonURL: host) : nil) {
-                    Text(message).font(.footnote).accessibilityIdentifier("models.formError")
-                }
-            }
-            .formStyle(.grouped)
-            .disabled(saving)
-            .navigationTitle(draft.original == nil ? "Add Model Connection" : "Edit Model Connection")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving…" : "Save") {
-                        Task {
-                            guard !saving else { return }
-                            saving = true
-                            defer { saving = false }
-                            do {
-                                let connection = try await client.saveModelConnection(draft, host: host)
-                                draft.apiKey = ""
-                                saved(connection)
-                            } catch { self.error = error.localizedDescription }
+
+                if let message = validationErrorText {
+                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.amber) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.amber)
+                                .padding(.top, 1)
+                            Text(message)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("models.formError")
                         }
                     }
-                    .disabled(saving || draft.validationMessage(daemonURL: host) != nil)
-                    .accessibilityIdentifier("models.save")
                 }
             }
+            .padding(16)
         }
-        .interactiveDismissDisabled(saving)
-        #if os(macOS)
-        .frame(minWidth: 450, minHeight: 380)
-        #endif
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        .disabled(saving)
+    }
+
+    private func saveConnection() {
+        Task {
+            guard !saving else { return }
+            saving = true
+            defer { saving = false }
+            do {
+                let connection = try await client.saveModelConnection(draft, host: host)
+                draft.apiKey = ""
+                saved(connection)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -216,26 +403,53 @@ struct OpenCodeConnectionPicker: View {
     let store: VibemuxStore
     let inherit: Bool
     @Binding var selected: String
+    @Environment(\.colorScheme) private var colorScheme
     @State private var choices: [ModelConnection] = []
     @State private var error: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Picker("Model connection", selection: $selected) {
-                Text(inherit ? "Project default" : "OpenCode configuration").tag("")
-                ForEach(choices) { connection in
-                    Text("\(connection.name) · \(connection.modelId)").tag(connection.id)
+        VibemuxGlassCard(cornerRadius: 11, padding: 10) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text("Model Connection")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Spacer(minLength: 6)
+                    Picker("Model connection", selection: $selected) {
+                        Text(inherit ? "Project default" : "OpenCode configuration").tag("")
+                        ForEach(choices) { connection in
+                            Text("\(connection.name) · \(connection.modelId)").tag(connection.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("session.modelConnection")
                 }
-            }
-            .accessibilityIdentifier("session.modelConnection")
-            if let cli = store.snapshot?.daemon.harnesses.first(where: { $0.id == .opencode }) {
-                Text(cli.available ? "OpenCode CLI on host" + (cli.version.map { " · " + $0 } ?? "") : "OpenCode CLI is unavailable on the daemon host.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("session.opencodeStatus")
-            }
-            if let error {
-                Text(error).font(.footnote)
-                Button("Reload model connections") { Task { await load() } }
+
+                if let cli = store.snapshot?.daemon.harnesses.first(where: { $0.id == .opencode }) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(cli.available ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                            .frame(width: 6, height: 6)
+                        Text(cli.available ? "OpenCode CLI on host" + (cli.version.map { " · " + $0 } ?? "") : "OpenCode CLI is unavailable on the daemon host.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .accessibilityIdentifier("session.opencodeStatus")
+                    }
+                }
+
+                if let error {
+                    HStack(spacing: 8) {
+                        Text(error)
+                            .font(.system(size: 11))
+                            .foregroundStyle(VibemuxTheme.rose)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        VibemuxGlassButton("Reload", compact: true) {
+                            Task { await load() }
+                        }
+                    }
+                }
             }
         }
         .task(id: store.config.baseURL) { await load() }

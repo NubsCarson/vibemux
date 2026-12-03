@@ -44,17 +44,12 @@ public struct MacMenuBarHUDView: View {
 
                 Spacer()
 
-                Button {
+                VibemuxGlassButton("Open", systemImage: "macwindow", compact: true) {
                     onOpenMainWindow()
-                } label: {
-                    Label("Open", systemImage: "macwindow")
-                        .font(.system(size: 11, weight: .medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
 
-            Divider().opacity(0.35)
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
             // Prominent Pinned Vibe Coordinator Action
             Button {
@@ -85,12 +80,7 @@ public struct MacMenuBarHUDView: View {
 
                     Spacer()
 
-                    Text("⌘0")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
+                    VibemuxGlassBadge("⌘0")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -98,8 +88,9 @@ public struct MacMenuBarHUDView: View {
                 .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
 
-            // Safety Posture 3-Segment Switcher
+            // Safety Posture 3-Segment Liquid Glass Switcher
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Image(systemName: store.safetyPosture.sfSymbol)
@@ -111,32 +102,25 @@ public struct MacMenuBarHUDView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if store.safetyPosture == .autonomous {
-                        Text("AUTO-EXEC")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.amber)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+                        VibemuxGlassBadge("AUTO-EXEC", tint: VibemuxTheme.amber)
                     }
                 }
 
-                Picker(
-                    "Posture",
+                VibemuxGlassSegmentedControl(
+                    options: SafetyPosture.allCases,
                     selection: Binding(
                         get: { store.safetyPosture },
                         set: { next in
                             guard next != store.safetyPosture else { return }
                             Task { _ = await store.setSafetyPosture(next) }
                         }
-                    )
-                ) {
-                    ForEach(SafetyPosture.allCases) { posture in
-                        Text(posture.displayName).tag(posture)
-                    }
+                    ),
+                    size: .compact,
+                    fullWidth: true,
+                    tint: { $0 == .autonomous ? VibemuxTheme.amber : nil }
+                ) { posture in
+                    posture.displayName
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
                 .disabled(store.isUpdatingPosture)
             }
 
@@ -154,38 +138,33 @@ public struct MacMenuBarHUDView: View {
                     }
 
                     ForEach(store.pendingApprovals.prefix(3)) { task in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Text(task.prompt)
-                                .font(.system(size: 11.5))
-                                .lineLimit(2)
-                            HStack(spacing: 6) {
-                                Button("Approve") {
-                                    Task { await store.approveBridgeTask(task.id) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(VibemuxTheme.emerald)
-                                .controlSize(.mini)
+                        VibemuxGlassCard(cornerRadius: 10, padding: 9, tint: VibemuxTheme.amber) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text(task.prompt)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(2)
+                                LiquidGlassGroup(spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Button("Approve") {
+                                            Task { await store.approveBridgeTask(task.id) }
+                                        }
+                                        .vibemuxPillButton(prominent: true, compact: true, tint: VibemuxTheme.emerald)
 
-                                Button("Reject") {
-                                    Task { await store.rejectBridgeTask(task.id) }
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(VibemuxTheme.rose)
-                                .controlSize(.mini)
+                                        Button("Reject") {
+                                            Task { await store.rejectBridgeTask(task.id) }
+                                        }
+                                        .vibemuxPillButton(destructive: true, compact: true)
 
-                                Spacer()
+                                        Spacer()
+                                    }
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .padding(8)
-                        .background(VibemuxTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(VibemuxTheme.amber.opacity(0.32), lineWidth: 0.75)
-                        )
                     }
                 }
             }
@@ -238,60 +217,71 @@ public struct MacMenuBarHUDView: View {
 
             // Quota % Readout
             if let acc = store.activeAccount {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Text(acc.label.isEmpty ? acc.provider.cliLabel : acc.label)
-                            .font(.system(size: 11, weight: .medium))
-                        Spacer()
-                        Text("\(acc.fiveHourPercent)% 5h")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.quotaColor(for: acc.fiveHourFraction))
+                let clampedFraction = min(max(acc.fiveHourFraction, 0), 1)
+                VibemuxGlassCard(cornerRadius: 10, padding: 9) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Image(systemName: "gauge.with.dots.needle.67percent")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Text(acc.label.isEmpty ? acc.provider.cliLabel : acc.label)
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer()
+                            Text("\(acc.fiveHourPercent)% 5h")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.quotaColor(for: clampedFraction))
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(VibemuxTheme.hairline(for: colorScheme))
+                                Capsule()
+                                    .fill(VibemuxTheme.quotaColor(for: clampedFraction))
+                                    .frame(width: clampedFraction > 0 ? max(4, geo.size.width * clampedFraction) : 0)
+                            }
+                        }
+                        .frame(height: 4)
                     }
-                    ProgressView(value: acc.fiveHourFraction)
-                        .tint(VibemuxTheme.quotaColor(for: acc.fiveHourFraction))
-                        .controlSize(.small)
                 }
-                .padding(8)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            Divider().opacity(0.35)
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
             // 1-Click Start Live Voice Mode + Refresh
-            HStack(spacing: 8) {
-                Button {
-                    if store.selectedSession == nil {
-                        store.selectCoordinator()
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        if store.selectedSession == nil {
+                            store.selectCoordinator()
+                        }
+                        onOpenMainWindow()
+                        if !store.voice.isLiveVoiceActive {
+                            store.voice.toggleLiveVoice()
+                        }
+                    } label: {
+                        Label(
+                            store.voice.isLiveVoiceActive ? "Live Voice Active" : "Start Live Voice",
+                            systemImage: "waveform"
+                        )
                     }
-                    onOpenMainWindow()
-                    if !store.voice.isLiveVoiceActive {
-                        store.voice.toggleLiveVoice()
-                    }
-                } label: {
-                    Label(
-                        store.voice.isLiveVoiceActive ? "Live Voice Active" : "Start Live Voice",
-                        systemImage: "waveform"
+                    .vibemuxPillButton(
+                        prominent: true,
+                        tint: store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : nil,
+                        fullWidth: true
                     )
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : .primary)
-                .controlSize(.regular)
-                .disabled(store.selectedSession == nil && store.coordinatorSession == nil)
+                    .disabled(store.selectedSession == nil && store.coordinatorSession == nil)
 
-                Button {
-                    Task { await store.refreshSnapshot() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5))
+                    VibemuxGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        size: 30,
+                        iconSize: 11.5,
+                        accessibilityLabel: "Refresh daemon snapshot"
+                    ) {
+                        Task { await store.refreshSnapshot() }
+                    }
+                    .help("Refresh daemon snapshot")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .help("Refresh daemon snapshot")
             }
         }
         .padding(14)

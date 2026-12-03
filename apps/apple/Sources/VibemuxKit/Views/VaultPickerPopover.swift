@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Nubstack @vault Memory & Zero-Leak Secret Pointer Picker (Obsidian Monochrome + Tap-to-Preview)
+// MARK: - Nubstack @vault Memory & Zero-Leak Secret Pointer Picker (Obsidian Liquid Glass)
 
 public struct VaultPickerPopover: View {
     private enum FilterTab: String, CaseIterable, Identifiable {
@@ -88,12 +88,13 @@ public struct VaultPickerPopover: View {
                     Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
                     resultsBody
+                        .clipped()
                 }
                 .transition(.opacity)
             }
         }
         #if os(macOS)
-        .frame(width: 420, height: 448)
+        .frame(width: 432, height: 460)
         #endif
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         .animation(VibemuxMotion.panelSpring, value: previewingItem?.id)
@@ -130,18 +131,18 @@ public struct VaultPickerPopover: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 26, height: 26)
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-                    .frame(width: 24, height: 24)
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
+                    .frame(width: 26, height: 26)
                 Image(systemName: "cube.transparent")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
             }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("Nubstack Vault")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 if let status = store.vaultStatus, status.available {
                     Text("\(status.itemCount) memories · \(status.secretCount) secret pointers")
@@ -157,29 +158,16 @@ public struct VaultPickerPopover: View {
             Spacer(minLength: 4)
 
             if let status = store.vaultStatus {
-                HStack(spacing: 4.5) {
-                    Circle()
-                        .fill(status.available ? VibemuxTheme.emerald : VibemuxTheme.slate)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(status.available ? (status.daemonListening ? "Live" : "Local") : "Offline")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                }
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.5)
+                VibemuxGlassBadge(
+                    status.available ? (status.daemonListening ? "Live" : "Local") : "Offline",
+                    dotColor: status.available ? VibemuxTheme.emerald : VibemuxTheme.slate
                 )
-                .fixedSize()
             }
 
             if isSheet {
-                Button("Done") {
+                VibemuxGlassButton("Done", compact: true) {
                     onDismiss()
                 }
-                .font(.subheadline.weight(.semibold))
             }
         }
         .padding(.horizontal, 12)
@@ -193,7 +181,11 @@ public struct VaultPickerPopover: View {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(
+                        searchFocused
+                            ? VibemuxTheme.primaryInk(for: colorScheme)
+                            : VibemuxTheme.secondaryInk(for: colorScheme)
+                    )
 
                 TextField("Search Nubstack notes, chats & secret labels…", text: $query)
                     .textFieldStyle(.plain)
@@ -211,27 +203,39 @@ public struct VaultPickerPopover: View {
                         query = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(
+                Capsule()
+                    .fill(VibemuxTheme.fieldSurface(for: colorScheme))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        searchFocused
+                            ? VibemuxTheme.fieldFocusBorder(for: colorScheme)
+                            : VibemuxTheme.hairline(for: colorScheme),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+            )
+            .animation(.easeOut(duration: 0.14), value: searchFocused)
 
-            Picker("Filter", selection: $filterTab) {
-                ForEach(FilterTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
+            VibemuxGlassSegmentedControl(
+                options: FilterTab.allCases,
+                selection: $filterTab,
+                size: .compact,
+                fullWidth: true
+            ) { $0.rawValue }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
     }
 
     // MARK: - Results List
@@ -242,12 +246,13 @@ public struct VaultPickerPopover: View {
             VStack(spacing: 10) {
                 Image(systemName: "cube.transparent")
                     .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 Text("Nubstack Vault Unavailable")
                     .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Text("No readable Nubstack SQLite store detected at ~/.nubstack/nubstack.db on the daemon host.")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 280)
             }
@@ -258,17 +263,17 @@ public struct VaultPickerPopover: View {
                 ProgressView().controlSize(.small)
                 Text("Searching Nubstack Vault…")
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if filteredItems.isEmpty && filteredSecrets.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "tray")
                     .font(.system(size: 22, weight: .light))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                 Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No Vault entries yet" : "No matches for “\(query)”")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(20)
@@ -287,12 +292,7 @@ public struct VaultPickerPopover: View {
                         HStack(spacing: 6) {
                             sectionHeader("ENCRYPTED SECRETS (\(filteredSecrets.count))", symbol: "lock.shield")
                             Spacer()
-                            Text("Pointer only")
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2)
-                                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                            VibemuxGlassBadge("Pointer only")
                         }
                         .padding(.top, filteredItems.isEmpty ? 0 : 6)
 
@@ -338,13 +338,7 @@ public struct VaultPickerPopover: View {
 
                         Spacer(minLength: 4)
 
-                        Text(item.displayKindLabel)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .fixedSize()
+                        VibemuxGlassBadge(item.displayKindLabel)
 
                         if !item.space.isEmpty, item.space.lowercased() != item.displayKindLabel.lowercased() {
                             Text(item.space)
@@ -368,29 +362,30 @@ public struct VaultPickerPopover: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                PlatformHaptics.lightImpact()
+            VibemuxGlassIconButton(
+                systemImage: "plus",
+                size: 24,
+                iconSize: 10.5,
+                accessibilityLabel: "Attach \(item.displayTitle)"
+            ) {
                 onSelectItem(item)
-            } label: {
-                Image(systemName: "plus.circle")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
             .help("Attach memory directly to chat")
-            .accessibilityLabel("Attach \(item.displayTitle)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
             isHovered ? VibemuxTheme.hoverSurface(for: colorScheme) : VibemuxTheme.cardSurface(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isHovered
+                        ? AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
+                        : AnyShapeStyle(VibemuxTheme.hairline(for: colorScheme)),
+                    lineWidth: 0.85
+                )
                 .allowsHitTesting(false)
         )
         #if os(macOS)
@@ -437,14 +432,19 @@ public struct VaultPickerPopover: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isHovered ? VibemuxTheme.hoverSurface(for: colorScheme) : VibemuxTheme.cardSurface(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isHovered
+                        ? AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
+                        : AnyShapeStyle(VibemuxTheme.hairline(for: colorScheme)),
+                        lineWidth: 0.85
+                    )
                     .allowsHitTesting(false)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         #if os(macOS)
@@ -466,32 +466,14 @@ public struct VaultPickerPopover: View {
 
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button {
-                    PlatformHaptics.lightImpact()
+                VibemuxGlassButton("Back", systemImage: "chevron.left", compact: true) {
                     previewingItem = nil
                     previewDetail = nil
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("Back")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
                 }
-                .buttonStyle(.plain)
 
                 Spacer(minLength: 4)
 
-                Text(resolvedKind)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+                VibemuxGlassBadge(resolvedKind)
 
                 if !resolvedSpace.isEmpty, resolvedSpace.lowercased() != resolvedKind.lowercased() {
                     Text(resolvedSpace)
@@ -525,7 +507,7 @@ public struct VaultPickerPopover: View {
                             ProgressView().controlSize(.mini)
                             Text("Loading full memory…")
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         }
                         .padding(.top, 4)
                     }
@@ -539,6 +521,7 @@ public struct VaultPickerPopover: View {
                 }
                 .padding(14)
             }
+            .clipped()
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -547,29 +530,13 @@ public struct VaultPickerPopover: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                 Spacer()
-                Button {
-                    PlatformHaptics.lightImpact()
+                VibemuxGlassButton("Attach to Chat", systemImage: "plus", prominent: true, compact: true) {
                     onSelectItem(previewDetail?.asVaultItemRecord ?? item)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("Attach to Chat")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
-                        in: Capsule()
-                    )
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.75))
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.82))
         }
     }
 

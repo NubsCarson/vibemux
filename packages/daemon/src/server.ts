@@ -97,6 +97,7 @@ const SESSION_ACTION_PATH_RE =
   /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/;
 const ACCOUNT_AUTH_STATUS_PATH_RE = /^\/api\/accounts\/([^/]+)\/auth-status$/;
 const ACCOUNT_REAUTH_PATH_RE = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/;
+const PROJECT_ITEM_PATH_RE = /^\/api\/projects\/([^/]+)$/;
 const PROJECT_ACCOUNT_PATH_RE = /^\/api\/projects\/([^/]+)\/account$/;
 const ACCOUNT_QUOTA_ACTION_PATH_RE = /^\/api\/accounts\/([^/]+)\/(rate-limit|usage)$/;
 const WORKTREE_ACTION_PATH_RE = /^\/api\/worktrees\/([^/]+)\/(verify|merge|backup|prune)$/;
@@ -1483,34 +1484,7 @@ async function routeApiRequest(
     return true;
   }
 
-  if (method === "POST" && path === "/api/projects") {
-    const body = await readJsonBody(req);
-    const hasPinned = Object.hasOwn(body, "pinnedAccountId");
-    let pinnedAccountId: string | null | undefined;
-    if (hasPinned) {
-      if (body.pinnedAccountId === null) {
-        pinnedAccountId = null;
-      } else if (typeof body.pinnedAccountId === "string") {
-        pinnedAccountId = body.pinnedAccountId;
-      } else {
-        throw new DaemonError({
-          status: 400,
-          code: "INVALID_ACCOUNT",
-          message: "pinnedAccountId must be a string or null",
-        });
-      }
-    }
-    const result = await daemon.registerProject({
-      id: asOptionalString(body, "id", "projectId"),
-      name: asOptionalString(body, "name", "projectId") ?? "",
-      rootPath: asOptionalString(body, "rootPath", "repoPath") ?? "",
-      harness: asOptionalString(body, "harness"),
-      modelConnectionId: readModelConnectionId(body),
-      defaultBranch: asOptionalString(body, "defaultBranch"),
-      autoMerge: asOptionalBoolean(body, "autoMerge"),
-      ...(hasPinned ? { pinnedAccountId } : {}),
-    });
-    sendJson(res, 201, result);
+  if (await routeProjectRequest(daemon, req, res, method, path, caller)) {
     return true;
   }
 
@@ -1811,14 +1785,54 @@ async function routeAccountAuthRequest(
   return false;
 }
 
-async function routeControlSubsystems(
+async function routeProjectRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
   res: ServerResponse,
-  url: URL,
   method: string,
   path: string,
+  caller: ApiCallerIdentity,
 ): Promise<boolean> {
+  if (method === "POST" && path === "/api/projects") {
+    const body = await readJsonBody(req);
+    const hasPinned = Object.hasOwn(body, "pinnedAccountId");
+    let pinnedAccountId: string | null | undefined;
+    if (hasPinned) {
+      if (body.pinnedAccountId === null) {
+        pinnedAccountId = null;
+      } else if (typeof body.pinnedAccountId === "string") {
+        pinnedAccountId = body.pinnedAccountId;
+      } else {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_ACCOUNT",
+          message: "pinnedAccountId must be a string or null",
+        });
+      }
+    }
+    const result = await daemon.registerProject({
+      id: asOptionalString(body, "id", "projectId"),
+      name: asOptionalString(body, "name", "projectId") ?? "",
+      rootPath: asOptionalString(body, "rootPath", "repoPath") ?? "",
+      harness: asOptionalString(body, "harness"),
+      modelConnectionId: readModelConnectionId(body),
+      defaultBranch: asOptionalString(body, "defaultBranch"),
+      autoMerge: asOptionalBoolean(body, "autoMerge"),
+      ...(hasPinned ? { pinnedAccountId } : {}),
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+
+  const projectDeleteMatch = PROJECT_ITEM_PATH_RE.exec(path);
+  if (method === "DELETE" && projectDeleteMatch) {
+    requireAdminCaller(caller, "Host admin required to delete projects");
+    const projectId = safeDecodeParam(projectDeleteMatch[1] ?? "");
+    const result = await daemon.deleteProject(projectId);
+    sendJson(res, 200, result);
+    return true;
+  }
+
   const projectAccountMatch = PROJECT_ACCOUNT_PATH_RE.exec(path);
   if (method === "PATCH" && projectAccountMatch) {
     const projectId = safeDecodeParam(projectAccountMatch[1] ?? "");
@@ -1835,6 +1849,17 @@ async function routeControlSubsystems(
     return true;
   }
 
+  return false;
+}
+
+async function routeControlSubsystems(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  method: string,
+  path: string,
+): Promise<boolean> {
   if (method === "POST" && path === "/api/accounts") {
     const body = await readJsonBody(req);
     const account = await daemon.registerAccount({

@@ -384,6 +384,7 @@ export function callerHasScope(caller: ApiCallerIdentity, required: DeviceGrantS
 }
 
 const ADMIN_ONLY_NEW_ROUTES: readonly { readonly method: string; readonly pattern: RegExp }[] = [
+  { method: "DELETE", pattern: /^\/api\/projects\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/pair\/bootstrap\/(?:enable|disable)$/ },
   { method: "GET", pattern: /^\/api\/pair\/grants$/ },
   { method: "DELETE", pattern: /^\/api\/pair\/grants\/[^/]+$/ },

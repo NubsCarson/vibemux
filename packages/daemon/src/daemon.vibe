@@ -241,9 +241,11 @@ import {
   computeSessionGitDiff,
   createGitWorktree,
   createTurnCheckpoint,
+  detectProjectDefaultBranch,
   getRealFreeDiskMb,
   inspectWorktreeGitStatus,
   mergeWorktreeToDevelop,
+  pruneGitWorktreeMetadata,
   removeGitWorktree,
   rollbackWorktreeToCommit,
   runWorktreeVerification,
@@ -631,6 +633,44 @@ function parseBridgeStateWithMigration(raw: unknown): Bridge.BridgeState | undef
   })
 }
 
+effect function reconcileSingleMissingWorktreeEffect(
+  store: DaemonStore,
+  worktreeMachine: Worktree.Machine.Shape,
+  worktreeBackupHashes: Map<string, string> | undefined,
+  worktreeId: string,
+): (string | undefined)!DaemonError {
+  const currentWt = try runSyncStep(() => store.getWorktree(worktreeId))
+  if (!currentWt || currentWt.pruned || currentWt.status === "WtPruned" || pathExists(currentWt.path)) {
+    return undefined
+  }
+  let wtState = try worktreeMachine.get()
+  let machineWt = wtState.worktrees.find((w) => w.worktreeId === currentWt.id)
+  if (machineWt && machineWt.status === "WtDirty" && Worktree.canMarkWorktreeClean(wtState, currentWt.id)) {
+    const cleanExit = try exit(worktreeMachine.send({ type: "markWorktreeClean", worktreeId: currentWt.id }))
+    if (Exit.isSuccess(cleanExit)) {
+      wtState = cleanExit.value
+      machineWt = wtState.worktrees.find((w) => w.worktreeId === currentWt.id)
+    }
+  }
+  if (machineWt && machineWt.status !== "WtPruned" && Worktree.canPruneWorktree(wtState, currentWt.id)) {
+    try exit(worktreeMachine.send({ type: "pruneWorktree", worktreeId: currentWt.id }))
+  }
+  worktreeBackupHashes?.delete(currentWt.id)
+  try runSyncStep(() => {
+    store.runInTransaction(() => {
+      store.upsertWorktree({
+        ...currentWt,
+        dirty: false,
+        unpushedCommits: 0,
+        pruned: true,
+        status: "WtPruned",
+      })
+      store.appendAudit("worktree.reconcile", `Reconciled missing worktree ${currentWt.id} (${currentWt.path}) as WtPruned`)
+    })
+  })
+  return currentWt.repoRoot
+}
+
 effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId: string, port: number): DaemonBootState!DaemonError {
   const store = try runSyncStep(() => new DaemonStore(options.dataDir))
   const checkpointsDir = joinPaths(store.dataDir, "checkpoints")
@@ -817,6 +857,23 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
       }
     })
   })
+
+  try runSyncStep(() => {
+    store.normalizePrunedWorktrees()
+  })
+  const bootWorktrees = try runSyncStep(() => store.listWorktrees())
+  const bootPrunedRepos = new Set<string>()
+  for (const wt of bootWorktrees) {
+    if (!wt.pruned && wt.status !== "WtPruned" && !pathExists(wt.path)) {
+      const repoRoot = try reconcileSingleMissingWorktreeEffect(store, worktreeMachine, undefined, wt.id)
+      if (repoRoot !== undefined) {
+        bootPrunedRepos.add(repoRoot)
+      }
+    }
+  }
+  for (const repoRoot of bootPrunedRepos) {
+    Effect.try(() => pruneGitWorktreeMetadata(repoRoot)) catch () => undefined
+  }
 
   return {
     store,
@@ -1845,7 +1902,33 @@ export class VibemuxDaemon {
     }
   }
 
+  private effect reconcileMissingWorktreesEffect(emitOnChange = true): number!DaemonError {
+    const stored = try runSyncStep(() => this.store.listWorktrees())
+    const missing = stored.filter((wt) => !wt.pruned && wt.status !== "WtPruned" && !pathExists(wt.path))
+    if (missing.length === 0) return 0
+    const prunedRepos = new Set<string>()
+    let reconciled = 0
+    for (const wt of missing) {
+      const lock = this.getWorktreeLock(`wt:${wt.id}`)
+      const repoRoot = try lock.withPermits(1)(
+        reconcileSingleMissingWorktreeEffect(this.store, this.worktreeMachine, this.worktreeBackupHashes, wt.id),
+      )
+      if (repoRoot !== undefined) {
+        reconciled += 1
+        prunedRepos.add(repoRoot)
+      }
+    }
+    for (const repoRoot of prunedRepos) {
+      Effect.try(() => pruneGitWorktreeMetadata(repoRoot)) catch () => undefined
+    }
+    if (reconciled > 0 && emitOnChange) {
+      this.emitChange("worktree.reconcile")
+    }
+    return reconciled
+  }
+
   effect getSnapshotEffect(): ControlPlaneSnapshot!DaemonError {
+    try this.reconcileMissingWorktreesEffect(false)
     const quotaState = try this.syncQuotaClockEffect()
     const worktreeState = try this.worktreeMachine.get()
     const bridgeState = try this.bridgeMachine.get()
@@ -1977,7 +2060,11 @@ export class VibemuxDaemon {
         message: `Project ID "${VIBE_COORDINATOR_ID}" is reserved for the built-in Vibe Coordinator`,
       })
     }
-    const rawBranch = input.defaultBranch?.trim() || "develop"
+    const explicitBranch = input.defaultBranch?.trim()
+    const rawBranch =
+      explicitBranch && explicitBranch.length > 0
+        ? explicitBranch
+        : try runSyncStep(() => detectProjectDefaultBranch(rootPath))
     const defaultBranch = try runSyncStep(() => assertSafeGitRef(rawBranch), 400, "INVALID_GIT_REF")
     const autoMerge = Boolean(input.autoMerge)
     const harness = parseHarnessId(input.harness ?? (input.modelConnectionId ? "opencode" : "claude"))
@@ -2127,6 +2214,145 @@ export class VibemuxDaemon {
     accountId: string | null,
   ): Promise<{ readonly ok: true; readonly project: ProjectRecord }> {
     return runDaemonPromise(this.setProjectPinnedAccountEffect(projectId, accountId))
+  }
+
+  effect deleteProjectEffect(
+    projectId: string,
+  ): {
+    readonly ok: true
+    readonly projectId: string
+    readonly removedSessions: number
+    readonly removedWorktrees: number
+  }!DaemonError {
+    const cleanProjectId = projectId.trim()
+    if (cleanProjectId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PROJECT", message: "Project ID is required" })
+    }
+    if (cleanProjectId === VIBE_COORDINATOR_ID) {
+      throw new DaemonError({
+        status: 409,
+        code: "RESERVED_PROJECT_ID",
+        message: `Project ID "${VIBE_COORDINATOR_ID}" is reserved for the built-in Vibe Coordinator and cannot be deleted`,
+      })
+    }
+    const existing = try runSyncStep(() => this.store.getProject(cleanProjectId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${cleanProjectId}" not found` })
+    }
+    const projectSessions = try runSyncStep(() =>
+      this.store.listSessions().filter((session) => session.projectId === cleanProjectId),
+    )
+    const projectWorktrees = try runSyncStep(() =>
+      this.store.listWorktrees().filter((worktree) => worktree.projectId === cleanProjectId),
+    )
+
+    for (const session of projectSessions) {
+      const buffer = this.coalesceBuffers.get(session.id)
+      if (buffer) {
+        this.coalesceBuffers.delete(session.id)
+        if (buffer.fiber !== null) {
+          const fiber = buffer.fiber
+          buffer.fiber = null
+          try Fiber.interrupt(fiber)
+        }
+      }
+      const handle = this.ptys.get(session.id)
+      if (handle) {
+        this.detachPty(session.id)
+        Effect.tryPromise(() => handle.stop(800)) catch () => undefined
+      } else {
+        Effect.try(() => releaseModelSession(this.store.dataDir, session.id)) catch () => undefined
+      }
+      this.spawnSpecs.delete(session.id)
+      this.failoverInFlight.delete(session.id)
+      this.restartingSessions.delete(session.id)
+      this.activeOscWorkingSessions.delete(session.id)
+      this.sessionControls.delete(session.id)
+      this.sessionStreamClients.delete(session.id)
+      this.streamListeners.delete(session.id)
+      this.sessionLocks.delete(session.id)
+    }
+    this.maybeStopControlLeaseSweeper()
+    for (const wt of projectWorktrees) {
+      this.worktreeBackupHashes.delete(wt.id)
+      this.worktreeLocks.delete(`wt:${wt.id}`)
+    }
+    this.worktreeLocks.delete(`proj:${cleanProjectId}`)
+
+    const fallbackSessionState = try this.sessionMachine.get()
+    const fallbackWtState = try this.worktreeMachine.get()
+    const txResult = try runSyncStep(() =>
+      this.store.runInTransaction(() => {
+        const currentSessionState = this.store.loadValidatedMachineState(
+          "session",
+          Session.parseState,
+          () => fallbackSessionState,
+        )
+        const nextSessionState = Session.parseState({
+          projects: currentSessionState.projects.filter((p) => p.projectId !== cleanProjectId),
+          sessions: currentSessionState.sessions.filter((s) => s.projectId !== cleanProjectId),
+          archivedCount: currentSessionState.archivedCount,
+        })
+        if (nextSessionState === undefined) {
+          return {
+            ok: false as const,
+            error: `Failed to compute valid session machine state while deleting project "${cleanProjectId}"`,
+          }
+        }
+        const currentWtState = this.store.loadValidatedMachineState(
+          "worktree",
+          Worktree.parseState,
+          () => fallbackWtState,
+        )
+        const removedActiveMb = currentWtState.worktrees
+          .filter((w) => w.projectId === cleanProjectId && w.status !== "WtPruned")
+          .reduce((sum, w) => sum + w.diskMb, 0)
+        const nextWtState = Worktree.parseState({
+          ...currentWtState,
+          freeDiskMb: currentWtState.freeDiskMb + removedActiveMb,
+          worktrees: currentWtState.worktrees.filter((w) => w.projectId !== cleanProjectId),
+        })
+        if (nextWtState === undefined) {
+          return {
+            ok: false as const,
+            error: `Failed to compute valid worktree machine state while deleting project "${cleanProjectId}"`,
+          }
+        }
+        const counts = this.store.deleteProject(cleanProjectId)
+        this.store.saveMachineState("session", nextSessionState)
+        this.store.saveMachineState("worktree", nextWtState)
+        this.store.appendAudit(
+          "project.delete",
+          `Deleted project ${cleanProjectId} (${String(counts.removedSessions)} sessions, ${String(counts.removedWorktrees)} worktrees)`,
+        )
+        return { ok: true as const, counts }
+      }),
+    )
+
+    if (!txResult.ok) {
+      throw new DaemonError({ status: 500, code: "INTERNAL", message: txResult.error })
+    }
+    const deleted = txResult.counts
+
+    if (!deleted.deleted) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${cleanProjectId}" not found` })
+    }
+    this.emitChange("project.delete")
+    return {
+      ok: true,
+      projectId: cleanProjectId,
+      removedSessions: deleted.removedSessions,
+      removedWorktrees: deleted.removedWorktrees,
+    }
+  }
+
+  async deleteProject(projectId: string): Promise<{
+    readonly ok: true
+    readonly projectId: string
+    readonly removedSessions: number
+    readonly removedWorktrees: number
+  }> {
+    return runDaemonPromise(this.deleteProjectEffect(projectId))
   }
 
   effect spawnSessionEffect(input: {
@@ -4098,6 +4324,7 @@ export class VibemuxDaemon {
   }
 
   effect scanWorktreesEffect(extraRoots: readonly string[] = []): WorktreeRecord[]!DaemonError {
+    try this.reconcileMissingWorktreesEffect(false)
     const projects = try runSyncStep(() => this.store.listProjects())
     const scanTargets: { readonly projectId: string; readonly rootPath: string; readonly defaultBranch?: string }[] = [
       ...projects.map((p) => ({ projectId: p.id, rootPath: p.rootPath, defaultBranch: p.defaultBranch })),
@@ -4153,6 +4380,7 @@ export class VibemuxDaemon {
         const latestMachineWt = wtState.worktrees.find((w) => w.worktreeId === item.id)
         if (!latestMachineWt) continue
         const existingStored = try runSyncStep(() => this.store.getWorktree(item.id))
+        const isPruned = latestMachineWt.status === "WtPruned"
         try runSyncStep(() => {
           this.store.upsertWorktree({
             id: item.id,
@@ -4161,13 +4389,13 @@ export class VibemuxDaemon {
             path: item.path,
             branch: item.branch,
             sizeMb: Math.max(1, item.sizeMb),
-            dirty: latestMachineWt.dirty,
-            unpushedCommits: latestMachineWt.unpushedCommits,
+            dirty: isPruned ? false : latestMachineWt.dirty,
+            unpushedCommits: isPruned ? 0 : latestMachineWt.unpushedCommits,
             mergedToDevelop: item.mergedToDevelop || latestMachineWt.status === "WtMerged",
             testsPassed: latestMachineWt.testsPassed,
             backedUp: latestMachineWt.backupSha.length > 0,
             backupRef: latestMachineWt.backupSha.length > 0 ? existingStored?.backupRef ?? "" : "",
-            pruned: latestMachineWt.status === "WtPruned",
+            pruned: isPruned,
             external: item.external,
             source: item.source,
             status: latestMachineWt.status,
@@ -4428,6 +4656,10 @@ export class VibemuxDaemon {
           }
         }
 
+        if (!live.exists && machineWt && machineWt.status === "WtDirty" && Worktree.canMarkWorktreeClean(wtState, worktreeId)) {
+          try exit(this.worktreeMachine.send({ type: "markWorktreeClean", worktreeId }))
+        }
+
         const nextState = try sendMachine(
           this.worktreeMachine.send({ type: "pruneWorktree", worktreeId }),
           `Refused by zero-data-loss invariant: worktree "${worktreeId}" has dirty or unmerged changes and requires a verified backup before pruning`,
@@ -4436,6 +4668,8 @@ export class VibemuxDaemon {
         this.worktreeBackupHashes.delete(worktreeId)
         const updated: WorktreeRecord = {
           ...wt,
+          dirty: false,
+          unpushedCommits: 0,
           pruned: true,
           status: "WtPruned",
         }
@@ -6036,6 +6270,7 @@ export class VibemuxDaemon {
           name: "SSH Devices",
           rootPath: baseDir,
           harness: "shell",
+          defaultBranch: "ssh",
         })
         project = registered.project
       }
@@ -6051,6 +6286,7 @@ export class VibemuxDaemon {
     const session = try this.spawnSessionEffect({
       projectId: project.id,
       harness: "shell",
+      branch: "ssh",
       command: sshBin,
       args: sshArgs,
       worktreePath: project.rootPath,

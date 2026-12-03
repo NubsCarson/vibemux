@@ -166,7 +166,7 @@ function mapProjectRow(row: SqlRow): ProjectRecord {
     name: asString(row.name),
     rootPath: asString(row.root_path),
     rootSessionId: asString(row.root_session_id),
-    defaultBranch: asString(row.default_branch, "develop"),
+    defaultBranch: asString(row.default_branch, "main"),
     autoMerge: asBool(row.auto_merge),
     pinnedAccountId: asNullableString(row.pinned_account_id),
     createdAt: asNumber(row.created_at),
@@ -217,6 +217,8 @@ function mapAccountRow(row: SqlRow): AccountRecord {
 }
 
 function mapWorktreeRow(row: SqlRow): WorktreeRecord {
+  const rawStatus = asString(row.status, "WtActive") as Worktree.WorktreeStatus;
+  const pruned = asBool(row.pruned) || rawStatus === "WtPruned";
   return {
     id: asString(row.id),
     projectId: asString(row.project_id),
@@ -224,16 +226,16 @@ function mapWorktreeRow(row: SqlRow): WorktreeRecord {
     path: asString(row.path),
     branch: asString(row.branch),
     sizeMb: asNumber(row.size_mb, 1),
-    dirty: asBool(row.dirty),
-    unpushedCommits: asNumber(row.unpushed_commits),
+    dirty: pruned ? false : asBool(row.dirty),
+    unpushedCommits: pruned ? 0 : asNumber(row.unpushed_commits),
     mergedToDevelop: asBool(row.merged_to_develop),
     testsPassed: asBool(row.tests_passed),
     backedUp: asBool(row.backed_up),
     backupRef: asString(row.backup_ref),
-    pruned: asBool(row.pruned),
+    pruned,
     external: asBool(row.external),
     source: asString(row.source, "vibemux"),
-    status: asString(row.status, "WtActive") as Worktree.WorktreeStatus,
+    status: pruned ? "WtPruned" : rawStatus,
   };
 }
 
@@ -836,6 +838,44 @@ export class DaemonStore {
     return row ? mapProjectRow(row) : undefined;
   }
 
+  deleteProject(projectId: string): {
+    readonly deleted: boolean;
+    readonly removedSessions: number;
+    readonly removedWorktrees: number;
+  } {
+    return this.runInTransaction(() => {
+      const sessionRows = this.prepareCached("SELECT id FROM sessions WHERE project_id = ?").all(projectId) as SqlRow[];
+      const sessionIds = sessionRows.map((row) => asString(row.id)).filter((id) => id.length > 0);
+      this.prepareCached(
+        "DELETE FROM session_checkpoints WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached(
+        "DELETE FROM session_prompt_queue WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached(
+        "DELETE FROM session_attachments WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached(
+        "DELETE FROM session_chunks WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?) OR project_id = ?",
+      ).run(projectId, projectId);
+      const sessionRes = this.prepareCached("DELETE FROM sessions WHERE project_id = ?").run(projectId);
+      const wtRes = this.prepareCached("DELETE FROM worktrees WHERE project_id = ?").run(projectId);
+      this.prepareCached(
+        "DELETE FROM fusion_review_requests WHERE run_id IN (SELECT id FROM fusion_reviews WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached("DELETE FROM fusion_reviews WHERE project_id = ?").run(projectId);
+      const projRes = this.prepareCached("DELETE FROM projects WHERE id = ?").run(projectId);
+      for (const sessionId of sessionIds) {
+        this.chunkWriteCounts.delete(sessionId);
+      }
+      return {
+        deleted: Number(projRes.changes) > 0,
+        removedSessions: Number(sessionRes.changes),
+        removedWorktrees: Number(wtRes.changes),
+      };
+    });
+  }
+
   upsertSession(session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">): void {
     this.prepareCached(
       `INSERT INTO sessions (
@@ -1288,6 +1328,10 @@ export class DaemonStore {
   }
 
   upsertWorktree(worktree: WorktreeRecord): void {
+    const isPruned = worktree.pruned || worktree.status === "WtPruned";
+    const dirty = isPruned ? false : worktree.dirty;
+    const unpushedCommits = isPruned ? 0 : worktree.unpushedCommits;
+    const status: Worktree.WorktreeStatus = isPruned ? "WtPruned" : worktree.status;
     this.prepareCached(
       `INSERT INTO worktrees (
          id, project_id, repo_root, path, branch, size_mb, dirty, unpushed_commits,
@@ -1317,18 +1361,28 @@ export class DaemonStore {
       worktree.path,
       worktree.branch,
       worktree.sizeMb,
-      worktree.dirty ? 1 : 0,
-      worktree.unpushedCommits,
+      dirty ? 1 : 0,
+      unpushedCommits,
       worktree.mergedToDevelop ? 1 : 0,
       worktree.testsPassed ? 1 : 0,
       worktree.backedUp ? 1 : 0,
       worktree.backupRef,
-      worktree.pruned ? 1 : 0,
+      isPruned ? 1 : 0,
       worktree.external ? 1 : 0,
       worktree.source,
-      worktree.status,
+      status,
       Date.now(),
     );
+  }
+
+  normalizePrunedWorktrees(): number {
+    const result = this.prepareCached(
+      `UPDATE worktrees
+       SET dirty = 0, unpushed_commits = 0, pruned = 1, status = 'WtPruned', updated_at = ?
+       WHERE (pruned = 1 OR status = 'WtPruned')
+         AND (dirty != 0 OR unpushed_commits != 0 OR pruned != 1 OR status != 'WtPruned')`,
+    ).run(Date.now());
+    return Number(result.changes);
   }
 
   listWorktrees(): WorktreeRecord[] {

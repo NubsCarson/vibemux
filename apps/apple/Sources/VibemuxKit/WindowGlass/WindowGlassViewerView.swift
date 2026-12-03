@@ -179,7 +179,7 @@ public final class WindowGlassViewerController {
             if let clientErr = error as? DaemonClientError, clientErr.errorCode == "INSUFFICIENT_SCOPE" {
                 statusError = "This device grant is Watch-only (glass:watch). Approve glass:control on Mac to enable Take Over."
             } else if let clientErr = error as? DaemonClientError, clientErr.errorCode == "ACCESSIBILITY_REQUIRED" {
-                statusError = "Watch-Only (ACCESSIBILITY_REQUIRED) · Grant Accessibility in System Settings on Mac for Interactive Control."
+                statusError = "Watch Mode · Grant Accessibility in System Settings on Mac for interactive control."
             } else {
                 statusError = error.localizedDescription
             }
@@ -388,36 +388,32 @@ public struct WindowGlassViewerView: View {
     private var macHeaderBar: some View {
         HStack(spacing: 10) {
             if viewer.activeSession != nil {
-                Button {
+                VibemuxGlassButton("Sessions", systemImage: "chevron.left", compact: true) {
                     viewer.disconnectStream(clearSelection: true)
-                } label: {
-                    Label("Sessions", systemImage: "chevron.left")
-                        .font(.system(size: 12, weight: .medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(viewer.activeSession?.window.title ?? "Window Glass")
                     .font(.system(size: 14, weight: .semibold))
-                Text("Explicit single-window stream · Watch-first · Fenced control")
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Text("Single-window stream · Watch-first")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
             Spacer()
-            Button {
+            VibemuxGlassIconButton(
+                systemImage: "xmark",
+                size: 24,
+                iconSize: 9.5,
+                accessibilityLabel: "Close Window Glass"
+            ) {
                 viewer.disconnectStream(clearSelection: true)
                 dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(VibemuxTheme.obsidianSurface)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme))
     }
     #endif
 
@@ -430,19 +426,14 @@ public struct WindowGlassViewerView: View {
                     Text("SHARED WINDOWS")
                         .font(.system(size: 10.5, weight: .semibold))
                         .tracking(0.6)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     Spacer()
                     if viewer.isLoadingSessions {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Button {
+                        VibemuxGlassButton("Refresh", systemImage: "arrow.clockwise", compact: true) {
                             Task { await viewer.refreshSessions() }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                                .font(.system(size: 11.5, weight: .medium))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                 }
 
@@ -456,32 +447,40 @@ public struct WindowGlassViewerView: View {
                 }
 
                 if viewer.sessions.isEmpty && !viewer.isLoadingSessions {
-                    VStack(spacing: 12) {
-                        Image(systemName: "macwindow.on.rectangle")
-                            .font(.system(size: 32, weight: .light))
-                            .foregroundStyle(.secondary)
-                        Text("No Active Window Glass Sessions")
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("Open Control Plane → Window Glass on your Mac and start either the Synthetic Demo (zero permissions) or pick a single Real Mac Window via Apple's system picker.")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
+                    VibemuxGlassCard(cornerRadius: 16, padding: 28, useGlass: true) {
+                        VStack(spacing: 12) {
+                            Image(systemName: "macwindow.on.rectangle")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .frame(width: 54, height: 54)
+                                .vibemuxGlassCircle(interactive: false)
+                            Text("No Active Window Glass Sessions")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text("Open Window Glass on your Mac to share a live window or start an interactive sandbox session.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                        }
+                        .padding(.vertical, 16)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 44)
-                    .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
                 } else {
                     VStack(spacing: 10) {
                         ForEach(viewer.sessions) { session in
                             Button {
+                                PlatformHaptics.lightImpact()
                                 resetViewportTransform()
                                 viewer.openWatchStream(for: session)
                             } label: {
                                 HStack(spacing: 12) {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(VibemuxTheme.obsidianElevated)
+                                            .fill(VibemuxTheme.hoverSurface(for: colorScheme))
+                                            .frame(width: 38, height: 38)
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
                                             .frame(width: 38, height: 38)
                                         Image(systemName: "macwindow")
                                             .font(.system(size: 16, weight: .medium))
@@ -493,20 +492,15 @@ public struct WindowGlassViewerView: View {
                                             .font(.system(size: 13.5, weight: .semibold))
                                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                             .lineLimit(1)
-                                        Text("\(session.window.sourceKind.displayName) · \(session.window.widthPx)×\(session.window.heightPx) · \(session.codec.displayName) · \(session.isWatchOnlyDueToAccessibility ? "Watch-Only" : session.status.displayName) · F#\(session.frameSeq)")
+                                        Text("\(session.window.sourceKind.displayName) · \(session.window.widthPx)×\(session.window.heightPx) · \(session.codec.displayName) · \(session.isWatchOnlyDueToAccessibility ? "Watch Mode" : session.status.displayName) · F#\(session.frameSeq)")
                                             .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                             .lineLimit(1)
                                     }
 
                                     Spacer()
 
-                                    Text("Watch")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                    VibemuxGlassBadge("Watch", monospaced: false)
                                 }
                                 .padding(12)
                                 .vibemuxSmokedGlassSurface(cornerRadius: 14, colorScheme: colorScheme, interactive: true)
@@ -568,7 +562,7 @@ public struct WindowGlassViewerView: View {
                         Image(systemName: "eye.fill")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(VibemuxTheme.amber)
-                        Text("Watch-Only (ACCESSIBILITY_REQUIRED) · Grant Accessibility in System Settings on Mac for Interactive Control")
+                        Text("Watch Mode · Grant Accessibility in System Settings on Mac for interactive control.")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             .fixedSize(horizontal: false, vertical: true)
@@ -620,8 +614,8 @@ public struct WindowGlassViewerView: View {
                     .frame(width: 7, height: 7)
                 Text(
                     viewer.isControlling
-                        ? "Controlled · Epoch #\(viewer.activeControlEpoch ?? session.epoch)"
-                        : "Watching · Zero Input"
+                        ? "Controlling · Epoch #\(viewer.activeControlEpoch ?? session.epoch)"
+                        : "Watch Mode"
                 )
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
@@ -634,76 +628,71 @@ public struct WindowGlassViewerView: View {
 
             Spacer(minLength: 4)
 
-            if zoomScale != 1.0 || panOffset != .zero {
-                Button {
-                    withAnimation(VibemuxMotion.controlSpring) {
-                        resetViewportTransform()
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    if zoomScale != 1.0 || panOffset != .zero {
+                        VibemuxGlassButton(String(format: "%.1fx", zoomScale), compact: true) {
+                            withAnimation(VibemuxMotion.controlSpring) {
+                                resetViewportTransform()
+                            }
+                        }
                     }
-                } label: {
-                    Text(String(format: "%.1fx", zoomScale))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                }
-                .vibemuxGlassButtonStyle(prominent: false)
-                .controlSize(.small)
-            }
 
-            Button {
-                withAnimation(VibemuxMotion.controlSpring) {
-                    viewer.showTelemetryHUD.toggle()
-                }
-            } label: {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .vibemuxGlassButtonStyle(prominent: false)
-            .controlSize(.small)
-            .help("Toggle Telemetry HUD")
+                    VibemuxGlassIconButton(
+                        systemImage: "waveform.path.ecg",
+                        size: 28,
+                        iconSize: 12,
+                        tint: viewer.showTelemetryHUD ? VibemuxTheme.primaryInk(for: colorScheme) : nil,
+                        accessibilityLabel: "Toggle Telemetry HUD"
+                    ) {
+                        withAnimation(VibemuxMotion.controlSpring) {
+                            viewer.showTelemetryHUD.toggle()
+                        }
+                    }
+                    .help("Toggle Telemetry HUD")
 
-            Button {
-                Task { await viewer.reconnectAndRequestKeyframe() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .vibemuxGlassButtonStyle(prominent: false)
-            .controlSize(.small)
-            .help("Reconnect & Request Keyframe (stays in Watch mode)")
-            .accessibilityIdentifier("glass.reconnectButton")
+                    VibemuxGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        size: 28,
+                        iconSize: 11.5,
+                        accessibilityLabel: "Reconnect and Request Keyframe"
+                    ) {
+                        Task { await viewer.reconnectAndRequestKeyframe() }
+                    }
+                    .help("Reconnect & Request Keyframe (stays in Watch Mode)")
+                    .accessibilityIdentifier("glass.reconnectButton")
 
-            if viewer.isControlling {
-                Button {
-                    Task { await viewer.releaseControl() }
-                } label: {
-                    Text("Release")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .vibemuxGlassButtonStyle(prominent: false)
-                .controlSize(.small)
-                .disabled(viewer.isMutatingControl)
-                .accessibilityIdentifier("glass.releaseButton")
+                    if viewer.isControlling {
+                        VibemuxGlassButton("Release", compact: true) {
+                            Task { await viewer.releaseControl() }
+                        }
+                        .disabled(viewer.isMutatingControl)
+                        .accessibilityIdentifier("glass.releaseButton")
 
-                Button(role: .destructive) {
-                    Task { await viewer.stopActiveSession() }
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        VibemuxGlassIconButton(
+                            systemImage: "stop.fill",
+                            size: 28,
+                            iconSize: 10.5,
+                            tint: VibemuxTheme.rose,
+                            accessibilityLabel: "Stop Sharing"
+                        ) {
+                            Task { await viewer.stopActiveSession() }
+                        }
+                        .disabled(viewer.isMutatingControl)
+                        .accessibilityIdentifier("glass.stopButton")
+                    } else {
+                        VibemuxGlassButton(
+                            "Take Over",
+                            systemImage: "hand.tap.fill",
+                            prominent: true,
+                            compact: true
+                        ) {
+                            Task { await viewer.takeOverControl() }
+                        }
+                        .disabled(viewer.isMutatingControl)
+                        .accessibilityIdentifier("glass.takeOverButton")
+                    }
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
-                .tint(VibemuxTheme.rose)
-                .controlSize(.small)
-                .disabled(viewer.isMutatingControl)
-                .accessibilityIdentifier("glass.stopButton")
-            } else {
-                Button {
-                    Task { await viewer.takeOverControl() }
-                } label: {
-                    Label("Take Over", systemImage: "hand.tap.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .vibemuxGlassButtonStyle(prominent: true)
-                .controlSize(.small)
-                .disabled(viewer.isMutatingControl)
-                .accessibilityIdentifier("glass.takeOverButton")
             }
         }
     }

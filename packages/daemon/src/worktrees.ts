@@ -235,6 +235,46 @@ function resolveDefaultBranch(repoRoot: string, preferred?: string): string {
   return head.ok && head.stdout.trim().length > 0 ? head.stdout.trim() : "main";
 }
 
+function trySafeGitRef(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === "HEAD") return undefined;
+  try {
+    return assertSafeGitRef(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+export function detectProjectDefaultBranch(rootPath: string): string {
+  if (!existsSync(rootPath)) return "main";
+  const top = runGit(rootPath, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok) return "main";
+  const canonicalRepo = realpathSync(top.stdout.trim());
+  const sym = runGit(canonicalRepo, ["symbolic-ref", "--short", "HEAD"]);
+  if (sym.ok) {
+    const safe = trySafeGitRef(sym.stdout);
+    if (safe !== undefined) return safe;
+  }
+  const abbrev = runGit(canonicalRepo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (abbrev.ok) {
+    const safe = trySafeGitRef(abbrev.stdout);
+    if (safe !== undefined) return safe;
+  }
+  for (const candidate of ["main", "master", "develop"]) {
+    if (runGit(canonicalRepo, ["rev-parse", "--verify", `refs/heads/${candidate}`]).ok) {
+      return candidate;
+    }
+  }
+  return "main";
+}
+
+export function pruneGitWorktreeMetadata(repoRoot: string): void {
+  if (!existsSync(repoRoot)) return;
+  const top = runGit(repoRoot, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok) return;
+  runGit(realpathSync(top.stdout.trim()), ["worktree", "prune"]);
+}
+
 export interface ScannedWorktree {
   readonly id: string;
   readonly projectId: string;
@@ -397,8 +437,12 @@ export function scanRepoWorktrees(
     });
   }
 
+  let sawMissingEntry = false;
   for (const entry of allCandidates) {
-    if (!existsSync(entry.path)) continue;
+    if (!existsSync(entry.path)) {
+      sawMissingEntry = true;
+      continue;
+    }
     const canonicalPath = realpathSync(entry.path);
     if (seen.has(canonicalPath)) continue;
     seen.add(canonicalPath);
@@ -420,6 +464,9 @@ export function scanRepoWorktrees(
       external,
       source,
     });
+  }
+  if (sawMissingEntry) {
+    runGit(canonicalRepo, ["worktree", "prune"]);
   }
   return results;
 }
@@ -976,11 +1023,11 @@ function isSafeFallbackRemovableWorktree(canonicalRepo: string, canonicalWt: str
 }
 
 export function removeGitWorktree(repoRoot: string, worktreePath: string): void {
-  const canonicalRepo = realpathSync(repoRoot);
   if (!existsSync(worktreePath)) {
-    runGit(canonicalRepo, ["worktree", "prune"]);
+    pruneGitWorktreeMetadata(repoRoot);
     return;
   }
+  const canonicalRepo = realpathSync(repoRoot);
   const canonicalWt = realpathSync(worktreePath);
   if (canonicalWt === canonicalRepo) {
     throw new Error("Refusing to prune the primary repository checkout");

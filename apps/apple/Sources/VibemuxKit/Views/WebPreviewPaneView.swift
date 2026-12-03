@@ -315,43 +315,33 @@ public struct WebPreviewPaneView: View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
                 if let customTitle = store.webPreviewTitle, !customTitle.isEmpty {
-                    HStack(spacing: 5) {
-                        Image(systemName: "display")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.cyan)
-                        Text(customTitle)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
-                    .fixedSize()
+                    VibemuxGlassBadge(customTitle, icon: "display", monospaced: false)
                 }
 
                 // Back / Forward / Reload
-                HStack(spacing: 2) {
-                    chromeIconButton(
-                        symbol: "chevron.left",
-                        help: "Back",
-                        disabled: !controller.canGoBack
-                    ) {
-                        controller.goBack()
-                    }
-                    chromeIconButton(
-                        symbol: "chevron.right",
-                        help: "Forward",
-                        disabled: !controller.canGoForward
-                    ) {
-                        controller.goForward()
-                    }
-                    chromeIconButton(
-                        symbol: controller.isLoading ? "xmark" : "arrow.clockwise",
-                        help: controller.isLoading ? "Stop Loading" : "Reload",
-                        disabled: activeLoadedURL == nil
-                    ) {
-                        controller.reloadOrStop()
+                LiquidGlassGroup(spacing: 4) {
+                    HStack(spacing: 4) {
+                        chromeIconButton(
+                            symbol: "chevron.left",
+                            help: "Back",
+                            disabled: !controller.canGoBack
+                        ) {
+                            controller.goBack()
+                        }
+                        chromeIconButton(
+                            symbol: "chevron.right",
+                            help: "Forward",
+                            disabled: !controller.canGoForward
+                        ) {
+                            controller.goForward()
+                        }
+                        chromeIconButton(
+                            symbol: controller.isLoading ? "xmark" : "arrow.clockwise",
+                            help: controller.isLoading ? "Stop Loading" : "Reload",
+                            disabled: activeLoadedURL == nil
+                        ) {
+                            controller.reloadOrStop()
+                        }
                     }
                 }
 
@@ -397,69 +387,52 @@ public struct WebPreviewPaneView: View {
                 .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
 
                 // 1-Click Screenshot → Agent
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task { await captureAndAttachScreenshot() }
-                } label: {
+                LiquidGlassGroup(spacing: 5) {
                     HStack(spacing: 5) {
-                        if store.isCapturingPreviewScreenshot {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "camera.viewfinder")
-                                .font(.system(size: 11.5, weight: .medium))
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            Task { await captureAndAttachScreenshot() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if store.isCapturingPreviewScreenshot {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "camera.viewfinder")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                Text(isSheet ? "Send Shot" : "Screenshot → Agent")
+                                    .lineLimit(1)
+                            }
                         }
-                        Text(isSheet ? "Send Shot" : "Screenshot → Agent")
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(canCaptureScreenshot ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.tertiaryInk(for: colorScheme))
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(
-                        canCaptureScreenshot
-                            ? VibemuxTheme.hoverSurface(for: colorScheme)
-                            : VibemuxTheme.subtleFill(for: colorScheme),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                canCaptureScreenshot
-                                    ? AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
-                                    : AnyShapeStyle(VibemuxTheme.hairline(for: colorScheme)),
-                                lineWidth: 0.75
-                            )
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .disabled(!canCaptureScreenshot)
-                .fixedSize()
-                .help("Capture live preview screenshot and attach directly above the active agent composer")
+                        .vibemuxPillButton(prominent: false, compact: true)
+                        .disabled(!canCaptureScreenshot)
+                        .fixedSize()
+                        .help("Capture live preview screenshot and attach directly above the active agent composer")
 
-                // Open Externally
-                chromeIconButton(
-                    symbol: "arrow.up.right.square",
-                    help: "Open in Default Browser",
-                    disabled: activeLoadedURL == nil
-                ) {
-                    if let target = activeLoadedURL {
-                        openURL(target)
-                    }
-                }
+                        // Open Externally
+                        chromeIconButton(
+                            symbol: "arrow.up.right.square",
+                            help: "Open in Default Browser",
+                            disabled: activeLoadedURL == nil
+                        ) {
+                            if let target = activeLoadedURL {
+                                openURL(target)
+                            }
+                        }
 
-                // Close Pane / Dismiss Sheet
-                chromeIconButton(
-                    symbol: "xmark",
-                    help: isSheet ? "Done" : "Close Live Preview (⌘B)",
-                    disabled: false
-                ) {
-                    if isSheet {
-                        dismiss()
+                        // Close Pane / Dismiss Sheet
+                        chromeIconButton(
+                            symbol: "xmark",
+                            help: isSheet ? "Done" : "Close Live Preview (⌘B)",
+                            disabled: false
+                        ) {
+                            if isSheet {
+                                dismiss()
+                            }
+                            store.closeWebPreview()
+                        }
                     }
-                    store.closeWebPreview()
                 }
             }
         }
@@ -477,18 +450,13 @@ public struct WebPreviewPaneView: View {
         disabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            PlatformHaptics.lightImpact()
-            action()
-        } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.secondary)
-                .frame(width: 26, height: 26)
-                .background(VibemuxTheme.subtleFill(for: colorScheme).opacity(0.65), in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
+        VibemuxGlassIconButton(
+            systemImage: symbol,
+            size: 26,
+            iconSize: 11,
+            accessibilityLabel: help,
+            action: action
+        )
         .disabled(disabled)
         .help(help)
     }
@@ -633,40 +601,29 @@ public struct WebPreviewPaneView: View {
             }
 
             if !detectedURLs.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(detectedURLs.prefix(4)) { entry in
-                        Button {
-                            PlatformHaptics.lightImpact()
-                            Task { await navigateToEntry(entry) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.slate)
-                                    .frame(width: 6, height: 6)
-                                Text(entry.label)
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                LiquidGlassGroup(spacing: 6) {
+                    VStack(spacing: 6) {
+                        ForEach(detectedURLs.prefix(4)) { entry in
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                Task { await navigateToEntry(entry) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(entry.isLoopback ? VibemuxTheme.emerald : VibemuxTheme.slate)
+                                        .frame(width: 6, height: 6)
+                                    Text(entry.label)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
+                            .vibemuxPillButton(prominent: false)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             } else {
-                Button {
-                    PlatformHaptics.lightImpact()
+                VibemuxGlassButton("Scan Session for Dev Servers", systemImage: "arrow.clockwise") {
                     Task { await store.refreshPreviewUrls(sessionId: store.selectedSessionId, silent: false) }
-                } label: {
-                    Label("Scan Session for Dev Servers", systemImage: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(24)

@@ -2,6 +2,8 @@
 import SwiftUI
 
 public struct IOSRootView: View {
+    private static let defaultRecentChatsLimit = 6
+
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -9,6 +11,8 @@ public struct IOSRootView: View {
     @State private var selectedTab = 0
     @State private var busyWorktreeId: String?
     @State private var showOnboardingQRScanner = false
+    @State private var showAllRecentChats = false
+    @State private var pendingRemovalProject: ProjectRecord?
     @State private var navPath = NavigationPath()
 
     private struct SessionRoute: Hashable {
@@ -79,6 +83,25 @@ public struct IOSRootView: View {
                 }
             }
         }
+        .alert(
+            "Remove Workspace?",
+            isPresented: Binding(
+                get: { pendingRemovalProject != nil },
+                set: { if !$0 { pendingRemovalProject = nil } }
+            ),
+            presenting: pendingRemovalProject
+        ) { project in
+            Button("Remove", role: .destructive) {
+                pendingRemovalProject = nil
+                PlatformHaptics.warning()
+                Task { _ = await store.deleteProject(project) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemovalProject = nil
+            }
+        } message: { project in
+            Text("Remove \"\(project.name)\" from Vibemux? Files on disk will not be deleted.")
+        }
         .onAppear {
             store.start()
         }
@@ -143,17 +166,16 @@ public struct IOSRootView: View {
                     } description: {
                         Text("Pair with your Mac daemon over Wi-Fi or Tailscale, or register a workspace.")
                     } actions: {
-                        Button {
+                        VibemuxGlassButton("Pair with Mac", systemImage: "qrcode.viewfinder", prominent: true) {
                             store.openPairSheet()
-                        } label: {
-                            Label("Pair with Mac", systemImage: "qrcode.viewfinder")
                         }
-                        .vibemuxGlassButtonStyle(prominent: true)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(VibemuxTheme.canvasBackground(for: colorScheme))
                 } else {
-                    List {
-                        // Section 0: Pinned Top-Level Vibe Coordinator Liquid Glass Card
-                        Section {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            // Section 0: Pinned Top-Level Vibe Coordinator Obsidian Glass Card
                             NavigationLink(
                                 value: SessionRoute(
                                     sessionId: SessionRecord.coordinatorSessionId,
@@ -163,95 +185,186 @@ public struct IOSRootView: View {
                             ) {
                                 iosCoordinatorPinnedCard
                             }
-                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                            .listRowBackground(Color.clear)
-                        }
+                            .buttonStyle(.plain)
 
-                        // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
-                        if !store.discoveredChats.isEmpty {
-                            Section {
-                                ForEach(store.discoveredChats.prefix(15), id: \.compositeId) { chat in
-                                    NavigationLink {
-                                        DiscoveredChatView(store: store, chat: chat) { liveSession in
-                                            let title = store.displayTitle(for: liveSession)
-                                            let subtitle = liveSession.isCoordinator
-                                                ? store.coordinatorBrainBadge
-                                                : (liveSession.branch.isEmpty ? liveSession.harness.displayName : liveSession.branch)
-                                            navPath.append(SessionRoute(
-                                                sessionId: liveSession.id,
-                                                title: title,
-                                                subtitle: subtitle
-                                            ))
+                            // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex — capped at 6 with expand toggle)
+                            if !store.discoveredChats.isEmpty {
+                                let visibleChats = showAllRecentChats
+                                    ? store.discoveredChats
+                                    : Array(store.discoveredChats.prefix(Self.defaultRecentChatsLimit))
+
+                                VibemuxGlassSection(
+                                    "Recent Chats",
+                                    icon: "bubble.left.and.text.bubble.right",
+                                    cardPadding: 0
+                                ) {
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(visibleChats.enumerated()), id: \.element.compositeId) { index, chat in
+                                            NavigationLink {
+                                                DiscoveredChatView(store: store, chat: chat) { liveSession in
+                                                    let title = store.displayTitle(for: liveSession)
+                                                    let subtitle = liveSession.isCoordinator
+                                                        ? store.coordinatorBrainBadge
+                                                        : (liveSession.branch.isEmpty ? liveSession.harness.displayName : liveSession.branch)
+                                                    navPath.append(SessionRoute(
+                                                        sessionId: liveSession.id,
+                                                        title: title,
+                                                        subtitle: subtitle
+                                                    ))
+                                                }
+                                                .toolbar(.hidden, for: .tabBar)
+                                                .navigationTitle(chat.source.displayName)
+                                                .navigationBarTitleDisplayMode(.inline)
+                                            } label: {
+                                                iosDiscoveredChatRow(chat)
+                                                    .padding(.horizontal, 13)
+                                                    .padding(.vertical, 10)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            if index < visibleChats.count - 1 {
+                                                Divider()
+                                                    .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                                    .padding(.leading, 52)
+                                            }
                                         }
-                                        .toolbar(.hidden, for: .tabBar)
-                                        .navigationTitle(chat.source.displayName)
-                                        .navigationBarTitleDisplayMode(.inline)
-                                    } label: {
-                                        iosDiscoveredChatRow(chat)
+
+                                        if store.discoveredChats.count > Self.defaultRecentChatsLimit {
+                                            Divider()
+                                                .overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                                            Button {
+                                                PlatformHaptics.lightImpact()
+                                                withAnimation(VibemuxMotion.controlSpring) {
+                                                    showAllRecentChats.toggle()
+                                                }
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Text(showAllRecentChats ? "Show fewer" : "Show all \(store.discoveredChats.count)")
+                                                        .font(.system(size: 11.5, weight: .semibold))
+                                                    Image(systemName: showAllRecentChats ? "chevron.up" : "chevron.down")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                }
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
                                     }
-                                }
-                            } header: {
-                                HStack {
-                                    Text("Recent Chats")
-                                    Spacer()
+                                } trailing: {
                                     if store.isLoadingDiscoveredChats {
                                         ProgressView().controlSize(.mini)
                                     } else if store.connectionState.isOnline {
-                                        Button {
-                                            PlatformHaptics.lightImpact()
+                                        VibemuxGlassButton("New", systemImage: "sparkles", compact: true) {
                                             store.activeSheet = .newAntigravityChat
-                                        } label: {
-                                            Label("New", systemImage: "sparkles")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .textCase(nil)
-                                    }
-                                }
-                            }
-                        }
-
-                        // Section 2: Git Workspaces (clean folder/terminal icon + repo name + branch ONLY)
-                        if !store.projects.isEmpty {
-                            Section("Workspaces") {
-                                ForEach(store.projects) { project in
-                                    if let root = store.rootSession(for: project) {
-                                        let branch = root.branch.isEmpty ? project.defaultBranch : root.branch
-                                        NavigationLink(
-                                            value: SessionRoute(
-                                                sessionId: root.id,
-                                                title: project.name,
-                                                subtitle: branch
-                                            )
-                                        ) {
-                                            iosWorkspaceRow(
-                                                session: root,
-                                                name: project.name,
-                                                branch: branch
-                                            )
-                                        }
-                                    }
-
-                                    ForEach(store.childSessions(for: project.id)) { child in
-                                        let branch = child.branch.isEmpty ? child.id : child.branch
-                                        NavigationLink(
-                                            value: SessionRoute(
-                                                sessionId: child.id,
-                                                title: branch,
-                                                subtitle: project.name
-                                            )
-                                        ) {
-                                            iosChildSessionRow(
-                                                session: child,
-                                                label: branch
-                                            )
                                         }
                                     }
                                 }
                             }
+
+                            // Section 2: Git Workspaces & Disambiguated Sub-Agents
+                            if !store.projects.isEmpty {
+                                VibemuxGlassSection(
+                                    "Workspaces",
+                                    icon: "folder",
+                                    cardPadding: 0
+                                ) {
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(store.projects.enumerated()), id: \.element.id) { projectIndex, project in
+                                            let root = store.rootSession(for: project)
+                                            let children = store.childSessions(for: project.id)
+
+                                            if let root {
+                                                let branch = root.branch.isEmpty ? project.defaultBranch : root.branch
+                                                NavigationLink(
+                                                    value: SessionRoute(
+                                                        sessionId: root.id,
+                                                        title: project.name,
+                                                        subtitle: branch
+                                                    )
+                                                ) {
+                                                    iosWorkspaceRow(
+                                                        session: root,
+                                                        name: project.name,
+                                                        branch: branch
+                                                    )
+                                                    .padding(.horizontal, 13)
+                                                    .padding(.vertical, 10)
+                                                    .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .contextMenu {
+                                                    iosWorkspaceContextMenu(for: project)
+                                                }
+                                            } else {
+                                                HStack(spacing: 11) {
+                                                    Image(systemName: "folder")
+                                                        .font(.system(size: 14, weight: .medium))
+                                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                        .frame(width: 24)
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text(project.name)
+                                                            .font(.subheadline.weight(.semibold))
+                                                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                            .lineLimit(1)
+                                                        if !project.defaultBranch.isEmpty {
+                                                            Text(project.defaultBranch)
+                                                                .font(.caption.monospaced())
+                                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                    Spacer(minLength: 4)
+                                                }
+                                                .padding(.horizontal, 13)
+                                                .padding(.vertical, 10)
+                                                .contentShape(Rectangle())
+                                                .contextMenu {
+                                                    iosWorkspaceContextMenu(for: project)
+                                                }
+                                            }
+
+                                            ForEach(children) { child in
+                                                let label = Self.childDisplayLabel(for: child, siblings: children)
+                                                Divider()
+                                                    .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                                    .padding(.leading, 44)
+
+                                                NavigationLink(
+                                                    value: SessionRoute(
+                                                        sessionId: child.id,
+                                                        title: label,
+                                                        subtitle: project.name
+                                                    )
+                                                ) {
+                                                    iosChildSessionRow(
+                                                        session: child,
+                                                        label: label
+                                                    )
+                                                    .padding(.horizontal, 13)
+                                                    .padding(.vertical, 9)
+                                                    .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+
+                                            if projectIndex < store.projects.count - 1 {
+                                                Divider()
+                                                    .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                                    .padding(.leading, 13)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
-                    .listStyle(.insetGrouped)
+                    .background(VibemuxTheme.canvasBackground(for: colorScheme))
                     .refreshable {
                         await store.refreshSnapshot()
                         await store.refreshDiscoveredChats()
@@ -494,39 +607,35 @@ public struct IOSRootView: View {
                             .padding(14)
                             .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
                         } else if store.cloudPairingCapability.isReady, let synced = store.syncedBootstrapRecord {
-                            Button {
-                                PlatformHaptics.lightImpact()
+                            VibemuxGlassButton(
+                                store.isRedeemingCloudBootstrap
+                                    ? "Requesting Mac Approval…"
+                                    : "Connect via iCloud Keychain (\(synced.hostName))",
+                                systemImage: "key.icloud",
+                                prominent: true,
+                                fullWidth: true
+                            ) {
                                 Task {
                                     _ = await store.redeemBootstrap(deviceLabel: store.clientLabel)
                                 }
-                            } label: {
-                                Label(
-                                    store.isRedeemingCloudBootstrap
-                                        ? "Requesting Mac Approval…"
-                                        : "Connect via iCloud Keychain (\(synced.hostName))",
-                                    systemImage: "key.icloud"
-                                )
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
                             }
-                            .vibemuxGlassButtonStyle(prominent: true)
                             .disabled(store.isRedeemingCloudBootstrap)
                         }
 
-                        Button {
-                            PlatformHaptics.lightImpact()
+                        VibemuxGlassButton(
+                            "Scan Mac QR",
+                            systemImage: "qrcode.viewfinder",
+                            prominent: true,
+                            fullWidth: true
+                        ) {
                             showOnboardingQRScanner = true
-                        } label: {
-                            Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
                         }
-                        .vibemuxGlassButtonStyle(prominent: true)
 
-                        Button {
-                            PlatformHaptics.lightImpact()
+                        VibemuxGlassButton(
+                            "Paste Pairing Link",
+                            systemImage: "doc.on.clipboard",
+                            fullWidth: true
+                        ) {
                             if let clip = PlatformClipboard.read(),
                                (try? PairingFragmentPayload.decode(from: clip)) != nil
                             {
@@ -536,13 +645,7 @@ public struct IOSRootView: View {
                             } else {
                                 store.openPairSheet()
                             }
-                        } label: {
-                            Label("Paste Pairing Link", systemImage: "doc.on.clipboard")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
                         }
-                        .vibemuxGlassButtonStyle(prominent: false)
                     }
                 }
 
@@ -608,6 +711,10 @@ public struct IOSRootView: View {
             }
 
             Spacer(minLength: 4)
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -631,6 +738,7 @@ public struct IOSRootView: View {
                 HStack(spacing: 6) {
                     Text(chat.cleanTitle)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
@@ -641,28 +749,49 @@ public struct IOSRootView: View {
                     }
                     Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         .fixedSize()
                 }
 
                 HStack(spacing: 5) {
                     Text(chat.source.displayName)
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     if let project = chat.subtitleLabel {
                         Text("·")
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         Text(project)
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 }
             }
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
         }
-        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func iosWorkspaceContextMenu(for project: ProjectRecord) -> some View {
+        Button {
+            store.activeSheet = .spawnSubAgent(projectId: project.id)
+        } label: {
+            Label("Spawn Sub-Agent", systemImage: "plus.rectangle.on.rectangle")
+        }
+
+        if project.id != SessionRecord.coordinatorSessionId {
+            Divider()
+            Button(role: .destructive) {
+                pendingRemovalProject = project
+            } label: {
+                Label("Remove Workspace", systemImage: "trash")
+            }
+        }
     }
 
     private func iosWorkspaceRow(
@@ -675,17 +804,18 @@ public struct IOSRootView: View {
         return HStack(spacing: 11) {
             Image(systemName: status == .working ? "terminal.fill" : "folder")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(status == .working || status == .blocked ? VibemuxTheme.statusColor(for: status) : .secondary)
+                .foregroundStyle(status == .working || status == .blocked ? VibemuxTheme.statusColor(for: status) : VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(branch)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -693,20 +823,17 @@ public struct IOSRootView: View {
             Spacer(minLength: 4)
 
             if !session.queuedPrompts.isEmpty {
-                Text("\(session.queuedPrompts.count)")
-                    .font(.caption2.weight(.semibold).monospaced())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                    .fixedSize()
+                VibemuxGlassBadge("\(session.queuedPrompts.count)")
             }
 
             if status == .working || status == .blocked {
                 StatusDotView(status: status, size: 6.5)
             }
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
         }
-        .padding(.vertical, 2)
     }
 
     private func iosChildSessionRow(
@@ -717,13 +844,14 @@ public struct IOSRootView: View {
         return HStack(spacing: 10) {
             Text("↳")
                 .font(.caption.monospaced())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                 .padding(.leading, 6)
 
             StatusDotView(status: status, size: 6)
 
             Text(label)
                 .font(.subheadline.monospaced())
+                .foregroundStyle(session.archived ? VibemuxTheme.tertiaryInk(for: colorScheme) : VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -734,229 +862,327 @@ public struct IOSRootView: View {
                 .foregroundStyle(VibemuxTheme.statusColor(for: status))
                 .lineLimit(1)
                 .fixedSize()
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
         }
-        .padding(.vertical, 2)
+        .opacity(session.archived ? 0.60 : 1.0)
+    }
+
+    /// Disambiguates child session rows when branch is empty or duplicated across siblings in the same workspace.
+    internal static func childDisplayLabel(for session: SessionRecord, siblings: [SessionRecord]) -> String {
+        let rawBranch = session.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = shortSessionSuffix(session.id)
+
+        guard !rawBranch.isEmpty else {
+            return "\(session.harness.displayName) · \(suffix)"
+        }
+
+        let sameBranchSiblings = siblings.filter {
+            $0.branch.trimmingCharacters(in: .whitespacesAndNewlines) == rawBranch
+        }
+        guard sameBranchSiblings.count > 1 else {
+            return rawBranch
+        }
+
+        let sameHarnessCount = sameBranchSiblings.filter { $0.harness == session.harness }.count
+        if sameHarnessCount <= 1 {
+            return "\(rawBranch) · \(session.harness.displayName)"
+        }
+        return "\(session.harness.displayName) · \(suffix)"
+    }
+
+    private static func shortSessionSuffix(_ sessionId: String) -> String {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lastPart = trimmed.split(separator: "-").last, !lastPart.isEmpty {
+            let segment = String(lastPart)
+            if segment.count <= 6 {
+                return segment
+            }
+            return String(segment.suffix(4))
+        }
+        return String(trimmed.suffix(4))
     }
 
     // MARK: - Tab 2: Approvals, Mesh & MCP
 
     private var approvalsTab: some View {
         NavigationStack {
-            List {
-                Section {
-                    Picker(
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    VibemuxGlassSection(
                         "Safety Posture",
-                        selection: Binding(
-                            get: { store.safetyPosture },
-                            set: { next in
-                                guard next != store.safetyPosture else { return }
-                                PlatformHaptics.lightImpact()
-                                Task { _ = await store.setSafetyPosture(next) }
-                            }
-                        )
+                        icon: store.safetyPosture.sfSymbol,
+                        tint: store.safetyPosture == .autonomous ? VibemuxTheme.amber : nil
                     ) {
-                        ForEach(SafetyPosture.allCases) { posture in
-                            Text(posture.displayName).tag(posture)
+                        VibemuxGlassSegmentedControl(
+                            options: SafetyPosture.allCases,
+                            selection: Binding(
+                                get: { store.safetyPosture },
+                                set: { next in
+                                    guard next != store.safetyPosture else { return }
+                                    Task { _ = await store.setSafetyPosture(next) }
+                                }
+                            ),
+                            size: .regular,
+                            fullWidth: true,
+                            tint: { $0 == .autonomous ? VibemuxTheme.amber : nil }
+                        ) { posture in
+                            posture.displayName
+                        }
+                        .disabled(store.isUpdatingPosture)
+
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: store.safetyPosture.sfSymbol)
+                                .font(.caption)
+                                .foregroundStyle(VibemuxTheme.postureColor(for: store.safetyPosture))
+                                .padding(.top, 1)
+                            Text(store.safetyPosture.summary)
+                                .font(.caption)
+                                .foregroundStyle(store.safetyPosture == .autonomous ? VibemuxTheme.amber : VibemuxTheme.secondaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(store.isUpdatingPosture)
 
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: store.safetyPosture.sfSymbol)
-                            .font(.caption)
-                            .foregroundStyle(VibemuxTheme.postureColor(for: store.safetyPosture))
-                            .padding(.top, 1)
-                        Text(store.safetyPosture.summary)
-                            .font(.caption)
-                            .foregroundStyle(store.safetyPosture == .autonomous ? VibemuxTheme.amber : .secondary)
-                    }
-                } header: {
-                    Text("Safety Posture")
-                }
-
-                if store.pendingApprovals.isEmpty {
-                    Section("Human Approvals") {
-                        Label("All caught up — no pending approvals", systemImage: "checkmark.shield")
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Section("Needs Approval (\(store.pendingApprovals.count))") {
-                        ForEach(store.pendingApprovals) { task in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
-                                        .font(.caption.weight(.semibold).monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 6)
-                                    Text(VibemuxFormat.relativeTime(fromEpochMs: task.createdAt))
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                        .fixedSize()
-                                }
-
-                                Text(task.prompt)
-                                    .font(.body)
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                HStack(spacing: 10) {
-                                    Button {
-                                        PlatformHaptics.success()
-                                        Task { await store.approveBridgeTask(task.id) }
-                                    } label: {
-                                        Label("Approve", systemImage: "checkmark")
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .vibemuxGlassButtonStyle(prominent: true)
-                                    .tint(VibemuxTheme.emerald)
-
-                                    Button(role: .destructive) {
-                                        PlatformHaptics.warning()
-                                        Task { await store.rejectBridgeTask(task.id) }
-                                    } label: {
-                                        Label("Reject", systemImage: "xmark")
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .vibemuxGlassButtonStyle(prominent: false)
-                                    .tint(VibemuxTheme.rose)
-                                }
+                    if store.pendingApprovals.isEmpty {
+                        VibemuxGlassSection("Human Approvals", icon: "checkmark.shield") {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.shield")
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                Text("All caught up — no pending approvals")
+                                    .font(.subheadline)
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             }
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 2)
                         }
-                    }
-                }
-
-                Section("Mesh Nodes (\(store.nodes.count))") {
-                    if store.nodes.isEmpty {
-                        Text("No remote nodes registered")
-                            .foregroundStyle(.secondary)
                     } else {
-                        ForEach(store.nodes) { node in
-                            HStack(spacing: 10) {
-                                Image(systemName: node.kind.sfSymbol)
-                                    .foregroundStyle(node.online ? VibemuxTheme.emerald : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(node.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Text(node.capabilities.joined(separator: " · "))
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                }
-                                Spacer()
-                                if let vncUrl = node.vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !vncUrl.isEmpty {
-                                    Button {
-                                        PlatformHaptics.lightImpact()
-                                        if WebPreviewURLValidator.isEmbeddedNoVNCURL(vncUrl) {
-                                            store.openWebPreview(url: vncUrl, title: "\(node.name) · Screen")
-                                        } else if let target = WebPreviewURLValidator.validatedScreenURL(vncUrl) {
-                                            openURL(target)
+                        VibemuxGlassSection(
+                            "Needs Approval (\(store.pendingApprovals.count))",
+                            icon: "hand.raised.fill",
+                            card: false,
+                            tint: VibemuxTheme.amber
+                        ) {
+                            VStack(spacing: 10) {
+                                ForEach(store.pendingApprovals) { task in
+                                    VibemuxGlassCard(cornerRadius: 14, padding: 13, tint: VibemuxTheme.amber) {
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            HStack {
+                                                Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
+                                                    .font(.caption.weight(.semibold).monospaced())
+                                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer(minLength: 6)
+                                                Text(VibemuxFormat.relativeTime(fromEpochMs: task.createdAt))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                                    .fixedSize()
+                                            }
+
+                                            Text(task.prompt)
+                                                .font(.subheadline)
+                                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                .fixedSize(horizontal: false, vertical: true)
+
+                                            LiquidGlassGroup(spacing: 10) {
+                                                HStack(spacing: 10) {
+                                                    VibemuxGlassButton(
+                                                        "Approve",
+                                                        systemImage: "checkmark",
+                                                        prominent: true,
+                                                        tint: VibemuxTheme.emerald,
+                                                        fullWidth: true
+                                                    ) {
+                                                        PlatformHaptics.success()
+                                                        Task { await store.approveBridgeTask(task.id) }
+                                                    }
+
+                                                    VibemuxGlassButton(
+                                                        "Reject",
+                                                        systemImage: "xmark",
+                                                        destructive: true,
+                                                        fullWidth: true
+                                                    ) {
+                                                        PlatformHaptics.warning()
+                                                        Task { await store.rejectBridgeTask(task.id) }
+                                                    }
+                                                }
+                                            }
                                         }
-                                    } label: {
-                                        Image(systemName: "display")
-                                            .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(VibemuxTheme.cyan)
-                                    .controlSize(.small)
-                                    .accessibilityLabel("Open Screen for \(node.name)")
                                 }
-                                Toggle(
-                                    "",
-                                    isOn: Binding(
-                                        get: { node.online },
-                                        set: { val in
-                                            PlatformHaptics.lightImpact()
-                                            Task { await store.setNodeOnline(node.id, online: val) }
-                                        }
-                                    )
-                                )
-                                .labelsHidden()
                             }
                         }
                     }
-                }
 
-                if !store.sshHosts.isEmpty {
-                    Section("SSH Machines (\(store.sshHosts.count))") {
-                        ForEach(store.sshHosts) { host in
-                            HStack(spacing: 10) {
-                                Image(systemName: "apple.terminal")
-                                    .foregroundStyle(VibemuxTheme.cyan)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(host.alias)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                    Text(host.connectionSummary)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-                                Button("SSH") {
-                                    PlatformHaptics.lightImpact()
-                                    Task {
-                                        if let session = await store.openSshSession(host: host.alias) {
-                                            selectedTab = 0
-                                            navPath.append(SessionRoute(
-                                                sessionId: session.id,
-                                                title: host.alias,
-                                                subtitle: "ssh"
-                                            ))
+                    VibemuxGlassSection(
+                        "Mesh Nodes (\(store.nodes.count))",
+                        icon: "network",
+                        cardPadding: 0
+                    ) {
+                        if store.nodes.isEmpty {
+                            Text("No remote nodes registered")
+                                .font(.subheadline)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .padding(13)
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(store.nodes.enumerated()), id: \.element.id) { index, node in
+                                    HStack(spacing: 10) {
+                                        Image(systemName: node.kind.sfSymbol)
+                                            .foregroundStyle(node.online ? VibemuxTheme.emerald : VibemuxTheme.secondaryInk(for: colorScheme))
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(node.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Text(node.capabilities.joined(separator: " · "))
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
                                         }
+                                        Spacer(minLength: 6)
+                                        if let vncUrl = node.vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !vncUrl.isEmpty {
+                                            VibemuxGlassIconButton(
+                                                systemImage: "display",
+                                                size: 30,
+                                                iconSize: 12,
+                                                accessibilityLabel: "Open Screen for \(node.name)"
+                                            ) {
+                                                if WebPreviewURLValidator.isEmbeddedNoVNCURL(vncUrl) {
+                                                    store.openWebPreview(url: vncUrl, title: "\(node.name) · Screen")
+                                                } else if let target = WebPreviewURLValidator.validatedScreenURL(vncUrl) {
+                                                    openURL(target)
+                                                }
+                                            }
+                                        }
+                                        Toggle(
+                                            "",
+                                            isOn: Binding(
+                                                get: { node.online },
+                                                set: { val in
+                                                    PlatformHaptics.lightImpact()
+                                                    Task { await store.setNodeOnline(node.id, online: val) }
+                                                }
+                                            )
+                                        )
+                                        .labelsHidden()
+                                    }
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+
+                                    if index < store.nodes.count - 1 {
+                                        Divider()
+                                            .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                            .padding(.leading, 47)
                                     }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
                         }
                     }
-                }
 
-                if !store.mcpAttachments.isEmpty {
-                    Section("MCP Servers (\(store.mcpAttachments.count))") {
-                        ForEach(store.mcpAttachments) { mcp in
-                            let tint = VibemuxTheme.mcpColor(for: mcp.kind)
-                            HStack(spacing: 10) {
-                                Image(systemName: mcp.kind.sfSymbol)
-                                    .foregroundStyle(tint)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(mcp.name.isEmpty ? mcp.kind.displayName : mcp.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Text(mcp.kind.rawValue)
-                                            .font(.caption2.weight(.semibold).monospaced())
+                    if !store.sshHosts.isEmpty {
+                        VibemuxGlassSection(
+                            "SSH Machines (\(store.sshHosts.count))",
+                            icon: "apple.terminal",
+                            cardPadding: 0
+                        ) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(store.sshHosts.enumerated()), id: \.element.id) { index, host in
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "apple.terminal")
+                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(host.alias)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                            Text(host.connectionSummary)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        Spacer(minLength: 6)
+                                        VibemuxGlassButton("SSH", compact: true) {
+                                            Task {
+                                                if let session = await store.openSshSession(host: host.alias) {
+                                                    selectedTab = 0
+                                                    navPath.append(SessionRoute(
+                                                        sessionId: session.id,
+                                                        title: host.alias,
+                                                        subtitle: "ssh"
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+
+                                    if index < store.sshHosts.count - 1 {
+                                        Divider()
+                                            .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                            .padding(.leading, 47)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !store.mcpAttachments.isEmpty {
+                        VibemuxGlassSection(
+                            "MCP Servers (\(store.mcpAttachments.count))",
+                            icon: "puzzlepiece.extension",
+                            cardPadding: 0
+                        ) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(store.mcpAttachments.enumerated()), id: \.element.id) { index, mcp in
+                                    let tint = VibemuxTheme.mcpColor(for: mcp.kind)
+                                    HStack(spacing: 10) {
+                                        Image(systemName: mcp.kind.sfSymbol)
                                             .foregroundStyle(tint)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1.5)
-                                            .background(tint.opacity(0.14), in: Capsule())
-                                            .fixedSize()
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(mcp.name.isEmpty ? mcp.kind.displayName : mcp.name)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                VibemuxGlassBadge(mcp.kind.rawValue)
+                                            }
+                                            Text(mcp.commandOrUrl)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        Spacer()
                                     }
-                                    Text(mcp.commandOrUrl)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+
+                                    if index < store.mcpAttachments.count - 1 {
+                                        Divider()
+                                            .overlay(VibemuxTheme.hairline(for: colorScheme))
+                                            .padding(.leading, 47)
+                                    }
                                 }
-                                Spacer()
                             }
                         }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .listStyle(.insetGrouped)
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
             .refreshable { await store.refreshSnapshot() }
             .navigationTitle("Approvals")
             .toolbar {
@@ -980,213 +1206,221 @@ public struct IOSRootView: View {
 
     private var quotasTab: some View {
         NavigationStack {
-            List {
-                if let policy = store.snapshot?.quotaPolicy {
-                    Section("Failover Policy") {
-                        Toggle(
-                            "Cross-Provider Failover",
-                            isOn: Binding(
-                                get: { policy.allowCrossProviderFailover },
-                                set: { next in
-                                    PlatformHaptics.lightImpact()
-                                    Task { await store.setCrossProviderFailover(next) }
-                                }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if let policy = store.snapshot?.quotaPolicy {
+                        VibemuxGlassSection("Failover Policy", icon: "arrow.triangle.branch") {
+                            Toggle(
+                                "Cross-Provider Failover",
+                                isOn: Binding(
+                                    get: { policy.allowCrossProviderFailover },
+                                    set: { next in
+                                        PlatformHaptics.lightImpact()
+                                        Task { await store.setCrossProviderFailover(next) }
+                                    }
+                                )
                             )
-                        )
-                        if !policy.blockedReason.isEmpty {
-                            Label(policy.blockedReason, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(VibemuxTheme.amber)
+                            .font(.subheadline)
+                            if !policy.blockedReason.isEmpty {
+                                Label(policy.blockedReason, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(VibemuxTheme.amber)
+                            }
                         }
                     }
-                }
 
-                Section("CLI Accounts (\(store.accounts.count))") {
-                    if store.accounts.isEmpty {
-                        Text("No quota profiles configured")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.accounts) { acc in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 6) {
-                                    Text(acc.label.isEmpty ? acc.id : acc.label)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Text(acc.provider.cliLabel)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.06), in: Capsule())
-                                        .fixedSize()
-                                    Spacer(minLength: 4)
-                                    if acc.isInCooldown() {
-                                        Text("Cooldown \(acc.remainingCooldownSeconds())s")
-                                            .font(.caption.weight(.medium).monospaced())
-                                            .foregroundStyle(VibemuxTheme.amber)
-                                            .lineLimit(1)
-                                            .fixedSize()
-                                    } else {
-                                        Text("\(acc.fiveHourPercent)% 5h")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .fixedSize()
-                                    }
-                                }
-
-                                ProgressView(value: acc.fiveHourFraction)
-                                    .tint(VibemuxTheme.quotaColor(for: acc.fiveHourFraction))
-
-                                HStack(spacing: 6) {
+                    VibemuxGlassSection(
+                        "CLI Accounts (\(store.accounts.count))",
+                        icon: "person.badge.key",
+                        card: store.accounts.isEmpty
+                    ) {
+                        if store.accounts.isEmpty {
+                            Text("No quota profiles configured")
+                                .font(.subheadline)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        } else {
+                            VStack(spacing: 10) {
+                                ForEach(store.accounts) { acc in
+                                    let clampedFraction = min(max(acc.fiveHourFraction, 0), 1)
                                     let authProfile = store.resolvedAccountAuthProfile(for: acc)
                                     let authState = authProfile.authState
 
-                                    HStack(spacing: 3) {
-                                        Image(systemName: authState.systemImage)
-                                            .font(.caption2.weight(.semibold))
-                                        Text(authState.label)
-                                            .font(.caption2.weight(.semibold).monospaced())
-                                    }
-                                    .foregroundStyle(authState.tintColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(authState.tintColor.opacity(0.14), in: Capsule())
-                                    .fixedSize()
+                                    VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+                                        VStack(alignment: .leading, spacing: 9) {
+                                            HStack(spacing: 6) {
+                                                Text(acc.label.isEmpty ? acc.id : acc.label)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                VibemuxGlassBadge(acc.provider.cliLabel)
+                                                Spacer(minLength: 4)
+                                                if acc.isInCooldown() {
+                                                    Text("Cooldown \(acc.remainingCooldownSeconds())s")
+                                                        .font(.caption.weight(.semibold).monospaced())
+                                                        .foregroundStyle(VibemuxTheme.amber)
+                                                        .lineLimit(1)
+                                                        .fixedSize()
+                                                } else {
+                                                    Text("\(acc.fiveHourPercent)% 5h")
+                                                        .font(.caption.weight(.semibold).monospaced())
+                                                        .foregroundStyle(VibemuxTheme.quotaColor(for: clampedFraction))
+                                                        .lineLimit(1)
+                                                        .fixedSize()
+                                                }
+                                            }
 
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "lock.rectangle.stack")
-                                            .font(.caption2)
-                                        Text(authProfile.shortProfileUUID)
-                                            .font(.caption2.monospaced())
-                                    }
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                                    .fixedSize()
+                                            GeometryReader { geo in
+                                                ZStack(alignment: .leading) {
+                                                    Capsule()
+                                                        .fill(VibemuxTheme.hairline(for: colorScheme))
+                                                    Capsule()
+                                                        .fill(VibemuxTheme.quotaColor(for: clampedFraction))
+                                                        .frame(width: clampedFraction > 0 ? max(4, geo.size.width * clampedFraction) : 0)
+                                                }
+                                            }
+                                            .frame(height: 5)
 
-                                    Spacer(minLength: 4)
+                                            HStack(spacing: 6) {
+                                                VibemuxGlassBadge(
+                                                    authState.label,
+                                                    icon: authState.systemImage,
+                                                    tint: authState.tintColor
+                                                )
 
-                                    Button("Re-Auth") {
-                                        PlatformHaptics.lightImpact()
-                                        store.activeSheet = .accountReauth(accountId: acc.id)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                    .font(.caption.weight(.medium))
-                                    .accessibilityIdentifier("account.reauth.\(acc.id)")
-                                }
+                                                VibemuxGlassBadge(
+                                                    authProfile.shortProfileUUID,
+                                                    icon: "lock.rectangle.stack"
+                                                )
 
-                                HStack {
-                                    Text("Weekly: \(acc.weeklyPercent)%")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.tertiary)
-                                        .fixedSize()
-                                    Spacer()
-                                    if !acc.isInCooldown() {
-                                        Button("Rate-Limit 60s") {
-                                            PlatformHaptics.warning()
-                                            Task { await store.markAccountRateLimited(acc.id, cooldownSeconds: 60) }
+                                                Spacer(minLength: 4)
+
+                                                VibemuxGlassButton("Re-Auth", compact: true) {
+                                                    store.activeSheet = .accountReauth(accountId: acc.id)
+                                                }
+                                                .accessibilityIdentifier("account.reauth.\(acc.id)")
+                                            }
+
+                                            HStack {
+                                                Text("Weekly: \(acc.weeklyPercent)%")
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                                    .fixedSize()
+                                                Spacer()
+                                                if !acc.isInCooldown() {
+                                                    VibemuxGlassButton(
+                                                        "Rate-Limit 60s",
+                                                        compact: true,
+                                                        tint: VibemuxTheme.amber
+                                                    ) {
+                                                        PlatformHaptics.warning()
+                                                        Task { await store.markAccountRateLimited(acc.id, cooldownSeconds: 60) }
+                                                    }
+                                                }
+                                            }
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                        .font(.caption.weight(.medium))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
                             }
-                            .padding(.vertical, 4)
                         }
                     }
-                }
 
-                if let disk = store.snapshot?.disk {
-                    Section("Disk Budget") {
-                        LabeledContent("Free Disk", value: disk.freeDiskFormatted)
-                        LabeledContent("Worktrees Used", value: VibemuxFormat.megabytes(disk.totalUsedMb))
-                        LabeledContent("Dirty Worktrees", value: "\(store.dirtyWorktreeCount)")
+                    if let disk = store.snapshot?.disk {
+                        VibemuxGlassSection("Disk Budget", icon: "internaldrive") {
+                            HStack(spacing: 10) {
+                                diskMetricCell(label: "Free Disk", value: disk.freeDiskFormatted, tint: VibemuxTheme.primaryInk(for: colorScheme))
+                                Divider().frame(height: 28).overlay(VibemuxTheme.hairline(for: colorScheme))
+                                diskMetricCell(label: "Worktrees", value: VibemuxFormat.megabytes(disk.totalUsedMb), tint: VibemuxTheme.primaryInk(for: colorScheme))
+                                Divider().frame(height: 28).overlay(VibemuxTheme.hairline(for: colorScheme))
+                                diskMetricCell(
+                                    label: "Dirty",
+                                    value: "\(store.dirtyWorktreeCount)",
+                                    tint: store.dirtyWorktreeCount > 0 ? VibemuxTheme.amber : VibemuxTheme.primaryInk(for: colorScheme)
+                                )
+                            }
+                        }
                     }
-                }
 
-                Section {
-                    if store.worktrees.isEmpty {
-                        Text("No worktrees tracked")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.worktrees) { wt in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 6) {
-                                    Text(wt.branch)
-                                        .font(.subheadline.weight(.semibold).monospaced())
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                    Text(wt.status.displayName)
-                                        .font(.caption2.weight(.semibold).monospaced())
-                                        .foregroundStyle(VibemuxTheme.worktreeColor(for: wt.status))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(VibemuxTheme.worktreeColor(for: wt.status).opacity(0.14), in: Capsule())
-                                        .fixedSize()
-                                }
+                    VibemuxGlassSection(
+                        "Worktrees (\(store.activeWorktreeCount))",
+                        icon: "square.stack.3d.up",
+                        card: store.worktrees.isEmpty
+                    ) {
+                        if store.worktrees.isEmpty {
+                            Text("No worktrees tracked")
+                                .font(.subheadline)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        } else {
+                            VStack(spacing: 10) {
+                                ForEach(store.worktrees) { wt in
+                                    VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+                                        VStack(alignment: .leading, spacing: 9) {
+                                            HStack(spacing: 6) {
+                                                Text(wt.branch)
+                                                    .font(.subheadline.weight(.semibold).monospaced())
+                                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer(minLength: 4)
+                                                VibemuxGlassBadge(
+                                                    wt.status.displayName,
+                                                    tint: VibemuxTheme.worktreeColor(for: wt.status)
+                                                )
+                                            }
 
-                                HStack(spacing: 8) {
-                                    Text(VibemuxFormat.megabytes(wt.sizeMb))
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize()
-                                    if wt.unpushedCommits > 0 {
-                                        Text("\(wt.unpushedCommits) unpushed")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(VibemuxTheme.amber)
-                                            .fixedSize()
-                                    }
-                                    Spacer(minLength: 4)
-                                    if !wt.pruned {
-                                        Button("Verify") {
-                                            PlatformHaptics.lightImpact()
-                                            Task {
-                                                busyWorktreeId = wt.id
-                                                _ = await store.verifyWorktree(wt.id, target: .quick)
-                                                busyWorktreeId = nil
+                                            HStack(spacing: 8) {
+                                                Text(VibemuxFormat.megabytes(wt.sizeMb))
+                                                    .font(.caption.monospaced())
+                                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                    .fixedSize()
+                                                if wt.unpushedCommits > 0 {
+                                                    Text("\(wt.unpushedCommits) unpushed")
+                                                        .font(.caption.monospaced())
+                                                        .foregroundStyle(VibemuxTheme.amber)
+                                                        .fixedSize()
+                                                }
+                                                Spacer(minLength: 4)
+                                                if !wt.pruned {
+                                                    LiquidGlassGroup(spacing: 6) {
+                                                        HStack(spacing: 6) {
+                                                            VibemuxGlassButton("Verify", compact: true) {
+                                                                Task {
+                                                                    busyWorktreeId = wt.id
+                                                                    _ = await store.verifyWorktree(wt.id, target: .quick)
+                                                                    busyWorktreeId = nil
+                                                                }
+                                                            }
+                                                            .disabled(busyWorktreeId == wt.id)
+
+                                                            VibemuxGlassButton("Backup", compact: true) {
+                                                                Task {
+                                                                    busyWorktreeId = wt.id
+                                                                    await store.backupWorktree(wt.id)
+                                                                    busyWorktreeId = nil
+                                                                }
+                                                            }
+                                                            .disabled(busyWorktreeId == wt.id)
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                        .font(.caption.weight(.medium))
-                                        .disabled(busyWorktreeId == wt.id)
-
-                                        Button("Backup") {
-                                            PlatformHaptics.lightImpact()
-                                            Task {
-                                                busyWorktreeId = wt.id
-                                                await store.backupWorktree(wt.id)
-                                                busyWorktreeId = nil
-                                            }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                        .font(.caption.weight(.medium))
-                                        .disabled(busyWorktreeId == wt.id)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
                             }
-                            .padding(.vertical, 3)
+                        }
+                    } trailing: {
+                        VibemuxGlassButton("Scan", systemImage: "arrow.triangle.2.circlepath", compact: true) {
+                            Task { await store.scanWorktrees() }
                         }
                     }
-
-                    Button {
-                        PlatformHaptics.lightImpact()
-                        Task { await store.scanWorktrees() }
-                    } label: {
-                        Label("Scan Worktrees", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                } header: {
-                    Text("Worktrees (\(store.activeWorktreeCount))")
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .listStyle(.insetGrouped)
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
             .refreshable {
                 await store.refreshSnapshot()
                 await store.fetchAccountAuthProfiles(silent: true)
@@ -1212,6 +1446,20 @@ public struct IOSRootView: View {
                 }
             }
         }
+    }
+
+    private func diskMetricCell(label: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Tab 4: Automations (Local Smithers Flow Schedules)
@@ -1281,28 +1529,35 @@ private struct IOSSessionDetailView: View {
     let sessionId: String
     let title: String
     let subtitle: String
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showDiffSheet = false
 
     var body: some View {
-        WorkspaceCanvasView(store: store, showInlineHeader: false)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                HStack {
-                    Picker("Output Mode", selection: $store.terminalMode) {
-                        ForEach(TerminalRenderMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                VibemuxGlassSegmentedControl(
+                    options: TerminalRenderMode.allCases,
+                    selection: $store.terminalMode,
+                    size: .compact,
+                    fullWidth: true
+                ) { mode in
+                    mode.rawValue
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .bottom) {
-                    Divider().opacity(0.28)
-                }
+                .padding(.vertical, 8)
+
+                Rectangle()
+                    .fill(VibemuxTheme.hairline(for: colorScheme))
+                    .frame(height: 1)
             }
-            .toolbar(.hidden, for: .tabBar)
+            .background(VibemuxTheme.sidebarFooterBackground(for: colorScheme))
+
+            WorkspaceCanvasView(store: store, showInlineHeader: false)
+                .clipped()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        .toolbar(.hidden, for: .tabBar)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

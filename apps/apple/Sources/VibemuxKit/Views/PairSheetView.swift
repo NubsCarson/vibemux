@@ -20,6 +20,7 @@ public struct PairSheetView: View {
     @State private var isRedeeming = false
     @State private var copiedLink = false
     @State private var copyFeedbackTask: Task<Void, Never>?
+    @FocusState private var pairInputFocused: Bool
     #if os(iOS)
     @State private var showQRScanner: Bool
     #endif
@@ -40,53 +41,35 @@ public struct PairSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Pair Device")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("One-time code exchanged for a scoped vbm_ Bearer token")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            VibemuxSheetHeader(
+                "Pair Device",
+                subtitle: "One-time code exchanged for a scoped vbm_ Bearer token"
+            )
             #endif
 
-            VStack(spacing: 14) {
-                Picker("Mode", selection: $mode) {
-                    ForEach(Mode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
+            VibemuxGlassSegmentedControl(
+                options: Mode.allCases,
+                selection: $mode,
+                fullWidth: true
+            ) { $0.rawValue }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
 
-                ScrollView {
-                    switch mode {
-                    case .share:
-                        shareQRView
-                    case .connect:
-                        connectPairView
-                    }
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            ScrollView {
+                switch mode {
+                case .share:
+                    shareQRView
+                case .connect:
+                    connectPairView
                 }
             }
+            .clipped()
         }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 460, height: 530)
+        .frame(width: 480, height: 576)
         #else
         .navigationTitle("Pair Device")
         .navigationBarTitleDisplayMode(.inline)
@@ -138,22 +121,27 @@ public struct PairSheetView: View {
 
         return VStack(spacing: 14) {
             if !store.connectionState.isOnline && store.activePairing == nil {
-                VStack(spacing: 10) {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text("Daemon offline")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("Start the Vibemux daemon on this Mac to mint a single-use Tailscale or LAN pairing QR code.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                VibemuxGlassCard(cornerRadius: 14, padding: 28) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "bolt.horizontal.circle")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Text("Daemon offline")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        Text("Start the Vibemux daemon on this Mac to mint a single-use Tailscale or LAN pairing QR code.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.vertical, 36)
             } else if store.isLoadingPairing {
-                ProgressView("Auto-detecting Tailscale / LAN & minting QR…")
-                    .font(.system(size: 12))
-                    .padding(.vertical, 48)
+                VibemuxGlassCard(cornerRadius: 14, padding: 36) {
+                    ProgressView("Auto-detecting Tailscale / LAN & minting QR…")
+                        .font(.system(size: 12))
+                        .frame(maxWidth: .infinity)
+                }
             } else if let pairing = store.activePairing {
                 let isLoopback = pairing.network.preferredKind == .loopback
                     || DaemonConnectionConfig.isLoopbackURL(pairing.network.baseUrl)
@@ -165,70 +153,65 @@ public struct PairSheetView: View {
                 let schemePrefix = isHTTPS ? "https" : "http"
 
                 QRCodeImageView(payload: pairing.fragmentUrl, dimension: 196)
+                    .padding(.top, 4)
 
                 HStack(spacing: 8) {
-                    Text(pairing.network.preferredKind.displayName)
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(badgeColor)
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 2.5)
-                        .background(badgeColor.opacity(0.14), in: Capsule())
-                        .fixedSize()
+                    VibemuxGlassBadge(
+                        pairing.network.preferredKind.displayName,
+                        dotColor: badgeColor,
+                        tint: badgeColor
+                    )
 
                     Text(pairing.network.baseUrl)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
                 }
-                .padding(.horizontal, 8)
 
                 if isTLSPinned, let shortPinnedFingerprint {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(VibemuxTheme.emerald)
-                            Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(VibemuxTheme.emerald)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.emerald) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Text("SHA-256: \(shortPinnedFingerprint)…")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            if let postureSummary = pairing.network.lanPosture?.summary, !postureSummary.isEmpty {
+                                Text(postureSummary)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
-                        Text("SHA-256: \(shortPinnedFingerprint)…")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        if let postureSummary = pairing.network.lanPosture?.summary, !postureSummary.isEmpty {
-                            Text(postureSummary)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .padding(.horizontal, 8)
                     .accessibilityIdentifier("pair.tlsPinnedStatus")
                 }
 
                 if isLoopback {
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(VibemuxTheme.amber)
-                            .padding(.top, 1)
-                        Text("Loopback address isn't reachable from iPhone. Connect Wi-Fi or Tailscale, or enter your Mac's LAN/Tailscale URL below.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.amber) {
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.amber)
+                                .padding(.top, 1)
+                            Text("Loopback address isn't reachable from iPhone. Connect Wi-Fi or Tailscale, or enter your Mac's LAN/Tailscale URL below.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(VibemuxTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .padding(.horizontal, 8)
                 }
 
                 // Quick Tailscale / LAN switcher when multiple reachable addresses exist
@@ -238,132 +221,129 @@ public struct PairSheetView: View {
                 {
                     let tsURL = "\(schemePrefix)://\(tsIp):\(port)"
                     let lanURL = "\(schemePrefix)://\(lanIp):\(port)"
-                    HStack(spacing: 6) {
-                        Button("Tailscale") {
-                            overrideBaseURL = tsURL
-                            Task { await store.generatePairingCode(overrideBaseURL: tsURL) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .tint(pairing.network.baseUrl == tsURL ? VibemuxTheme.emerald : nil)
+                    LiquidGlassGroup(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button("Tailscale") {
+                                overrideBaseURL = tsURL
+                                Task { await store.generatePairingCode(overrideBaseURL: tsURL) }
+                            }
+                            .vibemuxPillButton(compact: true, tint: pairing.network.baseUrl == tsURL ? VibemuxTheme.emerald : nil)
 
-                        Button("Wi-Fi LAN") {
-                            overrideBaseURL = lanURL
-                            Task { await store.generatePairingCode(overrideBaseURL: lanURL) }
+                            Button("Wi-Fi LAN") {
+                                overrideBaseURL = lanURL
+                                Task { await store.generatePairingCode(overrideBaseURL: lanURL) }
+                            }
+                            .vibemuxPillButton(compact: true, tint: pairing.network.baseUrl == lanURL ? VibemuxTheme.emerald : nil)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .tint(pairing.network.baseUrl == lanURL ? VibemuxTheme.emerald : nil)
                     }
                 }
 
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Text(pairing.code)
                         .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(VibemuxTheme.fieldSurface(for: colorScheme), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                        )
 
-                    HStack(spacing: 8) {
-                        Button {
-                            PlatformClipboard.copy(pairing.fragmentUrl)
-                            PlatformHaptics.lightImpact()
-                            copiedLink = true
-                            copyFeedbackTask?.cancel()
-                            copyFeedbackTask = Task {
-                                try? await Task.sleep(for: .milliseconds(1800))
-                                guard !Task.isCancelled else { return }
-                                copiedLink = false
+                    LiquidGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button {
+                                PlatformClipboard.copy(pairing.fragmentUrl)
+                                PlatformHaptics.lightImpact()
+                                copiedLink = true
+                                copyFeedbackTask?.cancel()
+                                copyFeedbackTask = Task {
+                                    try? await Task.sleep(for: .milliseconds(1800))
+                                    guard !Task.isCancelled else { return }
+                                    copiedLink = false
+                                }
+                            } label: {
+                                Label(copiedLink ? "Copied Link" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
+                                    .lineLimit(1)
                             }
-                        } label: {
-                            Label(copiedLink ? "Copied Link" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        #if os(macOS)
-                        .buttonStyle(.borderedProminent)
-                        #else
-                        .vibemuxGlassButtonStyle(prominent: true)
-                        #endif
-                        .controlSize(.small)
+                            .vibemuxPillButton(
+                                prominent: true,
+                                compact: true,
+                                tint: copiedLink ? VibemuxTheme.emerald : nil
+                            )
 
-                        Button {
-                            Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
+                            Button {
+                                Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                                    .lineLimit(1)
+                            }
+                            .vibemuxPillButton(compact: true)
+                            .help("Generate new single-use pairing code")
                         }
-                        #if os(macOS)
-                        .buttonStyle(.bordered)
-                        #else
-                        .vibemuxGlassButtonStyle(prominent: false)
-                        #endif
-                        .controlSize(.small)
-                        .help("Generate new single-use pairing code")
                     }
                 }
 
-                DisclosureGroup("Custom Host URL (optional)") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            TextField("Auto-detect Tailscale / LAN URL", text: $overrideBaseURL)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 12, design: .monospaced))
+                VibemuxGlassCard(cornerRadius: 12, padding: 11) {
+                    DisclosureGroup("Custom Host URL (optional)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                VibemuxGlassTextField(
+                                    "Auto-detect Tailscale / LAN URL",
+                                    text: $overrideBaseURL,
+                                    icon: "link",
+                                    monospaced: true,
+                                    compact: true
+                                )
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
                                 #endif
-                            Button("Apply") {
-                                Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+
+                                Button("Apply") {
+                                    Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                                }
+                                .vibemuxPillButton(compact: true)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        if !trimmedOverride.isEmpty {
-                            Button("Use Daemon Auto-Detect") {
-                                overrideBaseURL = ""
-                                Task { await store.generatePairingCode(overrideBaseURL: nil) }
+
+                            if !trimmedOverride.isEmpty {
+                                Button("Use Daemon Auto-Detect") {
+                                    overrideBaseURL = ""
+                                    Task { await store.generatePairingCode(overrideBaseURL: nil) }
+                                }
+                                .vibemuxPillButton(compact: true)
+                            } else {
+                                Text("Leave blank to let the daemon auto-detect your Tailscale or Wi-Fi LAN address for 1-scan iPhone pairing.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .font(.system(size: 11, weight: .medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.accentColor)
-                        } else {
-                            Text("Leave blank to let the daemon auto-detect your Tailscale or Wi-Fi LAN address for 1-scan iPhone pairing.")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        .padding(.top, 8)
                     }
-                    .padding(.top, 6)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
             } else {
-                VStack(spacing: 10) {
-                    Text("Generate a one-time pairing QR code for iPhone, iPad, or another Mac. The daemon automatically detects your Tailscale or Wi-Fi LAN address.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("Generate QR Code") {
-                        Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                VibemuxGlassCard(cornerRadius: 14, padding: 28) {
+                    VStack(spacing: 12) {
+                        Text("Generate a one-time pairing QR code for iPhone, iPad, or another Mac. The daemon automatically detects your Tailscale or Wi-Fi LAN address.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .multilineTextAlignment(.center)
+                        VibemuxGlassButton("Generate QR Code", systemImage: "qrcode", prominent: true) {
+                            Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
+                        }
                     }
-                    #if os(macOS)
-                    .buttonStyle(.borderedProminent)
-                    #else
-                    .vibemuxGlassButtonStyle(prominent: true)
-                    #endif
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.vertical, 36)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
+        .padding(16)
     }
 
     // MARK: - Redeem #pair= Fragment, vibemux://pair, or Bonjour Mac + Code
@@ -398,267 +378,264 @@ public struct PairSheetView: View {
         let parsed = try? PairingFragmentPayload.decode(from: effectiveLink)
 
         return VStack(alignment: .leading, spacing: 14) {
-            // Pillar A: Same-Owner iCloud Keychain Bootstrap (Shown ONLY when capability is .ready AND a valid synced record exists!)
+            // Same-Owner iCloud Keychain Bootstrap (Shown ONLY when capability is .ready AND a valid synced record exists)
             if let pending = store.activePendingBootstrapEnrollment {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for Mac Approval…")
-                            .font(.system(size: 13, weight: .semibold))
-                        Spacer()
-                        Button("Cancel") {
-                            store.cancelPendingBootstrapEnrollment()
-                        }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Confirm this 6-digit code in Vibemux Settings on your Mac:")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                            Text("Key: \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        Text(pending.approvalCode)
-                            .font(.system(size: 20, weight: .bold, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.emerald)
-                    }
-                }
-                .padding(12)
-                .vibemuxSmokedGlassSurface(cornerRadius: 12, colorScheme: colorScheme)
-            } else if store.cloudPairingCapability.isReady, let synced = store.syncedBootstrapRecord {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "key.icloud.fill")
-                            .font(.system(size: 15))
-                            .foregroundStyle(VibemuxTheme.emerald)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Same-Owner Mac Found in iCloud Keychain")
-                                .font(.system(size: 12.5, weight: .semibold))
-                            Text("\(synced.hostName) · \(synced.primaryEndpoint ?? "")")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if synced.isTLSCertPinned, let shortFP = synced.shortTLSFingerprint {
-                                Label("TLS Cert-Pinned (Mullvad-Friendly LAN) · \(shortFP)…", systemImage: "lock.shield.fill")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.emerald)
-                                    .lineLimit(1)
+                VibemuxGlassCard(cornerRadius: 13, padding: 12, useGlass: true) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Waiting for Mac Approval…")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Spacer()
+                            Button("Cancel") {
+                                store.cancelPendingBootstrapEnrollment()
                             }
+                            .vibemuxPillButton(compact: true)
                         }
-                        Spacer()
-                    }
-                    Button {
-                        PlatformHaptics.lightImpact()
-                        Task {
-                            _ = await store.redeemBootstrap(deviceLabel: deviceLabel)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Confirm this 6-digit code in Vibemux Settings on your Mac:")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                Text("Key: \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Text(pending.approvalCode)
+                                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.emerald)
                         }
-                    } label: {
-                        Label(
-                            store.isRedeemingCloudBootstrap ? "Requesting Mac Approval…" : "Connect via iCloud Keychain",
-                            systemImage: "key.icloud"
-                        )
-                        .frame(maxWidth: .infinity)
                     }
-                    #if os(macOS)
-                    .buttonStyle(.borderedProminent)
-                    #else
-                    .vibemuxGlassButtonStyle(prominent: true)
-                    #endif
-                    .disabled(store.isRedeemingCloudBootstrap)
                 }
-                .padding(12)
-                .vibemuxSmokedGlassSurface(cornerRadius: 12, colorScheme: colorScheme)
+            } else if store.cloudPairingCapability.isReady, let synced = store.syncedBootstrapRecord {
+                VibemuxGlassCard(cornerRadius: 13, padding: 12, useGlass: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "key.icloud.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(VibemuxTheme.emerald)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Same-Owner Mac Found in iCloud Keychain")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                Text("\(synced.hostName) · \(synced.primaryEndpoint ?? "")")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if synced.isTLSCertPinned, let shortFP = synced.shortTLSFingerprint {
+                                    Label("TLS Cert-Pinned (Mullvad-Friendly LAN) · \(shortFP)…", systemImage: "lock.shield.fill")
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                        }
+
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            Task {
+                                _ = await store.redeemBootstrap(deviceLabel: deviceLabel)
+                            }
+                        } label: {
+                            Label(
+                                store.isRedeemingCloudBootstrap ? "Requesting Mac Approval…" : "Connect via iCloud Keychain",
+                                systemImage: "key.icloud"
+                            )
+                        }
+                        .vibemuxPillButton(prominent: true, fullWidth: true)
+                        .disabled(store.isRedeemingCloudBootstrap)
+                    }
+                }
             }
 
             #if os(iOS)
-            HStack(spacing: 10) {
-                Button {
-                    PlatformHaptics.lightImpact()
-                    showQRScanner = true
-                } label: {
-                    Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
-                        .frame(maxWidth: .infinity)
-                }
-                .vibemuxGlassButtonStyle(prominent: true)
-
-                Button {
-                    if let clip = PlatformClipboard.read(), !clip.isEmpty {
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
                         PlatformHaptics.lightImpact()
-                        rawPairInput = clip
+                        showQRScanner = true
+                    } label: {
+                        Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
                     }
-                } label: {
-                    Label("Paste", systemImage: "doc.on.clipboard")
+                    .vibemuxPillButton(prominent: true, fullWidth: true)
+
+                    Button {
+                        if let clip = PlatformClipboard.read(), !clip.isEmpty {
+                            PlatformHaptics.lightImpact()
+                            rawPairInput = clip
+                        }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    .vibemuxPillButton()
                 }
-                .vibemuxGlassButtonStyle(prominent: false)
             }
             #endif
 
             // Nearby Macs via Bonjour (_vibemux._tcp)
             if !store.bonjour.discoveredMacs.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("NEARBY MACS ON WI-FI")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.5)
-                        .foregroundStyle(.secondary)
-
-                    ForEach(store.bonjour.discoveredMacs) { mac in
-                        let isSelected = mac.baseURL != nil && manualHostURL == mac.baseURL
-                        Button {
-                            PlatformHaptics.lightImpact()
-                            if let url = mac.baseURL {
-                                manualHostURL = url
-                                store.prefilledPairBaseURL = url
-                                store.prefilledPairMacName = mac.displayName
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "laptopcomputer")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.slate)
-                                    .frame(width: 22)
-
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(mac.displayName)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(mac.baseURL ?? "Resolving local address…")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                VibemuxGlassSection("Nearby Macs on Wi-Fi", icon: "wifi", card: false) {
+                    VStack(spacing: 6) {
+                        ForEach(store.bonjour.discoveredMacs) { mac in
+                            let isSelected = mac.baseURL != nil && manualHostURL == mac.baseURL
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                if let url = mac.baseURL {
+                                    manualHostURL = url
+                                    store.prefilledPairBaseURL = url
+                                    store.prefilledPairMacName = mac.displayName
                                 }
+                            } label: {
+                                VibemuxGlassCard(
+                                    cornerRadius: 11,
+                                    padding: 10,
+                                    tint: isSelected ? VibemuxTheme.emerald : nil
+                                ) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "laptopcomputer")
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.slate)
+                                            .frame(width: 22)
 
-                                Spacer()
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            Text(mac.displayName)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                            Text(mac.baseURL ?? "Resolving local address…")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                        }
 
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(VibemuxTheme.emerald)
+                                        Spacer()
+
+                                        if isSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(VibemuxTheme.emerald)
+                                        }
+                                    }
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isSelected ? VibemuxTheme.emerald.opacity(0.12) : VibemuxTheme.subtleFill(for: colorScheme))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(isSelected ? VibemuxTheme.emerald.opacity(0.35) : .clear, lineWidth: 1)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
 
-            if !manualHostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(store.prefilledPairMacName.map { "Selected Mac: \($0)" } ?? "Target Mac URL")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Clear") {
-                            manualHostURL = ""
-                            store.prefilledPairBaseURL = nil
-                            store.prefilledPairMacName = nil
+            VibemuxGlassSection("Pairing Details", icon: "qrcode") {
+                if !manualHostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(store.prefilledPairMacName.map { "Selected Mac: \($0)" } ?? "Target Mac URL")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Spacer()
+                            Button("Clear") {
+                                manualHostURL = ""
+                                store.prefilledPairBaseURL = nil
+                                store.prefilledPairMacName = nil
+                            }
+                            .vibemuxPillButton(compact: true)
                         }
-                        .font(.system(size: 11, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+                        VibemuxGlassTextField("http://192.168.x.x:4390", text: $manualHostURL, icon: "link", monospaced: true)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            #endif
                     }
-                    TextField("http://192.168.x.x:4390", text: $manualHostURL)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        #endif
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(manualHostURL.isEmpty ? "Pairing Link (#pair= or vibemux://pair)" : "Pairing Code or #pair= Link")
-                    .font(.system(size: 12.5, weight: .semibold))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(manualHostURL.isEmpty ? "Pairing Link (#pair= or vibemux://pair)" : "Pairing Code or #pair= Link")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
-                TextField(
-                    manualHostURL.isEmpty
-                        ? "Paste #pair= or vibemux://pair link…"
-                        : "Enter pairing code (VBM-…) or paste #pair= link…",
-                    text: $rawPairInput,
-                    axis: .vertical
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-                .lineLimit(2 ... 4)
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                #endif
+                    TextField(
+                        manualHostURL.isEmpty
+                            ? "Paste #pair= or vibemux://pair link…"
+                            : "Enter pairing code (VBM-…) or paste #pair= link…",
+                        text: $rawPairInput,
+                        axis: .vertical
+                    )
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(2 ... 4)
+                    .focused($pairInputFocused)
+                    .vibemuxGlassField(colorScheme: colorScheme, isFocused: pairInputFocused)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Device Label")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    VibemuxGlassTextField("vibemux-ios", text: $deviceLabel, icon: "iphone")
+                }
             }
 
             if let parsed {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: parsed.isTLSCertPinned ? "lock.shield.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(VibemuxTheme.emerald)
-                        Text(parsed.isTLSCertPinned ? "TLS Cert-Pinned (Mullvad-Friendly LAN)" : "Ready to pair")
-                            .font(.system(size: 12, weight: .medium))
+                VibemuxGlassCard(cornerRadius: 11, padding: 11, tint: VibemuxTheme.emerald) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: parsed.isTLSCertPinned ? "lock.shield.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(VibemuxTheme.emerald)
+                            Text(parsed.isTLSCertPinned ? "TLS Cert-Pinned (Mullvad-Friendly LAN)" : "Ready to pair")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        }
+                        Text("Daemon: \(parsed.url)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        if let shortFP = parsed.shortTLSFingerprint {
+                            Text("Cert SHA-256: \(shortFP)…")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.emerald)
+                        }
+                        Text("Code: \(parsed.code)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    Text("Daemon: \(parsed.url)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if let shortFP = parsed.shortTLSFingerprint {
-                        Text("Cert SHA-256: \(shortFP)…")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.emerald)
-                    }
-                    Text("Code: \(parsed.code)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Device Label")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                TextField("vibemux-ios", text: $deviceLabel)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12.5))
             }
 
             if isRedeeming || store.pairingStatusMessage != nil {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(store.pairingStatusMessage ?? "Connecting to Mac (allow Local Network if prompted)…")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                VibemuxGlassCard(cornerRadius: 11, padding: 11) {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(store.pairingStatusMessage ?? "Connecting to Mac (allow Local Network if prompted)…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if let redeemError {
-                Text(redeemError)
-                    .font(.system(size: 12))
-                    .foregroundStyle(VibemuxTheme.rose)
-                    .fixedSize(horizontal: false, vertical: true)
+                VibemuxGlassCard(cornerRadius: 11, padding: 11, tint: VibemuxTheme.rose) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.rose)
+                            .padding(.top, 1)
+                        Text(redeemError)
+                            .font(.system(size: 12))
+                            .foregroundStyle(VibemuxTheme.rose)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
 
             HStack {
@@ -666,11 +643,7 @@ public struct PairSheetView: View {
                 Button(isRedeeming ? "Connecting…" : "Redeem & Connect") {
                     Task { await redeemCurrentInput() }
                 }
-                #if os(macOS)
-                .buttonStyle(.borderedProminent)
-                #else
-                .vibemuxGlassButtonStyle(prominent: true)
-                #endif
+                .vibemuxPillButton(prominent: true)
                 .disabled(parsed == nil || isRedeeming)
             }
         }

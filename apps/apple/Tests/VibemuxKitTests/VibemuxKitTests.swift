@@ -5980,4 +5980,159 @@ extension VibemuxKitTests {
         #expect(firstPixel[0] == 14 && firstPixel[1] == 12 && firstPixel[2] == 11 && firstPixel[3] == 255)
         #endif
     }
+
+    @Test("DaemonClient.deleteProject sends DELETE /api/projects/<id> with Bearer auth and VibemuxStore.deleteProject cleans up state")
+    @MainActor
+    func deleteProjectClientAndStoreCleanup() async throws {
+        final class DeleteProjectMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var requests: [(method: String, path: String, auth: String?)] = []
+            var deletedProjectIds: Set<String> = []
+            var denyNextDelete = false
+
+            func record(method: String, path: String, auth: String?) {
+                lock.lock()
+                requests.append((method, path, auth))
+                lock.unlock()
+            }
+
+            func snapshotRequests() -> [(method: String, path: String, auth: String?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return requests
+            }
+
+            func markDeleted(_ id: String) {
+                lock.lock()
+                deletedProjectIds.insert(id)
+                lock.unlock()
+            }
+
+            func isDeleted(_ id: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return deletedProjectIds.contains(id)
+            }
+
+            func setDenyNextDelete(_ deny: Bool) {
+                lock.lock()
+                denyNextDelete = deny
+                lock.unlock()
+            }
+
+            func shouldDenyDelete() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return denyNextDelete
+            }
+        }
+
+        let baseObj = try #require(
+            try JSONSerialization.jsonObject(with: Data(sampleSnapshotJSON.utf8)) as? [String: Any]
+        )
+        var emptyObj = baseObj
+        emptyObj["projects"] = []
+        emptyObj["sessions"] = []
+        emptyObj["worktrees"] = []
+        let emptySnapshotData = try JSONSerialization.data(withJSONObject: emptyObj)
+        let fullSnapshotData = Data(sampleSnapshotJSON.utf8)
+
+        let state = DeleteProjectMockState()
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let token = "vbm_delete_test_token"
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: token),
+            sessionConfiguration: network
+        )
+
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            let auth = request.value(forHTTPHeaderField: "Authorization")
+            state.record(method: method, path: url.path, auth: auth)
+
+            let makeResp: (Int, Data) -> (HTTPURLResponse, Data) = { status, data in
+                (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    data
+                )
+            }
+
+            if method == "GET", url.path == "/api/snapshot" {
+                return makeResp(200, state.isDeleted("vibemux-demo") ? emptySnapshotData : fullSnapshotData)
+            }
+
+            if method == "DELETE", url.path.hasPrefix("/api/projects/") {
+                if state.shouldDenyDelete() {
+                    let denied = #"{"error":"Host admin required to delete projects","code":"ADMIN_REQUIRED"}"#
+                    return makeResp(403, Data(denied.utf8))
+                }
+                let deletedId = String(url.path.dropFirst("/api/projects/".count))
+                state.markDeleted(deletedId)
+                let body = """
+                {"ok":true,"projectId":"\(deletedId)","removedSessions":2,"removedWorktrees":1}
+                """
+                return makeResp(200, Data(body.utf8))
+            }
+
+            return makeResp(404, Data(#"{"error":"not found"}"#.utf8))
+        }
+
+        // 1. Direct DaemonClient DELETE round-trip + Bearer header verification
+        let direct = try await client.deleteProject(projectId: "qa-workspace")
+        #expect(direct == ProjectDeleteResponse(ok: true, projectId: "qa-workspace", removedSessions: 2, removedWorktrees: 1))
+
+        // 2. Direct DaemonClient 403 ADMIN_REQUIRED propagation
+        state.setDenyNextDelete(true)
+        do {
+            _ = try await client.deleteProject(projectId: "qa-workspace")
+            Issue.record("Expected 403 ADMIN_REQUIRED error")
+        } catch let error as DaemonClientError {
+            #expect(error.httpStatus == 403)
+            #expect(error.errorCode == "ADMIN_REQUIRED")
+        }
+        state.setDenyNextDelete(false)
+
+        // 3. VibemuxStore.deleteProject clears selectedSessionId, caches, refreshes snapshot, and sets success banner
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: token),
+            client: client
+        )
+        defer { store.stop() }
+
+        let loaded = await store.refreshSnapshot()
+        #expect(loaded == true)
+        let targetProject = try #require(store.projects.first(where: { $0.id == "vibemux-demo" }))
+        store.selectSession("sess-child-codex")
+        store.sessionBuffers["sess-child-codex"] = "live output"
+        #expect(store.selectedSessionId == "sess-child-codex")
+
+        let removed = await store.deleteProject(targetProject)
+        #expect(removed == true)
+        #expect(store.projects.isEmpty)
+        #expect(store.selectedSessionId == nil)
+        #expect(store.sessionBuffers["sess-child-codex"] == nil)
+        #expect(store.banner?.kind == .success)
+        #expect(store.banner?.message == "Removed workspace vibemux-demo")
+
+        // 4. VibemuxStore.deleteProject error banner when daemon rejects delete
+        state.setDenyNextDelete(true)
+        let deniedResult = await store.deleteProject(targetProject)
+        #expect(deniedResult == false)
+        #expect(store.banner?.kind == .error)
+        #expect(store.banner?.message.contains("ADMIN_REQUIRED") == true)
+
+        let deleteRequests = state.snapshotRequests().filter { $0.method == "DELETE" }
+        #expect(deleteRequests.count == 4)
+        #expect(deleteRequests[0].path == "/api/projects/qa-workspace")
+        #expect(deleteRequests[0].auth == "Bearer \(token)")
+        #expect(deleteRequests[2].path == "/api/projects/vibemux-demo")
+        #expect(deleteRequests[2].auth == "Bearer \(token)")
+    }
 }

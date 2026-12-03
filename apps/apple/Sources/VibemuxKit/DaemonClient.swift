@@ -570,6 +570,42 @@ public struct SSEParser: Sendable {
     }
 }
 
+// MARK: - Project Deletion Response
+
+public struct ProjectDeleteResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let projectId: String
+    public let removedSessions: Int
+    public let removedWorktrees: Int
+
+    public init(
+        ok: Bool = true,
+        projectId: String,
+        removedSessions: Int = 0,
+        removedWorktrees: Int = 0
+    ) {
+        self.ok = ok
+        self.projectId = projectId
+        self.removedSessions = removedSessions
+        self.removedWorktrees = removedWorktrees
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok
+        case projectId
+        case removedSessions
+        case removedWorktrees
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.projectId = try container.decode(String.self, forKey: .projectId)
+        self.removedSessions = try container.decodeIfPresent(Int.self, forKey: .removedSessions) ?? 0
+        self.removedWorktrees = try container.decodeIfPresent(Int.self, forKey: .removedWorktrees) ?? 0
+    }
+}
+
 // MARK: - Live Daemon HTTP + SSE Client
 
 public actor DaemonClient {
@@ -723,6 +759,22 @@ public actor DaemonClient {
             body: Body(accountId: cleaned)
         )
         return response.project
+    }
+
+    public func deleteProject(projectId: String) async throws -> ProjectDeleteResponse {
+        let trimmed = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DaemonClientError.httpError(
+                status: 400,
+                code: "INVALID_PROJECT",
+                message: "Project ID is required."
+            )
+        }
+        let encodedId = encodeStrictPathSegment(trimmed)
+        return try await send(
+            method: "DELETE",
+            path: "/api/projects/\(encodedId)"
+        )
     }
 
     public func spawnSession(

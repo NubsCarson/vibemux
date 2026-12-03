@@ -178,6 +178,48 @@ public enum VibemuxTheme {
             : Color.black.opacity(0.07)
     }
 
+    /// Solid opaque backing for pinned sidebar docks so scrolling rows never bleed through.
+    public static func sidebarFooterBackground(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            return obsidianCanvas
+        }
+        #if os(macOS)
+        return Color(nsColor: .windowBackgroundColor)
+        #elseif os(iOS)
+        return Color(uiColor: .secondarySystemBackground)
+        #else
+        return Color.white
+        #endif
+    }
+
+    /// Recessed surface fill for Liquid Glass text fields and multiline editors.
+    public static func fieldSurface(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? obsidianElevated
+            : Color.black.opacity(0.045)
+    }
+
+    /// Crisp hairline border shown when a Liquid Glass text input has focus.
+    public static func fieldFocusBorder(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.30)
+            : Color.black.opacity(0.28)
+    }
+
+    /// Recessed smoked capsule track behind sliding Liquid Glass segmented controls.
+    public static func segmentedTrackFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? obsidianCanvas.opacity(0.86)
+            : Color.black.opacity(0.06)
+    }
+
+    /// Elevated active pill backing inside Liquid Glass segmented controls.
+    public static func segmentedPillFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? obsidianElevated
+            : Color.white.opacity(0.95)
+    }
+
     // Earned Semantic Colors ONLY: Emerald (Live/Connected/Passed), Amber (Blocked/Approval/Warning), Rose (Failed/Error/Destructive)
     public static let emerald = Color(red: 0.22, green: 0.78, blue: 0.52)
     public static let amber = Color(red: 0.94, green: 0.66, blue: 0.24)

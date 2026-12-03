@@ -7,7 +7,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-// MARK: - Pure Synthetic Window State (Zero Permissions, Zero CGEvent!)
+// MARK: - Interactive Sandbox Window State
 
 public struct SyntheticGlassTargetRect: Sendable, Equatable {
     public let id: String
@@ -42,7 +42,7 @@ public struct SyntheticGlassWindowState: Sendable, Equatable {
     ]
 
     public static let sampleCodeLines: [String] = [
-        "01  // Window Glass Milestone 1 · Synthetic In-App Surface (Zero OS Permissions)",
+        "01  // Window Glass · Interactive Sandbox Surface",
         "02  import AVFoundation",
         "03  import VideoToolbox",
         "04",
@@ -537,14 +537,14 @@ public final class SyntheticGlassHostController {
 
     public var controlStripHeadline: String {
         guard isSharing, let session else {
-            return "Window Glass · Ready (Not Sharing)"
+            return "Window Glass · Ready"
         }
         switch session.status {
         case .watching:
-            return "Window Glass · Watching (\(session.viewerCount))"
+            return "Window Glass · Watch Mode (\(session.viewerCount))"
         case .controlled:
             let who = session.controllerLabel ?? session.controllerClientId ?? "Remote"
-            return "Window Glass · Controlled by \(who)"
+            return "Window Glass · Controlling (\(who))"
         case .stopped:
             return "Window Glass · Stopped"
         }
@@ -591,7 +591,7 @@ public final class SyntheticGlassHostController {
                 windowToken: UUID().uuidString,
                 ownerPid: Int(ProcessInfo.processInfo.processIdentifier),
                 appBundleId: Bundle.main.bundleIdentifier ?? "dev.vibemux.mac",
-                title: "Window Glass · Synthetic Studio",
+                title: "Window Glass · Interactive Sandbox",
                 sourceKind: .syntheticInApp,
                 widthPx: width,
                 heightPx: height,
@@ -908,8 +908,8 @@ public final class SyntheticGlassHostController {
             if effectiveSecureInput { return "SECURE INPUT PAUSED" }
             if !effectiveFocused { return "UNFOCUSED" }
             return activeSession.status == .controlled
-                ? "CONTROLLED BY \(activeSession.controllerLabel ?? "REMOTE")"
-                : "WATCHING"
+                ? "CONTROLLING · \(activeSession.controllerLabel ?? "REMOTE")"
+                : "WATCH MODE"
         }()
 
         SyntheticGlassRenderer.render(
@@ -955,11 +955,11 @@ public final class SyntheticGlassHostController {
     }
 }
 
-// MARK: - Window Glass Host Studio View (macOS: Synthetic Demo + M2 Real Single-Window Picker)
+// MARK: - Window Glass Host Studio View (macOS: Interactive Sandbox + Live External Window)
 
 public enum WindowGlassHostMode: String, CaseIterable, Identifiable, Sendable {
-    case syntheticDemo = "Synthetic Demo (Zero Permissions)"
-    case externalWindow = "Real Mac Window (System Picker)"
+    case syntheticDemo = "Interactive Sandbox"
+    case externalWindow = "Live External Window"
 
     public var id: String { rawValue }
 }
@@ -1064,13 +1064,14 @@ public struct SyntheticGlassWindowView: View {
 
     private var modePickerBar: some View {
         HStack(spacing: 12) {
-            Picker("Window Glass Mode", selection: $hostMode) {
-                ForEach(WindowGlassHostMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
+            VibemuxGlassSegmentedControl(
+                options: WindowGlassHostMode.allCases,
+                selection: $hostMode,
+                size: .regular,
+                fullWidth: true
+            ) { mode in
+                mode.rawValue
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .accessibilityIdentifier("glass.hostModePicker")
         }
         .padding(.horizontal, 14)
@@ -1109,54 +1110,54 @@ public struct SyntheticGlassWindowView: View {
                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .lineLimit(1)
             } else {
-                Picker("Codec", selection: $externalHost.selectedCodec) {
-                    ForEach(GlassCodec.allCases) { codec in
-                        Text(codec.displayName).tag(codec)
-                    }
+                VibemuxGlassSegmentedControl(
+                    options: GlassCodec.allCases,
+                    selection: $externalHost.selectedCodec,
+                    size: .compact
+                ) { codec in
+                    codec.displayName
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 120)
             }
 
             Spacer(minLength: 8)
 
-            Button {
-                externalHost.refreshPermissions()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Refresh read-only Screen Recording & Accessibility permission status")
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    VibemuxGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        size: 26,
+                        iconSize: 11,
+                        accessibilityLabel: "Refresh Permissions"
+                    ) {
+                        externalHost.refreshPermissions()
+                    }
+                    .help("Refresh Screen Recording & Accessibility permission status")
 
-            if externalHost.isSharing {
-                Button(role: .destructive) {
-                    Task { await externalHost.stopSharing(reason: .hostStopped) }
-                } label: {
-                    Label("Stop Sharing", systemImage: "stop.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                    if externalHost.isSharing {
+                        VibemuxGlassButton(
+                            "Stop Sharing",
+                            systemImage: "stop.circle.fill",
+                            prominent: true,
+                            destructive: true,
+                            compact: true
+                        ) {
+                            Task { await externalHost.stopSharing(reason: .hostStopped) }
+                        }
+                        .accessibilityIdentifier("glass.stopButton")
+                    } else {
+                        VibemuxGlassButton(
+                            externalHost.isStarting ? "Starting…" : "Pick Mac Window",
+                            systemImage: "macwindow.badge.plus",
+                            prominent: true,
+                            compact: true,
+                            tint: VibemuxTheme.emerald
+                        ) {
+                            externalHost.presentSingleWindowPicker(store: store)
+                        }
+                        .disabled(externalHost.isStarting || !store.connectionState.isOnline)
+                        .accessibilityIdentifier("glass.pickExternalWindowButton")
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(VibemuxTheme.rose)
-                .controlSize(.small)
-                .accessibilityIdentifier("glass.stopButton")
-            } else {
-                Button {
-                    externalHost.presentSingleWindowPicker(store: store)
-                } label: {
-                    Label(
-                        externalHost.isStarting ? "Starting…" : "Pick Mac Window",
-                        systemImage: "macwindow.badge.plus"
-                    )
-                    .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(VibemuxTheme.emerald)
-                .controlSize(.small)
-                .disabled(externalHost.isStarting || !store.connectionState.isOnline)
-                .accessibilityIdentifier("glass.pickExternalWindowButton")
             }
         }
         .padding(.horizontal, 14)
@@ -1171,41 +1172,41 @@ public struct SyntheticGlassWindowView: View {
                 permissionPill(
                     title: "Screen Recording",
                     granted: externalHost.screenRecordingGranted,
-                    detail: externalHost.screenRecordingGranted ? "Granted (Single-Window Picker)" : "Required in System Settings"
+                    detail: externalHost.screenRecordingGranted ? "Granted" : "Required in System Settings"
                 )
                 permissionPill(
                     title: "Accessibility",
                     granted: externalHost.accessibilityGranted,
-                    detail: externalHost.accessibilityGranted ? "Granted (Fenced Control Ready)" : "Not Granted (Watch-Only)"
+                    detail: externalHost.accessibilityGranted ? "Granted · Interactive Control" : "Not Granted · Watch Mode"
                 )
             }
 
             if !externalHost.screenRecordingGranted {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .foregroundStyle(VibemuxTheme.amber)
-                    Text(ExternalWindowPermissionProbe.screenRecordingGuidance)
-                        .font(.system(size: 12))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                VibemuxGlassCard(cornerRadius: 12, padding: 12, tint: VibemuxTheme.amber) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text(ExternalWindowPermissionProbe.screenRecordingGuidance)
+                            .font(.system(size: 12))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                    }
                 }
-                .padding(12)
-                .background(VibemuxTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if let watchOnlyText = externalHost.watchOnlyBannerText {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "eye.fill")
-                        .foregroundStyle(VibemuxTheme.amber)
-                    Text(watchOnlyText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                VibemuxGlassCard(cornerRadius: 12, padding: 12, tint: VibemuxTheme.amber) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "eye.fill")
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text(watchOnlyText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                    }
                 }
-                .padding(12)
-                .background(VibemuxTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityIdentifier("glass.hostWatchOnlyAccessibilityBanner")
             }
 
@@ -1224,65 +1225,65 @@ public struct SyntheticGlassWindowView: View {
             }
 
             if let target = externalHost.selectedTarget, externalHost.isSharing {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("ACTIVE SINGLE-WINDOW CAPTURE (SCREENCAPTUREKIT)")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        Spacer()
-                        Text(externalHost.windowFocused ? "FOCUSED" : (externalHost.windowMinimized ? "MINIMIZED" : "UNFOCUSED"))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(externalHost.windowFocused ? VibemuxTheme.emerald : VibemuxTheme.amber)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(
-                                (externalHost.windowFocused ? VibemuxTheme.emerald : VibemuxTheme.amber).opacity(0.14),
-                                in: Capsule()
+                VibemuxGlassCard(cornerRadius: 14, padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("LIVE EXTERNAL WINDOW")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .tracking(0.5)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Spacer()
+                            VibemuxGlassBadge(
+                                externalHost.windowFocused ? "FOCUSED" : (externalHost.windowMinimized ? "MINIMIZED" : "UNFOCUSED"),
+                                tint: externalHost.windowFocused ? VibemuxTheme.emerald : VibemuxTheme.amber
                             )
-                    }
+                        }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(target.title)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(target.title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text("Bundle: \(target.appBundleId) · PID \(target.ownerPid) · Window #\(target.windowId)")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Text(String(format: "Live Frame: %.0f×%.0f @ (%.0f, %.0f) · Scale %.1fx", target.frame.width, target.frame.height, target.frame.minX, target.frame.minY, target.scaleFactor))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                        )
+
+                        Text("Input fencing active: remote input is allowed only when Accessibility is granted, this window is frontmost and visible, Secure Input is off, and the screen is unlocked.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                VibemuxGlassCard(cornerRadius: 16, padding: 28) {
+                    VStack(spacing: 12) {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .frame(width: 54, height: 54)
+                            .vibemuxGlassCircle(interactive: false)
+                        Text("Share a Live Mac Window")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        Text("Bundle: \(target.appBundleId) · PID \(target.ownerPid) · Window #\(target.windowId)")
-                            .font(.system(size: 11.5, design: .monospaced))
+                        Text("Click Pick Mac Window to choose a single window through the macOS system picker. Streams cleanly in Watch Mode when Accessibility access is not enabled.")
+                            .font(.system(size: 12))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        Text(String(format: "Live Frame: %.0f×%.0f @ (%.0f, %.0f) · Scale %.1fx", target.frame.width, target.frame.height, target.frame.minX, target.frame.minY, target.scaleFactor))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 500)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                    )
-
-                    Text("Strict input fence active: remote input is allowed ONLY when Accessibility is granted, this exact window & PID are frontmost, visible, not minimized, Secure Input is off, screen is unlocked, and coordinates clamp inside the window rect.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(14)
-                .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "macwindow.on.rectangle")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text("Single-Window Capture via Apple System Picker")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("Click Pick Mac Window to open macOS's official SCContentSharingPicker locked strictly to a single window (never full display). Streams cleanly in Watch-Only mode if Accessibility is not granted.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 520)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 44)
-                .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
             Spacer(minLength: 0)
@@ -1291,27 +1292,23 @@ public struct SyntheticGlassWindowView: View {
     }
 
     private func permissionPill(title: String, granted: Bool, detail: String) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(granted ? VibemuxTheme.emerald : VibemuxTheme.amber)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text(detail)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+        VibemuxGlassCard(cornerRadius: 11, padding: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(granted ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Text(detail)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-        )
     }
 
     private var externalStatusDotColor: Color {
@@ -1353,14 +1350,13 @@ public struct SyntheticGlassWindowView: View {
                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .lineLimit(1)
             } else {
-                Picker("Codec", selection: $host.selectedCodec) {
-                    ForEach(GlassCodec.allCases) { codec in
-                        Text(codec.displayName).tag(codec)
-                    }
+                VibemuxGlassSegmentedControl(
+                    options: GlassCodec.allCases,
+                    selection: $host.selectedCodec,
+                    size: .compact
+                ) { codec in
+                    codec.displayName
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 120)
             }
 
             Spacer(minLength: 8)
@@ -1370,7 +1366,7 @@ public struct SyntheticGlassWindowView: View {
                 Toggle("Simulate Focus Loss", isOn: $host.simulateFocusLost)
                 Toggle("Simulate Secure Input", isOn: $host.simulateSecureInput)
                 Divider()
-                Text("Zero Screen Recording / Accessibility permissions used.")
+                Text("In-app sandbox — no system permissions required.")
             } label: {
                 Label("Safety", systemImage: "shield.lefthalf.filled")
                     .font(.system(size: 11.5, weight: .medium))
@@ -1388,26 +1384,26 @@ public struct SyntheticGlassWindowView: View {
             }
 
             if host.isSharing {
-                Button(role: .destructive) {
+                VibemuxGlassButton(
+                    "Stop Sharing",
+                    systemImage: "stop.circle.fill",
+                    prominent: true,
+                    destructive: true,
+                    compact: true
+                ) {
                     Task { await host.stopSharing(reason: .hostStopped) }
-                } label: {
-                    Label("Stop Sharing", systemImage: "stop.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(VibemuxTheme.rose)
-                .controlSize(.small)
                 .accessibilityIdentifier("glass.stopButton")
             } else {
-                Button {
+                VibemuxGlassButton(
+                    host.isStarting ? "Starting…" : "Start Sharing",
+                    systemImage: "play.fill",
+                    prominent: true,
+                    compact: true,
+                    tint: VibemuxTheme.emerald
+                ) {
                     Task { await host.startSharing(store: store) }
-                } label: {
-                    Label(host.isStarting ? "Starting…" : "Start Sharing", systemImage: "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(VibemuxTheme.emerald)
-                .controlSize(.small)
                 .disabled(host.isStarting || !store.connectionState.isOnline)
                 .accessibilityIdentifier("glass.openButton")
             }
@@ -1441,90 +1437,92 @@ public struct SyntheticGlassWindowView: View {
             }
 
             // Crisp 11pt Monospace Code Pane + Scroll Controls
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("SYNTHETIC 11PT MONOSPACE CODE SURFACE (ZERO OS PERMISSIONS)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Spacer()
-                    Text("Echo Input #\(host.state.lastInputSeq)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.emerald)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(VibemuxTheme.emerald.opacity(0.14), in: Capsule())
-                }
+            VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("INTERACTIVE SANDBOX · 11PT MONOSPACE")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .tracking(0.5)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Spacer()
+                        VibemuxGlassBadge("Echo Input #\(host.state.lastInputSeq)", tint: VibemuxTheme.emerald)
+                    }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    let maxStart = max(0, SyntheticGlassWindowState.sampleCodeLines.count - 12)
-                    let startIndex = Int(((host.state.scrollOffset / 1000.0) * Double(maxStart)).rounded())
-                    let slice = SyntheticGlassWindowState.sampleCodeLines.dropFirst(startIndex).prefix(12)
-                    ForEach(Array(slice.enumerated()), id: \.offset) { _, line in
-                        Text(line)
+                    VStack(alignment: .leading, spacing: 3) {
+                        let maxStart = max(0, SyntheticGlassWindowState.sampleCodeLines.count - 12)
+                        let startIndex = Int(((host.state.scrollOffset / 1000.0) * Double(maxStart)).rounded())
+                        let slice = SyntheticGlassWindowState.sampleCodeLines.dropFirst(startIndex).prefix(12)
+                        ForEach(Array(slice.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(line.contains("//") ? VibemuxTheme.secondaryInk(for: colorScheme) : VibemuxTheme.primaryInk(for: colorScheme))
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                    )
+
+                    HStack(spacing: 10) {
+                        Text("Scroll Offset: \(Int(host.state.scrollOffset))/1000")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(line.contains("//") ? VibemuxTheme.secondaryInk(for: colorScheme) : VibemuxTheme.primaryInk(for: colorScheme))
-                            .lineLimit(1)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Slider(
+                            value: Binding(
+                                get: { host.state.scrollOffset },
+                                set: { host.setLocalScrollOffset($0) }
+                            ),
+                            in: 0 ... 1000
+                        )
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                )
-
-                HStack(spacing: 10) {
-                    Text("Scroll Offset: \(Int(host.state.scrollOffset))/1000")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Slider(
-                        value: Binding(
-                            get: { host.state.scrollOffset },
-                            set: { host.setLocalScrollOffset($0) }
-                        ),
-                        in: 0 ... 1000
-                    )
-                }
             }
-            .padding(12)
-            .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             // Live Text Echo Box
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("LIVE TEXT INPUT ECHO (\(host.state.textEventCount) events)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Spacer()
-                    Text(host.state.lastActionSummary)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                }
-                Text("> \(host.state.echoedText)")
-                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("LIVE TEXT INPUT ECHO (\(host.state.textEventCount) events)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .tracking(0.5)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Spacer()
+                        Text(host.state.lastActionSummary)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                    Text("> \(host.state.echoedText)")
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        )
 
-                HStack(spacing: 8) {
-                    TextField("Local echo test text…", text: $localInputDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit {
+                    HStack(spacing: 8) {
+                        VibemuxGlassTextField(
+                            "Type to test live input echo…",
+                            text: $localInputDraft,
+                            monospaced: true,
+                            compact: true
+                        ) {
                             sendLocalDraft()
                         }
-                    Button("Echo") {
-                        sendLocalDraft()
+
+                        VibemuxGlassButton("Echo", compact: true) {
+                            sendLocalDraft()
+                        }
+                        .disabled(localInputDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(localInputDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .padding(12)
-            .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Spacer(minLength: 0)
         }

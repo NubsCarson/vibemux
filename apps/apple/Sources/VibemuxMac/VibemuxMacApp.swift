@@ -191,7 +191,7 @@ struct VibemuxMacApp: App {
             }
         }
 
-        Window("Window Glass Demo", id: "window-glass-demo") {
+        Window("Window Glass", id: "window-glass") {
             SyntheticGlassWindowView(store: store)
                 .preferredColorScheme(store.appAppearance.colorScheme)
         }
@@ -258,8 +258,8 @@ private struct VibemuxWindowGlassCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .windowList) {
             Divider()
-            Button("Window Glass Demo") {
-                openWindow(id: "window-glass-demo")
+            Button("Window Glass") {
+                openWindow(id: "window-glass")
             }
             .keyboardShortcut("g", modifiers: [.command, .shift])
         }

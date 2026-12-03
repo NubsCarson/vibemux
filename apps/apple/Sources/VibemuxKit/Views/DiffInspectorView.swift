@@ -74,43 +74,44 @@ public struct DiffInspectorView: View {
 
     private var inspectorHeader: some View {
         HStack(spacing: 8) {
-            Picker("", selection: $selectedTab) {
-                ForEach(Tab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
+            VibemuxGlassSegmentedControl(
+                options: Tab.allCases,
+                selection: $selectedTab,
+                size: .compact
+            ) { tab in
+                tab.rawValue
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 196)
 
             Spacer()
 
-            Button {
-                Task { await store.loadDiffAndCheckpoints() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.plain)
-            .help("Refresh Diff & Checkpoints")
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    VibemuxGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        size: 24,
+                        iconSize: 10.5,
+                        accessibilityLabel: "Refresh Diff & Checkpoints"
+                    ) {
+                        Task { await store.loadDiffAndCheckpoints() }
+                    }
+                    .help("Refresh Diff & Checkpoints")
 
-            if embeddedInInspector {
-                Button {
-                    store.toggleDiffInspector()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                    if embeddedInInspector {
+                        VibemuxGlassIconButton(
+                            systemImage: "xmark",
+                            size: 24,
+                            iconSize: 10,
+                            accessibilityLabel: "Close Diff Inspector"
+                        ) {
+                            store.toggleDiffInspector()
+                        }
+                        .help("Close Diff Inspector (⌘D)")
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Close Diff Inspector (⌘D)")
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 42)
+        .frame(height: 44)
     }
 
     // MARK: - Error Banner (Surfaces 409 WORKTREE_SHARED Cleanly)
@@ -242,17 +243,7 @@ public struct DiffInspectorView: View {
                             Spacer(minLength: 4)
 
                             if fileCommentCount > 0 {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "text.bubble.fill")
-                                        .font(.system(size: 8.5))
-                                    Text("\(fileCommentCount)")
-                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                }
-                                .foregroundStyle(VibemuxTheme.cyan)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
-                                .fixedSize()
+                                VibemuxGlassBadge("\(fileCommentCount)", icon: "text.bubble.fill")
                             }
 
                             if file.additions > 0 {
@@ -450,66 +441,52 @@ public struct DiffInspectorView: View {
     private func inlineCommentEditor(for line: ParsedDiffLine, lineNumber: Int) -> some View {
         let canSave = !commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "text.bubble.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(VibemuxTheme.cyan)
-                Text("\(line.filePath):\(lineNumber)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-            }
-
-            TextField("Leave an inline review note for the agent…", text: $commentDraft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .lineLimit(2 ... 5)
-                .focused($commentFieldFocused)
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(VibemuxTheme.canvasBackground(for: colorScheme).opacity(0.75))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
-                )
-                .onSubmit {
-                    saveInlineComment(for: line, lineNumber: lineNumber)
+        return VibemuxGlassCard(cornerRadius: 12, padding: 10, useGlass: true) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    Text("\(line.filePath):\(lineNumber)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
                 }
 
-            HStack(spacing: 8) {
-                Spacer()
-                Button("Cancel") {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        commentingLineId = nil
-                        commentDraft = ""
+                TextField("Leave an inline review note for the agent…", text: $commentDraft, axis: .vertical)
+                    .font(.system(size: 12))
+                    .lineLimit(2 ... 5)
+                    .focused($commentFieldFocused)
+                    .vibemuxGlassField(
+                        colorScheme: colorScheme,
+                        cornerRadius: 9,
+                        isFocused: commentFieldFocused,
+                        compact: true
+                    )
+                    .onSubmit {
+                        saveInlineComment(for: line, lineNumber: lineNumber)
+                    }
+
+                LiquidGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        VibemuxGlassButton("Cancel", compact: true) {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                commentingLineId = nil
+                                commentDraft = ""
+                            }
+                        }
+
+                        VibemuxGlassButton("Add Comment", prominent: true, compact: true) {
+                            saveInlineComment(for: line, lineNumber: lineNumber)
+                        }
+                        .disabled(!canSave)
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button("Add Comment") {
-                    saveInlineComment(for: line, lineNumber: lineNumber)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(VibemuxTheme.cyan)
-                .controlSize(.small)
-                .disabled(!canSave)
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(VibemuxTheme.smokedGlassFill(for: colorScheme))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(VibemuxTheme.cyan.opacity(0.42), lineWidth: 1)
-        )
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
     }
@@ -587,47 +564,47 @@ public struct DiffInspectorView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(comments.count) inline comment\(comments.count == 1 ? "" : "s")")
                     .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Text("Line-pinned review ready")
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
 
             Spacer(minLength: 6)
 
-            Button("Clear") {
-                if let sid = store.selectedSessionId {
-                    store.diffCommentsBySession.removeValue(forKey: sid)
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    VibemuxGlassButton("Clear", compact: true) {
+                        if let sid = store.selectedSessionId {
+                            store.diffCommentsBySession.removeValue(forKey: sid)
+                        }
+                    }
 
-            Button {
-                PlatformHaptics.success()
-                Task {
-                    isSendingComments = true
-                    _ = await store.sendDiffCommentsToActiveSession()
-                    isSendingComments = false
+                    Button {
+                        PlatformHaptics.success()
+                        Task {
+                            isSendingComments = true
+                            _ = await store.sendDiffCommentsToActiveSession()
+                            isSendingComments = false
+                        }
+                    } label: {
+                        Label(
+                            isSendingComments
+                                ? "Sending…"
+                                : "Send \(comments.count) to Agent",
+                            systemImage: "paperplane.fill"
+                        )
+                        .lineLimit(1)
+                        .fixedSize()
+                    }
+                    .vibemuxPillButton(prominent: true, compact: true)
+                    .disabled(isSendingComments || store.selectedSession == nil)
                 }
-            } label: {
-                Label(
-                    isSendingComments
-                        ? "Sending…"
-                        : "Send \(comments.count) to Agent",
-                    systemImage: "paperplane.fill"
-                )
-                .font(.system(size: 11.5, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize()
             }
-            .buttonStyle(.borderedProminent)
-            .tint(VibemuxTheme.cyan)
-            .controlSize(.small)
-            .disabled(isSendingComments || store.selectedSession == nil)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(.ultraThinMaterial)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme))
     }
 
     private func filteredPatch(_ patch: String, filePath: String?) -> String {
@@ -644,16 +621,19 @@ public struct DiffInspectorView: View {
     }
 
     private var emptyDiffState: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Spacer()
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 22, weight: .light))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .frame(width: 48, height: 48)
+                .vibemuxGlassCircle(interactive: false)
             Text("Working tree clean")
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
             Text("No file modifications in the selected turn range.")
                 .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             Spacer()
         }
         .padding(20)
@@ -664,16 +644,19 @@ public struct DiffInspectorView: View {
     private var checkpointsView: some View {
         Group {
             if store.checkpoints.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Spacer()
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 22, weight: .light))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .frame(width: 48, height: 48)
+                        .vibemuxGlassCircle(interactive: false)
                     Text("No checkpoints yet")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     Text("Turn checkpoints are captured automatically as the session runs.")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .multilineTextAlignment(.center)
                     Spacer()
                 }
@@ -682,57 +665,51 @@ public struct DiffInspectorView: View {
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(store.checkpoints.reversed()) { cp in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Text("Turn \(cp.turn)")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .fixedSize()
-                                    Text(cp.shortSha)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
-                                        .fixedSize()
-                                    Spacer(minLength: 4)
-                                    Text(VibemuxFormat.relativeTime(fromEpochMs: cp.createdAt))
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-
-                                if !cp.label.isEmpty {
-                                    Text(cp.label)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-
-                                HStack(spacing: 8) {
-                                    Button("Inspect Diff") {
-                                        store.diffFromTurn = cp.turn
-                                        store.diffToTurn = nil
-                                        selectedTab = .changes
-                                        Task { await store.loadDiffAndCheckpoints(fromTurn: cp.turn, toTurn: nil) }
+                            VibemuxGlassCard(cornerRadius: 12, padding: 11) {
+                                VStack(alignment: .leading, spacing: 7) {
+                                    HStack(spacing: 6) {
+                                        Text("Turn \(cp.turn)")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                            .fixedSize()
+                                        VibemuxGlassBadge(cp.shortSha)
+                                        Spacer(minLength: 4)
+                                        Text(VibemuxFormat.relativeTime(fromEpochMs: cp.createdAt))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                            .lineLimit(1)
+                                            .fixedSize()
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                    .lineLimit(1)
 
-                                    Spacer(minLength: 4)
-
-                                    Button("Rollback to Turn \(cp.turn)") {
-                                        pendingRollbackTurn = cp.turn
+                                    if !cp.label.isEmpty {
+                                        Text(cp.label)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                            .lineLimit(2)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                    .tint(VibemuxTheme.amber)
-                                    .lineLimit(1)
+
+                                    LiquidGlassGroup(spacing: 8) {
+                                        HStack(spacing: 8) {
+                                            VibemuxGlassButton("Inspect Diff", compact: true) {
+                                                store.diffFromTurn = cp.turn
+                                                store.diffToTurn = nil
+                                                selectedTab = .changes
+                                                Task { await store.loadDiffAndCheckpoints(fromTurn: cp.turn, toTurn: nil) }
+                                            }
+
+                                            Spacer(minLength: 4)
+
+                                            VibemuxGlassButton(
+                                                "Rollback to Turn \(cp.turn)",
+                                                compact: true,
+                                                tint: VibemuxTheme.amber
+                                            ) {
+                                                pendingRollbackTurn = cp.turn
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            .padding(10)
-                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
                     .padding(12)

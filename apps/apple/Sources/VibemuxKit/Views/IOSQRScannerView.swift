@@ -105,7 +105,7 @@ public struct IOSQRScannerView: View {
                 } label: {
                     Label("Use Clipboard Link", systemImage: "doc.on.clipboard")
                 }
-                .vibemuxGlassButtonStyle(prominent: true)
+                .vibemuxPillButton(prominent: true)
             }
         }
         .padding(24)
