@@ -24,6 +24,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     case settings
     case newProject
     case spawnSubAgent(projectId: String?)
+    case newAntigravityChat
 
     public var id: String {
         switch self {
@@ -34,6 +35,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
         case .settings: "settings"
         case .newProject: "newProject"
         case .spawnSubAgent(let pid): "spawnSubAgent-\(pid ?? "default")"
+        case .newAntigravityChat: "newAntigravityChat"
         }
     }
 }
@@ -116,6 +118,25 @@ public final class VibemuxStore {
     public var isPairingPeerNode = false
     public var isLoadingBootstrapScript = false
     public var activeBootstrapScript: NodeBootstrapScriptResponse?
+
+    // Wave E: Live Web Preview & Tailscale Proxy, VNC Screen Bridge, Antigravity Control & @vault Nubstack Picker
+    public var showWebPreview = false
+    public var webPreviewURL = ""
+    public var webPreviewTitle: String?
+    public var webPreviewLoadNonce: Int = 0
+    public var previewUrlsBySession: [String: [PreviewUrlEntry]] = [:]
+    public var isLoadingPreviewUrls = false
+    public var isCapturingPreviewScreenshot = false
+    public var isUpdatingNodeScreen = false
+    public var vaultStatus: VaultStatusResponse?
+    public var isLoadingVaultStatus = false
+    public var pendingVaultAttachmentsBySession: [String: [PendingVaultAttachment]] = [:]
+    public var isCreatingAntigravityChat = false
+    public var antigravityCreateError: String?
+    public var antigravityPinnedIds: Set<String> = []
+    public var antigravityStarredIds: Set<String> = []
+    private var cachedPreviewToken: String?
+    private var cachedPreviewTokenExpiresAt: Double = 0
 
     public var terminalEngineCapabilities: TerminalEngineCapabilities {
         TerminalEngineCapabilities(preference: terminalEnginePreference)
@@ -300,7 +321,13 @@ public final class VibemuxStore {
         liveOscMessages.removeAll()
         liveStatuses.removeAll()
         pendingAttachmentsBySession.removeAll()
+        pendingVaultAttachmentsBySession.removeAll()
         diffCommentsBySession.removeAll()
+        previewUrlsBySession.removeAll()
+        cachedPreviewToken = nil
+        cachedPreviewTokenExpiresAt = 0
+        vaultStatus = nil
+        antigravityCreateError = nil
         daemonConfig = nil
         coordinatorStatus = nil
         discoveredChats = []
@@ -574,6 +601,12 @@ public final class VibemuxStore {
             if initial || daemonConfig == nil {
                 Task { await refreshDaemonConfig() }
             }
+            if initial || vaultStatus == nil {
+                Task { await refreshVaultStatus(silent: true) }
+            }
+            if showWebPreview, let sid = selectedSessionId {
+                Task { await refreshPreviewUrls(sessionId: sid, silent: true) }
+            }
             if initial || coordinatorStatus == nil || snap.coordinator?.brain != coordinatorStatus?.brain || snap.coordinator?.activeHarness != coordinatorStatus?.activeHarness {
                 Task { await refreshCoordinatorStatus(silent: true) }
             }
@@ -622,6 +655,9 @@ public final class VibemuxStore {
             checkpoints = []
             if showDiffInspector {
                 Task { await loadDiffAndCheckpoints() }
+            }
+            if showWebPreview {
+                Task { await refreshPreviewUrls(sessionId: sessionId, silent: true) }
             }
             syncLiveActivityIfNeeded()
         }
@@ -1217,11 +1253,15 @@ public final class VibemuxStore {
         guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attached = pendingAttachments(for: sessionId)
-        guard !trimmed.isEmpty || !attached.isEmpty else { return }
+        let vaultAttached = pendingVaultAttachments(for: sessionId)
+        guard !trimmed.isEmpty || !attached.isEmpty || !vaultAttached.isEmpty else { return }
 
         var parts: [String] = []
         if !trimmed.isEmpty {
             parts.append(trimmed)
+        }
+        if !vaultAttached.isEmpty {
+            parts.append(vaultAttached.map(\.promptLine).joined(separator: "\n"))
         }
         if !attached.isEmpty {
             parts.append(attached.map(\.promptTag).joined(separator: "\n"))
@@ -1240,6 +1280,9 @@ public final class VibemuxStore {
                 if !attached.isEmpty {
                     clearPendingAttachments(for: sessionId)
                 }
+                if !vaultAttached.isEmpty {
+                    clearPendingVaultAttachments(for: sessionId)
+                }
                 if res.queued == true {
                     showBanner(.info, "Queued prompt for Vibe Coordinator")
                 } else if let task = res.dispatchedTask {
@@ -1256,6 +1299,9 @@ public final class VibemuxStore {
             let res = try await client.sendToSession(sessionId: sessionId, text: finalPayload, submit: true, mode: mode)
             if !attached.isEmpty {
                 clearPendingAttachments(for: sessionId)
+            }
+            if !vaultAttached.isEmpty {
+                clearPendingVaultAttachments(for: sessionId)
             }
             if res.queued == true {
                 showBanner(.info, "Queued prompt for next turn")
@@ -1993,5 +2039,354 @@ public final class VibemuxStore {
                 self.banner = nil
             }
         }
+    }
+
+    // MARK: - Wave E: Live Web Preview, Tailscale Proxy, VNC Screen Bridge, Antigravity & @vault
+
+    public var isRemoteDaemonClient: Bool {
+        !DaemonConnectionConfig.isLoopbackURL(config.baseURL)
+    }
+
+    public func previewUrls(for sessionId: String? = nil) -> [PreviewUrlEntry] {
+        guard let sid = sessionId ?? selectedSessionId else { return [] }
+        return previewUrlsBySession[sid] ?? []
+    }
+
+    public func toggleWebPreview() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            showWebPreview.toggle()
+        }
+        if showWebPreview {
+            Task {
+                await refreshPreviewUrls(sessionId: selectedSessionId, silent: true)
+                if webPreviewURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = previewUrls(for: selectedSessionId).first
+                {
+                    webPreviewURL = first.url
+                    webPreviewLoadNonce &+= 1
+                }
+            }
+        }
+    }
+
+    public func openWebPreview(url: String, title: String? = nil) {
+        guard WebPreviewURLValidator.normalizedInputHTTPURL(url) != nil else {
+            showBanner(.warning, "Only http:// and https:// URLs can open in Live Preview.")
+            return
+        }
+        webPreviewURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        webPreviewTitle = title
+        webPreviewLoadNonce &+= 1
+        #if os(iOS)
+        if activeSheet != nil {
+            activeSheet = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self else { return }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    self.showWebPreview = true
+                }
+            }
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                showWebPreview = true
+            }
+        }
+        #else
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            showWebPreview = true
+        }
+        #endif
+        if let sid = selectedSessionId {
+            Task { await refreshPreviewUrls(sessionId: sid, silent: true) }
+        }
+    }
+
+    public func closeWebPreview() {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            showWebPreview = false
+        }
+    }
+
+    public func refreshPreviewUrls(sessionId explicitSessionId: String? = nil, silent: Bool = true) async {
+        guard let sid = explicitSessionId ?? selectedSessionId else { return }
+        if !silent {
+            isLoadingPreviewUrls = true
+        }
+        defer {
+            if !silent {
+                isLoadingPreviewUrls = false
+            }
+        }
+        do {
+            let res = try await client.fetchSessionPreviewUrls(sessionId: sid)
+            previewUrlsBySession[sid] = res.urls
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+        }
+    }
+
+    public func ensurePreviewSessionToken() async -> String? {
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        if let existing = cachedPreviewToken,
+           !existing.isEmpty,
+           cachedPreviewTokenExpiresAt > nowMs + 60_000
+        {
+            return existing
+        }
+        do {
+            let session = try await client.createPreviewSession()
+            cachedPreviewToken = session.token
+            cachedPreviewTokenExpiresAt = session.expiresAt
+            return session.token
+        } catch {
+            return nil
+        }
+    }
+
+    public func resolvePreviewLoadURL(for entry: PreviewUrlEntry) async -> URL? {
+        let token: String?
+        if isRemoteDaemonClient && entry.isLoopback && entry.proxyPath != nil {
+            token = await ensurePreviewSessionToken()
+        } else {
+            token = nil
+        }
+        return WebPreviewURLValidator.resolvePreviewURL(
+            entry: entry,
+            daemonBaseURL: config.baseURL,
+            previewToken: token
+        )
+    }
+
+    public func resolvePreviewLoadURL(forManualInput raw: String) async -> URL? {
+        guard let parsed = WebPreviewURLValidator.normalizedInputHTTPURL(raw) else { return nil }
+        let host = parsed.host?.lowercased() ?? ""
+        let token: String?
+        if isRemoteDaemonClient && (host == "localhost" || host == "127.0.0.1") {
+            token = await ensurePreviewSessionToken()
+        } else {
+            token = nil
+        }
+        return WebPreviewURLValidator.resolveManualPreviewURL(
+            raw,
+            daemonBaseURL: config.baseURL,
+            previewToken: token
+        )
+    }
+
+    @discardableResult
+    public func uploadPreviewScreenshot(
+        _ pngData: Data,
+        sessionId explicitSessionId: String? = nil
+    ) async -> AttachmentRecord? {
+        guard let targetSessionId = explicitSessionId ?? selectedSessionId else {
+            showBanner(.warning, "Select an active session to attach a screenshot.")
+            return nil
+        }
+        guard !pngData.isEmpty else {
+            showBanner(.error, "Preview screenshot capture was empty.")
+            return nil
+        }
+        let filename = "preview-\(Int(Date().timeIntervalSince1970)).png"
+        return await uploadAttachment(
+            sessionId: targetSessionId,
+            filename: filename,
+            mimeType: "image/png",
+            data: pngData
+        )
+    }
+
+    // MARK: - Wave E: Mesh Node Remote Screen / VNC URL
+
+    @discardableResult
+    public func setNodeScreenUrl(nodeId: String, vncUrl: String?) async -> NodeScreenResponse? {
+        let cleaned = vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleaned, !cleaned.isEmpty, WebPreviewURLValidator.validatedScreenURL(cleaned) == nil {
+            showBanner(.error, "Screen URL must start with vnc://, http://, or https://")
+            return nil
+        }
+        isUpdatingNodeScreen = true
+        defer { isUpdatingNodeScreen = false }
+        do {
+            let res = try await client.setNodeScreenUrl(
+                nodeId: nodeId,
+                vncUrl: (cleaned?.isEmpty == false) ? cleaned : nil
+            )
+            await refreshSnapshot()
+            if res.vncUrl != nil {
+                showBanner(.success, "Saved remote screen URL for \(nodeId)")
+            } else {
+                showBanner(.info, "Cleared remote screen URL for \(nodeId)")
+            }
+            return res
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: - Wave E: Antigravity Local Conversation Create & Pin/Star
+
+    @discardableResult
+    public func createAntigravityChat(
+        prompt: String,
+        title: String? = nil,
+        model: AntigravityModelTier = .flash,
+        tags: [String]? = nil
+    ) async -> AntigravityConversationRef? {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return nil }
+        isCreatingAntigravityChat = true
+        antigravityCreateError = nil
+        defer { isCreatingAntigravityChat = false }
+        do {
+            let res = try await client.createAntigravityChat(
+                prompt: trimmedPrompt,
+                title: title,
+                model: model,
+                tags: tags
+            )
+            await refreshDiscoveredChats(silent: true)
+            if let match = discoveredChats.first(where: { $0.source == .antigravity && $0.id == res.conversation.id }) {
+                selectDiscoveredChat(match)
+            }
+            let display = res.conversation.title.isEmpty ? "Antigravity Chat" : res.conversation.title
+            showBanner(.success, "Started \(display)")
+            return res.conversation
+        } catch let err as DaemonClientError {
+            if err.errorCode == "ANTIGRAVITY_UNAVAILABLE" || err.httpStatus == 503 {
+                antigravityCreateError = "Antigravity Language Server isn't attached on the daemon host right now. Open Antigravity locally and try again."
+            } else {
+                antigravityCreateError = err.localizedDescription
+            }
+            return nil
+        } catch {
+            antigravityCreateError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func updateAntigravityChat(
+        id: String,
+        title: String? = nil,
+        pinned: Bool? = nil,
+        starred: Bool? = nil,
+        archived: Bool? = nil
+    ) async -> Bool {
+        do {
+            _ = try await client.updateAntigravityChat(
+                id: id,
+                title: title,
+                pinned: pinned,
+                starred: starred,
+                archived: archived
+            )
+            if let pinned {
+                if pinned {
+                    antigravityPinnedIds.insert(id)
+                } else {
+                    antigravityPinnedIds.remove(id)
+                }
+            }
+            if let starred {
+                if starred {
+                    antigravityStarredIds.insert(id)
+                } else {
+                    antigravityStarredIds.remove(id)
+                }
+            }
+            await refreshDiscoveredChats(silent: true)
+            if let pinned {
+                showBanner(.success, pinned ? "Pinned Antigravity chat" : "Unpinned Antigravity chat")
+            } else if let starred {
+                showBanner(.success, starred ? "Starred Antigravity chat" : "Removed star from Antigravity chat")
+            } else if archived == true {
+                showBanner(.info, "Archived Antigravity chat")
+            } else {
+                showBanner(.success, "Updated Antigravity chat")
+            }
+            return true
+        } catch let err as DaemonClientError {
+            if err.errorCode == "ANTIGRAVITY_UNAVAILABLE" || err.httpStatus == 503 {
+                showBanner(.warning, "Antigravity LS isn't attached on the daemon host right now.")
+            } else {
+                showBanner(.error, err.localizedDescription)
+            }
+            return false
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    // MARK: - Wave E: Nubstack @vault Memory & Zero-Leak Secret Pointer Chips
+
+    public func refreshVaultStatus(silent: Bool = true) async {
+        if !silent {
+            isLoadingVaultStatus = true
+        }
+        defer {
+            if !silent {
+                isLoadingVaultStatus = false
+            }
+        }
+        do {
+            vaultStatus = try await client.fetchVaultStatus()
+        } catch {
+            // Older daemons without /api/vault/status fail silently
+        }
+    }
+
+    public func searchVault(
+        query: String,
+        limit: Int = 12,
+        includeSecrets: Bool = true
+    ) async -> VaultSearchResponse? {
+        do {
+            return try await client.searchVault(query: query, limit: limit, includeSecrets: includeSecrets)
+        } catch {
+            return nil
+        }
+    }
+
+    public func pendingVaultAttachments(for sessionId: String) -> [PendingVaultAttachment] {
+        pendingVaultAttachmentsBySession[sessionId] ?? []
+    }
+
+    public func addPendingVaultItem(_ item: VaultItemRecord, sessionId explicitSessionId: String? = nil) {
+        guard let sid = explicitSessionId ?? selectedSessionId else { return }
+        let entry = PendingVaultAttachment.item(item)
+        var list = pendingVaultAttachmentsBySession[sid] ?? []
+        if !list.contains(where: { $0.id == entry.id }) {
+            list.append(entry)
+            pendingVaultAttachmentsBySession[sid] = list
+        }
+    }
+
+    public func addPendingVaultSecret(_ secret: VaultSecretRecord, sessionId explicitSessionId: String? = nil) {
+        guard let sid = explicitSessionId ?? selectedSessionId else { return }
+        let entry = PendingVaultAttachment.secret(secret)
+        var list = pendingVaultAttachmentsBySession[sid] ?? []
+        if !list.contains(where: { $0.id == entry.id }) {
+            list.append(entry)
+            pendingVaultAttachmentsBySession[sid] = list
+        }
+    }
+
+    public func removePendingVaultAttachment(id: String, sessionId: String) {
+        guard var list = pendingVaultAttachmentsBySession[sessionId] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            pendingVaultAttachmentsBySession.removeValue(forKey: sessionId)
+        } else {
+            pendingVaultAttachmentsBySession[sessionId] = list
+        }
+    }
+
+    public func clearPendingVaultAttachments(for sessionId: String) {
+        pendingVaultAttachmentsBySession.removeValue(forKey: sessionId)
     }
 }

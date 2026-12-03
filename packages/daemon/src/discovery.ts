@@ -1482,3 +1482,240 @@ export function computeLocalChatsFingerprint(homeDirOverride?: string): string {
   const homeDir = homeDirOverride ?? homedir();
   return `${fingerprintAntigravity(homeDir)}|${fingerprintClaude(homeDir)}|${fingerprintCodex(homeDir)}`;
 }
+
+export interface AntigravityConversationSummaryResult {
+  readonly id: string;
+  readonly title: string;
+  readonly runState: string;
+}
+
+export interface AntigravityCreateConversationInput {
+  readonly prompt: string;
+  readonly title?: string;
+  readonly model?: "flash" | "pro" | "flash_lite";
+  readonly tags?: readonly string[];
+  readonly antigravityLsAddress?: string;
+  readonly antigravityCsrfToken?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface AntigravityUpdateConversationInput {
+  readonly title?: string;
+  readonly pinned?: boolean;
+  readonly starred?: boolean;
+  readonly archived?: boolean;
+  readonly antigravityLsAddress?: string;
+  readonly antigravityCsrfToken?: string;
+  readonly timeoutMs?: number;
+}
+
+export class AntigravityControlError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "AntigravityControlError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function resolveLoopbackAntigravityTarget(
+  addressOverride?: string,
+  csrfOverride?: string,
+): { readonly address: string; readonly csrf: string } {
+  const rawAddr = (addressOverride ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? "").trim();
+  const csrf = (csrfOverride ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
+  if (rawAddr.length === 0 || csrf.length === 0 || !LOOPBACK_LS_ADDRESS_RE.test(rawAddr)) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity local language server is unavailable (missing loopback ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN)",
+    );
+  }
+  const portMatch = /:(\d{1,5})$/.exec(rawAddr);
+  const portNum = portMatch ? Number.parseInt(portMatch[1] ?? "", 10) : 0;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity local language server address has an invalid port",
+    );
+  }
+  return { address: rawAddr, csrf };
+}
+
+function parseAntigravityConversationSummary(
+  payload: unknown,
+  fallbackId = "",
+  fallbackTitle = "",
+): AntigravityConversationSummaryResult {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity local language server returned an invalid conversation payload",
+    );
+  }
+  const root = payload as Record<string, unknown>;
+  const conv =
+    typeof root.conversation === "object" && root.conversation !== null && !Array.isArray(root.conversation)
+      ? (root.conversation as Record<string, unknown>)
+      : root;
+  const id = (typeof conv.id === "string" && conv.id.trim().length > 0 ? conv.id.trim() : fallbackId).trim();
+  if (id.length === 0) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity local language server response omitted conversation id",
+    );
+  }
+  const annotations =
+    typeof conv.annotations === "object" && conv.annotations !== null && !Array.isArray(conv.annotations)
+      ? (conv.annotations as Record<string, unknown>)
+      : undefined;
+  const state =
+    typeof conv.state === "object" && conv.state !== null && !Array.isArray(conv.state)
+      ? (conv.state as Record<string, unknown>)
+      : undefined;
+  const rawTitle =
+    (typeof annotations?.title === "string" && annotations.title.trim().length > 0 ? annotations.title : undefined) ??
+    (typeof state?.summary === "string" && state.summary.trim().length > 0 ? state.summary : undefined) ??
+    (typeof conv.title === "string" && conv.title.trim().length > 0 ? conv.title : undefined) ??
+    (fallbackTitle.trim().length > 0 ? fallbackTitle : id);
+  const runState =
+    typeof state?.runState === "string" && state.runState.trim().length > 0
+      ? state.runState.trim()
+      : typeof conv.runState === "string" && conv.runState.trim().length > 0
+        ? conv.runState.trim()
+        : "RUN_STATE_IDLE";
+  return {
+    id,
+    title: formatTitle(rawTitle),
+    runState,
+  };
+}
+
+export async function createAntigravityConversation(
+  input: AntigravityCreateConversationInput,
+): Promise<AntigravityConversationSummaryResult> {
+  const prompt = input.prompt.trim();
+  if (prompt.length === 0) {
+    throw new AntigravityControlError(400, "INVALID_REQUEST", "Antigravity conversation prompt must not be empty");
+  }
+  const target = resolveLoopbackAntigravityTarget(input.antigravityLsAddress, input.antigravityCsrfToken);
+  const body: Record<string, unknown> = {
+    prompt: [{ text: prompt }],
+  };
+  if (input.title !== undefined && input.title.trim().length > 0) {
+    body.title = input.title.trim();
+  }
+  if (input.model !== undefined) {
+    body.model = input.model;
+  }
+  if (input.tags !== undefined && input.tags.length > 0) {
+    body.tags = input.tags.map((tag) => tag.trim()).filter((tag) => tag.length > 0);
+  }
+  let response: Response;
+  try {
+    response = await fetch(`http://${target.address}/product.v1.ConversationService/CreateConversation`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "connect-protocol-version": "1",
+        "x-antigravity-csrf-token": target.csrf,
+      },
+      body: JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(input.timeoutMs ?? 5_000),
+    });
+  } catch (error: unknown) {
+    const detail = scrubSecrets(error instanceof Error ? error.message : String(error));
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      `Failed to reach Antigravity local language server: ${detail}`,
+    );
+  }
+  if (!response.ok) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      `Antigravity CreateConversation returned HTTP ${String(response.status)}`,
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity CreateConversation returned non-JSON response",
+    );
+  }
+  return parseAntigravityConversationSummary(payload, "", input.title ?? prompt);
+}
+
+export async function updateAntigravityConversation(
+  conversationIdRaw: string,
+  input: AntigravityUpdateConversationInput,
+): Promise<AntigravityConversationSummaryResult> {
+  const conversationId = conversationIdRaw.trim();
+  if (!isValidDiscoveredChatId(conversationId)) {
+    throw new AntigravityControlError(400, "INVALID_CHAT_ID", `Invalid conversation ID: ${JSON.stringify(conversationIdRaw)}`);
+  }
+  const annotations: Record<string, unknown> = {};
+  if (input.title !== undefined) annotations.title = input.title;
+  if (input.pinned !== undefined) annotations.pinned = input.pinned;
+  if (input.starred !== undefined) annotations.starred = input.starred;
+  if (input.archived !== undefined) annotations.archived = input.archived;
+  if (Object.keys(annotations).length === 0) {
+    throw new AntigravityControlError(
+      400,
+      "INVALID_REQUEST",
+      "Provide at least one annotation field to update (title, pinned, starred, or archived)",
+    );
+  }
+  const target = resolveLoopbackAntigravityTarget(input.antigravityLsAddress, input.antigravityCsrfToken);
+  let response: Response;
+  try {
+    response = await fetch(`http://${target.address}/product.v1.ConversationService/UpdateConversation`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "connect-protocol-version": "1",
+        "x-antigravity-csrf-token": target.csrf,
+      },
+      body: JSON.stringify({ conversationId, annotations }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(input.timeoutMs ?? 5_000),
+    });
+  } catch (error: unknown) {
+    const detail = scrubSecrets(error instanceof Error ? error.message : String(error));
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      `Failed to reach Antigravity local language server: ${detail}`,
+    );
+  }
+  if (!response.ok) {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      `Antigravity UpdateConversation returned HTTP ${String(response.status)}`,
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new AntigravityControlError(
+      503,
+      "ANTIGRAVITY_UNAVAILABLE",
+      "Antigravity UpdateConversation returned non-JSON response",
+    );
+  }
+  return parseAntigravityConversationSummary(payload, conversationId, input.title ?? "");
+}

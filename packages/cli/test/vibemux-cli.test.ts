@@ -6,6 +6,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Readable } from "node:stream";
 import { scheduler } from "node:timers/promises";
 import { startDaemonServer } from "@vibemux/daemon";
@@ -2212,6 +2213,129 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         peerServer.closeAllConnections();
       });
       fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("vault status/search and node screen CLI commands work end-to-end with zero secret leakage", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vibemux-cli-wave-e-"));
+    const dataDir = path.join(tempRoot, "daemon");
+    const dbPath = path.join(tempRoot, "nubstack.db");
+    const ciphertextCanary = "Q0lQSEVSVEVYVF9DQ0FOT1RfTEVBSw==";
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, space TEXT NOT NULL, source_id TEXT NOT NULL, latest_at INTEGER NOT NULL);
+        CREATE TABLE items (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, space TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', logical_path TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+        CREATE VIRTUAL TABLE items_fts USING fts5(item_id UNINDEXED, title, body, author_name, source_id, space, logical_path);
+        CREATE TABLE people (person_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, slug TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+        CREATE TABLE secrets (cred_id TEXT PRIMARY KEY, label TEXT NOT NULL, iv_hex TEXT NOT NULL, tag_hex TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL);
+      `);
+      const now = Date.now();
+      db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?)").run("t1", "Mesh Runbook", "ops", "notes", now);
+      db.prepare("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "i1",
+        "t1",
+        "ops",
+        "note",
+        "notes",
+        "VNC Screen Sharing Setup",
+        "Use vnc://mac-studio.local:5900 for Mac screen access.",
+        "ops/vnc.md",
+        now,
+      );
+      db.prepare("INSERT INTO items_fts VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "i1",
+        "VNC Screen Sharing Setup",
+        "Use vnc://mac-studio.local:5900 for Mac screen access.",
+        "Ops",
+        "notes",
+        "ops",
+        "ops/vnc.md",
+      );
+      db.prepare("INSERT INTO people VALUES (?, ?, ?, ?, ?)").run("p1", "Sam", "sam", 0, now);
+      db.prepare("INSERT INTO secrets VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "cred-vnc-key",
+        "VNC Gateway Key",
+        "00112233",
+        "44556677",
+        ciphertextCanary,
+        now,
+        now,
+      );
+    } finally {
+      db.close();
+    }
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+      harnessesOverride: [{ id: "shell", available: true }],
+      nubstackDbPath: dbPath,
+      probeNubstackDaemon: false,
+    });
+
+    try {
+      const vaultStatus = await runJson<{
+        readonly ok: true;
+        readonly available: boolean;
+        readonly itemCount: number;
+        readonly secretCount: number;
+      }>(["vault", "status", "--url", running.url]);
+      expect(vaultStatus.code).toBe(0);
+      expect(vaultStatus.payload.data?.available).toBe(true);
+      expect(vaultStatus.payload.data?.itemCount).toBe(1);
+      expect(vaultStatus.payload.data?.secretCount).toBe(1);
+
+      const vaultSearch = await runJson<{
+        readonly ok: true;
+        readonly available: boolean;
+        readonly items: readonly { readonly id: string; readonly title: string }[];
+        readonly secrets: readonly { readonly credId: string; readonly label: string; readonly pointerTag: string }[];
+      }>(["vault", "search", "VNC", "--url", running.url]);
+      expect(vaultSearch.code).toBe(0);
+      expect(JSON.stringify(vaultSearch.payload)).not.toContain(ciphertextCanary);
+      expect(vaultSearch.payload.data?.items[0]?.id).toBe("i1");
+      expect(vaultSearch.payload.data?.secrets[0]?.credId).toBe("cred-vnc-key");
+      expect(vaultSearch.payload.data?.secrets[0]?.pointerTag).toContain("secret_handle");
+
+      const setScreen = await runJson<{
+        readonly ok: true;
+        readonly nodeId: string;
+        readonly vncUrl: string | null;
+      }>(["node", "screen", "local", "vnc://mac-studio.local:5900", "--url", running.url]);
+      expect(setScreen.code).toBe(0);
+      expect(setScreen.payload.data).toEqual({
+        ok: true,
+        nodeId: "local",
+        vncUrl: "vnc://mac-studio.local:5900",
+      });
+
+      const badScreen = await runJson<{ readonly code?: string }>([
+        "node",
+        "screen",
+        "local",
+        "javascript:alert(1)",
+        "--url",
+        running.url,
+      ]);
+      expect(badScreen.code).toBe(1);
+      expect(badScreen.payload.data?.code).toBe("INVALID_VNC_URL");
+
+      const clearScreen = await runJson<{
+        readonly ok: true;
+        readonly nodeId: string;
+        readonly vncUrl: string | null;
+      }>(["node", "screen", "local", "clear", "--url", running.url]);
+      expect(clearScreen.code).toBe(0);
+      expect(clearScreen.payload.data).toEqual({
+        ok: true,
+        nodeId: "local",
+        vncUrl: null,
+      });
+    } finally {
+      await running.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   }, 30_000);
 });

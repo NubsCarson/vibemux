@@ -682,6 +682,7 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
     public let allowedCapabilities: [String]?
     public let lastSeenAt: Double
     public let hasToken: Bool?
+    public let vncUrl: String?
 
     public init(
         id: String,
@@ -692,7 +693,8 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
         capabilities: [String],
         allowedCapabilities: [String]? = nil,
         lastSeenAt: Double,
-        hasToken: Bool? = nil
+        hasToken: Bool? = nil,
+        vncUrl: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -703,6 +705,7 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
         self.allowedCapabilities = allowedCapabilities
         self.lastSeenAt = lastSeenAt
         self.hasToken = hasToken
+        self.vncUrl = vncUrl
     }
 }
 
@@ -2881,5 +2884,599 @@ public enum InChatSearchMatcher {
         guard total > 0 else { return "0 / 0" }
         let clamped = min(max(activeIndex, 0), total - 1)
         return "\(clamped + 1) / \(total)"
+    }
+}
+
+// MARK: - Wave E: Nubstack Vault, Live Web Preview & Tailscale Proxy, VNC Screen Bridge, Antigravity Control
+
+public struct VaultStatusResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let available: Bool
+    public let daemonListening: Bool
+    public let dbPresent: Bool
+    public let itemCount: Int
+    public let threadCount: Int
+    public let secretCount: Int
+    public let peopleCount: Int
+
+    public init(
+        ok: Bool = true,
+        available: Bool,
+        daemonListening: Bool = false,
+        dbPresent: Bool = false,
+        itemCount: Int = 0,
+        threadCount: Int = 0,
+        secretCount: Int = 0,
+        peopleCount: Int = 0
+    ) {
+        self.ok = ok
+        self.available = available
+        self.daemonListening = daemonListening
+        self.dbPresent = dbPresent
+        self.itemCount = itemCount
+        self.threadCount = threadCount
+        self.secretCount = secretCount
+        self.peopleCount = peopleCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case available
+        case daemonListening
+        case dbPresent
+        case itemCount
+        case threadCount
+        case secretCount
+        case peopleCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        self.daemonListening = try c.decodeIfPresent(Bool.self, forKey: .daemonListening) ?? false
+        self.dbPresent = try c.decodeIfPresent(Bool.self, forKey: .dbPresent) ?? false
+        self.itemCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        self.threadCount = try c.decodeIfPresent(Int.self, forKey: .threadCount) ?? 0
+        self.secretCount = try c.decodeIfPresent(Int.self, forKey: .secretCount) ?? 0
+        self.peopleCount = try c.decodeIfPresent(Int.self, forKey: .peopleCount) ?? 0
+    }
+}
+
+public struct VaultItemRecord: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let snippet: String
+    public let kind: String
+    public let space: String
+    public let sourceId: String
+    public let logicalPath: String
+
+    public var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let pathTrimmed = logicalPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pathTrimmed.isEmpty { return pathTrimmed }
+        return id
+    }
+
+    public var contextPromptLine: String {
+        let cleanSnippet = snippet
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let meta = [space, kind]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "/")
+        let header = meta.isEmpty
+            ? "[Nubstack Vault · \(displayTitle)]"
+            : "[Nubstack Vault · \(displayTitle) (\(meta))]"
+        return cleanSnippet.isEmpty ? header : "\(header) \(cleanSnippet)"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        snippet: String,
+        kind: String,
+        space: String,
+        sourceId: String,
+        logicalPath: String
+    ) {
+        self.id = id
+        self.title = title
+        self.snippet = snippet
+        self.kind = kind
+        self.space = space
+        self.sourceId = sourceId
+        self.logicalPath = logicalPath
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case snippet
+        case kind
+        case space
+        case sourceId
+        case logicalPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.space = try c.decodeIfPresent(String.self, forKey: .space) ?? ""
+        self.sourceId = try c.decodeIfPresent(String.self, forKey: .sourceId) ?? ""
+        self.logicalPath = try c.decodeIfPresent(String.self, forKey: .logicalPath) ?? ""
+    }
+}
+
+public struct VaultSecretRecord: Codable, Sendable, Hashable, Identifiable {
+    public let credId: String
+    public let label: String
+    public let pointerTag: String
+
+    public var id: String { credId }
+
+    public var displayLabel: String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? credId : trimmed
+    }
+
+    public init(credId: String, label: String, pointerTag: String) {
+        self.credId = credId
+        self.label = label
+        self.pointerTag = pointerTag
+    }
+}
+
+public struct VaultSearchResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let available: Bool
+    public let items: [VaultItemRecord]
+    public let secrets: [VaultSecretRecord]
+
+    public init(
+        ok: Bool = true,
+        available: Bool,
+        items: [VaultItemRecord] = [],
+        secrets: [VaultSecretRecord] = []
+    ) {
+        self.ok = ok
+        self.available = available
+        self.items = items
+        self.secrets = secrets
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case available
+        case items
+        case secrets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        self.items = try c.decodeIfPresent([VaultItemRecord].self, forKey: .items) ?? []
+        self.secrets = try c.decodeIfPresent([VaultSecretRecord].self, forKey: .secrets) ?? []
+    }
+}
+
+public enum PendingVaultAttachment: Identifiable, Sendable, Equatable, Hashable {
+    case item(VaultItemRecord)
+    case secret(VaultSecretRecord)
+
+    public var id: String {
+        switch self {
+        case .item(let item): "item:\(item.id)"
+        case .secret(let secret): "secret:\(secret.credId)"
+        }
+    }
+
+    public var isSecret: Bool {
+        if case .secret = self { return true }
+        return false
+    }
+
+    public var chipTitle: String {
+        switch self {
+        case .item(let item): "Vault · \(item.displayTitle)"
+        case .secret(let secret): "Secret · \(secret.displayLabel)"
+        }
+    }
+
+    public var promptLine: String {
+        switch self {
+        case .item(let item): item.contextPromptLine
+        case .secret(let secret): secret.pointerTag
+        }
+    }
+}
+
+public struct NodeScreenResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let nodeId: String
+    public let vncUrl: String?
+
+    public init(ok: Bool = true, nodeId: String, vncUrl: String?) {
+        self.ok = ok
+        self.nodeId = nodeId
+        self.vncUrl = vncUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case nodeId
+        case vncUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.nodeId = try c.decode(String.self, forKey: .nodeId)
+        self.vncUrl = try c.decodeIfPresent(String.self, forKey: .vncUrl)
+    }
+}
+
+public struct PreviewUrlEntry: Codable, Sendable, Hashable, Identifiable {
+    public let url: String
+    public let label: String
+    public let isLoopback: Bool
+    public let proxyPath: String?
+
+    public var id: String { url }
+
+    public init(
+        url: String,
+        label: String,
+        isLoopback: Bool,
+        proxyPath: String? = nil
+    ) {
+        self.url = url
+        self.label = label
+        self.isLoopback = isLoopback
+        self.proxyPath = proxyPath
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case label
+        case isLoopback
+        case proxyPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try c.decode(String.self, forKey: .url)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? self.url
+        self.isLoopback = try c.decodeIfPresent(Bool.self, forKey: .isLoopback) ?? false
+        self.proxyPath = try c.decodeIfPresent(String.self, forKey: .proxyPath)
+    }
+}
+
+public struct PreviewUrlsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let urls: [PreviewUrlEntry]
+
+    public init(ok: Bool = true, sessionId: String, urls: [PreviewUrlEntry] = []) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.urls = urls
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case sessionId
+        case urls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.urls = try c.decodeIfPresent([PreviewUrlEntry].self, forKey: .urls) ?? []
+    }
+}
+
+public struct PreviewSessionResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let token: String
+    public let expiresAt: Double
+
+    public init(ok: Bool = true, token: String, expiresAt: Double) {
+        self.ok = ok
+        self.token = token
+        self.expiresAt = expiresAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case token
+        case expiresAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.token = try c.decode(String.self, forKey: .token)
+        self.expiresAt = try c.decode(Double.self, forKey: .expiresAt)
+    }
+}
+
+public enum AntigravityModelTier: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case flash
+    case pro
+    case flashLite = "flash_lite"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .flash: "Flash"
+        case .pro: "Pro"
+        case .flashLite: "Flash Lite"
+        }
+    }
+}
+
+public struct AntigravityConversationRef: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let runState: String
+
+    public init(id: String, title: String, runState: String) {
+        self.id = id
+        self.title = title
+        self.runState = runState
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case runState
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.runState = try c.decodeIfPresent(String.self, forKey: .runState) ?? ""
+    }
+}
+
+public struct AntigravityCreateResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let conversation: AntigravityConversationRef
+
+    public init(ok: Bool = true, conversation: AntigravityConversationRef) {
+        self.ok = ok
+        self.conversation = conversation
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case conversation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.conversation = try c.decode(AntigravityConversationRef.self, forKey: .conversation)
+    }
+}
+
+public typealias AntigravityUpdateResponse = AntigravityCreateResponse
+
+// MARK: - Strict Web Preview & Remote Screen URL Validation + Tailscale Proxy Resolution
+
+public enum WebPreviewURLValidator {
+    private static let blockedInternalPorts: Set<Int> = [4180, 4290, 4291, 4292, 4390]
+
+    /// Strict `http://` or `https://` allowlist for embedded `WKWebView` navigation.
+    /// Rejects `javascript:`, `file:`, `data:`, `vnc:`, `ftp:`, `about:`, relative URLs, and hostless URLs.
+    public static func validatedHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// Normalizes user-typed URL bar input (`localhost:5173` -> `http://localhost:5173`) while strictly
+    /// blocking any non-`http`/`https` scheme (`javascript:`, `file:`, `data:`, `vnc:`, etc.).
+    public static func normalizedInputHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("://") {
+            return validatedHTTPURL(trimmed)
+        }
+        // Reject explicit schemes without `//` such as `javascript:alert(1)`, `data:text/html,...`, `mailto:...`
+        if let colonIdx = trimmed.firstIndex(of: ":") {
+            let prefix = String(trimmed[..<colonIdx]).lowercased()
+            let remainder = trimmed[trimmed.index(after: colonIdx)...]
+            let isHostPortPrefix = (prefix == "localhost" || prefix == "127.0.0.1")
+                && remainder.first?.isNumber == true
+            if !isHostPortPrefix {
+                return nil
+            }
+            return validatedHTTPURL("http://\(trimmed)")
+        }
+        if trimmed.lowercased().hasPrefix("localhost") || trimmed.hasPrefix("127.0.0.1") {
+            return validatedHTTPURL("http://\(trimmed)")
+        }
+        return nil
+    }
+
+    /// Validates a Mesh Node remote screen URL (`vnc://`, `http://`, or `https://`).
+    public static func validatedScreenURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "vnc" || scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// True when the screen URL is an `http://` or `https://` noVNC URL that renders inside `WebPreviewPaneView`.
+    public static func isEmbeddedNoVNCURL(_ raw: String) -> Bool {
+        validatedHTTPURL(raw) != nil
+    }
+
+    /// Resolves a detected `PreviewUrlEntry` to the concrete URL to load in `WKWebView`.
+    /// When the client is connected remotely (Tailscale / LAN) and the entry exposes a loopback `proxyPath`,
+    /// routes through `<daemonBaseURL><proxyPath>?pt=<previewToken>`.
+    public static func resolvePreviewURL(
+        entry: PreviewUrlEntry,
+        daemonBaseURL: String,
+        previewToken: String?
+    ) -> URL? {
+        let isRemoteClient = !DaemonConnectionConfig.isLoopbackURL(daemonBaseURL)
+        if isRemoteClient,
+           entry.isLoopback,
+           let proxyPath = entry.proxyPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           proxyPath.hasPrefix("/preview/"),
+           !proxyPath.contains("?"),
+           !proxyPath.contains("#")
+        {
+            return buildProxiedURL(daemonBaseURL: daemonBaseURL, proxyPath: proxyPath, previewToken: previewToken)
+        }
+        return validatedHTTPURL(entry.url)
+    }
+
+    /// Resolves a manually entered URL for `WKWebView`, transparently proxying loopback dev-server URLs
+    /// (`localhost:PORT` / `127.0.0.1:PORT`) over Tailscale / LAN when connected to a remote Mac daemon.
+    public static func resolveManualPreviewURL(
+        _ raw: String,
+        daemonBaseURL: String,
+        previewToken: String?
+    ) -> URL? {
+        guard let url = normalizedInputHTTPURL(raw) else { return nil }
+        let isRemoteClient = !DaemonConnectionConfig.isLoopbackURL(daemonBaseURL)
+        guard isRemoteClient,
+              let host = url.host?.lowercased(),
+              (host == "localhost" || host == "127.0.0.1"),
+              let port = url.port,
+              (1024 ... 65535).contains(port),
+              !blockedInternalPorts.contains(port),
+              let token = previewToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty
+        else {
+            return url
+        }
+        let daemonPort = URL(string: DaemonConnectionConfig.normalizeBaseURL(daemonBaseURL))?.port
+        if daemonPort == port {
+            return url
+        }
+        let rawPath = url.path.isEmpty ? "/" : url.path
+        let normalizedPath = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
+        let proxyPath = "/preview/\(port)\(normalizedPath)"
+        return buildProxiedURL(
+            daemonBaseURL: daemonBaseURL,
+            proxyPath: proxyPath,
+            previewToken: token,
+            extraQuery: url.query
+        )
+    }
+
+    private static func buildProxiedURL(
+        daemonBaseURL: String,
+        proxyPath: String,
+        previewToken: String?,
+        extraQuery: String? = nil
+    ) -> URL? {
+        let base = DaemonConnectionConfig.normalizeBaseURL(daemonBaseURL)
+        guard var components = URLComponents(string: base + proxyPath) else {
+            return nil
+        }
+        var items: [URLQueryItem] = []
+        if let extraQuery, !extraQuery.isEmpty,
+           let parsedExtra = URLComponents(string: "http://example.invalid/?\(extraQuery)")?.queryItems
+        {
+            items.append(contentsOf: parsedExtra.filter { $0.name != "pt" })
+        }
+        if let token = previewToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            items.append(URLQueryItem(name: "pt", value: token))
+        }
+        if !items.isEmpty {
+            components.queryItems = items
+        }
+        guard let finalURL = components.url else { return nil }
+        return validatedHTTPURL(finalURL.absoluteString)
+    }
+}
+
+public enum VaultTriggerDetector {
+    /// Detects a trailing `@vault` or `@nubstack` trigger in a composer draft and returns the live query text.
+    /// Returns `nil` when no active vault trigger is present at the end of the draft.
+    public static func extractTriggerQuery(from draft: String) -> String? {
+        guard let range = trailingTriggerRange(in: draft) else { return nil }
+        let matched = String(draft[range])
+        let lower = matched.lowercased()
+        let rawQuery: String
+        if lower.hasPrefix("@nubstack") {
+            rawQuery = String(matched.dropFirst("@nubstack".count))
+        } else if lower.hasPrefix("@vault") {
+            rawQuery = String(matched.dropFirst("@vault".count))
+        } else {
+            return nil
+        }
+        return rawQuery.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Removes the trailing `@vault ...` / `@nubstack ...` trigger token after an item or secret is picked.
+    public static func strippingTrailingTrigger(from draft: String) -> String {
+        guard let range = trailingTriggerRange(in: draft) else { return draft }
+        var updated = draft
+        updated.removeSubrange(range)
+        return updated.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func trailingTriggerRange(in draft: String) -> Range<String.Index>? {
+        let lower = draft.lowercased()
+        let prefixes = ["@vault", "@nubstack"]
+        var bestStart: String.Index?
+
+        for prefix in prefixes {
+            var searchEnd = lower.endIndex
+            while let found = lower.range(of: prefix, options: .backwards, range: lower.startIndex ..< searchEnd) {
+                let validBoundary: Bool = {
+                    if found.lowerBound == lower.startIndex { return true }
+                    let prev = lower[lower.index(before: found.lowerBound)]
+                    return prev.isWhitespace
+                }()
+                let tail = lower[found.upperBound...]
+                let validFollowing = tail.isEmpty || tail.first?.isWhitespace == true
+                if validBoundary && validFollowing && !tail.contains("\n") && tail.count <= 48 {
+                    if bestStart == nil || found.lowerBound > bestStart! {
+                        bestStart = found.lowerBound
+                    }
+                    break
+                }
+                searchEnd = found.lowerBound
+            }
+        }
+
+        guard let start = bestStart else { return nil }
+        return start ..< draft.endIndex
     }
 }

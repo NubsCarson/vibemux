@@ -7,10 +7,17 @@ import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   type AttachmentRecord,
   type ComposerRouteGroup,
+  type PendingVaultChip,
   type TerminalViewMode,
+  type VaultItemRecord,
+  type VaultSecretRecord,
+  extractVaultMentionTrigger,
   formatAttachmentBytes,
   formatAttachmentPromptLines,
+  formatVaultContextPromptLines,
+  stripVaultMentionTrigger,
 } from "../types.ts";
+import { VaultPickerPopover } from "./VaultPickerPopover.tsx";
 import { VoiceModePanel } from "./VoiceModePanel.tsx";
 
 const ATTACHMENT_ACCEPT_ATTR = ALLOWED_ATTACHMENT_MIME_TYPES.join(",");
@@ -99,6 +106,47 @@ function AttachmentChipsStrip({ attachments, uploading, onRemove }: AttachmentCh
   );
 }
 
+interface VaultChipsStripProps {
+  readonly chips: readonly PendingVaultChip[];
+  readonly onRemove: (chipKey: string) => void;
+}
+
+function VaultChipsStrip({ chips, onRemove }: VaultChipsStripProps) {
+  if (chips.length === 0) return null;
+  return (
+    <ul aria-label="Attached Vault context" className="mb-1.5 flex flex-wrap items-center gap-1.5">
+      {chips.map((chip) => {
+        const isSecret = chip.kind === "secret";
+        const displayLabel = isSecret ? `Secret: ${chip.label}` : `Vault: ${chip.title}`;
+        return (
+          <li
+            key={chip.key}
+            className={cn(
+              "inline-flex max-w-full items-center gap-1.5 rounded-full border py-0.5 pr-1.5 pl-2.5 font-mono text-xs",
+              isSecret
+                ? "border-warn/30 bg-warn/12 text-warn"
+                : "border-info/30 bg-info/12 text-foreground",
+            )}
+          >
+            <span className="max-w-52 truncate">{displayLabel}</span>
+            <button
+              type="button"
+              aria-label={`Remove ${displayLabel}`}
+              onClick={() => onRemove(chip.key)}
+              className={cn(
+                focusRing,
+                "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-destructive",
+              )}
+            >
+              ×
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function resolveLiveVoiceButtonClass(panelOpen: boolean, voicePhase: VoicePhase): string {
   switch (voicePhase) {
     case "VoiceLiveListening":
@@ -165,6 +213,7 @@ interface ComposerToolbarProps {
   readonly isDictating: boolean;
   readonly liveVoiceRunning: boolean;
   readonly showLiveVoicePanel: boolean;
+  readonly vaultOpen: boolean;
   readonly steerMode: boolean;
   readonly uploadingAttachment: boolean;
   readonly canSubmit: boolean;
@@ -172,6 +221,7 @@ interface ComposerToolbarProps {
   readonly defaultTargetLabel: string;
   readonly onChangeTarget: (target: string) => void;
   readonly onAttachClick: () => void;
+  readonly onToggleVault: () => void;
   readonly onDictateClick: () => void;
   readonly onToggleLiveVoice: () => void;
   readonly onToggleSteer: () => void;
@@ -185,6 +235,7 @@ function ComposerToolbar({
   isDictating,
   liveVoiceRunning,
   showLiveVoicePanel,
+  vaultOpen,
   steerMode,
   uploadingAttachment,
   canSubmit,
@@ -192,12 +243,13 @@ function ComposerToolbar({
   defaultTargetLabel,
   onChangeTarget,
   onAttachClick,
+  onToggleVault,
   onDictateClick,
   onToggleLiveVoice,
   onToggleSteer,
 }: ComposerToolbarProps) {
   return (
-    <div className="flex items-center justify-between gap-1 border-t border-foreground/8 pt-2 sm:gap-2">
+    <div className="flex flex-wrap items-center justify-between gap-1 border-t border-foreground/8 pt-2 sm:gap-2">
       <div className="relative inline-flex min-w-0 shrink items-center">
         <select
           aria-label="Mention target"
@@ -205,7 +257,7 @@ function ComposerToolbar({
           onChange={(event) => onChangeTarget(event.target.value)}
           className={cn(
             focusRing,
-            "h-11 max-w-20 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-5 pl-2 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:max-w-52 sm:pr-7 sm:pl-3",
+            "h-11 max-w-16 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-4 pl-2 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:max-w-52 sm:pr-7 sm:pl-3",
           )}
         >
           <option value="">{defaultTargetLabel}</option>
@@ -229,13 +281,13 @@ function ComposerToolbar({
           strokeWidth="1.6"
           strokeLinecap="round"
           strokeLinejoin="round"
-          className="pointer-events-none absolute right-1.5 size-3 text-muted-foreground sm:right-2.5"
+          className="pointer-events-none absolute right-1 size-3 text-muted-foreground sm:right-2.5"
         >
           <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
         </svg>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
         <button
           type="button"
           aria-label="Attach image or file"
@@ -244,7 +296,7 @@ function ComposerToolbar({
           onClick={onAttachClick}
           className={cn(
             focusRing,
-            "inline-flex h-11 w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-transparent text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/8 hover:text-foreground disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
+            "inline-flex h-11 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-transparent text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/8 hover:text-foreground disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
           )}
         >
           <svg
@@ -266,6 +318,40 @@ function ComposerToolbar({
 
         <button
           type="button"
+          aria-label="Vault"
+          aria-pressed={vaultOpen}
+          disabled={!isConnLive}
+          title="Attach Nubstack Vault memory or safe secret pointer (@vault)"
+          onClick={onToggleVault}
+          className={cn(
+            focusRing,
+            "inline-flex h-11 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border text-xs font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
+            vaultOpen
+              ? "border-info/30 bg-info/15 text-info"
+              : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+          )}
+        >
+          <svg
+            aria-hidden
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="size-3.5 shrink-0"
+          >
+            <rect x="2.5" y="3" width="11" height="10" rx="2" />
+            <circle cx="8" cy="8" r="2" />
+            <path d="M8 6V5M8 11v-1M10 8h1M5 8h1" />
+          </svg>
+          <span className="hidden sm:inline">Vault</span>
+        </button>
+
+        <button
+          type="button"
           aria-label="Dictate"
           aria-pressed={isDictating}
           disabled={!isConnLive || liveVoiceRunning}
@@ -273,7 +359,7 @@ function ComposerToolbar({
           onClick={onDictateClick}
           className={cn(
             focusRing,
-            "inline-flex h-11 w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border text-xs font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
+            "inline-flex h-11 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border text-xs font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
             isDictating
               ? "border-ok/30 bg-ok/15 text-ok"
               : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
@@ -310,7 +396,7 @@ function ComposerToolbar({
           onClick={onToggleLiveVoice}
           className={cn(
             focusRing,
-            "inline-flex h-11 w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border text-xs font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
+            "inline-flex h-11 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border text-xs font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-auto sm:px-2.5",
             resolveLiveVoiceButtonClass(showLiveVoicePanel, voicePhase),
           )}
         >
@@ -479,6 +565,124 @@ function ComposerVoiceSection({
   );
 }
 
+interface ComposerErrorAlertsProps {
+  readonly dictateError: string | null;
+  readonly attachmentError: string | null;
+  readonly onDismissDictate: () => void;
+  readonly onDismissAttachment: () => void;
+}
+
+function ComposerErrorAlerts({
+  dictateError,
+  attachmentError,
+  onDismissDictate,
+  onDismissAttachment,
+}: ComposerErrorAlertsProps) {
+  return (
+    <>
+      {dictateError ? (
+        <Alert
+          variant="warn"
+          className="mb-2 flex items-center justify-between gap-2 py-1.5 text-xs"
+        >
+          <span className="min-w-0 flex-1">{dictateError}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 rounded-full px-2 text-xs hover:bg-foreground/8"
+            onClick={onDismissDictate}
+          >
+            Dismiss
+          </Button>
+        </Alert>
+      ) : null}
+
+      {attachmentError ? (
+        <Alert
+          variant="destructive"
+          className="mb-2 flex items-center justify-between gap-2 py-1.5 text-xs"
+        >
+          <span className="min-w-0 flex-1">{attachmentError}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 rounded-full px-2 text-xs hover:bg-foreground/8"
+            onClick={onDismissAttachment}
+          >
+            Dismiss
+          </Button>
+        </Alert>
+      ) : null}
+    </>
+  );
+}
+
+function collectPastedFiles(event: ClipboardEvent<HTMLTextAreaElement>): File[] {
+  const pastedFiles: File[] = [];
+  if (event.clipboardData.files.length > 0) {
+    for (const file of Array.from(event.clipboardData.files)) {
+      pastedFiles.push(file);
+    }
+  } else if (event.clipboardData.items.length > 0) {
+    for (const item of Array.from(event.clipboardData.items)) {
+      if (item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) pastedFiles.push(file);
+      }
+    }
+  }
+  return pastedFiles;
+}
+
+async function uploadComposerFiles(
+  store: ControlPlaneStore,
+  sessionId: string,
+  files: readonly File[],
+): Promise<void> {
+  for (const file of files) {
+    const mimeType = resolveFileMimeType(file);
+    const bytes = await readFileAsBytes(file);
+    await store.uploadAttachment(sessionId, {
+      filename: file.name || "attachment.png",
+      mimeType,
+      bytes,
+    });
+  }
+}
+
+function resolveComposerPlaceholder(
+  dragActive: boolean,
+  isDictating: boolean,
+  resolvedTarget: string,
+  targetPlaceholder: string,
+): string {
+  if (dragActive) return "Drop image or file to attach...";
+  if (isDictating) return "Listening for dictation… click Mic to insert into composer";
+  if (resolvedTarget) return `Message ${resolvedTarget}...`;
+  return `Message ${targetPlaceholder}, @vault, or @mention an agent...`;
+}
+
+function buildCombinedComposerText(
+  prompt: string,
+  resolvedTarget: string,
+  attachments: readonly AttachmentRecord[],
+  vaultChips: readonly PendingVaultChip[],
+): string {
+  const trimmed = prompt.trim();
+  const attachmentLines = formatAttachmentPromptLines(attachments);
+  const vaultLines = formatVaultContextPromptLines(vaultChips);
+  if (!trimmed && !attachmentLines && !vaultLines) return "";
+  const prefixed =
+    trimmed.length > 0
+      ? resolvedTarget && !trimmed.startsWith("@")
+        ? `${resolvedTarget} ${trimmed}`
+        : trimmed
+      : resolvedTarget;
+  return [prefixed, attachmentLines, vaultLines].filter((part) => part.length > 0).join("\n");
+}
+
 export interface SessionComposerAreaProps {
   readonly sessionId: string;
   readonly routeGroups: readonly ComposerRouteGroup[];
@@ -506,6 +710,9 @@ export function SessionComposerArea({
   const [target, setTarget] = useState("");
   const [steerMode, setSteerMode] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultQuery, setVaultQuery] = useState("");
+  const [dismissedMentionToken, setDismissedMentionToken] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const allRouteValues = routeGroups.flatMap((group) => group.options.map((opt) => opt.value));
@@ -516,39 +723,22 @@ export function SessionComposerArea({
   const liveVoiceRunning = isLiveVoice(voicePhase);
   const showLiveVoicePanel = state.liveVoiceOpen || liveVoiceRunning;
   const attachments = state.pendingAttachmentsBySession[sessionId] ?? [];
+  const vaultChips = state.pendingVaultChipsBySession[sessionId] ?? [];
+  const selectedVaultItemIds = new Set(
+    vaultChips.filter((chip) => chip.kind === "item").map((chip) => chip.id),
+  );
+  const selectedVaultSecretIds = new Set(
+    vaultChips.filter((chip) => chip.kind === "secret").map((chip) => chip.credId),
+  );
   const uploadingAttachment = state.attachmentUploadingBySession[sessionId] === true;
   const attachmentError = state.attachmentErrorBySession[sessionId] ?? null;
   const targetPlaceholder = placeholderSessionLabel ?? sessionId;
 
-  async function uploadFiles(files: readonly File[]) {
-    for (const file of files) {
-      const mimeType = resolveFileMimeType(file);
-      const bytes = await readFileAsBytes(file);
-      await store.uploadAttachment(sessionId, {
-        filename: file.name || "attachment.png",
-        mimeType,
-        bytes,
-      });
-    }
-  }
-
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const pastedFiles: File[] = [];
-    if (event.clipboardData.files.length > 0) {
-      for (const file of Array.from(event.clipboardData.files)) {
-        pastedFiles.push(file);
-      }
-    } else if (event.clipboardData.items.length > 0) {
-      for (const item of Array.from(event.clipboardData.items)) {
-        if (item.kind === "file") {
-          const file = item.getAsFile();
-          if (file) pastedFiles.push(file);
-        }
-      }
-    }
+    const pastedFiles = collectPastedFiles(event);
     if (pastedFiles.length === 0) return;
     event.preventDefault();
-    void uploadFiles(pastedFiles);
+    void uploadComposerFiles(store, sessionId, pastedFiles);
   }
 
   function handleDragOver(event: DragEvent<HTMLFormElement>) {
@@ -567,30 +757,63 @@ export function SessionComposerArea({
     setDragActive(false);
     const files = Array.from(event.dataTransfer.files);
     if (files.length === 0) return;
-    void uploadFiles(files);
+    void uploadComposerFiles(store, sessionId, files);
+  }
+
+  function handlePromptChange(nextPrompt: string) {
+    setPrompt(nextPrompt);
+    const trigger = extractVaultMentionTrigger(nextPrompt);
+    if (trigger && isConnLive) {
+      const token = nextPrompt.slice(trigger.tokenStart, trigger.tokenEnd);
+      if (dismissedMentionToken !== token) {
+        setVaultOpen(true);
+        setVaultQuery(trigger.query);
+        void store.searchVault(trigger.query);
+      }
+    } else if (dismissedMentionToken !== null) {
+      setDismissedMentionToken(null);
+    }
+  }
+
+  function applyVaultSelection(attach: () => void) {
+    attach();
+    const trigger = extractVaultMentionTrigger(prompt);
+    if (trigger) setPrompt(stripVaultMentionTrigger(prompt, trigger));
+    setVaultOpen(false);
+  }
+
+  function handleCloseVault() {
+    const trigger = extractVaultMentionTrigger(prompt);
+    if (trigger) {
+      setDismissedMentionToken(prompt.slice(trigger.tokenStart, trigger.tokenEnd));
+    }
+    setVaultOpen(false);
+  }
+
+  function handleToggleVault() {
+    if (vaultOpen) {
+      handleCloseVault();
+      return;
+    }
+    setDismissedMentionToken(null);
+    setVaultOpen(true);
+    setVaultQuery("");
+    void store.searchVault("");
   }
 
   async function dispatch() {
-    const trimmed = prompt.trim();
-    const attachmentLines = formatAttachmentPromptLines(attachments);
-    if (!trimmed && !attachmentLines) return;
-    const prefixed =
-      trimmed.length > 0
-        ? resolvedTarget && !trimmed.startsWith("@")
-          ? `${resolvedTarget} ${trimmed}`
-          : trimmed
-        : resolvedTarget;
-    const combined =
-      prefixed && attachmentLines
-        ? `${prefixed}\n${attachmentLines}`
-        : attachmentLines || prefixed;
+    const combined = buildCombinedComposerText(prompt, resolvedTarget, attachments, vaultChips);
+    if (!combined) return;
     if (showLiveVoicePanel && state.autoSpeakReplies) {
       store.registerVoiceTurnForReply(sessionId);
     }
     const ok = await onSend(combined, steerMode);
     if (ok) {
       setPrompt("");
+      setVaultOpen(false);
+      setDismissedMentionToken(null);
       store.clearPendingAttachments(sessionId);
+      store.clearPendingVaultChips(sessionId);
       if (steerMode) setSteerMode(false);
     }
   }
@@ -623,40 +846,33 @@ export function SessionComposerArea({
         }}
       />
 
-      {state.dictateError ? (
-        <Alert
-          variant="warn"
-          className="mb-2 flex items-center justify-between gap-2 py-1.5 text-xs"
-        >
-          <span className="min-w-0 flex-1">{state.dictateError}</span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 shrink-0 rounded-full px-2 text-xs hover:bg-foreground/8"
-            onClick={() => store.clearDictateError()}
-          >
-            Dismiss
-          </Button>
-        </Alert>
-      ) : null}
+      <ComposerErrorAlerts
+        dictateError={state.dictateError}
+        attachmentError={attachmentError}
+        onDismissDictate={() => store.clearDictateError()}
+        onDismissAttachment={() => store.clearAttachmentError(sessionId)}
+      />
 
-      {attachmentError ? (
-        <Alert
-          variant="destructive"
-          className="mb-2 flex items-center justify-between gap-2 py-1.5 text-xs"
-        >
-          <span className="min-w-0 flex-1">{attachmentError}</span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 shrink-0 rounded-full px-2 text-xs hover:bg-foreground/8"
-            onClick={() => store.clearAttachmentError(sessionId)}
-          >
-            Dismiss
-          </Button>
-        </Alert>
+      {vaultOpen ? (
+        <VaultPickerPopover
+          query={vaultQuery}
+          loading={state.vaultSearchLoading}
+          result={state.vaultSearchResult}
+          error={state.vaultSearchError}
+          selectedItemIds={selectedVaultItemIds}
+          selectedSecretIds={selectedVaultSecretIds}
+          onQueryChange={(next) => {
+            setVaultQuery(next);
+            void store.searchVault(next);
+          }}
+          onSelectItem={(item: VaultItemRecord) =>
+            applyVaultSelection(() => store.addPendingVaultItem(sessionId, item))
+          }
+          onSelectSecret={(secret: VaultSecretRecord) =>
+            applyVaultSelection(() => store.addPendingVaultSecret(sessionId, secret))
+          }
+          onClose={handleCloseVault}
+        />
       ) : null}
 
       <form
@@ -682,7 +898,7 @@ export function SessionComposerArea({
           onChange={(event) => {
             const files = event.target.files ? Array.from(event.target.files) : [];
             event.target.value = "";
-            if (files.length > 0) void uploadFiles(files);
+            if (files.length > 0) void uploadComposerFiles(store, sessionId, files);
           }}
         />
 
@@ -692,10 +908,15 @@ export function SessionComposerArea({
           onRemove={(attachmentId) => store.removePendingAttachment(sessionId, attachmentId)}
         />
 
+        <VaultChipsStrip
+          chips={vaultChips}
+          onRemove={(chipKey) => store.removePendingVaultChip(sessionId, chipKey)}
+        />
+
         <Textarea
           aria-label="Send command or @mention prompt"
           value={prompt}
-          onChange={(event) => setPrompt(event.target.value)}
+          onChange={(event) => handlePromptChange(event.target.value)}
           onPaste={handlePaste}
           onKeyDown={(event) => {
             if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -703,15 +924,12 @@ export function SessionComposerArea({
               event.currentTarget.form?.requestSubmit();
             }
           }}
-          placeholder={
-            dragActive
-              ? "Drop image or file to attach..."
-              : isDictating
-                ? "Listening for dictation… click Mic to insert into composer"
-                : resolvedTarget
-                  ? `Message ${resolvedTarget}...`
-                  : `Message ${targetPlaceholder} or @mention an agent...`
-          }
+          placeholder={resolveComposerPlaceholder(
+            dragActive,
+            isDictating,
+            resolvedTarget,
+            targetPlaceholder,
+          )}
           rows={2}
           className="min-h-11 resize-none border-0 bg-transparent px-1 py-0.5 font-mono text-sm placeholder:text-muted-foreground/60 focus-visible:ring-0 focus-visible:ring-offset-0"
         />
@@ -724,13 +942,15 @@ export function SessionComposerArea({
           isDictating={isDictating}
           liveVoiceRunning={liveVoiceRunning}
           showLiveVoicePanel={showLiveVoicePanel}
+          vaultOpen={vaultOpen}
           steerMode={steerMode}
           uploadingAttachment={uploadingAttachment}
-          canSubmit={prompt.trim().length > 0 || attachments.length > 0}
+          canSubmit={prompt.trim().length > 0 || attachments.length > 0 || vaultChips.length > 0}
           busy={busy}
           defaultTargetLabel={defaultTargetLabel}
           onChangeTarget={setTarget}
           onAttachClick={() => fileInputRef.current?.click()}
+          onToggleVault={handleToggleVault}
           onDictateClick={handleDictateClick}
           onToggleLiveVoice={() => store.toggleLiveVoiceMode()}
           onToggleSteer={() => setSteerMode((prev) => !prev)}

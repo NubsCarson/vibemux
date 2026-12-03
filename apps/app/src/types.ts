@@ -372,7 +372,127 @@ export interface MeshNodeRecord {
   readonly allowedCapabilities?: readonly string[];
   readonly lastSeenAt: number;
   readonly hasToken?: boolean;
+  readonly vncUrl?: string;
 }
+
+export type NodeScreenUpdateOutcome =
+  | { readonly ok: true; readonly nodeId: string; readonly vncUrl: string | null }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface PreviewUrlEntry {
+  readonly url: string;
+  readonly label: string;
+  readonly isLoopback: boolean;
+  readonly proxyPath?: string;
+}
+
+export interface PreviewUrlsResponse {
+  readonly sessionId: string;
+  readonly urls: readonly PreviewUrlEntry[];
+}
+
+export interface PreviewSessionResult {
+  readonly token: string;
+  readonly expiresAt: number;
+}
+
+export type PreviewSessionOutcome =
+  | { readonly ok: true; readonly session: PreviewSessionResult }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface VaultStatusResponse {
+  readonly available: boolean;
+  readonly daemonListening: boolean;
+  readonly dbPresent: boolean;
+  readonly itemCount: number;
+  readonly threadCount: number;
+  readonly secretCount: number;
+  readonly peopleCount: number;
+}
+
+export interface VaultItemRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly kind: string;
+  readonly space: string;
+  readonly sourceId: string;
+  readonly logicalPath: string;
+}
+
+export interface VaultSecretRecord {
+  readonly credId: string;
+  readonly label: string;
+  readonly pointerTag: string;
+}
+
+export interface VaultSearchResponse {
+  readonly available: boolean;
+  readonly items: readonly VaultItemRecord[];
+  readonly secrets: readonly VaultSecretRecord[];
+}
+
+export type PendingVaultChip =
+  | {
+      readonly kind: "item";
+      readonly key: string;
+      readonly id: string;
+      readonly title: string;
+      readonly snippet: string;
+      readonly space: string;
+      readonly logicalPath: string;
+    }
+  | {
+      readonly kind: "secret";
+      readonly key: string;
+      readonly credId: string;
+      readonly label: string;
+      readonly pointerTag: string;
+    };
+
+export type AntigravityModelTier = "flash" | "pro" | "flash_lite";
+
+export interface AntigravityConversationRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly runState: string;
+}
+
+export interface AntigravityCreateRequest {
+  readonly prompt: string;
+  readonly title?: string;
+  readonly model?: AntigravityModelTier;
+  readonly tags?: readonly string[];
+}
+
+export interface AntigravityUpdateRequest {
+  readonly title?: string;
+  readonly pinned?: boolean;
+  readonly starred?: boolean;
+  readonly archived?: boolean;
+}
+
+export type AntigravityConversationOutcome =
+  | { readonly ok: true; readonly conversation: AntigravityConversationRecord }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
 
 export interface PairPeerRequest {
   readonly pairingUrl: string;
@@ -726,6 +846,24 @@ export interface ControlPlaneTransport {
     host: string,
     kind?: NodeBootstrapKind,
   ) => Promise<NodeBootstrapScriptOutcome>;
+  readonly setNodeScreenUrl?: (
+    nodeId: string,
+    vncUrl: string | null,
+  ) => Promise<NodeScreenUpdateOutcome>;
+  readonly fetchSessionPreviewUrls?: (sessionId: string) => Promise<PreviewUrlsResponse | null>;
+  readonly createPreviewSession?: () => Promise<PreviewSessionOutcome>;
+  readonly fetchVaultStatus?: () => Promise<VaultStatusResponse | null>;
+  readonly searchVault?: (
+    query: string,
+    options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+  ) => Promise<VaultSearchResponse | null>;
+  readonly createAntigravityChat?: (
+    request: AntigravityCreateRequest,
+  ) => Promise<AntigravityConversationOutcome>;
+  readonly updateAntigravityChat?: (
+    id: string,
+    request: AntigravityUpdateRequest,
+  ) => Promise<AntigravityConversationOutcome>;
   readonly fetchPosture?: () => Promise<SafetyPosture | null>;
   readonly updatePosture?: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
   readonly fetchConfig?: () => Promise<ConfigResponse | null>;
@@ -988,6 +1126,7 @@ function parseNode(raw: Record<string, unknown>): MeshNodeRecord {
   const id = readString(raw, "id");
   const allowedCapabilities = readOptionalStringArray(raw, "allowedCapabilities");
   const hasToken = typeof raw.hasToken === "boolean" ? raw.hasToken : undefined;
+  const vncUrl = readString(raw, "vncUrl").trim();
   return {
     id,
     name: readString(raw, "name", id),
@@ -998,6 +1137,7 @@ function parseNode(raw: Record<string, unknown>): MeshNodeRecord {
     ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
     lastSeenAt: readNumber(raw, "lastSeenAt"),
     ...(hasToken !== undefined ? { hasToken } : {}),
+    ...(vncUrl ? { vncUrl } : {}),
   };
 }
 
@@ -2382,4 +2522,380 @@ export function parseNodeBootstrapScript(
       notes: readStringArray(input, "notes"),
     },
   };
+}
+
+export type PreviewUrlValidation =
+  | { readonly ok: true; readonly url: string }
+  | { readonly ok: false; readonly error: string };
+
+export function normalizePreviewUrl(raw: string): PreviewUrlValidation {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter an http:// or https:// URL to preview" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid URL — include http:// or https://" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: `Blocked protocol "${parsed.protocol}" — only http:// and https:// URLs are allowed`,
+    };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "Preview URL must include a hostname" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function isHttpPreviewUrl(raw: string): boolean {
+  return normalizePreviewUrl(raw).ok;
+}
+
+export function isVncSchemeUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "vnc:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export type NodeScreenUrlValidation =
+  | { readonly ok: true; readonly url: string | null }
+  | { readonly ok: false; readonly error: string };
+
+export function validateNodeScreenUrl(raw: string): NodeScreenUrlValidation {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, url: null };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid screen URL — use vnc://, http://, or https://" };
+  }
+  if (parsed.protocol !== "vnc:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: `Unsupported protocol "${parsed.protocol}" — use vnc://, http://, or https://`,
+    };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "Screen URL must include a hostname" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function isLoopbackOrigin(origin: string): boolean {
+  const trimmed = origin.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "0.0.0.0";
+  } catch {
+    return true;
+  }
+}
+
+function isSafePreviewProxyPath(proxyPath: string): boolean {
+  return /^\/preview\/\d{4,5}\/(?:[^\s?#]*)$/.test(proxyPath);
+}
+
+export function resolvePreviewIframeUrl(
+  entry: PreviewUrlEntry,
+  clientOrigin: string,
+  previewToken?: string | null,
+): { readonly iframeUrl: string; readonly proxied: boolean } {
+  const normalized = normalizePreviewUrl(entry.url);
+  const directUrl = normalized.ok ? normalized.url : entry.url;
+  if (
+    entry.isLoopback &&
+    entry.proxyPath &&
+    isSafePreviewProxyPath(entry.proxyPath) &&
+    !isLoopbackOrigin(clientOrigin)
+  ) {
+    const base = clientOrigin.replace(/\/+$/g, "");
+    const tokenSuffix = previewToken?.trim()
+      ? `?pt=${encodeURIComponent(previewToken.trim())}`
+      : "";
+    return {
+      iframeUrl: `${base}${entry.proxyPath}${tokenSuffix}`,
+      proxied: true,
+    };
+  }
+  return { iframeUrl: directUrl, proxied: false };
+}
+
+export function parseVaultStatus(input: unknown): VaultStatusResponse | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  return {
+    available: readBoolean(input, "available"),
+    daemonListening: readBoolean(input, "daemonListening"),
+    dbPresent: readBoolean(input, "dbPresent"),
+    itemCount: Math.max(0, Math.round(readNumber(input, "itemCount"))),
+    threadCount: Math.max(0, Math.round(readNumber(input, "threadCount"))),
+    secretCount: Math.max(0, Math.round(readNumber(input, "secretCount"))),
+    peopleCount: Math.max(0, Math.round(readNumber(input, "peopleCount"))),
+  };
+}
+
+function parseVaultItemRecord(raw: Record<string, unknown>): VaultItemRecord | null {
+  const id = readString(raw, "id").trim();
+  if (!id) return null;
+  return {
+    id,
+    title: readString(raw, "title", id),
+    snippet: readString(raw, "snippet"),
+    kind: readString(raw, "kind", "note"),
+    space: readString(raw, "space"),
+    sourceId: readString(raw, "sourceId"),
+    logicalPath: readString(raw, "logicalPath"),
+  };
+}
+
+function parseVaultSecretRecord(raw: Record<string, unknown>): VaultSecretRecord | null {
+  const credId = readString(raw, "credId").trim();
+  const label = readString(raw, "label").trim();
+  if (!credId || !label) return null;
+  const fallbackTag = `[Nubstack Secret: ${label} (cred_id: ${credId}) — resolve via nubstack MCP secret_handle; never print raw secret]`;
+  return {
+    credId,
+    label,
+    pointerTag: readString(raw, "pointerTag", fallbackTag),
+  };
+}
+
+export function parseVaultSearch(input: unknown): VaultSearchResponse | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  const items: VaultItemRecord[] = [];
+  if (Array.isArray(input.items)) {
+    for (const item of input.items) {
+      if (!isRecord(item)) continue;
+      const parsed = parseVaultItemRecord(item);
+      if (parsed) items.push(parsed);
+    }
+  }
+  const secrets: VaultSecretRecord[] = [];
+  if (Array.isArray(input.secrets)) {
+    for (const secret of input.secrets) {
+      if (!isRecord(secret)) continue;
+      const parsed = parseVaultSecretRecord(secret);
+      if (parsed) secrets.push(parsed);
+    }
+  }
+  return {
+    available: readBoolean(input, "available"),
+    items,
+    secrets,
+  };
+}
+
+export function parseNodeScreenUpdate(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): NodeScreenUpdateOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected node screen response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to update node screen URL",
+    };
+  }
+  const nodeId = readString(input, "nodeId").trim();
+  if (!nodeId) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Node screen response missing nodeId",
+    };
+  }
+  const rawUrl = readNullableString(input, "vncUrl");
+  return {
+    ok: true,
+    nodeId,
+    vncUrl: rawUrl && rawUrl.trim().length > 0 ? rawUrl.trim() : null,
+  };
+}
+
+function parsePreviewUrlEntry(raw: Record<string, unknown>): PreviewUrlEntry | null {
+  const url = readString(raw, "url").trim();
+  const normalized = normalizePreviewUrl(url);
+  if (!normalized.ok) return null;
+  const label = readString(raw, "label").trim() || new URL(normalized.url).host;
+  const proxyPath = readString(raw, "proxyPath").trim();
+  return {
+    url: normalized.url,
+    label,
+    isLoopback: readBoolean(raw, "isLoopback"),
+    ...(proxyPath && isSafePreviewProxyPath(proxyPath) ? { proxyPath } : {}),
+  };
+}
+
+export function parsePreviewUrls(input: unknown): PreviewUrlsResponse | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  const urls: PreviewUrlEntry[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(input.urls)) {
+    for (const item of input.urls) {
+      if (!isRecord(item)) continue;
+      const parsed = parsePreviewUrlEntry(item);
+      if (parsed && !seen.has(parsed.url)) {
+        seen.add(parsed.url);
+        urls.push(parsed);
+      }
+    }
+  }
+  return {
+    sessionId: readString(input, "sessionId"),
+    urls,
+  };
+}
+
+export function parsePreviewSession(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): PreviewSessionOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected preview session response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to create preview session",
+    };
+  }
+  const token = readString(input, "token").trim();
+  if (!token) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Preview session response missing token",
+    };
+  }
+  return {
+    ok: true,
+    session: {
+      token,
+      expiresAt: readNumber(input, "expiresAt"),
+    },
+  };
+}
+
+export function parseAntigravityModelTier(raw: unknown): AntigravityModelTier {
+  if (raw === "flash" || raw === "pro" || raw === "flash_lite") return raw;
+  return "flash";
+}
+
+export function parseAntigravityConversation(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): AntigravityConversationOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected Antigravity response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Antigravity request failed",
+    };
+  }
+  if (!isRecord(input.conversation)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Antigravity response missing conversation metadata",
+    };
+  }
+  const id = readString(input.conversation, "id").trim();
+  if (!id) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Antigravity response contained empty conversation id",
+    };
+  }
+  return {
+    ok: true,
+    conversation: {
+      id,
+      title: readString(input.conversation, "title", id),
+      runState: readString(input.conversation, "runState", "idle"),
+    },
+  };
+}
+
+export function formatVaultContextPromptLines(chips: readonly PendingVaultChip[]): string {
+  return chips
+    .map((chip) => {
+      if (chip.kind === "secret") {
+        return chip.pointerTag;
+      }
+      const compactSnippet = chip.snippet.replace(/\s+/g, " ").trim().slice(0, 280);
+      const scope = chip.space ? ` (${chip.space})` : "";
+      return compactSnippet
+        ? `[Vault: ${chip.title}${scope}] ${compactSnippet}`
+        : `[Vault: ${chip.title}${scope}]`;
+    })
+    .join("\n");
+}
+
+export interface VaultMentionTrigger {
+  readonly query: string;
+  readonly tokenStart: number;
+  readonly tokenEnd: number;
+}
+
+export function extractVaultMentionTrigger(text: string): VaultMentionTrigger | null {
+  const match = /(?:^|\s)(@(?:vault|nubstack))(?:(?::|\s+)([^\n]*))?$/i.exec(text);
+  if (!match || !match[1]) return null;
+  const atIndex = text.lastIndexOf(match[1]);
+  if (atIndex < 0) return null;
+  const query = (match[2] ?? "").trim();
+  return {
+    query,
+    tokenStart: atIndex,
+    tokenEnd: text.length,
+  };
+}
+
+export function stripVaultMentionTrigger(text: string, trigger: VaultMentionTrigger): string {
+  const before = text.slice(0, trigger.tokenStart).replace(/\s+$/g, "");
+  const after = text.slice(trigger.tokenEnd).trimStart();
+  if (before && after) return `${before} ${after}`;
+  return before || after;
 }

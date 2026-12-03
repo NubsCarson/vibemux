@@ -14,6 +14,8 @@ import {
   wrapMatchIndex,
 } from "../src/transcriptSearch.ts"
 import {
+  type AntigravityCreateRequest,
+  type AntigravityUpdateRequest,
   type ConfigResponse,
   type ConfigUpdateRequest,
   type ConnectedSnapshot,
@@ -31,21 +33,28 @@ import {
   type VoiceSpeakRequest,
   buildComposerRouteGroups,
   extractBootstrapHostAlias,
+  extractVaultMentionTrigger,
   formatAttachmentBytes,
   formatAttachmentPromptLines,
   formatCoordinatorBrainLabel,
   formatRelativeTime,
+  formatVaultContextPromptLines,
   hasPairFragmentParam,
   inferBootstrapKindFromNodeKind,
   isDiscoveredChatLive,
+  isHttpPreviewUrl,
+  isLoopbackOrigin,
   isSafeQrSvg,
+  isVncSchemeUrl,
   isWorktreeAutoMergeable,
   isWorktreeBackupable,
   isWorktreePruneSafe,
   isWorktreeVerifiable,
   normalizeMcpAttachmentKind,
   normalizePermissionMode,
+  normalizePreviewUrl,
   normalizeProvider,
+  parseAntigravityConversation,
   parseAttachmentUpload,
   parseCheckpoints,
   parseConfigResponse,
@@ -59,20 +68,28 @@ import {
   parseDiscoveredChats,
   parseNodeBootstrapScript,
   parseNodePingResponse,
+  parseNodeScreenUpdate,
   parsePairFragment,
   parsePairPeerResponse,
   parsePairingCreate,
   parsePairingRedeem,
   parsePostureResponse,
   parsePostureUpdate,
+  parsePreviewSession,
+  parsePreviewUrls,
   parseSessionDiff,
   parseSessionResize,
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
+  parseVaultSearch,
+  parseVaultStatus,
   parseVoiceHealth,
   parseVoiceTranscribe,
   resolveActiveSession,
+  resolvePreviewIframeUrl,
+  stripVaultMentionTrigger,
+  validateNodeScreenUrl,
 } from "../src/types.ts"
 import { isNearScrollBottom } from "../src/useStickyScroll.ts"
 import { MAX_SPOKEN_REPLY_CHARS, encodePcm16Wav, extractSpokenReply } from "../src/voiceClient.ts"
@@ -1539,6 +1556,339 @@ it.effect("Verify Wave D fleet ping, peer pairing, bootstrap script parsers/stor
       assert.strictEqual(fleetStoreCheck.scriptFileName, "vibemux.service")
       assert.strictEqual(fleetStoreCheck.scriptCleared, true)
       assert.strictEqual(fleetStoreCheck.bootstrapCount, 1)
+    })
+
+    try Effect.try(() => {
+      assert.strictEqual(normalizePreviewUrl("http://localhost:5173").ok, true)
+      assert.strictEqual(normalizePreviewUrl("https://novnc.local:6080/vnc.html").ok, true)
+      assert.strictEqual(normalizePreviewUrl("javascript:alert(1)").ok, false)
+      assert.strictEqual(normalizePreviewUrl("file:///etc/passwd").ok, false)
+      assert.strictEqual(normalizePreviewUrl("data:text/html,<h1>x</h1>").ok, false)
+      assert.strictEqual(normalizePreviewUrl("vnc://studio.local:5900").ok, false)
+      assert.strictEqual(isHttpPreviewUrl("https://preview.local:3000"), true)
+      assert.strictEqual(isHttpPreviewUrl("vnc://studio.local:5900"), false)
+      assert.strictEqual(isVncSchemeUrl("vnc://studio.local:5900"), true)
+      assert.strictEqual(isVncSchemeUrl("javascript:alert(1)"), false)
+
+      const validVnc = validateNodeScreenUrl("vnc://mac-studio.local:5900")
+      assert.strictEqual(validVnc.ok, true)
+      const validClear = validateNodeScreenUrl("   ")
+      assert.strictEqual(validClear.ok, true)
+      if (validClear.ok) assert.strictEqual(validClear.url, null)
+      assert.strictEqual(validateNodeScreenUrl("javascript:alert(1)").ok, false)
+      assert.strictEqual(validateNodeScreenUrl("file:///tmp/x").ok, false)
+
+      const parsedPreview = parsePreviewUrls({
+        ok: true,
+        sessionId: "s1",
+        urls: [
+          {
+            url: "http://localhost:5173/",
+            label: "localhost:5173",
+            isLoopback: true,
+            proxyPath: "/preview/5173/",
+          },
+          {
+            url: "javascript:alert(1)",
+            label: "bad",
+            isLoopback: false,
+          },
+        ],
+      })
+      assert.strictEqual(parsedPreview?.urls.length, 1)
+      const entry = parsedPreview?.urls[0]
+      assert.strictEqual(entry?.proxyPath, "/preview/5173/")
+      assert.strictEqual(isLoopbackOrigin("http://127.0.0.1:4390"), true)
+      assert.strictEqual(isLoopbackOrigin("http://100.64.0.10:4390"), false)
+      if (entry) {
+        const directRes = resolvePreviewIframeUrl(entry, "http://127.0.0.1:4390", "tok-1")
+        assert.strictEqual(directRes.proxied, false)
+        assert.strictEqual(directRes.iframeUrl, "http://localhost:5173/")
+        const tailscaleRes = resolvePreviewIframeUrl(entry, "http://100.64.0.10:4390", "tok-1")
+        assert.strictEqual(tailscaleRes.proxied, true)
+        assert.strictEqual(tailscaleRes.iframeUrl, "http://100.64.0.10:4390/preview/5173/?pt=tok-1")
+      }
+
+      const previewSessionOk = parsePreviewSession(
+        { ok: true, token: "pt-abc", expiresAt: 1800000000000 },
+        true,
+        200,
+      )
+      assert.strictEqual(previewSessionOk.ok, true)
+      if (previewSessionOk.ok) assert.strictEqual(previewSessionOk.session.token, "pt-abc")
+
+      const vaultStatus = parseVaultStatus({
+        ok: true,
+        available: true,
+        daemonListening: true,
+        dbPresent: true,
+        itemCount: 42,
+        threadCount: 8,
+        secretCount: 3,
+        peopleCount: 5,
+      })
+      assert.strictEqual(vaultStatus?.available, true)
+      assert.strictEqual(vaultStatus?.itemCount, 42)
+      assert.strictEqual(vaultStatus?.secretCount, 3)
+
+      const vaultSearch = parseVaultSearch({
+        ok: true,
+        available: true,
+        items: [
+          {
+            id: "item-1",
+            title: "Deploy Checklist",
+            snippet: "Run pnpm verify before release",
+            kind: "note",
+            space: "engineering",
+            sourceId: "src-1",
+            logicalPath: "/ops/deploy.md",
+          },
+        ],
+        secrets: [
+          {
+            credId: "cred-prod-1",
+            label: "Stripe Live Key",
+            pointerTag:
+              "[Nubstack Secret: Stripe Live Key (cred_id: cred-prod-1) — resolve via nubstack MCP secret_handle; never print raw secret]",
+          },
+        ],
+      })
+      assert.strictEqual(vaultSearch?.items.length, 1)
+      assert.strictEqual(vaultSearch?.secrets.length, 1)
+
+      const promptLines = formatVaultContextPromptLines([
+        {
+          kind: "item",
+          key: "item:item-1",
+          id: "item-1",
+          title: "Deploy Checklist",
+          snippet: "Run pnpm verify before release",
+          space: "engineering",
+          logicalPath: "/ops/deploy.md",
+        },
+        {
+          kind: "secret",
+          key: "secret:cred-prod-1",
+          credId: "cred-prod-1",
+          label: "Stripe Live Key",
+          pointerTag:
+            "[Nubstack Secret: Stripe Live Key (cred_id: cred-prod-1) — resolve via nubstack MCP secret_handle; never print raw secret]",
+        },
+      ])
+      assert.strictEqual(promptLines.includes("[Vault: Deploy Checklist (engineering)]"), true)
+      assert.strictEqual(promptLines.includes("cred_id: cred-prod-1"), true)
+
+      const trigger = extractVaultMentionTrigger("Check @vault deploy notes")
+      assert.strictEqual(trigger?.query, "deploy notes")
+      if (trigger) {
+        assert.strictEqual(stripVaultMentionTrigger("Check @vault deploy notes", trigger), "Check")
+      }
+      const nubstackTrigger = extractVaultMentionTrigger("@nubstack")
+      assert.strictEqual(nubstackTrigger?.query, "")
+
+      const screenOk = parseNodeScreenUpdate(
+        { ok: true, nodeId: "mac-studio", vncUrl: "https://novnc.local:6080/vnc.html" },
+        true,
+        200,
+      )
+      assert.strictEqual(screenOk.ok, true)
+      const screenErr = parseNodeScreenUpdate(
+        { ok: false, code: "INVALID_VNC_URL", error: "Unsupported VNC URL scheme" },
+        false,
+        400,
+      )
+      assert.strictEqual(screenErr.ok, false)
+      assert.strictEqual(!screenErr.ok ? screenErr.code : "", "INVALID_VNC_URL")
+
+      const agyCreated = parseAntigravityConversation(
+        { ok: true, conversation: { id: "agy-101", title: "Audit Wave E", runState: "running" } },
+        true,
+        201,
+      )
+      assert.strictEqual(agyCreated.ok, true)
+      const agyUnavailable = parseAntigravityConversation(
+        { ok: false, code: "ANTIGRAVITY_UNAVAILABLE", error: "LS not attached" },
+        false,
+        503,
+      )
+      assert.strictEqual(agyUnavailable.ok, false)
+      assert.strictEqual(!agyUnavailable.ok ? agyUnavailable.code : "", "ANTIGRAVITY_UNAVAILABLE")
+
+      const snapWithVnc = parseSnapshot({
+        ...sampleConnectedSnapshot,
+        nodes: [
+          {
+            id: "mac-studio",
+            name: "Mac Studio",
+            kind: "Mac",
+            endpoint: "http://100.64.0.10:4390",
+            online: true,
+            capabilities: ["claude"],
+            lastSeenAt: 1700000000000,
+            vncUrl: "vnc://mac-studio.local:5900",
+          },
+        ],
+      })
+      assert.strictEqual(snapWithVnc.connected, true)
+      if (snapWithVnc.connected) {
+        assert.strictEqual(snapWithVnc.nodes[0]?.vncUrl, "vnc://mac-studio.local:5900")
+      }
+    })
+
+    const waveEStoreCheck = try Effect.tryPromise(async () => {
+      let nodeVncUrl: string | undefined = undefined
+      let previewSessionCalls = 0
+      const createdAgy: AntigravityCreateRequest[] = []
+      const updatedAgy: { readonly id: string; readonly request: AntigravityUpdateRequest }[] = []
+
+      const store = createControlPlaneStore({
+        fetchSnapshot: () =>
+          Promise.resolve({
+            ...sampleConnectedSnapshot,
+            nodes: [
+              {
+                id: "mac-studio",
+                name: "Mac Studio",
+                kind: "Mac",
+                endpoint: "http://100.64.0.10:4390",
+                online: true,
+                capabilities: ["claude"],
+                lastSeenAt: 1700000000000,
+                ...(nodeVncUrl ? { vncUrl: nodeVncUrl } : {}),
+              },
+            ],
+          }),
+        postAction: () => Promise.resolve({ ok: true }),
+        searchArchive: () => Promise.resolve([]),
+        fetchSessionPreviewUrls: (sessionId) =>
+          Promise.resolve({
+            sessionId,
+            urls: [
+              {
+                url: "http://localhost:5173/",
+                label: "localhost:5173",
+                isLoopback: true,
+                proxyPath: "/preview/5173/",
+              },
+            ],
+          }),
+        createPreviewSession: () => {
+          previewSessionCalls += 1
+          return Promise.resolve({
+            ok: true,
+            session: { token: "preview-tok-1", expiresAt: Date.now() + 900_000 },
+          })
+        },
+        setNodeScreenUrl: (nodeId, vncUrl) => {
+          nodeVncUrl = vncUrl ?? undefined
+          return Promise.resolve({ ok: true, nodeId, vncUrl })
+        },
+        fetchVaultStatus: () =>
+          Promise.resolve({
+            available: true,
+            daemonListening: false,
+            dbPresent: true,
+            itemCount: 15,
+            threadCount: 4,
+            secretCount: 2,
+            peopleCount: 3,
+          }),
+        searchVault: () =>
+          Promise.resolve({
+            available: true,
+            items: [
+              {
+                id: "v-1",
+                title: "Release Runbook",
+                snippet: "Verify formal proofs before shipping",
+                kind: "note",
+                space: "ops",
+                sourceId: "s-1",
+                logicalPath: "/runbook.md",
+              },
+            ],
+            secrets: [
+              {
+                credId: "cred-1",
+                label: "Deploy Token",
+                pointerTag:
+                  "[Nubstack Secret: Deploy Token (cred_id: cred-1) — resolve via nubstack MCP secret_handle; never print raw secret]",
+              },
+            ],
+          }),
+        createAntigravityChat: (request) => {
+          createdAgy.push(request)
+          return Promise.resolve({
+            ok: true,
+            conversation: { id: "agy-new-1", title: request.title || "New Chat", runState: "running" },
+          })
+        },
+        updateAntigravityChat: (id, request) => {
+          updatedAgy.push({ id, request })
+          return Promise.resolve({
+            ok: true,
+            conversation: { id, title: "New Chat", runState: "running" },
+          })
+        },
+        subscribeEvents: () => () => {},
+        subscribeSessionStream: () => () => {},
+      })
+
+      const unsub = store.subscribe(() => {})
+      await store.refresh()
+      const detected = await store.loadSessionPreviewUrls("s1")
+      const session1 = await store.ensurePreviewSession()
+      const session2 = await store.ensurePreviewSession()
+      const badScreen = await store.setNodeScreenUrl("mac-studio", "javascript:alert(1)")
+      const goodScreen = await store.setNodeScreenUrl("mac-studio", "https://novnc.local:6080/vnc.html")
+      const status = await store.loadVaultStatus()
+      const vaultSearch = await store.searchVault("runbook")
+      const firstItem = vaultSearch?.items[0]
+      const firstSecret = vaultSearch?.secrets[0]
+      if (firstItem) store.addPendingVaultItem("s1", firstItem)
+      if (firstSecret) store.addPendingVaultSecret("s1", firstSecret)
+      const chipsCount = (store.getSnapshot().pendingVaultChipsBySession["s1"] ?? []).length
+      store.removePendingVaultChip("s1", "item:v-1")
+      const afterRemoveCount = (store.getSnapshot().pendingVaultChipsBySession["s1"] ?? []).length
+      const agyOut = await store.createAntigravityChat({ prompt: "Check tests", model: "pro" })
+      const agyPatch = await store.updateAntigravityChat("agy-new-1", { pinned: true })
+      const snap = store.getSnapshot()
+      unsub()
+
+      return {
+        detectedCount: detected.length,
+        previewSessionCalls,
+        session1Ok: session1.ok,
+        session2Ok: session2.ok,
+        badScreenOk: badScreen.ok,
+        goodScreenOk: goodScreen.ok,
+        persistedVncUrl: snap.snapshot.connected ? (snap.snapshot.nodes[0]?.vncUrl ?? "") : "",
+        vaultItems: status?.itemCount ?? 0,
+        chipsCount,
+        afterRemoveCount,
+        agyCreatedOk: agyOut.ok,
+        agyModel: createdAgy[0]?.model ?? "",
+        agyPatchOk: agyPatch.ok,
+        agyPinned: updatedAgy[0]?.request.pinned === true,
+      }
+    })
+
+    try Effect.try(() => {
+      assert.strictEqual(waveEStoreCheck.detectedCount, 1)
+      assert.strictEqual(waveEStoreCheck.previewSessionCalls, 1)
+      assert.strictEqual(waveEStoreCheck.session1Ok, true)
+      assert.strictEqual(waveEStoreCheck.session2Ok, true)
+      assert.strictEqual(waveEStoreCheck.badScreenOk, false)
+      assert.strictEqual(waveEStoreCheck.goodScreenOk, true)
+      assert.strictEqual(waveEStoreCheck.persistedVncUrl, "https://novnc.local:6080/vnc.html")
+      assert.strictEqual(waveEStoreCheck.vaultItems, 15)
+      assert.strictEqual(waveEStoreCheck.chipsCount, 2)
+      assert.strictEqual(waveEStoreCheck.afterRemoveCount, 1)
+      assert.strictEqual(waveEStoreCheck.agyCreatedOk, true)
+      assert.strictEqual(waveEStoreCheck.agyModel, "pro")
+      assert.strictEqual(waveEStoreCheck.agyPatchOk, true)
+      assert.strictEqual(waveEStoreCheck.agyPinned, true)
     })
   }
 })

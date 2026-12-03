@@ -28,6 +28,7 @@ import {
   PanelLoadingFallback,
 } from "./StatusPrimitives.tsx";
 import { TerminalPane } from "./TerminalPane.tsx";
+import { WebPreviewPane } from "./WebPreviewPane.tsx";
 
 const LazyInteractiveTerminalPane = lazy(() =>
   import("./InteractiveTerminalPane.tsx").then((m) => ({ default: m.InteractiveTerminalPane })),
@@ -109,6 +110,156 @@ function CoordinatorStatusStrip({ summary }: CoordinatorStatusStripProps) {
   );
 }
 
+interface CoordinatorHeaderProps {
+  readonly activeBrain: CoordinatorBrainWire;
+  readonly activeHarness: string;
+  readonly oscState: ReturnType<typeof normalizeOscState>;
+  readonly brainSwitching: boolean;
+  readonly viewMode: TerminalViewMode;
+  readonly searchOpen: boolean;
+  readonly previewOpen: boolean;
+  readonly alive: boolean;
+  readonly stopLoading: boolean;
+  readonly onSelectBrain: (brain: CoordinatorBrainWire) => void;
+  readonly onChangeViewMode: (mode: TerminalViewMode) => void;
+  readonly onToggleSearch: () => void;
+  readonly onTogglePreview: () => void;
+  readonly onStop: () => void;
+}
+
+function CoordinatorHeader({
+  activeBrain,
+  activeHarness,
+  oscState,
+  brainSwitching,
+  viewMode,
+  searchOpen,
+  previewOpen,
+  alive,
+  stopLoading,
+  onSelectBrain,
+  onChangeViewMode,
+  onToggleSearch,
+  onTogglePreview,
+  onStop,
+}: CoordinatorHeaderProps) {
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-foreground/8 bg-background/70 px-4 py-2.5 backdrop-blur-md sm:px-6">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/12 text-primary">
+            <svg
+              aria-hidden
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-3.5"
+            >
+              <path d="M8 1.75 10.2 5.8l4.05 2.2-4.05 2.2L8 14.25 5.8 10.2 1.75 8 5.8 5.8 8 1.75Z" />
+            </svg>
+          </span>
+          <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
+            Vibe Coordinator
+          </h1>
+        </div>
+        <HarnessTag harness={activeHarness} />
+        <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
+          {activeBrain === "auto"
+            ? `Auto · ${formatHarnessDisplayName(activeHarness)}`
+            : formatCoordinatorBrainLabel(activeBrain)}
+        </span>
+        <OscStatusBadge state={oscState} />
+      </div>
+
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+        <div
+          role="group"
+          aria-label="Coordinator brain"
+          className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
+        >
+          {BRAIN_OPTIONS.map((option) => {
+            const active = activeBrain === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={active}
+                disabled={brainSwitching}
+                onClick={() => {
+                  if (!active) onSelectBrain(option.id);
+                }}
+                className={cn(
+                  focusRing,
+                  "min-h-9 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-6 sm:min-h-0",
+                  active
+                    ? "bg-card/90 text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <ViewModeToggle
+          viewMode={viewMode}
+          ariaLabel="Coordinator view mode"
+          onChangeViewMode={onChangeViewMode}
+        />
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Search coordinator transcript"
+          aria-pressed={searchOpen}
+          title="Find in coordinator transcript (⌘F)"
+          className={cn(
+            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
+            searchOpen && "bg-foreground/10 text-foreground",
+          )}
+          onClick={onToggleSearch}
+        >
+          Search
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-pressed={previewOpen}
+          title={previewOpen ? "Close live web preview (⌘B)" : "Open live web preview side-by-side (⌘B)"}
+          className={cn(
+            "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
+            previewOpen && "bg-foreground/10 text-foreground",
+          )}
+          onClick={onTogglePreview}
+        >
+          Preview
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-6 sm:min-h-0"
+          disabled={!alive}
+          loading={stopLoading}
+          onClick={onStop}
+        >
+          Stop
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function PanelCoordinator({ appState, state, store }: PanelCoordinatorProps) {
   const [viewMode, setViewMode] = useState<TerminalViewMode>("clean");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -163,120 +314,41 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
   const lineCount = session?.lineCount ?? 0;
   const alive = session?.alive ?? false;
   const oscState = session ? normalizeOscState(session) : "idle";
+  const detectedPreviewUrls = state.previewUrlsBySession[coordSessionId] ?? [];
 
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-foreground/8 bg-background/70 px-4 py-2.5 backdrop-blur-md sm:px-6">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/12 text-primary">
-              <svg
-                aria-hidden
-                width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="size-3.5"
-              >
-                <path d="M8 1.75 10.2 5.8l4.05 2.2-4.05 2.2L8 14.25 5.8 10.2 1.75 8 5.8 5.8 8 1.75Z" />
-              </svg>
-            </span>
-            <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
-              Vibe Coordinator
-            </h1>
-          </div>
-          <HarnessTag harness={activeHarness} />
-          <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
-            {activeBrain === "auto"
-              ? `Auto · ${formatHarnessDisplayName(activeHarness)}`
-              : formatCoordinatorBrainLabel(activeBrain)}
-          </span>
-          <OscStatusBadge state={oscState} />
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          <div
-            role="group"
-            aria-label="Coordinator brain"
-            className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
-          >
-            {BRAIN_OPTIONS.map((option) => {
-              const active = activeBrain === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  aria-pressed={active}
-                  disabled={brainSwitching}
-                  onClick={() => {
-                    if (!active) void store.setCoordinatorBrain(option.id);
-                  }}
-                  className={cn(
-                    focusRing,
-                    "min-h-9 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-6 sm:min-h-0",
-                    active
-                      ? "bg-card/90 text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <ViewModeToggle
-            viewMode={viewMode}
-            ariaLabel="Coordinator view mode"
-            onChangeViewMode={setViewMode}
-          />
-
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label="Search coordinator transcript"
-            aria-pressed={searchOpen}
-            title="Find in coordinator transcript (⌘F)"
-            className={cn(
-              "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
-              searchOpen && "bg-foreground/10 text-foreground",
-            )}
-            onClick={() => {
-              setSearchOpen((prev) => {
-                const next = !prev;
-                if (next && viewMode === "terminal") setViewMode("clean");
-                return next;
-              });
-            }}
-          >
-            Search
-          </Button>
-
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-6 sm:min-h-0"
-            disabled={!alive}
-            loading={state.busyAction === `stop:${coordSessionId}`}
-            onClick={() => {
-              void store.runAction(
-                `stop:${coordSessionId}`,
-                `/api/sessions/${encodeURIComponent(coordSessionId)}/stop`,
-                {},
-                "Stopped Vibe Coordinator PTY",
-              );
-            }}
-          >
-            Stop
-          </Button>
-        </div>
-      </div>
+      <CoordinatorHeader
+        activeBrain={activeBrain}
+        activeHarness={activeHarness}
+        oscState={oscState}
+        brainSwitching={brainSwitching}
+        viewMode={viewMode}
+        searchOpen={searchOpen}
+        previewOpen={state.previewOpen}
+        alive={alive}
+        stopLoading={state.busyAction === `stop:${coordSessionId}`}
+        onSelectBrain={(brain) => {
+          void store.setCoordinatorBrain(brain);
+        }}
+        onChangeViewMode={setViewMode}
+        onToggleSearch={() => {
+          setSearchOpen((prev) => {
+            const next = !prev;
+            if (next && viewMode === "terminal") setViewMode("clean");
+            return next;
+          });
+        }}
+        onTogglePreview={() => store.togglePreview(coordSessionId)}
+        onStop={() => {
+          void store.runAction(
+            `stop:${coordSessionId}`,
+            `/api/sessions/${encodeURIComponent(coordSessionId)}/stop`,
+            {},
+            "Stopped Vibe Coordinator PTY",
+          );
+        }}
+      />
 
       <CoordinatorStatusStrip summary={summary} />
 
@@ -300,56 +372,83 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
         </div>
       ) : null}
 
-      {viewMode === "terminal" ? (
-        <Suspense fallback={<PanelLoadingFallback label="Loading interactive terminal" />}>
-          <LazyInteractiveTerminalPane
-            key={`coord:${coordSessionId}`}
-            sessionId={coordSessionId}
-            store={store}
-            alive={alive}
-            fontSize={terminalFontSize}
-            ariaLabel="Coordinator interactive VT100 terminal"
-            onRawInput={store.sendCoordinatorRawInput}
-          />
-        </Suspense>
-      ) : (
-        <TerminalPane
-          resetKey={`coord:${coordSessionId}`}
-          output={output}
-          lineCount={lineCount}
-          alive={alive}
-          viewMode={viewMode}
-          searchOpen={searchOpen}
-          onCloseSearch={() => setSearchOpen(false)}
-          ariaLabel="Vibe Coordinator output"
-          onChangeViewMode={setViewMode}
-          onBrowseHistory={store.markBrowsingHistory}
-          onFollowBottom={store.markFollowBottom}
-        />
-      )}
+      <div
+        className={cn(
+          "min-h-0 min-w-0 flex-1 overflow-hidden",
+          state.previewOpen
+            ? "grid grid-cols-1 divide-y divide-foreground/8 lg:grid-cols-2 lg:divide-x lg:divide-y-0"
+            : "flex flex-col",
+        )}
+      >
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {viewMode === "terminal" ? (
+            <Suspense fallback={<PanelLoadingFallback label="Loading interactive terminal" />}>
+              <LazyInteractiveTerminalPane
+                key={`coord:${coordSessionId}`}
+                sessionId={coordSessionId}
+                store={store}
+                alive={alive}
+                fontSize={terminalFontSize}
+                ariaLabel="Coordinator interactive VT100 terminal"
+                onRawInput={store.sendCoordinatorRawInput}
+              />
+            </Suspense>
+          ) : (
+            <TerminalPane
+              resetKey={`coord:${coordSessionId}`}
+              output={output}
+              lineCount={lineCount}
+              alive={alive}
+              viewMode={viewMode}
+              searchOpen={searchOpen}
+              onCloseSearch={() => setSearchOpen(false)}
+              ariaLabel="Vibe Coordinator output"
+              onChangeViewMode={setViewMode}
+              onBrowseHistory={store.markBrowsingHistory}
+              onFollowBottom={store.markFollowBottom}
+            />
+          )}
 
-      <div className="shrink-0 px-4 pt-1 pb-4 sm:px-6 sm:pb-5">
-        <div className="mx-auto w-full max-w-3xl">
-          <SessionComposerArea
-            key={`coord-composer:${coordSessionId}`}
-            sessionId={coordSessionId}
-            routeGroups={routeGroups}
-            busy={state.busyAction === `send:${VIBE_COORDINATOR_SESSION_ID}`}
-            appState={appState}
-            state={state}
-            store={store}
-            defaultTargetLabel="Coordinator"
-            placeholderSessionLabel="Vibe Coordinator"
-            onSend={async (text, steerMode) => {
-              const outcome = await store.sendCoordinatorMessage({
-                text,
-                submit: true,
-                ...(steerMode ? { mode: "steer" } : {}),
-              });
-              return outcome.ok;
-            }}
-          />
+          <div className="shrink-0 px-4 pt-1 pb-4 sm:px-6 sm:pb-5">
+            <div className="mx-auto w-full max-w-3xl">
+              <SessionComposerArea
+                key={`coord-composer:${coordSessionId}`}
+                sessionId={coordSessionId}
+                routeGroups={routeGroups}
+                busy={state.busyAction === `send:${VIBE_COORDINATOR_SESSION_ID}`}
+                appState={appState}
+                state={state}
+                store={store}
+                defaultTargetLabel="Coordinator"
+                placeholderSessionLabel="Vibe Coordinator"
+                onSend={async (text, steerMode) => {
+                  const outcome = await store.sendCoordinatorMessage({
+                    text,
+                    submit: true,
+                    ...(steerMode ? { mode: "steer" } : {}),
+                  });
+                  return outcome.ok;
+                }}
+              />
+            </div>
+          </div>
         </div>
+
+        {state.previewOpen ? (
+          <WebPreviewPane
+            url={state.previewUrl}
+            {...(state.previewLabel ? { label: state.previewLabel } : {})}
+            detectedUrls={detectedPreviewUrls}
+            loadingUrls={state.previewUrlsLoading}
+            previewSession={state.previewSession}
+            onEnsurePreviewSession={store.ensurePreviewSession}
+            onChangeUrl={(nextUrl, nextLabel) => store.setPreviewUrl(nextUrl, nextLabel)}
+            onRefreshUrls={() => {
+              void store.loadSessionPreviewUrls(coordSessionId);
+            }}
+            onClose={() => store.closePreview()}
+          />
+        ) : null}
       </div>
     </div>
   );

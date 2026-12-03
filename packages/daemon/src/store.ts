@@ -218,6 +218,7 @@ function mapWorktreeRow(row: SqlRow): WorktreeRecord {
 function mapNodeRow(row: SqlRow): NodeRecord {
   const allowed = asOptionalStringArray(row.allowed_capabilities_json);
   const hasToken = asBool(row.has_token);
+  const vncUrl = asString(row.vnc_url).trim();
   const base: NodeRecord = {
     id: asString(row.id),
     name: asString(row.name),
@@ -226,6 +227,7 @@ function mapNodeRow(row: SqlRow): NodeRecord {
     online: asBool(row.online),
     capabilities: asStringArray(row.capabilities_json),
     ...(hasToken ? { hasToken: true } : {}),
+    ...(vncUrl.length > 0 ? { vncUrl } : {}),
     lastSeenAt: asNumber(row.last_seen_at),
   };
   return allowed !== undefined ? { ...base, allowedCapabilities: allowed } : base;
@@ -431,6 +433,12 @@ CREATE TABLE IF NOT EXISTS node_secrets (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS node_screen_urls (
+  node_id TEXT PRIMARY KEY,
+  vnc_url TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pairing_grants (
   code_hash TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
@@ -513,6 +521,9 @@ export class DaemonStore {
   private readonly stmtGetNodeSecret: StatementSync;
   private readonly stmtSetNodeSecret: StatementSync;
   private readonly stmtDeleteNodeSecret: StatementSync;
+  private readonly stmtGetNodeScreenUrl: StatementSync;
+  private readonly stmtSetNodeScreenUrl: StatementSync;
+  private readonly stmtDeleteNodeScreenUrl: StatementSync;
   private readonly stmtGetAccount: StatementSync;
   private readonly stmtGetBridgeTask: StatementSync;
   private readonly stmtChunksTailFirst: StatementSync;
@@ -560,9 +571,10 @@ export class DaemonStore {
     this.stmtGetSession = this.db.prepare("SELECT * FROM sessions WHERE id = ?");
     this.stmtGetWorktree = this.db.prepare("SELECT * FROM worktrees WHERE id = ?");
     this.stmtGetNode = this.db.prepare(
-      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token
+      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
        FROM nodes n
        LEFT JOIN node_secrets s ON s.node_id = n.id
+       LEFT JOIN node_screen_urls u ON u.node_id = n.id
        WHERE n.id = ?`,
     );
     this.stmtGetNodeSecret = this.db.prepare("SELECT bearer_token FROM node_secrets WHERE node_id = ?");
@@ -574,6 +586,15 @@ export class DaemonStore {
          updated_at = excluded.updated_at`,
     );
     this.stmtDeleteNodeSecret = this.db.prepare("DELETE FROM node_secrets WHERE node_id = ?");
+    this.stmtGetNodeScreenUrl = this.db.prepare("SELECT vnc_url FROM node_screen_urls WHERE node_id = ?");
+    this.stmtSetNodeScreenUrl = this.db.prepare(
+      `INSERT INTO node_screen_urls (node_id, vnc_url, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(node_id) DO UPDATE SET
+         vnc_url = excluded.vnc_url,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtDeleteNodeScreenUrl = this.db.prepare("DELETE FROM node_screen_urls WHERE node_id = ?");
     this.stmtGetAccount = this.db.prepare("SELECT * FROM accounts WHERE id = ?");
     this.stmtGetBridgeTask = this.db.prepare("SELECT * FROM bridge_tasks WHERE id = ?");
     this.stmtChunksTailFirst = this.db.prepare(
@@ -1232,9 +1253,10 @@ export class DaemonStore {
   listNodes(): NodeRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token
+        `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
          FROM nodes n
          LEFT JOIN node_secrets s ON s.node_id = n.id
+         LEFT JOIN node_screen_urls u ON u.node_id = n.id
          ORDER BY n.rowid ASC`,
       )
       .all() as SqlRow[];
@@ -1244,6 +1266,20 @@ export class DaemonStore {
   getNode(id: string): NodeRecord | undefined {
     const row = this.stmtGetNode.get(id) as SqlRow | undefined;
     return row ? mapNodeRow(row) : undefined;
+  }
+
+  setNodeScreenUrl(nodeId: string, vncUrl: string | null, now = Date.now()): void {
+    if (vncUrl === null || vncUrl.trim().length === 0) {
+      this.stmtDeleteNodeScreenUrl.run(nodeId);
+      return;
+    }
+    this.stmtSetNodeScreenUrl.run(nodeId, vncUrl.trim(), now);
+  }
+
+  getNodeScreenUrl(nodeId: string): string | undefined {
+    const row = this.stmtGetNodeScreenUrl.get(nodeId) as SqlRow | undefined;
+    const url = row ? asString(row.vnc_url).trim() : "";
+    return url.length > 0 ? url : undefined;
   }
 
   setNodeSecret(nodeId: string, bearerToken: string, now = Date.now()): void {

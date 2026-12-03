@@ -13,6 +13,9 @@ import { createHttpTransport, defaultHttpTransport } from "./transport.ts";
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
+  type AntigravityConversationOutcome,
+  type AntigravityCreateRequest,
+  type AntigravityUpdateRequest,
   type AttachmentRecord,
   type AttachmentUploadOutcome,
   type AttachmentUploadRequest,
@@ -44,11 +47,16 @@ import {
   type NodeBootstrapScriptOutcome,
   type NodePingOutcome,
   type NodePingResult,
+  type NodeScreenUpdateOutcome,
   type PairPeerOutcome,
   type PairPeerRequest,
   type PairingCreateResult,
+  type PendingVaultChip,
   type PermissionMode,
   type PostureUpdateOutcome,
+  type PreviewSessionOutcome,
+  type PreviewSessionResult,
+  type PreviewUrlEntry,
   type SafetyPosture,
   type SearchHit,
   type SendMode,
@@ -60,6 +68,10 @@ import {
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
   VIBE_COORDINATOR_SESSION_ID,
+  type VaultItemRecord,
+  type VaultSearchResponse,
+  type VaultSecretRecord,
+  type VaultStatusResponse,
   type VoiceHealthResponse,
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
@@ -73,6 +85,7 @@ import {
   parsePairPeerResponse,
   parsePairFragment,
   resolveActiveSession,
+  validateNodeScreenUrl,
 } from "./types.ts";
 import { IDLE_VOICE_LEVELS, VoiceSessionController, extractSpokenReply } from "./voiceClient.ts";
 
@@ -212,6 +225,21 @@ export interface ControlPlaneState {
   readonly coordinatorActiveHarness: CoordinatorHarness;
   readonly coordinatorAvailableHarnesses: readonly string[];
   readonly coordinatorActive: boolean;
+  readonly previewOpen: boolean;
+  readonly previewUrl: string;
+  readonly previewLabel: string;
+  readonly previewUrlsBySession: Readonly<Record<string, readonly PreviewUrlEntry[]>>;
+  readonly previewUrlsLoading: boolean;
+  readonly previewSession: PreviewSessionResult | null;
+  readonly nodeScreenErrorById: Readonly<Record<string, string | null>>;
+  readonly antigravityCreateError: string | null;
+  readonly vaultStatus: VaultStatusResponse | null;
+  readonly vaultStatusLoading: boolean;
+  readonly vaultSearchQuery: string;
+  readonly vaultSearchLoading: boolean;
+  readonly vaultSearchResult: VaultSearchResponse | null;
+  readonly vaultSearchError: string | null;
+  readonly pendingVaultChipsBySession: Readonly<Record<string, readonly PendingVaultChip[]>>;
 }
 
 export interface VoiceStoreMethods {
@@ -324,6 +352,38 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     kind?: NodeBootstrapKind,
   ) => Promise<NodeBootstrapScriptOutcome>;
   readonly clearNodeBootstrapScript: () => void;
+  readonly openPreview: (options?: {
+    readonly url?: string;
+    readonly label?: string;
+    readonly sessionId?: string;
+  }) => void;
+  readonly closePreview: () => void;
+  readonly togglePreview: (sessionId?: string) => void;
+  readonly setPreviewUrl: (url: string, label?: string) => void;
+  readonly loadSessionPreviewUrls: (sessionId: string) => Promise<readonly PreviewUrlEntry[]>;
+  readonly ensurePreviewSession: () => Promise<PreviewSessionOutcome>;
+  readonly setNodeScreenUrl: (
+    nodeId: string,
+    vncUrl: string | null,
+  ) => Promise<NodeScreenUpdateOutcome>;
+  readonly clearNodeScreenError: (nodeId: string) => void;
+  readonly createAntigravityChat: (
+    request: AntigravityCreateRequest,
+  ) => Promise<AntigravityConversationOutcome>;
+  readonly updateAntigravityChat: (
+    id: string,
+    request: AntigravityUpdateRequest,
+  ) => Promise<AntigravityConversationOutcome>;
+  readonly clearAntigravityCreateError: () => void;
+  readonly loadVaultStatus: () => Promise<VaultStatusResponse | null>;
+  readonly searchVault: (
+    query: string,
+    options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+  ) => Promise<VaultSearchResponse | null>;
+  readonly addPendingVaultItem: (sessionId: string, item: VaultItemRecord) => void;
+  readonly addPendingVaultSecret: (sessionId: string, secret: VaultSecretRecord) => void;
+  readonly removePendingVaultChip: (sessionId: string, chipKey: string) => void;
+  readonly clearPendingVaultChips: (sessionId: string) => void;
 }
 
 const MAX_STREAM_BUFFER_CHARS = 65536;
@@ -526,6 +586,21 @@ function createInitialState(paired: boolean): ControlPlaneState {
     coordinatorActiveHarness: "claude",
     coordinatorAvailableHarnesses: [],
     coordinatorActive: false,
+    previewOpen: false,
+    previewUrl: "",
+    previewLabel: "",
+    previewUrlsBySession: {},
+    previewUrlsLoading: false,
+    previewSession: null,
+    nodeScreenErrorById: {},
+    antigravityCreateError: null,
+    vaultStatus: null,
+    vaultStatusLoading: false,
+    vaultSearchQuery: "",
+    vaultSearchLoading: false,
+    vaultSearchResult: null,
+    vaultSearchError: null,
+    pendingVaultChipsBySession: {},
   };
 }
 
@@ -761,6 +836,9 @@ function applySnapshotToState(
     checkpointsBySession: pruneRecordByIds(state.checkpointsBySession, validIds),
     diffBySession: pruneRecordByIds(state.diffBySession, validIds),
     nodePingResultsById: pruneRecordByIds(state.nodePingResultsById, validNodeIds),
+    previewUrlsBySession: pruneRecordByIds(state.previewUrlsBySession, validIds),
+    pendingVaultChipsBySession: pruneRecordByIds(state.pendingVaultChipsBySession, validIds),
+    nodeScreenErrorById: pruneRecordByIds(state.nodeScreenErrorById, validNodeIds),
   };
 }
 
@@ -2364,17 +2442,418 @@ function createFleetStoreSlice(host: DiscoverySliceHost): FleetStoreMethods {
   };
 }
 
+interface WaveESliceHost extends DiscoverySliceHost {
+  readonly refreshDiscoveredChats: () => Promise<void>;
+}
+
+type PreviewScreenStoreMethods = Pick<
+  ControlPlaneStore,
+  | "openPreview"
+  | "closePreview"
+  | "togglePreview"
+  | "setPreviewUrl"
+  | "loadSessionPreviewUrls"
+  | "ensurePreviewSession"
+  | "setNodeScreenUrl"
+  | "clearNodeScreenError"
+>;
+
+function createPreviewScreenSlice(host: DiscoverySliceHost): PreviewScreenStoreMethods {
+  let previewUrlsSeq = 0;
+
+  async function loadSessionPreviewUrls(sessionId: string): Promise<readonly PreviewUrlEntry[]> {
+    const trimmed = sessionId.trim();
+    if (!trimmed || !host.transport.fetchSessionPreviewUrls) return [];
+    const token = host.getGeneration();
+    const seq = ++previewUrlsSeq;
+    host.emit({ ...host.getState(), previewUrlsLoading: true });
+    const res = await host.transport.fetchSessionPreviewUrls(trimmed);
+    if (host.getGeneration() !== token || seq !== previewUrlsSeq) return res?.urls ?? [];
+    const urls = res?.urls ?? [];
+    const current = host.getState();
+    host.emit({
+      ...current,
+      previewUrlsLoading: false,
+      previewUrlsBySession: { ...current.previewUrlsBySession, [trimmed]: urls },
+    });
+    return urls;
+  }
+
+  return {
+    openPreview: (options) => {
+      const current = host.getState();
+      const nextUrl = options?.url !== undefined ? options.url : current.previewUrl;
+      const nextLabel = options?.label !== undefined ? options.label : current.previewLabel;
+      host.emit({
+        ...current,
+        previewOpen: true,
+        previewUrl: nextUrl,
+        previewLabel: nextLabel,
+      });
+      if (options?.sessionId && current.snapshot.connected) {
+        void loadSessionPreviewUrls(options.sessionId);
+      }
+    },
+    closePreview: () => {
+      const current = host.getState();
+      if (!current.previewOpen) return;
+      host.emit({ ...current, previewOpen: false });
+    },
+    togglePreview: (sessionId) => {
+      const current = host.getState();
+      const nextOpen = !current.previewOpen;
+      host.emit({ ...current, previewOpen: nextOpen });
+      if (nextOpen && sessionId && current.snapshot.connected) {
+        void loadSessionPreviewUrls(sessionId);
+      }
+    },
+    setPreviewUrl: (url, label) => {
+      const current = host.getState();
+      host.emit({
+        ...current,
+        previewUrl: url,
+        ...(label !== undefined ? { previewLabel: label } : {}),
+      });
+    },
+    loadSessionPreviewUrls,
+    ensurePreviewSession: async () => {
+      const current = host.getState();
+      const cached = current.previewSession;
+      if (cached && cached.expiresAt > Date.now() + 60_000) {
+        return { ok: true, session: cached };
+      }
+      if (!host.transport.createPreviewSession) {
+        return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      }
+      const token = host.getGeneration();
+      const outcome = await host.transport.createPreviewSession();
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        return outcome;
+      }
+      host.emit({ ...host.getState(), previewSession: outcome.session });
+      return outcome;
+    },
+    setNodeScreenUrl: async (nodeId, vncUrl) => {
+      const trimmedId = nodeId.trim();
+      const validation = validateNodeScreenUrl(vncUrl ?? "");
+      if (!validation.ok) {
+        host.emit({
+          ...host.getState(),
+          nodeScreenErrorById: {
+            ...host.getState().nodeScreenErrorById,
+            [trimmedId]: validation.error,
+          },
+        });
+        return { ok: false, code: "INVALID_VNC_URL", error: validation.error };
+      }
+      const token = host.getGeneration();
+      host.emit({
+        ...host.getState(),
+        busyAction: `node-screen:${trimmedId}`,
+        nodeScreenErrorById: { ...host.getState().nodeScreenErrorById, [trimmedId]: null },
+        feedback: null,
+      });
+      const outcome: NodeScreenUpdateOutcome = host.transport.setNodeScreenUrl
+        ? await host.transport.setNodeScreenUrl(trimmedId, validation.url)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          nodeScreenErrorById: { ...host.getState().nodeScreenErrorById, [trimmedId]: message },
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      const current = host.getState();
+      const nextSnapshot = current.snapshot.connected
+        ? {
+            ...current.snapshot,
+            nodes: current.snapshot.nodes.map((node) => {
+              if (node.id !== outcome.nodeId) return node;
+              return {
+                id: node.id,
+                name: node.name,
+                kind: node.kind,
+                endpoint: node.endpoint,
+                online: node.online,
+                capabilities: node.capabilities,
+                ...(node.allowedCapabilities !== undefined
+                  ? { allowedCapabilities: node.allowedCapabilities }
+                  : {}),
+                lastSeenAt: node.lastSeenAt,
+                ...(node.hasToken !== undefined ? { hasToken: node.hasToken } : {}),
+                ...(outcome.vncUrl ? { vncUrl: outcome.vncUrl } : {}),
+              };
+            }),
+          }
+        : current.snapshot;
+      host.emit({
+        ...current,
+        snapshot: nextSnapshot,
+        busyAction: null,
+        nodeScreenErrorById: { ...current.nodeScreenErrorById, [trimmedId]: null },
+        feedback: {
+          variant: "ok",
+          message: outcome.vncUrl
+            ? `Saved screen URL for ${outcome.nodeId}`
+            : `Cleared screen URL for ${outcome.nodeId}`,
+        },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    clearNodeScreenError: (nodeId) => {
+      const current = host.getState();
+      if (current.nodeScreenErrorById[nodeId]) {
+        host.emit({
+          ...current,
+          nodeScreenErrorById: { ...current.nodeScreenErrorById, [nodeId]: null },
+        });
+      }
+    },
+  };
+}
+
+type VaultAntigravityStoreMethods = Pick<
+  ControlPlaneStore,
+  | "createAntigravityChat"
+  | "updateAntigravityChat"
+  | "clearAntigravityCreateError"
+  | "loadVaultStatus"
+  | "searchVault"
+  | "addPendingVaultItem"
+  | "addPendingVaultSecret"
+  | "removePendingVaultChip"
+  | "clearPendingVaultChips"
+>;
+
+function createVaultAntigravitySlice(host: WaveESliceHost): VaultAntigravityStoreMethods {
+  let vaultSearchSeq = 0;
+
+  return {
+    createAntigravityChat: async (request) => {
+      const prompt = request.prompt.trim();
+      if (!prompt) {
+        const error = "Prompt is required";
+        host.emit({ ...host.getState(), antigravityCreateError: error });
+        return { ok: false, code: "INVALID_REQUEST", error };
+      }
+      const token = host.getGeneration();
+      host.emit({
+        ...host.getState(),
+        busyAction: "create-antigravity",
+        antigravityCreateError: null,
+        feedback: null,
+      });
+      const outcome: AntigravityConversationOutcome = host.transport.createAntigravityChat
+        ? await host.transport.createAntigravityChat({ ...request, prompt })
+        : { ok: false, code: "ANTIGRAVITY_UNAVAILABLE", error: "Antigravity Local Service is not attached" };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          antigravityCreateError: message,
+          feedback: {
+            variant: outcome.code === "ANTIGRAVITY_UNAVAILABLE" || outcome.offline ? "warn" : "destructive",
+            message,
+          },
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        antigravityCreateError: null,
+        feedback: {
+          variant: "ok",
+          message: `Started Antigravity chat "${outcome.conversation.title}"`,
+        },
+      });
+      await host.refreshDiscoveredChats();
+      return outcome;
+    },
+    updateAntigravityChat: async (id, request) => {
+      const trimmedId = id.trim();
+      if (!trimmedId) {
+        return { ok: false, code: "INVALID_REQUEST", error: "Conversation id is required" };
+      }
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: `update-antigravity:${trimmedId}`, feedback: null });
+      const outcome: AntigravityConversationOutcome = host.transport.updateAntigravityChat
+        ? await host.transport.updateAntigravityChat(trimmedId, request)
+        : { ok: false, code: "ANTIGRAVITY_UNAVAILABLE", error: "Antigravity Local Service is not attached" };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: {
+            variant: outcome.code === "ANTIGRAVITY_UNAVAILABLE" || outcome.offline ? "warn" : "destructive",
+            message,
+          },
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        feedback: { variant: "ok", message: `Updated Antigravity chat "${outcome.conversation.title}"` },
+      });
+      await host.refreshDiscoveredChats();
+      return outcome;
+    },
+    clearAntigravityCreateError: () => {
+      const current = host.getState();
+      if (current.antigravityCreateError !== null) {
+        host.emit({ ...current, antigravityCreateError: null });
+      }
+    },
+    loadVaultStatus: async () => {
+      if (!host.transport.fetchVaultStatus) return null;
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), vaultStatusLoading: true });
+      const status = await host.transport.fetchVaultStatus();
+      if (host.getGeneration() !== token) return status;
+      host.emit({ ...host.getState(), vaultStatus: status, vaultStatusLoading: false });
+      return status;
+    },
+    searchVault: async (query, options) => {
+      if (!host.transport.searchVault) {
+        const unavailable: VaultSearchResponse = { available: false, items: [], secrets: [] };
+        host.emit({
+          ...host.getState(),
+          vaultSearchQuery: query,
+          vaultSearchLoading: false,
+          vaultSearchResult: unavailable,
+          vaultSearchError: null,
+        });
+        return unavailable;
+      }
+      const token = host.getGeneration();
+      const seq = ++vaultSearchSeq;
+      host.emit({
+        ...host.getState(),
+        vaultSearchQuery: query,
+        vaultSearchLoading: true,
+        vaultSearchError: null,
+      });
+      const result = await host.transport.searchVault(query, options);
+      if (host.getGeneration() !== token || seq !== vaultSearchSeq) return result;
+      if (!result) {
+        host.emit({
+          ...host.getState(),
+          vaultSearchLoading: false,
+          vaultSearchError: "Unable to query Nubstack Vault right now",
+        });
+        return null;
+      }
+      host.emit({
+        ...host.getState(),
+        vaultSearchLoading: false,
+        vaultSearchResult: result,
+        vaultSearchError: null,
+      });
+      return result;
+    },
+    addPendingVaultItem: (sessionId, item) => {
+      if (!sessionId || !item.id) return;
+      const current = host.getState();
+      const existing = current.pendingVaultChipsBySession[sessionId] ?? [];
+      const key = `item:${item.id}`;
+      if (existing.some((chip) => chip.key === key)) return;
+      const chip: PendingVaultChip = {
+        kind: "item",
+        key,
+        id: item.id,
+        title: item.title,
+        snippet: item.snippet,
+        space: item.space,
+        logicalPath: item.logicalPath,
+      };
+      host.emit({
+        ...current,
+        pendingVaultChipsBySession: {
+          ...current.pendingVaultChipsBySession,
+          [sessionId]: [...existing, chip],
+        },
+      });
+    },
+    addPendingVaultSecret: (sessionId, secret) => {
+      if (!sessionId || !secret.credId) return;
+      const current = host.getState();
+      const existing = current.pendingVaultChipsBySession[sessionId] ?? [];
+      const key = `secret:${secret.credId}`;
+      if (existing.some((chip) => chip.key === key)) return;
+      const chip: PendingVaultChip = {
+        kind: "secret",
+        key,
+        credId: secret.credId,
+        label: secret.label,
+        pointerTag: secret.pointerTag,
+      };
+      host.emit({
+        ...current,
+        pendingVaultChipsBySession: {
+          ...current.pendingVaultChipsBySession,
+          [sessionId]: [...existing, chip],
+        },
+      });
+    },
+    removePendingVaultChip: (sessionId, chipKey) => {
+      const current = host.getState();
+      const existing = current.pendingVaultChipsBySession[sessionId];
+      if (!existing || existing.length === 0) return;
+      const next = existing.filter((chip) => chip.key !== chipKey);
+      if (next.length === existing.length) return;
+      host.emit({
+        ...current,
+        pendingVaultChipsBySession: {
+          ...current.pendingVaultChipsBySession,
+          [sessionId]: next,
+        },
+      });
+    },
+    clearPendingVaultChips: (sessionId) => {
+      const current = host.getState();
+      const existing = current.pendingVaultChipsBySession[sessionId];
+      if (!existing || existing.length === 0) return;
+      host.emit({
+        ...current,
+        pendingVaultChipsBySession: {
+          ...current.pendingVaultChipsBySession,
+          [sessionId]: [],
+        },
+      });
+    },
+  };
+}
+
 function createSuperpowersStoreSlice(
-  host: DiscoverySliceHost,
+  host: WaveESliceHost,
 ): PostureConfigStoreMethods &
   AttachmentsTerminalStoreMethods &
   CoordinatorStoreMethods &
-  FleetStoreMethods {
+  FleetStoreMethods &
+  PreviewScreenStoreMethods &
+  VaultAntigravityStoreMethods {
   return {
     ...createPostureConfigSlice(host),
     ...createAttachmentsTerminalSlice(host),
     ...createCoordinatorStoreSlice(host),
     ...createFleetStoreSlice(host),
+    ...createPreviewScreenSlice(host),
+    ...createVaultAntigravitySlice(host),
   };
 }
 
@@ -2553,7 +3032,11 @@ export function createControlPlaneStore(
   };
   const discovery = createDiscoveryStoreSlice(sharedHost);
   const utility = createUtilityStoreSlice(sharedHost);
-  const superpowers = createSuperpowersStoreSlice(sharedHost);
+  const superpowers = createSuperpowersStoreSlice({
+    ...sharedHost,
+    refreshDiscoveredChats: () =>
+      discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true }),
+  });
 
   const streams = createStreamController(
     transport,

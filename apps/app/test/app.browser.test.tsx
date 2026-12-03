@@ -6,6 +6,8 @@ import { page, userEvent } from "vitest/browser";
 import { machine, type Machine } from "../gen/app.effect.vibe";
 import { App } from "../src/App.tsx";
 import {
+  type AntigravityCreateRequest,
+  type AntigravityUpdateRequest,
   type AttachmentUploadRequest,
   type ConfigResponse,
   type ConfigUpdateRequest,
@@ -2309,4 +2311,282 @@ it("searches, highlights, filters, and jumps across matches in PanelChats, Panel
   await expect.element(chatSearchInput).toHaveValue("");
   await userEvent.click(page.getByRole("button", { name: "Close search" }));
   await expect.element(chatSearchInput).not.toBeInTheDocument();
+});
+
+it("renders WebPreviewPane with auto-detected URL chips, strict http(s) validation, and @vault picker chips in SessionComposer", async () => {
+  await page.viewport(1440, 900);
+  const base = makeLiveSnapshot();
+  const baseSession = base.sessions[0];
+  if (!baseSession) throw new Error("Missing base session");
+
+  const sentPayloads: { readonly path: string; readonly body: Record<string, unknown> }[] = [];
+  const vaultQueries: string[] = [];
+  const secretPointerTag =
+    "[Nubstack Secret: Production API Key (cred_id: cred-prod-99) — resolve via nubstack MCP secret_handle; never print raw secret]";
+
+  const coordSession = {
+    ...baseSession,
+    id: VIBE_COORDINATOR_SESSION_ID,
+    projectId: VIBE_COORDINATOR_SESSION_ID,
+    parentId: null,
+    rootId: VIBE_COORDINATOR_SESSION_ID,
+    branch: "coordinator",
+    recentOutput: "Dev ready: localhost:4173\n",
+  };
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () =>
+      Promise.resolve({
+        ...base,
+        coordinator: {
+          sessionId: VIBE_COORDINATOR_SESSION_ID,
+          brain: "auto",
+          activeHarness: "claude",
+          availableHarnesses: ["claude", "codex"],
+        },
+        sessions: [coordSession, ...base.sessions],
+      }),
+    postAction: (path, body) => {
+      sentPayloads.push({ path, body });
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    fetchSessionPreviewUrls: (sessionId) =>
+      Promise.resolve({
+        sessionId,
+        urls: [
+          {
+            url: sessionId === VIBE_COORDINATOR_SESSION_ID ? "http://localhost:4173/" : "http://localhost:5173/",
+            label: sessionId === VIBE_COORDINATOR_SESSION_ID ? "localhost:4173" : "localhost:5173",
+            isLoopback: true,
+            proxyPath: sessionId === VIBE_COORDINATOR_SESSION_ID ? "/preview/4173/" : "/preview/5173/",
+          },
+        ],
+      }),
+    searchVault: (query) => {
+      vaultQueries.push(query);
+      return Promise.resolve({
+        available: true,
+        items: [
+          {
+            id: "vault-deploy-1",
+            title: "Deploy Runbook",
+            snippet: "Run pnpm verify and inspect live telemetry before shipping.",
+            kind: "note",
+            space: "ops",
+            sourceId: "src-ops",
+            logicalPath: "/ops/deploy.md",
+          },
+        ],
+        secrets: [
+          {
+            credId: "cred-prod-99",
+            label: "Production API Key",
+            pointerTag: secretPointerTag,
+          },
+        ],
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await userEvent.click(page.getByRole("button", { name: "Preview" }));
+  await expect.element(page.getByRole("region", { name: "Web preview pane" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "localhost:5173" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "localhost:5173" }));
+  const iframe = document.querySelector<HTMLIFrameElement>('section[aria-label="Web preview pane"] iframe');
+  expect(iframe?.getAttribute("src")).toBe("http://localhost:5173/");
+  expect(iframe?.getAttribute("sandbox")).toContain("allow-scripts");
+
+  const urlInput = page.getByLabelText("Preview URL");
+  await userEvent.clear(urlInput);
+  await userEvent.type(urlInput, "javascript:alert(1)");
+  await userEvent.click(page.getByRole("button", { name: "Go", exact: true }));
+  await expect.element(page.getByText(/only http:\/\/ and https:\/\/ URLs are allowed/)).toBeVisible();
+  expect(iframe?.getAttribute("src")).toBe("http://localhost:5173/");
+
+  const composer = page.getByLabelText("Send command or @mention prompt");
+  await userEvent.type(composer, "Prepare release @vault deploy");
+  await expect.element(page.getByRole("dialog", { name: "Nubstack Vault picker" })).toBeVisible();
+  await expect.poll(() => vaultQueries.includes("deploy")).toBe(true);
+  await userEvent.click(page.getByRole("button", { name: /Deploy Runbook/ }));
+  await expect.element(page.getByText("Vault: Deploy Runbook")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Vault" }));
+  await expect.element(page.getByRole("dialog", { name: "Nubstack Vault picker" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: /Production API Key/ }));
+  await expect.element(page.getByText("Secret: Production API Key")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Send" }));
+  await expect.poll(() => sentPayloads.some((p) => p.path.endsWith("/send"))).toBe(true);
+  const sent = sentPayloads.find((p) => p.path.endsWith("/send"));
+  const sentText = typeof sent?.body.text === "string" ? sent.body.text : "";
+  expect(sentText).toContain("Prepare release");
+  expect(sentText).toContain("[Vault: Deploy Runbook (ops)]");
+  expect(sentText).toContain(secretPointerTag);
+  expect(sentText).not.toContain("@vault");
+
+  await userEvent.click(page.getByRole("button", { name: "Vibe Coordinator" }));
+  await expect.element(page.getByRole("region", { name: "Web preview pane" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Refresh detected preview URLs" }));
+  await expect.element(page.getByRole("button", { name: "localhost:4173" })).toBeVisible();
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("configures PanelMesh Screen/VNC URLs and creates or updates Antigravity chats in PanelChats", async () => {
+  await page.viewport(1440, 900);
+  const now = Date.now();
+  const base = makeLiveSnapshot();
+  let nodes = base.nodes.map((node, index) =>
+    index === 0 ? { ...node, vncUrl: "vnc://mac-studio.local:5900" } : node,
+  );
+  const screenUpdates: { readonly nodeId: string; readonly vncUrl: string | null }[] = [];
+  const agyCreateCalls: AntigravityCreateRequest[] = [];
+  const agyPatchCalls: { readonly id: string; readonly request: AntigravityUpdateRequest }[] = [];
+  let lsAttached = false;
+  let chats: DiscoveredChatSummary[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve({ ...base, nodes }),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchVaultStatus: () =>
+      Promise.resolve({
+        available: true,
+        daemonListening: true,
+        dbPresent: true,
+        itemCount: 24,
+        threadCount: 6,
+        secretCount: 2,
+        peopleCount: 4,
+      }),
+    setNodeScreenUrl: (nodeId, vncUrl) => {
+      screenUpdates.push({ nodeId, vncUrl });
+      nodes = nodes.map((node) => {
+        if (node.id !== nodeId) return node;
+        if (vncUrl) return { ...node, vncUrl };
+        return {
+          id: node.id,
+          name: node.name,
+          kind: node.kind,
+          endpoint: node.endpoint,
+          online: node.online,
+          capabilities: node.capabilities,
+          ...(node.allowedCapabilities !== undefined
+            ? { allowedCapabilities: node.allowedCapabilities }
+            : {}),
+          lastSeenAt: node.lastSeenAt,
+          ...(node.hasToken !== undefined ? { hasToken: node.hasToken } : {}),
+        };
+      });
+      return Promise.resolve({ ok: true, nodeId, vncUrl });
+    },
+    fetchDiscoveredChats: () =>
+      Promise.resolve({
+        chats,
+        counts: { antigravity: chats.length, claude: 0, codex: 0, total: chats.length },
+        scannedAt: now,
+      }),
+    fetchDiscoveredChatDetail: (source, id) => {
+      const summary = chats.find((c) => c.source === source && c.id === id);
+      if (!summary) return Promise.resolve(null);
+      return Promise.resolve({
+        summary,
+        messages: [{ role: "user", text: "Audit Wave E integration", timestamp: now }],
+        truncated: false,
+      });
+    },
+    createAntigravityChat: (request) => {
+      agyCreateCalls.push(request);
+      if (!lsAttached) {
+        return Promise.resolve({
+          ok: false,
+          code: "ANTIGRAVITY_UNAVAILABLE",
+          status: 503,
+          error: "Antigravity Local Service is not attached",
+        });
+      }
+      const created: DiscoveredChatSummary = {
+        id: "agy-wave-e-1",
+        source: "antigravity",
+        title: request.title || "Wave E Audit",
+        preview: request.prompt,
+        updatedAt: now,
+        messageCount: 1,
+        resumable: false,
+        runState: "running",
+        nodeId: "local",
+        deviceName: "studio-mac.local",
+      };
+      chats = [created, ...chats];
+      return Promise.resolve({
+        ok: true,
+        conversation: { id: created.id, title: created.title, runState: "running" },
+      });
+    },
+    updateAntigravityChat: (id, request) => {
+      agyPatchCalls.push({ id, request });
+      return Promise.resolve({
+        ok: true,
+        conversation: { id, title: "Wave E Audit", runState: "running" },
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
+  await expect.element(page.getByText(/Vault 24 items/)).toBeVisible();
+
+  const vncLink = page.getByRole("link", { name: "Open screen for MacBook Studio" });
+  await expect.element(vncLink).toHaveAttribute("href", "vnc://mac-studio.local:5900");
+
+  await userEvent.click(page.getByRole("button", { name: "Screen for Raspberry Pi Home" }));
+  const screenInput = page.getByLabelText("Screen URL for Raspberry Pi Home");
+  await userEvent.type(screenInput, "javascript:alert(1)");
+  await userEvent.click(page.getByRole("button", { name: "Save Screen" }));
+  await expect.element(page.getByText(/Unsupported protocol/)).toBeVisible();
+
+  await userEvent.clear(screenInput);
+  await userEvent.type(screenInput, "https://novnc.local:6080/vnc.html");
+  await userEvent.click(page.getByRole("button", { name: "Save Screen" }));
+  await expect.poll(() => screenUpdates.length).toBe(1);
+  await expect.element(page.getByRole("button", { name: "Open screen for Raspberry Pi Home" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Open screen for Raspberry Pi Home" }));
+  await expect.element(page.getByRole("region", { name: "Web preview pane" })).toBeVisible();
+  const screenIframe = document.querySelector<HTMLIFrameElement>(
+    'section[aria-label="Web preview pane"] iframe',
+  );
+  expect(screenIframe?.getAttribute("src")).toBe("https://novnc.local:6080/vnc.html");
+  await userEvent.click(page.getByRole("button", { name: "Close web preview" }));
+
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await userEvent.click(page.getByRole("button", { name: "New Antigravity" }));
+  await expect.element(page.getByRole("form", { name: "New Antigravity chat form" })).toBeVisible();
+  await userEvent.type(page.getByLabelText("Antigravity title"), "Wave E Audit");
+  await userEvent.type(page.getByLabelText("Antigravity prompt"), "Audit Wave E integration");
+  await userEvent.click(page.getByRole("button", { name: "Pro", exact: true }));
+  await userEvent.click(page.getByRole("button", { name: "Start Antigravity" }));
+  await expect.element(page.getByText(/ANTIGRAVITY_UNAVAILABLE/).first()).toBeVisible();
+
+  lsAttached = true;
+  await userEvent.click(page.getByRole("button", { name: "Start Antigravity" }));
+  await expect.poll(() => agyCreateCalls.length).toBe(2);
+  expect(agyCreateCalls[1]?.model).toBe("pro");
+  await expect.element(page.getByRole("heading", { name: "Wave E Audit" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Pin Antigravity chat" }));
+  await expect.poll(() => agyPatchCalls.length).toBe(1);
+  expect(agyPatchCalls[0]).toEqual({ id: "agy-wave-e-1", request: { pinned: true } });
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
 });

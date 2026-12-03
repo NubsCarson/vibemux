@@ -1177,6 +1177,121 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Wave E: Nubstack Vault, Remote Screen VNC, Live Preview URLs & Proxy, Antigravity Control
+
+    public func fetchVaultStatus() async throws -> VaultStatusResponse {
+        try await send(method: "GET", path: "/api/vault/status", timeoutInterval: 10)
+    }
+
+    public func searchVault(
+        query: String,
+        limit: Int = 12,
+        includeSecrets: Bool = true
+    ) async throws -> VaultSearchResponse {
+        let clampedLimit = min(max(limit, 1), 50)
+        let items = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(clampedLimit)),
+            URLQueryItem(name: "includeSecrets", value: includeSecrets ? "true" : "false"),
+        ]
+        return try await send(method: "GET", path: "/api/vault/search", queryItems: items, timeoutInterval: 10)
+    }
+
+    public func setNodeScreenUrl(
+        nodeId: String,
+        vncUrl: String?
+    ) async throws -> NodeScreenResponse {
+        struct Body: Encodable {
+            let vncUrl: String?
+
+            enum CodingKeys: String, CodingKey {
+                case vncUrl
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                if let vncUrl {
+                    try container.encode(vncUrl, forKey: .vncUrl)
+                } else {
+                    try container.encodeNil(forKey: .vncUrl)
+                }
+            }
+        }
+        let encodedId = encodePathSegment(nodeId)
+        let cleaned = vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        return try await send(
+            method: "PUT",
+            path: "/api/nodes/\(encodedId)/screen",
+            body: Body(vncUrl: cleaned)
+        )
+    }
+
+    public func fetchSessionPreviewUrls(sessionId: String) async throws -> PreviewUrlsResponse {
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(method: "GET", path: "/api/sessions/\(encodedId)/preview-urls")
+    }
+
+    public func createPreviewSession() async throws -> PreviewSessionResponse {
+        try await send(method: "POST", path: "/api/preview/session", body: EmptyBody())
+    }
+
+    public func createAntigravityChat(
+        prompt: String,
+        title: String? = nil,
+        model: AntigravityModelTier? = nil,
+        tags: [String]? = nil
+    ) async throws -> AntigravityCreateResponse {
+        struct Body: Encodable {
+            let prompt: String
+            let title: String?
+            let model: String?
+            let tags: [String]?
+        }
+        let cleanedTags = tags?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let body = Body(
+            prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            title: title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            model: model?.rawValue,
+            tags: (cleanedTags?.isEmpty == false) ? cleanedTags : nil
+        )
+        return try await send(
+            method: "POST",
+            path: "/api/chats/antigravity/create",
+            body: body,
+            timeoutInterval: 20
+        )
+    }
+
+    public func updateAntigravityChat(
+        id: String,
+        title: String? = nil,
+        pinned: Bool? = nil,
+        starred: Bool? = nil,
+        archived: Bool? = nil
+    ) async throws -> AntigravityUpdateResponse {
+        struct Body: Encodable {
+            let title: String?
+            let pinned: Bool?
+            let starred: Bool?
+            let archived: Bool?
+        }
+        let encodedId = encodePathSegment(id)
+        let body = Body(
+            title: title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            pinned: pinned,
+            starred: starred,
+            archived: archived
+        )
+        return try await send(
+            method: "PATCH",
+            path: "/api/chats/antigravity/\(encodedId)",
+            body: body,
+            timeoutInterval: 15
+        )
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public static func decodeSSEEvent(

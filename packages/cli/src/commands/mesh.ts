@@ -10,6 +10,7 @@ import {
   type NodeBootstrapScriptResponse,
   type NodePingResponse,
   type NodeRecord,
+  type NodeScreenResponse,
   type PairPeerResponse,
   type PairingCreateResult,
   type ProjectRecord,
@@ -26,7 +27,7 @@ import {
   parseCsvList,
   resolveDaemonUrl,
 } from "../client.ts";
-import { defineCommand } from "../runner.ts";
+import { defineCommand, type CommandResult } from "../runner.ts";
 
 const SKILL_TARGET_DIRS: Readonly<Record<"claude" | "codex" | "agents", string>> = {
   claude: ".claude",
@@ -42,8 +43,9 @@ function formatNodes(nodes: readonly NodeRecord[], tasks: readonly BridgeTaskRec
     lines.push("No mesh nodes registered.");
   } else {
     for (const node of nodes) {
+      const screenPart = node.vncUrl ? `  screen=${node.vncUrl}` : "";
       lines.push(
-        `node ${node.id}  name="${node.name}"  kind=${node.kind}  online=${String(node.online)}  endpoint=${node.endpoint || "-"}`,
+        `node ${node.id}  name="${node.name}"  kind=${node.kind}  online=${String(node.online)}  endpoint=${node.endpoint || "-"}${screenPart}`,
       );
     }
   }
@@ -236,11 +238,41 @@ export const askCommand = defineCommand({
   },
 });
 
+async function runNodeScreenSubcommand(
+  baseUrl: string,
+  positionals: readonly string[],
+): Promise<CommandResult> {
+  const nodeId = positionals[1]?.trim() ?? "";
+  const rawTarget = positionals[2]?.trim() ?? "";
+  if (nodeId.length === 0 || rawTarget.length === 0) {
+    return {
+      ok: false,
+      message: "Usage: pnpm cli node screen <nodeId> <vncUrl|clear> [--json]",
+      exitCode: 2,
+    };
+  }
+  const lowered = rawTarget.toLowerCase();
+  const vncUrl = lowered === "clear" || lowered === "none" ? null : rawTarget;
+  const response = await daemonRequest<NodeScreenResponse>("PUT", `/api/nodes/${encodeURIComponent(nodeId)}/screen`, {
+    baseUrl,
+    body: { vncUrl },
+  });
+  return {
+    ok: true,
+    data: response,
+    lines: [
+      response.vncUrl !== null
+        ? `Updated screen URL for node ${response.nodeId}: ${response.vncUrl}`
+        : `Cleared screen URL for node ${response.nodeId}`,
+    ],
+  };
+}
+
 export const nodeCommand = defineCommand({
   name: "node",
-  summary: "Manage mesh nodes, peer pairing, live health pings, setup scripts, SSH hosts, policies, and approvals",
+  summary: "Manage mesh nodes, peer pairing, live health pings, screen/VNC URLs, setup scripts, SSH hosts, policies, and approvals",
   usage:
-    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind <kind>] | ping [nodeId] | bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
+    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind <kind>] | ping [nodeId] | bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] | screen <nodeId> <vncUrl|clear> | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
   flags: {
     id: { kind: "string", description: "Unique mesh node ID" },
     name: { kind: "string", description: "Human-readable node label" },
@@ -376,6 +408,9 @@ export const nodeCommand = defineCommand({
           lines,
         };
       }
+      if (subcommand === "screen") {
+        return await runNodeScreenSubcommand(baseUrl, positionals);
+      }
       if (subcommand === "policy") {
         const nodeId = positionals[1]?.trim() ?? "";
         if (nodeId.length === 0) {
@@ -481,7 +516,7 @@ export const nodeCommand = defineCommand({
       }
       return {
         ok: false,
-        message: `Unknown node subcommand "${subcommand}". Expected add, pair-peer, ping, bootstrap, policy, ls, ssh-hosts, ssh, approve, or reject.`,
+        message: `Unknown node subcommand "${subcommand}". Expected add, pair-peer, ping, bootstrap, screen, policy, ls, ssh-hosts, ssh, approve, or reject.`,
         exitCode: 2,
       };
     } catch (error: unknown) {

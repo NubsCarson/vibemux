@@ -2,6 +2,9 @@
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
+  type AntigravityConversationOutcome,
+  type AntigravityCreateRequest,
+  type AntigravityUpdateRequest,
   type AttachmentUploadOutcome,
   type AttachmentUploadRequest,
   type ConfigResponse,
@@ -25,12 +28,15 @@ import {
   type NodeBootstrapKind,
   type NodeBootstrapScriptOutcome,
   type NodePingOutcome,
+  type NodeScreenUpdateOutcome,
   type PairPeerOutcome,
   type PairPeerRequest,
   type PairingCreateOutcome,
   type PairingRedeemOutcome,
   type PermissionMode,
   type PostureUpdateOutcome,
+  type PreviewSessionOutcome,
+  type PreviewUrlsResponse,
   type SafetyPosture,
   type SearchHit,
   type SessionCheckpointRecord,
@@ -39,12 +45,15 @@ import {
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
+  type VaultSearchResponse,
+  type VaultStatusResponse,
   type VoiceHealthResponse,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
   parseActionResult,
+  parseAntigravityConversation,
   parseAttachmentUpload,
   parseCheckpoints,
   parseChunkEvent,
@@ -59,17 +68,22 @@ import {
   parseDiscoveredChats,
   parseNodeBootstrapScript,
   parseNodePingResponse,
+  parseNodeScreenUpdate,
   parsePairPeerResponse,
   parsePairingCreate,
   parsePairingRedeem,
   parsePostureResponse,
   parsePostureUpdate,
+  parsePreviewSession,
+  parsePreviewUrls,
   parseSearchHits,
   parseSessionDiff,
   parseSessionResize,
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
+  parseVaultSearch,
+  parseVaultStatus,
   parseVoiceHealth,
   parseVoiceList,
   parseVoiceTranscribe,
@@ -1071,6 +1085,212 @@ async function fetchNodeBootstrapScriptHttp(
   }
 }
 
+async function setNodeScreenUrlHttp(
+  auth: HttpAuthContext,
+  nodeId: string,
+  vncUrl: string | null,
+): Promise<NodeScreenUpdateOutcome> {
+  const trimmedId = nodeId.trim();
+  if (!trimmedId) return { ok: false, code: "NOT_FOUND", error: "Node id is required" };
+  try {
+    const response = await fetch(`/api/nodes/${encodeURIComponent(trimmedId)}/screen`, {
+      method: "PUT",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({ vncUrl }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseNodeScreenUpdate(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchSessionPreviewUrlsHttp(
+  auth: HttpAuthContext,
+  sessionId: string,
+): Promise<PreviewUrlsResponse | null> {
+  const trimmedId = sessionId.trim();
+  if (!trimmedId) return null;
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(trimmedId)}/preview-urls`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parsePreviewUrls(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function createPreviewSessionHttp(auth: HttpAuthContext): Promise<PreviewSessionOutcome> {
+  try {
+    const response = await fetch("/api/preview/session", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: "{}",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parsePreviewSession(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchVaultStatusHttp(auth: HttpAuthContext): Promise<VaultStatusResponse | null> {
+  try {
+    const response = await fetch("/api/vault/status", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseVaultStatus(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function searchVaultHttp(
+  auth: HttpAuthContext,
+  query: string,
+  options?: { readonly limit?: number; readonly includeSecrets?: boolean },
+): Promise<VaultSearchResponse | null> {
+  const params = new URLSearchParams();
+  params.set("q", query.trim());
+  params.set("limit", String(options?.limit ?? 12));
+  params.set("includeSecrets", String(options?.includeSecrets ?? true));
+  try {
+    const response = await fetch(`/api/vault/search?${params.toString()}`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseVaultSearch(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function createAntigravityChatHttp(
+  auth: HttpAuthContext,
+  request: AntigravityCreateRequest,
+): Promise<AntigravityConversationOutcome> {
+  const prompt = request.prompt.trim();
+  if (!prompt) {
+    return { ok: false, code: "INVALID_REQUEST", error: "Prompt is required" };
+  }
+  try {
+    const title = request.title?.trim();
+    const response = await fetch("/api/chats/antigravity/create", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({
+        prompt,
+        ...(title ? { title } : {}),
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.tags && request.tags.length > 0 ? { tags: request.tags } : {}),
+      }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseAntigravityConversation(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function updateAntigravityChatHttp(
+  auth: HttpAuthContext,
+  id: string,
+  request: AntigravityUpdateRequest,
+): Promise<AntigravityConversationOutcome> {
+  const trimmedId = id.trim();
+  if (!trimmedId) {
+    return { ok: false, code: "INVALID_REQUEST", error: "Conversation id is required" };
+  }
+  try {
+    const response = await fetch(`/api/chats/antigravity/${encodeURIComponent(trimmedId)}`, {
+      method: "PATCH",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({
+        ...(request.title !== undefined ? { title: request.title } : {}),
+        ...(request.pinned !== undefined ? { pinned: request.pinned } : {}),
+        ...(request.starred !== undefined ? { starred: request.starred } : {}),
+        ...(request.archived !== undefined ? { archived: request.archived } : {}),
+      }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseAntigravityConversation(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
 export function createHttpTransport(): ControlPlaneTransport {
   let authToken: string | null = readStoredToken();
 
@@ -1113,6 +1333,13 @@ export function createHttpTransport(): ControlPlaneTransport {
     pairPeerNode: (request) => pairPeerNodeHttp(auth, request),
     pingNodes: (nodeId) => pingNodesHttp(auth, nodeId),
     fetchNodeBootstrapScript: (host, kind) => fetchNodeBootstrapScriptHttp(auth, host, kind),
+    setNodeScreenUrl: (nodeId, vncUrl) => setNodeScreenUrlHttp(auth, nodeId, vncUrl),
+    fetchSessionPreviewUrls: (sessionId) => fetchSessionPreviewUrlsHttp(auth, sessionId),
+    createPreviewSession: () => createPreviewSessionHttp(auth),
+    fetchVaultStatus: () => fetchVaultStatusHttp(auth),
+    searchVault: (query, options) => searchVaultHttp(auth, query, options),
+    createAntigravityChat: (request) => createAntigravityChatHttp(auth, request),
+    updateAntigravityChat: (id, request) => updateAntigravityChatHttp(auth, id, request),
     fetchPosture: () => fetchPostureHttp(auth),
     updatePosture: (posture) => updatePostureHttp(auth, posture),
     fetchConfig: () => fetchConfigHttp(auth),

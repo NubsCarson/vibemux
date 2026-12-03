@@ -339,6 +339,51 @@ public struct DiscoveredChatView: View {
 
             Spacer(minLength: 8)
 
+            if summary.source == .antigravity {
+                let isPinned = store.antigravityPinnedIds.contains(summary.id)
+                let isStarred = store.antigravityStarredIds.contains(summary.id)
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task { _ = await store.updateAntigravityChat(id: summary.id, pinned: !isPinned) }
+                } label: {
+                    Image(systemName: isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isPinned ? VibemuxTheme.violet : .secondary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            isPinned
+                                ? VibemuxTheme.violet.opacity(0.16)
+                                : VibemuxTheme.subtleFill(for: colorScheme),
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(isPinned ? "Unpin Antigravity Chat" : "Pin Antigravity Chat")
+                .accessibilityLabel(isPinned ? "Unpin Chat" : "Pin Chat")
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task { _ = await store.updateAntigravityChat(id: summary.id, starred: !isStarred) }
+                } label: {
+                    Image(systemName: isStarred ? "star.fill" : "star")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isStarred ? VibemuxTheme.amber : .secondary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            isStarred
+                                ? VibemuxTheme.amber.opacity(0.16)
+                                : VibemuxTheme.subtleFill(for: colorScheme),
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(isStarred ? "Unstar Antigravity Chat" : "Star Antigravity Chat")
+                .accessibilityLabel(isStarred ? "Unstar Chat" : "Star Chat")
+            }
+
             Button {
                 PlatformHaptics.lightImpact()
                 store.toggleInChatFind()

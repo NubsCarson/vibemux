@@ -1,8 +1,10 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"
-import { Alert, Button, EmptyState, Input, Spinner, cn, focusRing } from "@repo/ui";
-import { useCallback, useMemo, useState } from "react";
+import { Alert, Button, EmptyState, Input, Label, Spinner, Textarea, cn, focusRing } from "@repo/ui";
+import { type FormEvent, useCallback, useMemo, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
+  type AntigravityCreateRequest,
+  type AntigravityModelTier,
   type DiscoveredChatDetail,
   type DiscoveredChatFilter,
   type DiscoveredChatSource,
@@ -44,6 +46,160 @@ const FILTER_OPTIONS: readonly { readonly id: DiscoveredChatFilter; readonly lab
   { id: "claude", label: "Claude" },
   { id: "codex", label: "Codex" },
 ];
+
+const ANTIGRAVITY_MODEL_OPTIONS: readonly {
+  readonly id: AntigravityModelTier;
+  readonly label: string;
+}[] = [
+  { id: "flash", label: "Flash" },
+  { id: "pro", label: "Pro" },
+  { id: "flash_lite", label: "Flash Lite" },
+];
+
+interface NewAntigravityComposerProps {
+  readonly busy: boolean;
+  readonly error: string | null;
+  readonly onSubmit: (request: AntigravityCreateRequest) => Promise<boolean>;
+  readonly onClearError: () => void;
+  readonly onClose: () => void;
+}
+
+function NewAntigravityComposer({
+  busy,
+  error,
+  onSubmit,
+  onClearError,
+  onClose,
+}: NewAntigravityComposerProps) {
+  const [prompt, setPrompt] = useState("");
+  const [title, setTitle] = useState("");
+  const [model, setModel] = useState<AntigravityModelTier>("flash");
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt) return;
+    const trimmedTitle = title.trim();
+    const ok = await onSubmit({
+      prompt: trimmedPrompt,
+      ...(trimmedTitle ? { title: trimmedTitle } : {}),
+      model,
+    });
+    if (ok) {
+      setPrompt("");
+      setTitle("");
+      onClose();
+    }
+  }
+
+  return (
+    <div className="shrink-0 border-b border-foreground/8 bg-card/55 px-4 py-3 backdrop-blur-xl sm:px-6">
+      <form
+        aria-label="New Antigravity chat form"
+        onSubmit={(event) => {
+          void handleSubmit(event);
+        }}
+        className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 rounded-xl border border-info/25 bg-background/75 p-3.5 shadow-sm"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-foreground">New Antigravity Chat</span>
+            <span className="rounded-full border border-info/25 bg-info/12 px-2 py-0.5 font-mono text-xs text-info">
+              Local LS
+            </span>
+          </div>
+          <div
+            role="group"
+            aria-label="Antigravity model tier"
+            className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
+          >
+            {ANTIGRAVITY_MODEL_OPTIONS.map((option) => {
+              const active = model === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setModel(option.id)}
+                  className={cn(
+                    focusRing,
+                    "min-h-8 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:h-6 sm:min-h-0",
+                    active
+                      ? "bg-card/95 text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {error ? (
+          <Alert variant="warn" className="py-1.5 text-xs">
+            {error}
+          </Alert>
+        ) : null}
+
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="agy-chat-title" className="text-xs text-muted-foreground">
+            Title (optional)
+          </Label>
+          <Input
+            id="agy-chat-title"
+            aria-label="Antigravity title"
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+            placeholder="Optional conversation title"
+            className="h-8 bg-background/80 text-xs"
+          />
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="agy-chat-prompt" className="text-xs text-muted-foreground">
+            Prompt
+          </Label>
+          <Textarea
+            id="agy-chat-prompt"
+            aria-label="Antigravity prompt"
+            value={prompt}
+            onChange={(event) => {
+              setPrompt(event.target.value);
+              if (error) onClearError();
+            }}
+            placeholder="Ask Antigravity to inspect code, debug an issue, or plan a change..."
+            rows={2}
+            className="min-h-14 bg-background/80 font-mono text-xs"
+            required
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="min-h-9 rounded-full px-3 text-xs sm:h-7 sm:min-h-0"
+            onClick={onClose}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            disabled={prompt.trim().length === 0}
+            loading={busy}
+            className="min-h-9 rounded-full px-3.5 text-xs sm:h-7 sm:min-h-0"
+          >
+            Start Antigravity
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}
 
 function SourceBadge({ source }: { readonly source: DiscoveredChatSource }) {
   return (
@@ -123,9 +279,12 @@ interface ChatTranscriptReaderProps {
   readonly error: string | null;
   readonly resuming: boolean;
   readonly handingOff: boolean;
+  readonly updatingAntigravity: boolean;
   readonly onBack: () => void;
   readonly onResume: () => void;
   readonly onHandoff: () => void;
+  readonly onPinAntigravity: () => void;
+  readonly onStarAntigravity: () => void;
   readonly onBrowseHistory: () => void;
   readonly onFollowBottom: () => void;
 }
@@ -149,10 +308,13 @@ interface ChatTranscriptHeaderProps {
   readonly searchOpen: boolean;
   readonly resuming: boolean;
   readonly handingOff: boolean;
+  readonly updatingAntigravity: boolean;
   readonly onBack: () => void;
   readonly onToggleSearch: () => void;
   readonly onResume: () => void;
   readonly onHandoff: () => void;
+  readonly onPinAntigravity: () => void;
+  readonly onStarAntigravity: () => void;
 }
 
 function ChatTranscriptHeader({
@@ -162,10 +324,13 @@ function ChatTranscriptHeader({
   searchOpen,
   resuming,
   handingOff,
+  updatingAntigravity,
   onBack,
   onToggleSearch,
   onResume,
   onHandoff,
+  onPinAntigravity,
+  onStarAntigravity,
 }: ChatTranscriptHeaderProps) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 bg-background/70 px-4 py-3 backdrop-blur-md sm:px-6">
@@ -218,6 +383,32 @@ function ChatTranscriptHeader({
         >
           Search
         </Button>
+        {summary.source === "antigravity" ? (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Pin Antigravity chat"
+              disabled={updatingAntigravity}
+              className="min-h-11 whitespace-nowrap rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-8 sm:min-h-0"
+              onClick={onPinAntigravity}
+            >
+              Pin
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Star Antigravity chat"
+              disabled={updatingAntigravity}
+              className="min-h-11 whitespace-nowrap rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-8 sm:min-h-0"
+              onClick={onStarAntigravity}
+            >
+              Star
+            </Button>
+          </>
+        ) : null}
         {summary.resumable ? (
           <Button
             type="button"
@@ -259,9 +450,12 @@ function ChatTranscriptReader({
   error,
   resuming,
   handingOff,
+  updatingAntigravity,
   onBack,
   onResume,
   onHandoff,
+  onPinAntigravity,
+  onStarAntigravity,
   onBrowseHistory,
   onFollowBottom,
 }: ChatTranscriptReaderProps) {
@@ -332,6 +526,7 @@ function ChatTranscriptReader({
         searchOpen={searchOpen}
         resuming={resuming}
         handingOff={handingOff}
+        updatingAntigravity={updatingAntigravity}
         onBack={onBack}
         onToggleSearch={() => {
           setSearchOpen((prev) => {
@@ -344,6 +539,8 @@ function ChatTranscriptReader({
         }}
         onResume={onResume}
         onHandoff={onHandoff}
+        onPinAntigravity={onPinAntigravity}
+        onStarAntigravity={onStarAntigravity}
       />
 
       {searchOpen ? (
@@ -466,6 +663,115 @@ function ChatTranscriptReader({
   );
 }
 
+interface PanelChatsHeaderProps {
+  readonly counts: ControlPlaneState["discoveredChatCounts"];
+  readonly activeFilter: DiscoveredChatFilter;
+  readonly chatsLoaded: boolean;
+  readonly chatsLoading: boolean;
+  readonly newAgyOpen: boolean;
+  readonly onSelectFilter: (filter: DiscoveredChatFilter) => void;
+  readonly onToggleNewAgy: () => void;
+  readonly onRefresh: () => void;
+}
+
+function PanelChatsHeader({
+  counts,
+  activeFilter,
+  chatsLoaded,
+  chatsLoading,
+  newAgyOpen,
+  onSelectFilter,
+  onToggleNewAgy,
+  onRefresh,
+}: PanelChatsHeaderProps) {
+  function countForFilter(filter: DiscoveredChatFilter): number {
+    switch (filter) {
+      case "all":
+        return counts.total;
+      case "antigravity":
+        return counts.antigravity;
+      case "claude":
+        return counts.claude;
+      case "codex":
+        return counts.codex;
+      default: {
+        const exhaustive: never = filter;
+        return exhaustive;
+      }
+    }
+  }
+
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-foreground/8 bg-background/70 px-4 py-3 backdrop-blur-md sm:px-6">
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <h1 className="text-base font-semibold tracking-tight text-foreground">Local Chats</h1>
+        <p className="font-mono text-xs text-muted-foreground">
+          {counts.total} discovered · Antigravity {counts.antigravity} · Claude {counts.claude} · Codex {counts.codex}
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <div
+          role="group"
+          aria-label="Chat source filter"
+          className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
+        >
+          {FILTER_OPTIONS.map((option) => {
+            const active = activeFilter === option.id;
+            const filterCount = countForFilter(option.id);
+            return (
+              <button
+                key={option.id}
+                type="button"
+                aria-label={option.label}
+                aria-pressed={active}
+                onClick={() => onSelectFilter(option.id)}
+                className={cn(
+                  focusRing,
+                  "inline-flex min-h-9 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-h-0",
+                  active
+                    ? "bg-card/90 text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <span aria-hidden>{option.label}</span>
+                {chatsLoaded ? (
+                  <span aria-hidden className="font-mono tabular-nums text-muted-foreground/80">
+                    {filterCount}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          aria-expanded={newAgyOpen}
+          className="min-h-11 whitespace-nowrap rounded-full px-3 text-xs shadow-sm sm:h-7 sm:min-h-0"
+          onClick={onToggleNewAgy}
+        >
+          New Antigravity
+        </Button>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-label="Refresh local chats"
+          loading={chatsLoading}
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+          onClick={onRefresh}
+        >
+          Refresh
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function PanelChats({
   state,
   store,
@@ -473,6 +779,7 @@ export function PanelChats({
   onHandoffToCoordinator,
 }: PanelChatsProps) {
   const [searchText, setSearchText] = useState("");
+  const [newAgyOpen, setNewAgyOpen] = useState(false);
 
   const needle = searchText.trim().toLowerCase();
   const visibleChats = useMemo(() => {
@@ -506,85 +813,46 @@ export function PanelChats({
   const selectedDetail = state.selectedDiscoveredChatKey
     ? (state.discoveredChatDetailByKey[state.selectedDiscoveredChatKey] ?? null)
     : null;
-  const counts = state.discoveredChatCounts;
-
-  function countForFilter(filter: DiscoveredChatFilter): number {
-    switch (filter) {
-      case "all":
-        return counts.total;
-      case "antigravity":
-        return counts.antigravity;
-      case "claude":
-        return counts.claude;
-      case "codex":
-        return counts.codex;
-      default: {
-        const exhaustive: never = filter;
-        return exhaustive;
-      }
-    }
-  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-foreground/8 bg-background/70 px-4 py-3 backdrop-blur-md sm:px-6">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <h1 className="text-base font-semibold tracking-tight text-foreground">Local Chats</h1>
-          <p className="font-mono text-xs text-muted-foreground">
-            {counts.total} discovered · Antigravity {counts.antigravity} · Claude {counts.claude} · Codex {counts.codex}
-          </p>
-        </div>
+      <PanelChatsHeader
+        counts={state.discoveredChatCounts}
+        activeFilter={state.discoveredChatFilter}
+        chatsLoaded={state.discoveredChatsLoaded}
+        chatsLoading={state.discoveredChatsLoading}
+        newAgyOpen={newAgyOpen}
+        onSelectFilter={(filter) => store.setDiscoveredChatFilter(filter)}
+        onToggleNewAgy={() => {
+          setNewAgyOpen((prev) => {
+            if (!prev) store.clearAntigravityCreateError();
+            return !prev;
+          });
+        }}
+        onRefresh={() => {
+          void store.loadDiscoveredChats();
+        }}
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label="Chat source filter"
-            className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
-          >
-            {FILTER_OPTIONS.map((option) => {
-              const active = state.discoveredChatFilter === option.id;
-              const filterCount = countForFilter(option.id);
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  aria-label={option.label}
-                  aria-pressed={active}
-                  onClick={() => store.setDiscoveredChatFilter(option.id)}
-                  className={cn(
-                    focusRing,
-                    "inline-flex min-h-9 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-h-0",
-                    active
-                      ? "bg-card/90 text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <span aria-hidden>{option.label}</span>
-                  {state.discoveredChatsLoaded ? (
-                    <span aria-hidden className="font-mono tabular-nums text-muted-foreground/80">
-                      {filterCount}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-label="Refresh local chats"
-            loading={state.discoveredChatsLoading}
-            className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
-            onClick={() => {
-              void store.loadDiscoveredChats();
-            }}
-          >
-            Refresh
-          </Button>
-        </div>
-      </div>
+      {newAgyOpen ? (
+        <NewAntigravityComposer
+          busy={state.busyAction === "create-antigravity"}
+          error={state.antigravityCreateError}
+          onSubmit={async (request) => {
+            const outcome = await store.createAntigravityChat(request);
+            if (outcome.ok) {
+              void store.selectDiscoveredChat("antigravity", outcome.conversation.id);
+              return true;
+            }
+            return false;
+          }}
+          onClearError={() => store.clearAntigravityCreateError()}
+          onClose={() => {
+            store.clearAntigravityCreateError();
+            setNewAgyOpen(false);
+          }}
+        />
+      ) : null}
 
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <aside
@@ -660,6 +928,9 @@ export function PanelChats({
             handingOff={
               state.busyAction === `handoff-chat:${selectedSummary.source}:${selectedSummary.id}`
             }
+            updatingAntigravity={
+              state.busyAction === `update-antigravity:${selectedSummary.id}`
+            }
             onBack={() => store.clearSelectedDiscoveredChat()}
             onResume={() => {
               void (async () => {
@@ -676,6 +947,12 @@ export function PanelChats({
                   onHandoffToCoordinator?.();
                 }
               })();
+            }}
+            onPinAntigravity={() => {
+              void store.updateAntigravityChat(selectedSummary.id, { pinned: true });
+            }}
+            onStarAntigravity={() => {
+              void store.updateAntigravityChat(selectedSummary.id, { starred: true });
             }}
             onBrowseHistory={store.markBrowsingHistory}
             onFollowBottom={store.markFollowBottom}

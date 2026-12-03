@@ -614,6 +614,22 @@ public struct CommandPaletteView: View {
                 action: { store.toggleVoiceMode() }
             ),
             QuickCommand(
+                id: "toggle-preview",
+                title: "Toggle Live Web Preview",
+                subtitle: "Open embedded WKWebView dev-server preview & 1-click Screenshot → Agent",
+                symbol: "globe",
+                shortcut: "⌘B",
+                action: { store.toggleWebPreview() }
+            ),
+            QuickCommand(
+                id: "new-antigravity",
+                title: "New Antigravity Chat",
+                subtitle: "Start a local Antigravity conversation with Flash, Pro, or Flash Lite",
+                symbol: "sparkles",
+                shortcut: nil,
+                action: { store.activeSheet = .newAntigravityChat }
+            ),
+            QuickCommand(
                 id: "toggle-diff",
                 title: "Toggle Diff Inspector",
                 subtitle: "Show or hide git changes, inline comments, and turn checkpoints",

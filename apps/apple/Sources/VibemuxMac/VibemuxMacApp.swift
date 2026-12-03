@@ -36,6 +36,10 @@ struct VibemuxMacApp: App {
                     store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
                 }
                 .keyboardShortcut("t", modifiers: .command)
+
+                Button("New Antigravity Chat…") {
+                    store.activeSheet = .newAntigravityChat
+                }
             }
 
             CommandGroup(replacing: .printItem) {
@@ -62,6 +66,11 @@ struct VibemuxMacApp: App {
                     store.openInChatFind()
                 }
                 .keyboardShortcut("f", modifiers: .command)
+
+                Button("Toggle Live Web Preview") {
+                    store.toggleWebPreview()
+                }
+                .keyboardShortcut("b", modifiers: .command)
 
                 Button("Toggle Diff Inspector") {
                     store.toggleDiffInspector()

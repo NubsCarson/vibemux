@@ -27,6 +27,7 @@ import {
 } from "./StatusPrimitives.tsx";
 import { SpawnSubAgentDialog } from "./SpawnSubAgentDialog.tsx";
 import { TerminalPane } from "./TerminalPane.tsx";
+import { WebPreviewPane } from "./WebPreviewPane.tsx";
 
 const LazyDiffCheckpointsDrawer = lazy(() =>
   import("./DiffCheckpointsDrawer.tsx").then((m) => ({ default: m.DiffCheckpointsDrawer })),
@@ -256,6 +257,7 @@ interface WorkspaceHeaderProps {
   readonly viewMode: TerminalViewMode;
   readonly searchOpen: boolean;
   readonly splitOpen: boolean;
+  readonly previewOpen: boolean;
   readonly showDiff: boolean;
   readonly alive: boolean;
   readonly isRootSession: boolean;
@@ -265,6 +267,7 @@ interface WorkspaceHeaderProps {
   readonly onChangeViewMode: (mode: TerminalViewMode) => void;
   readonly onToggleSearch: () => void;
   readonly onToggleSplit: () => void;
+  readonly onTogglePreview: () => void;
   readonly onToggleDiff: () => void;
   readonly onOpenSpawn: () => void;
   readonly onStop: () => void;
@@ -281,6 +284,7 @@ function WorkspaceHeader({
   viewMode,
   searchOpen,
   splitOpen,
+  previewOpen,
   showDiff,
   alive,
   isRootSession,
@@ -290,6 +294,7 @@ function WorkspaceHeader({
   onChangeViewMode,
   onToggleSearch,
   onToggleSplit,
+  onTogglePreview,
   onToggleDiff,
   onOpenSpawn,
   onStop,
@@ -315,7 +320,7 @@ function WorkspaceHeader({
         <OscStatusBadge state={oscState} />
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center gap-1">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
         <ViewModeToggle viewMode={viewMode} onChangeViewMode={onChangeViewMode} />
 
         <Button
@@ -347,6 +352,21 @@ function WorkspaceHeader({
           onClick={onToggleSplit}
         >
           Split
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-pressed={previewOpen}
+          title={previewOpen ? "Close live web preview (⌘B)" : "Open live web preview side-by-side (⌘B)"}
+          className={cn(
+            "min-h-11 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5",
+            previewOpen && "bg-foreground/10 text-foreground",
+          )}
+          onClick={onTogglePreview}
+        >
+          Preview
         </Button>
 
         <Button
@@ -619,6 +639,7 @@ export function PanelWorkspace({
   const splitSession = state.splitOpen
     ? (snapshot.sessions.find((s) => s.id === state.splitSessionId) ?? activeSession)
     : null;
+  const detectedPreviewUrls = state.previewUrlsBySession[activeSession.id] ?? [];
 
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -632,6 +653,7 @@ export function PanelWorkspace({
         viewMode={viewMode}
         searchOpen={searchOpen}
         splitOpen={state.splitOpen}
+        previewOpen={state.previewOpen}
         showDiff={showDiff}
         alive={activeSession.alive}
         isRootSession={isRootSession}
@@ -650,6 +672,7 @@ export function PanelWorkspace({
           if (state.splitOpen) store.closeSplit();
           else store.openSplit();
         }}
+        onTogglePreview={() => store.togglePreview(activeSession.id)}
         onToggleDiff={onToggleDiff}
         onOpenSpawn={() => setSpawnOpen(true)}
         onStop={() => {
@@ -686,7 +709,7 @@ export function PanelWorkspace({
         <div
           className={cn(
             "min-h-0 min-w-0 flex-1 overflow-hidden",
-            splitSession
+            splitSession || state.previewOpen
               ? "grid grid-cols-1 divide-y divide-foreground/8 lg:grid-cols-2 lg:divide-x lg:divide-y-0"
               : "flex flex-col",
           )}
@@ -715,6 +738,22 @@ export function PanelWorkspace({
               fontSize={terminalFontSize}
               onSelectSession={(sessionId) => store.setSplitSession(sessionId)}
               onCloseSplit={() => store.closeSplit()}
+            />
+          ) : null}
+
+          {state.previewOpen ? (
+            <WebPreviewPane
+              url={state.previewUrl}
+              {...(state.previewLabel ? { label: state.previewLabel } : {})}
+              detectedUrls={detectedPreviewUrls}
+              loadingUrls={state.previewUrlsLoading}
+              previewSession={state.previewSession}
+              onEnsurePreviewSession={store.ensurePreviewSession}
+              onChangeUrl={(nextUrl, nextLabel) => store.setPreviewUrl(nextUrl, nextLabel)}
+              onRefreshUrls={() => {
+                void store.loadSessionPreviewUrls(activeSession.id);
+              }}
+              onClose={() => store.closePreview()}
             />
           ) : null}
         </div>

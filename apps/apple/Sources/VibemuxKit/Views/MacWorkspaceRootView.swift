@@ -34,10 +34,16 @@ public struct MacWorkspaceRootView: View {
                     .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 340)
             } detail: {
                 Group {
-                    if let chat = store.selectedDiscoveredChat {
-                        DiscoveredChatView(store: store, chat: chat)
+                    if store.showWebPreview {
+                        HSplitView {
+                            detailMainContent
+                                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+
+                            WebPreviewPaneView(store: store, isSheet: false)
+                                .frame(minWidth: 340, idealWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     } else {
-                        workspacePaneGrid
+                        detailMainContent
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,6 +119,14 @@ public struct MacWorkspaceRootView: View {
                                 .help("Toggle Diff & Checkpoints Inspector (⌘D)")
                             }
                         }
+
+                            Button {
+                                store.toggleWebPreview()
+                            } label: {
+                                Label("Preview", systemImage: store.showWebPreview ? "globe.badge.chevron.backward" : "globe")
+                            }
+                            .tint(store.showWebPreview ? .accentColor : nil)
+                            .help("Toggle Live Web Preview & noVNC Pane (⌘B)")
 
                             Button {
                                 store.activeSheet = .spawnSubAgent(projectId: store.selectedProject?.id)
@@ -252,6 +266,8 @@ public struct MacWorkspaceRootView: View {
                 NewProjectSheetView(store: store)
             case .spawnSubAgent(let projectId):
                 SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
+            case .newAntigravityChat:
+                NewAntigravityChatSheetView(store: store)
             }
         }
         .onAppear {
@@ -261,6 +277,15 @@ public struct MacWorkspaceRootView: View {
             if phase == .active {
                 store.handleAppDidBecomeActive()
             }
+        }
+    }
+
+    @ViewBuilder
+    private var detailMainContent: some View {
+        if let chat = store.selectedDiscoveredChat {
+            DiscoveredChatView(store: store, chat: chat)
+        } else {
+            workspacePaneGrid
         }
     }
 

@@ -17,6 +17,12 @@ import { handleMcpJsonRpc } from "./mcp.vibe";
 import { IpRateLimiter } from "./pairing.ts";
 import { resolveSmartPairingNetwork, startBonjourAdvertiser } from "./platform.ts";
 import {
+  PreviewSessionRegistry,
+  buildPreviewSetCookieHeader,
+  isAllowedPreviewPort,
+  parsePreviewCookie,
+} from "./preview.ts";
+import {
   parseRateLimitWindow,
   type McpAttachmentKind,
   type McpTransportKind,
@@ -63,7 +69,32 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 const CONTENT_SECURITY_POLICY =
-  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self' http: https:; frame-ancestors 'none'";
+
+const MAX_PREVIEW_RESPONSE_BYTES = 32 * 1024 * 1024;
+const PREVIEW_UPSTREAM_TIMEOUT_MS = 15_000;
+const PREVIEW_STRIPPED_RESPONSE_HEADERS = new Set([
+  "x-frame-options",
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailers",
+  "upgrade",
+]);
+const PREVIEW_FORWARDED_REQUEST_HEADERS = [
+  "accept",
+  "accept-language",
+  "range",
+  "if-none-match",
+  "if-modified-since",
+  "user-agent",
+  "cache-control",
+] as const;
 
 function buildSecurityHeaders(noStore: boolean): Record<string, string> {
   return {
@@ -622,12 +653,111 @@ async function routePostureConfigAndAttachmentRequest(
   return false;
 }
 
+async function routeVaultAndAntigravityRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  previewSessions: PreviewSessionRegistry,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+
+  if (method === "GET" && path === "/api/vault/status") {
+    const status = await daemon.getVaultStatus();
+    sendJson(res, 200, { ok: true, ...status });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/vault/search") {
+    const query = url.searchParams.get("q") ?? "";
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
+    const rawIncludeSecrets = url.searchParams.get("includeSecrets");
+    const includeSecrets =
+      rawIncludeSecrets === null
+        ? true
+        : rawIncludeSecrets.trim().toLowerCase() !== "false" && rawIncludeSecrets.trim() !== "0";
+    const result = await daemon.searchVault({
+      query,
+      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      includeSecrets,
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/preview/session") {
+    await readJsonBody(req);
+    const issued = previewSessions.issue();
+    sendJson(
+      res,
+      200,
+      { ok: true, token: issued.token, expiresAt: issued.expiresAt },
+      { "set-cookie": buildPreviewSetCookieHeader(issued.token) },
+    );
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/chats/antigravity/create") {
+    const body = await readJsonBody(req);
+    if (body.model !== undefined && typeof body.model !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "model must be a string" });
+    }
+    if (body.title !== undefined && typeof body.title !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "title must be a string" });
+    }
+    if (body.tags !== undefined && !Array.isArray(body.tags)) {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "tags must be an array of strings" });
+    }
+    const created = await daemon.createAntigravityChat({
+      prompt: typeof body.prompt === "string" ? body.prompt : "",
+      ...(typeof body.title === "string" ? { title: body.title } : {}),
+      ...(typeof body.model === "string" ? { model: body.model } : {}),
+      ...(Array.isArray(body.tags)
+        ? { tags: body.tags.filter((tag): tag is string => typeof tag === "string") }
+        : {}),
+    });
+    sendJson(res, 201, created);
+    return true;
+  }
+
+  const agyUpdateMatch = /^\/api\/chats\/antigravity\/([^/]+)$/.exec(path);
+  if (method === "PATCH" && agyUpdateMatch) {
+    const conversationId = safeDecodeParam(agyUpdateMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    if (body.title !== undefined && typeof body.title !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "title must be a string" });
+    }
+    if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "pinned must be a boolean" });
+    }
+    if (body.starred !== undefined && typeof body.starred !== "boolean") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "starred must be a boolean" });
+    }
+    if (body.archived !== undefined && typeof body.archived !== "boolean") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "archived must be a boolean" });
+    }
+    const updated = await daemon.updateAntigravityChat(conversationId, {
+      ...(typeof body.title === "string" ? { title: body.title } : {}),
+      ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+      ...(typeof body.starred === "boolean" ? { starred: body.starred } : {}),
+      ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
+    });
+    sendJson(res, 200, updated);
+    return true;
+  }
+
+  return false;
+}
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
   sseTracker: SseTracker,
+  previewSessions: PreviewSessionRegistry,
   blueboxUrl?: string,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
@@ -731,6 +861,10 @@ async function routeApiRequest(
     const q = url.searchParams.get("q") ?? "";
     const limitParam = Number(url.searchParams.get("limit") ?? "25");
     sendJson(res, 200, { results: await daemon.searchTranscripts(q, Number.isFinite(limitParam) ? limitParam : 25) });
+    return true;
+  }
+
+  if (await routeVaultAndAntigravityRequest(daemon, req, res, url, previewSessions)) {
     return true;
   }
 
@@ -869,7 +1003,10 @@ async function routeApiRequest(
     return true;
   }
 
-  const sessionMatch = /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback)$/.exec(path);
+  const sessionMatch =
+    /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/.exec(
+      path,
+    );
   if (sessionMatch) {
     return routeSessionAction(
       daemon,
@@ -983,6 +1120,10 @@ async function routeSessionAction(
   if (method === "POST" && action === "reopen") {
     await readJsonBody(req);
     sendJson(res, 200, { session: await daemon.reopenSession(sessionId) });
+    return true;
+  }
+  if (method === "GET" && action === "preview-urls") {
+    sendJson(res, 200, await daemon.getSessionPreviewUrls(sessionId));
     return true;
   }
   if (method === "POST" && action === "stop") {
@@ -1143,6 +1284,15 @@ async function routeControlSubsystems(
     return true;
   }
 
+  const nodeScreenMatch = /^\/api\/nodes\/([^/]+)\/screen$/.exec(path);
+  if (method === "PUT" && nodeScreenMatch) {
+    const nodeId = safeDecodeParam(nodeScreenMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.setNodeScreenUrl(nodeId, body.vncUrl ?? null);
+    sendJson(res, 200, result);
+    return true;
+  }
+
   const nodePolicyMatch = /^\/api\/nodes\/([^/]+)\/policy$/.exec(path);
   if (method === "POST" && nodePolicyMatch) {
     const nodeId = safeDecodeParam(nodePolicyMatch[1] ?? "");
@@ -1285,6 +1435,158 @@ export interface RunningDaemonServer {
   readonly close: () => Promise<void>;
 }
 
+async function handlePreviewProxyRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  previewSessions: PreviewSessionRegistry,
+  daemon: VibemuxDaemon,
+  authToken: string,
+  loopbackOnly: boolean,
+  boundPort: number,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    sendJson(
+      res,
+      405,
+      { error: "Method Not Allowed; preview proxy supports GET and HEAD only", code: "METHOD_NOT_ALLOWED" },
+      { allow: "GET, HEAD" },
+    );
+    return;
+  }
+
+  const match = /^\/preview\/(\d+)(\/.*)?$/.exec(url.pathname);
+  if (!match) {
+    sendJson(res, 404, { error: `Not found: ${url.pathname}`, code: "NOT_FOUND" });
+    return;
+  }
+
+  const portStr = match[1] ?? "";
+  const restPath = match[2];
+  const portNum = Number.parseInt(portStr, 10);
+
+  const queryToken = url.searchParams.get("pt")?.trim();
+  const cookieToken = parsePreviewCookie(req.headers.cookie);
+  const bearerOk = verifyBearerToken(req, authToken, daemon);
+  const loopbackUnauthOk = loopbackOnly && !req.headers.authorization;
+  const cookieOk = previewSessions.verify(cookieToken);
+
+  let authenticatedViaQuery = false;
+  if (queryToken !== undefined && queryToken.length > 0) {
+    if (!previewSessions.verify(queryToken)) {
+      sendJson(res, 401, { error: "Invalid or expired preview session token", code: "PREVIEW_AUTH_REQUIRED" });
+      return;
+    }
+    authenticatedViaQuery = true;
+  } else if (!cookieOk && !bearerOk && !loopbackUnauthOk) {
+    sendJson(res, 401, { error: "Preview authentication required", code: "PREVIEW_AUTH_REQUIRED" });
+    return;
+  }
+
+  const blockedExtra = new Set<number>([boundPort]);
+  if (!isAllowedPreviewPort(portNum, blockedExtra)) {
+    sendJson(res, 403, {
+      error: `Preview proxy port ${String(portNum)} is blocked`,
+      code: "PREVIEW_PORT_BLOCKED",
+    });
+    return;
+  }
+
+  if (authenticatedViaQuery && queryToken) {
+    const cleanParams = new URLSearchParams(url.searchParams);
+    cleanParams.delete("pt");
+    const cleanSearch = cleanParams.toString();
+    const targetPath = restPath ?? "/";
+    const location = `/preview/${portStr}${targetPath}${cleanSearch.length > 0 ? `?${cleanSearch}` : ""}`;
+    res.writeHead(302, {
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+      "set-cookie": buildPreviewSetCookieHeader(queryToken),
+      location,
+    });
+    res.end();
+    return;
+  }
+
+  if (restPath === undefined) {
+    const location = `/preview/${portStr}/${url.search}`;
+    res.writeHead(302, {
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+      location,
+    });
+    res.end();
+    return;
+  }
+
+  const upstreamHeaders: Record<string, string> = {};
+  for (const headerName of PREVIEW_FORWARDED_REQUEST_HEADERS) {
+    const val = req.headers[headerName];
+    if (typeof val === "string" && val.length > 0) {
+      upstreamHeaders[headerName] = val;
+    }
+  }
+
+  const upstreamUrl = `http://127.0.0.1:${String(portNum)}${restPath}${url.search}`;
+  let upstreamRes: Response;
+  try {
+    upstreamRes = await fetch(upstreamUrl, {
+      method,
+      headers: upstreamHeaders,
+      redirect: "manual",
+      signal: AbortSignal.timeout(PREVIEW_UPSTREAM_TIMEOUT_MS),
+    });
+  } catch (error: unknown) {
+    const detail = scrubSecrets(error instanceof Error ? error.message : String(error));
+    sendJson(res, 502, {
+      error: `Local preview server on port ${String(portNum)} is unreachable: ${detail}`,
+      code: "PREVIEW_UPSTREAM_UNREACHABLE",
+    });
+    return;
+  }
+
+  let bodyBuf: Buffer;
+  try {
+    bodyBuf = method === "HEAD" ? Buffer.alloc(0) : Buffer.from(await upstreamRes.arrayBuffer());
+  } catch {
+    sendJson(res, 502, {
+      error: `Failed to read response from local preview server on port ${String(portNum)}`,
+      code: "PREVIEW_UPSTREAM_UNREACHABLE",
+    });
+    return;
+  }
+
+  if (bodyBuf.length > MAX_PREVIEW_RESPONSE_BYTES) {
+    sendJson(res, 502, {
+      error: "Preview upstream response exceeds maximum allowed size",
+      code: "PREVIEW_RESPONSE_TOO_LARGE",
+    });
+    return;
+  }
+
+  const outHeaders: Record<string, string> = {};
+  upstreamRes.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (PREVIEW_STRIPPED_RESPONSE_HEADERS.has(lower)) return;
+    if (lower === "location" && value.startsWith("/") && !value.startsWith("//")) {
+      outHeaders[lower] = `/preview/${portStr}${value}`;
+      return;
+    }
+    outHeaders[lower] = value;
+  });
+  outHeaders["x-vibemux-preview-proxy"] = "1";
+  outHeaders["x-content-type-options"] = "nosniff";
+  outHeaders["referrer-policy"] = "no-referrer";
+  if (method !== "HEAD") {
+    outHeaders["content-length"] = String(bodyBuf.length);
+  }
+  res.writeHead(upstreamRes.status, outHeaders);
+  res.end(method === "HEAD" ? undefined : bodyBuf);
+}
+
 export async function startDaemonServer(options: StartDaemonServerOptions): Promise<RunningDaemonServer> {
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 4390;
@@ -1302,6 +1604,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const ownsDaemon = options.daemon === undefined;
   const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
   const pairRateLimiter = new IpRateLimiter(10, 60_000, 4096);
+  const previewSessions = new PreviewSessionRegistry();
   const sseTracker: SseTracker = { active: 0 };
   const bundledSkillPath = resolveBundledSkillPath(options.skillFilePath);
 
@@ -1330,6 +1633,20 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
+        if (url.pathname === "/preview" || url.pathname.startsWith("/preview/")) {
+          await handlePreviewProxyRequest(
+            req,
+            res,
+            url,
+            previewSessions,
+            daemon,
+            authToken,
+            loopbackOnly,
+            boundPort,
+          );
+          return;
+        }
+
         const isPairCreate = method === "POST" && (url.pathname === "/api/pair/create" || url.pathname === "/api/pairing/create");
         const isPairRedeem = method === "POST" && (url.pathname === "/api/pair/redeem" || url.pathname === "/api/pairing/redeem");
         const isSsePath = url.pathname === "/api/events" || /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname);
@@ -1337,6 +1654,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           (method === "GET" || method === "HEAD") &&
           Boolean(options.staticDir) &&
           !url.pathname.startsWith("/api/") &&
+          !url.pathname.startsWith("/preview/") &&
+          url.pathname !== "/preview" &&
           url.pathname !== "/mcp";
 
         if (isPublicStaticRequest && options.staticDir) {
@@ -1406,7 +1725,15 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        const handled = await routeApiRequest(daemon, req, res, url, sseTracker, options.blueboxUrl);
+        const handled = await routeApiRequest(
+          daemon,
+          req,
+          res,
+          url,
+          sseTracker,
+          previewSessions,
+          options.blueboxUrl,
+        );
         if (handled) return;
 
         sendJson(res, 404, { error: `Not found: ${url.pathname}` });

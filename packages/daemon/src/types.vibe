@@ -233,7 +233,27 @@ export interface NodeRecord {
   readonly capabilities: readonly string[]
   readonly allowedCapabilities?: readonly string[]
   readonly hasToken?: boolean
+  readonly vncUrl?: string
   readonly lastSeenAt: number
+}
+
+export interface NodeScreenResponse {
+  readonly ok: true
+  readonly nodeId: string
+  readonly vncUrl: string | null
+}
+
+export type AntigravityModelTier = "flash" | "pro" | "flash_lite"
+
+export interface AntigravityConversationSummary {
+  readonly id: string
+  readonly title: string
+  readonly runState: string
+}
+
+export interface AntigravityConversationResponse {
+  readonly ok: true
+  readonly conversation: AntigravityConversationSummary
 }
 
 export interface NodePingResult {
@@ -499,6 +519,13 @@ export function parseCoordinatorBrain(raw: unknown): CoordinatorBrain | undefine
   if (typeof raw !== "string") return undefined
   const value = raw.trim().toLowerCase()
   if (value === "auto" || value === "claude" || value === "codex") return value
+  return undefined
+}
+
+export function parseAntigravityModelTier(raw: unknown): AntigravityModelTier | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "flash" || value === "pro" || value === "flash_lite") return value
   return undefined
 }
 

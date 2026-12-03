@@ -37,12 +37,15 @@ import {
   type VibemuxConfigResponse,
 } from "./config.ts"
 import {
+  AntigravityControlError,
   computeLocalChatsFingerprint,
+  createAntigravityConversation,
   discoverLocalChats,
   isValidDiscoveredChatId,
   parseDiscoveredChatSource,
   parseDiscoveredChatSourceFilter,
   readDiscoveredChat,
+  updateAntigravityConversation,
   type DiscoverLocalChatsResult,
   type DiscoveredChatDetail,
   type DiscoveredChatSummary,
@@ -56,6 +59,7 @@ import {
   redeemPeerPairingCode,
 } from "./fleet.ts"
 import { InvalidPairingUrlError, buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
+import { extractPreviewUrls, type PreviewUrlEntry } from "./preview.ts"
 import {
   InvalidMcpUrlError,
   canonicalRealpath,
@@ -106,6 +110,7 @@ import {
   harnessIdToCoreKind,
   harnessIdToProviderId,
   normalizeNodeKind,
+  parseAntigravityModelTier,
   parseBootstrapTargetKind,
   parseCoordinatorBrain,
   parseSafetyPostureId,
@@ -113,6 +118,8 @@ import {
   providerIdToHarnessId,
   safetyPostureIdToCore,
   type AccountRecord,
+  type AntigravityConversationResponse,
+  type AntigravityModelTier,
   type BootstrapTargetKind,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
@@ -135,6 +142,7 @@ import {
   type NodePingResponse,
   type NodePingResult,
   type NodeRecord,
+  type NodeScreenResponse,
   type PairPeerResponse,
   type PairingCreateResult,
   type PairingRedeemResult,
@@ -151,6 +159,12 @@ import {
   type SessionStreamEvent,
   type WorktreeRecord,
 } from "./types.vibe"
+import {
+  getVaultStatus,
+  searchVault,
+  type VaultSearchResult,
+  type VaultStatusResult,
+} from "./vault.ts"
 import {
   InvalidVerifyTargetError,
   assertRealpathContained,
@@ -186,6 +200,72 @@ export interface VibemuxDaemonOptions {
   readonly chatsWatchIntervalMs?: number
   readonly harnessesOverride?: readonly HarnessInfo[]
   readonly coordinatorUsePty?: boolean
+  readonly nubstackDbPath?: string
+  readonly nubstackHealthUrl?: string
+  readonly probeNubstackDaemon?: boolean
+  readonly antigravityLsAddress?: string
+  readonly antigravityCsrfToken?: string
+}
+
+effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== "string") {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_VNC_URL",
+      message: "vncUrl must be a vnc://, http://, or https:// URL string, or null to clear",
+    })
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return null
+  if (trimmed.length > 2048 || /\s/.test(trimmed)) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_VNC_URL",
+      message: "vncUrl must be a valid URL without whitespace",
+    })
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_VNC_URL",
+        message: "vncUrl must not contain control characters",
+      })
+    }
+  }
+  const parsed = try Effect.try({
+    try: () => new URL(trimmed),
+    catch: () =>
+      new DaemonError({
+        status: 400,
+        code: "INVALID_VNC_URL",
+        message: `Invalid screen URL: ${JSON.stringify(trimmed)}`,
+      }),
+  })
+  if (parsed.protocol !== "vnc:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_VNC_URL",
+      message: `Unsupported screen URL scheme "${parsed.protocol}"; expected vnc://, http://, or https://`,
+    })
+  }
+  if (parsed.hostname.length === 0) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_VNC_URL",
+      message: "Screen URL must include a hostname",
+    })
+  }
+  if (parsed.password.length > 0 || (parsed.protocol !== "vnc:" && parsed.username.length > 0)) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_VNC_URL",
+      message: "Screen URL must not contain embedded credentials",
+    })
+  }
+  return trimmed
 }
 
 interface SessionSpawnSpec {
@@ -704,6 +784,11 @@ export class VibemuxDaemon {
   private readonly chatsWatchIntervalMs: number
   private readonly coordinatorUsePty: boolean | undefined
   private readonly hasHarnessesOverride: boolean
+  private readonly nubstackDbPath: string | undefined
+  private readonly nubstackHealthUrl: string | undefined
+  private readonly probeNubstackDaemon: boolean | undefined
+  private readonly antigravityLsAddress: string | undefined
+  private readonly antigravityCsrfToken: string | undefined
   private shuttingDown = false
   private lastQuotaClockMs: number
 
@@ -721,6 +806,11 @@ export class VibemuxDaemon {
     this.chatsWatchIntervalMs = Math.max(50, Math.floor(options.chatsWatchIntervalMs ?? DEFAULT_CHATS_WATCH_INTERVAL_MS))
     this.coordinatorUsePty = options.coordinatorUsePty
     this.hasHarnessesOverride = options.harnessesOverride !== undefined
+    this.nubstackDbPath = options.nubstackDbPath
+    this.nubstackHealthUrl = options.nubstackHealthUrl
+    this.probeNubstackDaemon = options.probeNubstackDaemon
+    this.antigravityLsAddress = options.antigravityLsAddress
+    this.antigravityCsrfToken = options.antigravityCsrfToken
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.checkpointsDir = boot.checkpointsDir
@@ -844,6 +934,13 @@ export class VibemuxDaemon {
     }
     if (this.lastChatsFingerprint === null) {
       this.lastChatsFingerprint = nextFingerprint
+    }
+  }
+
+  private emitLocalChatsUpdate(): void {
+    const payload: LocalChatsUpdateEvent = { scannedAt: Date.now(), changed: true }
+    for (const listener of this.chatsUpdateListeners) {
+      listener(payload)
     }
   }
 
@@ -3452,6 +3549,7 @@ export class VibemuxDaemon {
       online: nextOnline,
       capabilities: existing.capabilities,
       ...(existing.hasToken ? { hasToken: true } : {}),
+      ...(existing.vncUrl !== undefined ? { vncUrl: existing.vncUrl } : {}),
       lastSeenAt: Date.now(),
     }
     const updated: NodeRecord = nextAllowed !== undefined ? { ...base, allowedCapabilities: nextAllowed } : base
@@ -3478,6 +3576,209 @@ export class VibemuxDaemon {
 
   async listNodes(): Promise<readonly NodeRecord[]> {
     return runDaemonPromise(this.listNodesEffect())
+  }
+
+  effect setNodeScreenUrlEffect(nodeId: string, rawVncUrl: unknown): NodeScreenResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getNode(nodeId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "NOT_FOUND", message: `Node "${nodeId}" not found` })
+    }
+    const validated = try validateNodeScreenUrlEffect(rawVncUrl)
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.setNodeScreenUrl(nodeId, validated)
+        this.store.appendAudit(
+          "node.policy",
+          validated !== null
+            ? `Updated screen URL on node ${nodeId}`
+            : `Cleared screen URL on node ${nodeId}`,
+        )
+      })
+    })
+    this.emitChange("node.policy")
+    return {
+      ok: true,
+      nodeId,
+      vncUrl: validated,
+    }
+  }
+
+  async setNodeScreenUrl(nodeId: string, rawVncUrl: unknown): Promise<NodeScreenResponse> {
+    return runDaemonPromise(this.setNodeScreenUrlEffect(nodeId, rawVncUrl))
+  }
+
+  effect getSessionPreviewUrlsEffect(
+    sessionId: string,
+  ): { readonly ok: true; readonly sessionId: string; readonly urls: readonly PreviewUrlEntry[] }!DaemonError {
+    const captured = try this.captureSessionEffect(sessionId, 65536)
+    const blockedPorts = new Set<number>([this.port])
+    const urls = try runSyncStep(() => extractPreviewUrls(captured.text, { blockedPorts }))
+    return {
+      ok: true,
+      sessionId: captured.sessionId,
+      urls,
+    }
+  }
+
+  async getSessionPreviewUrls(
+    sessionId: string,
+  ): Promise<{ readonly ok: true; readonly sessionId: string; readonly urls: readonly PreviewUrlEntry[] }> {
+    return runDaemonPromise(this.getSessionPreviewUrlsEffect(sessionId))
+  }
+
+  effect getVaultStatusEffect(): VaultStatusResult!DaemonError {
+    return try runAsyncStep(() =>
+      getVaultStatus({
+        ...(this.nubstackDbPath !== undefined ? { dbPath: this.nubstackDbPath } : {}),
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+        ...(this.nubstackHealthUrl !== undefined ? { healthUrl: this.nubstackHealthUrl } : {}),
+        ...(this.probeNubstackDaemon !== undefined ? { probeDaemon: this.probeNubstackDaemon } : {}),
+      }),
+    )
+  }
+
+  async getVaultStatus(): Promise<VaultStatusResult> {
+    return runDaemonPromise(this.getVaultStatusEffect())
+  }
+
+  effect searchVaultEffect(input: {
+    readonly query: string
+    readonly limit?: number
+    readonly includeSecrets?: boolean
+  }): VaultSearchResult!DaemonError {
+    return try runSyncStep(() =>
+      searchVault(input.query, {
+        ...(this.nubstackDbPath !== undefined ? { dbPath: this.nubstackDbPath } : {}),
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.includeSecrets !== undefined ? { includeSecrets: input.includeSecrets } : {}),
+      }),
+    )
+  }
+
+  async searchVault(input: {
+    readonly query: string
+    readonly limit?: number
+    readonly includeSecrets?: boolean
+  }): Promise<VaultSearchResult> {
+    return runDaemonPromise(this.searchVaultEffect(input))
+  }
+
+  effect createAntigravityChatEffect(input: {
+    readonly prompt: string
+    readonly title?: string
+    readonly model?: string
+    readonly tags?: readonly string[]
+  }): AntigravityConversationResponse!DaemonError {
+    const prompt = input.prompt.trim()
+    if (prompt.length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "prompt is required to create an Antigravity conversation",
+      })
+    }
+    let model: AntigravityModelTier | undefined
+    if (input.model !== undefined && input.model.trim().length > 0) {
+      model = parseAntigravityModelTier(input.model)
+      if (model === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_REQUEST",
+          message: `Unsupported Antigravity model ${JSON.stringify(input.model)}; expected flash, pro, or flash_lite`,
+        })
+      }
+    }
+    const conversation = try Effect.tryPromise({
+      try: () =>
+        createAntigravityConversation({
+          prompt,
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(input.tags !== undefined ? { tags: input.tags } : {}),
+          ...(this.antigravityLsAddress !== undefined ? { antigravityLsAddress: this.antigravityLsAddress } : {}),
+          ...(this.antigravityCsrfToken !== undefined ? { antigravityCsrfToken: this.antigravityCsrfToken } : {}),
+        }),
+      catch: (error) =>
+        error instanceof AntigravityControlError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 503, code: "ANTIGRAVITY_UNAVAILABLE", message: safeMessage(error) }),
+    })
+    try runSyncStep(() => {
+      this.store.appendAudit("chats.antigravity.create", `Created Antigravity conversation ${conversation.id}`)
+    })
+    this.emitLocalChatsUpdate()
+    return {
+      ok: true,
+      conversation,
+    }
+  }
+
+  async createAntigravityChat(input: {
+    readonly prompt: string
+    readonly title?: string
+    readonly model?: string
+    readonly tags?: readonly string[]
+  }): Promise<AntigravityConversationResponse> {
+    return runDaemonPromise(this.createAntigravityChatEffect(input))
+  }
+
+  effect updateAntigravityChatEffect(
+    conversationId: string,
+    input: {
+      readonly title?: string
+      readonly pinned?: boolean
+      readonly starred?: boolean
+      readonly archived?: boolean
+    },
+  ): AntigravityConversationResponse!DaemonError {
+    if (
+      input.title === undefined &&
+      input.pinned === undefined &&
+      input.starred === undefined &&
+      input.archived === undefined
+    ) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "At least one of title, pinned, starred, or archived must be provided",
+      })
+    }
+    const conversation = try Effect.tryPromise({
+      try: () =>
+        updateAntigravityConversation(conversationId, {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+          ...(input.starred !== undefined ? { starred: input.starred } : {}),
+          ...(input.archived !== undefined ? { archived: input.archived } : {}),
+          ...(this.antigravityLsAddress !== undefined ? { antigravityLsAddress: this.antigravityLsAddress } : {}),
+          ...(this.antigravityCsrfToken !== undefined ? { antigravityCsrfToken: this.antigravityCsrfToken } : {}),
+        }),
+      catch: (error) =>
+        error instanceof AntigravityControlError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 503, code: "ANTIGRAVITY_UNAVAILABLE", message: safeMessage(error) }),
+    })
+    try runSyncStep(() => {
+      this.store.appendAudit("chats.antigravity.update", `Updated Antigravity conversation ${conversation.id}`)
+    })
+    this.emitLocalChatsUpdate()
+    return {
+      ok: true,
+      conversation,
+    }
+  }
+
+  async updateAntigravityChat(
+    conversationId: string,
+    input: {
+      readonly title?: string
+      readonly pinned?: boolean
+      readonly starred?: boolean
+      readonly archived?: boolean
+    },
+  ): Promise<AntigravityConversationResponse> {
+    return runDaemonPromise(this.updateAntigravityChatEffect(conversationId, input))
   }
 
   effect pairPeerNodeEffect(input: {
@@ -3541,6 +3842,7 @@ export class VibemuxDaemon {
           online: true,
           capabilities,
           ...(existing?.allowedCapabilities !== undefined ? { allowedCapabilities: existing.allowedCapabilities } : {}),
+          ...(existing?.vncUrl !== undefined ? { vncUrl: existing.vncUrl } : {}),
           hasToken: true,
           lastSeenAt: now,
         }

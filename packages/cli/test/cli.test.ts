@@ -156,6 +156,7 @@ describe("project CLI", () => {
       "mcp",
       "skill",
       "doctor",
+      "vault",
       "voice",
     ]);
 

@@ -145,8 +145,8 @@ vibemux coordinator brain auto|claude|codex --json
 vibemux coordinator ask "Summarize active repos, quotas, and pending approvals" [--mode steer|queue|raw] --json
 ```
 
-### Real Local Chats Discovery, Live Tailing, 1-Click Resume & Handoff (`Antigravity`, `Claude Code`, `Codex`)
-Fast, bounded, secret-scrubbed read-only discovery across `~/.gemini/antigravity/brain`, `~/.claude/projects`, and `~/.codex/sessions` with real-time `chats.update` SSE notifications while clients are connected, 1-click live PTY resume for Claude (`claude --resume <id>`) / Codex (`codex resume <id>`), and 1-click handoff into `vibe-coordinator` for any source:
+### Real Local Chats Discovery, Antigravity Control, Live Tailing, 1-Click Resume & Handoff
+Fast, bounded, secret-scrubbed read-only discovery across `~/.gemini/antigravity/brain`, `~/.claude/projects`, and `~/.codex/sessions` with real-time `chats.update` SSE notifications while clients are connected, loopback-only SSRF-guarded Antigravity conversation creation & updates (`POST /api/chats/antigravity/create`, `PATCH /api/chats/antigravity/:id`), 1-click live PTY resume for Claude (`claude --resume <id>`) / Codex (`codex resume <id>`), and 1-click handoff into `vibe-coordinator` for any source:
 
 ```bash
 vibemux chats ls [--source all|antigravity|claude|codex] [--limit 30] --json
@@ -154,6 +154,18 @@ vibemux chats read <antigravity|claude|codex> <id> [--max-messages 120] --json
 vibemux chats resume <claude|codex> <id> [--cwd /path/to/repo] [--permission-mode supervised] --json
 vibemux chats handoff <antigravity|claude|codex> <id> [--prompt "Continue fixing tests"] --json
 ```
+
+### Read-Only Nubstack `@vault` Memory & Safe Secret Pointers
+Connects strictly read-only to `~/.nubstack/nubstack.db` (overrideable via `NUBSTACK_DB_PATH`, non-symlink verified). Queries ONLY `cred_id` and `label` on `secrets` — NEVER reads encrypted ciphertext columns — and returns secret-scrubbed snippets plus safe pointer tags for `nubstack` MCP `secret_handle`:
+
+```bash
+vibemux vault [status] --json
+vibemux vault search "auth token" [--limit 12] [--include-secrets true|false] --json
+```
+
+### Live Dev-Server Preview URLs & Tailscale Preview Proxy
+- `GET /api/sessions/:id/preview-urls` extracts up to 8 unique `http://`/`https://` URLs (newest first) from scrubbed PTY output, attaching `proxyPath: "/preview/<port>/"` for allowed loopback dev-server ports.
+- `POST /api/preview/session` issues a 15-minute `vibemux_preview` cookie/token for `GET /preview/:port/*`, which proxies strictly to `http://127.0.0.1:<port>` (`1024..65535`) and blocks internal daemon ports (`4180`, `4290`, `4291`, `4292`, `4390`, plus vibemux's own port) with `403 PREVIEW_PORT_BLOCKED`.
 
 ### Hidden Git Turn Checkpoints, Per-Turn Diff & Isolated Rollback
 Snapshots are saved to hidden refs `refs/vibemux/checkpoints/<sessionId>/<turn>` before prompts (`pre-prompt`) and on turn completion (`turn-complete`) without dirtying branches:
@@ -197,6 +209,8 @@ vibemux node add --id vps-box --name "Linux VPS" --kind LinuxVps \
 vibemux node pair-peer "http://100.64.0.12:4390/#pair=<b64url>" [--id mac-studio] [--name "Mac Studio"] [--kind Mac] --json
 vibemux node ping [nodeId] --json
 vibemux node bootstrap pi-lab --kind RaspberryPi --json
+vibemux node screen mac-studio vnc://mac-studio.tailnet.ts.net:5900 --json
+vibemux node screen mac-studio clear --json
 vibemux node policy win-gpu --online true --capabilities claude,codex --json
 vibemux node ls --json
 vibemux node ssh-hosts --json

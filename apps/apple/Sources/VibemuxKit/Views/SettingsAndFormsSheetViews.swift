@@ -151,6 +151,11 @@ public struct SettingsSheetView: View {
                         }
                     }
 
+                    Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                    // Wave E: Compact Local Ecosystem Status Row (Vibemux · Bluebox · Nubstack)
+                    localEcosystemStatusRow
+
                     if let daemon = store.snapshot?.daemon {
                         Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -364,7 +369,119 @@ public struct SettingsSheetView: View {
                 await store.refreshDaemonConfig()
             }
             hydrateFromDaemonConfig()
+            await store.refreshVaultStatus(silent: true)
         }
+    }
+
+    private var localEcosystemStatusRow: some View {
+        let vibemuxOnline = store.connectionState.isOnline
+        let vibemuxDetail = store.snapshot.map { ":\($0.daemon.port)" } ?? (vibemuxOnline ? "Live" : "Offline")
+
+        let blueboxAvailable = store.voice.health?.available == true
+            || store.mcpAttachments.contains(where: { $0.kind == .bluebox && $0.status == .attached })
+        let blueboxDetail = blueboxAvailable ? "Ready" : "Idle"
+
+        let vault = store.vaultStatus
+        let nubstackAvailable = vault?.available == true
+        let nubstackDetail: String = {
+            guard let vault, vault.available else { return "Not Found" }
+            if vault.daemonListening {
+                return "\(vault.itemCount) · Live"
+            }
+            return "\(vault.itemCount) items"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LOCAL ECOSYSTEM")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if store.isLoadingVaultStatus {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button {
+                        Task { await store.refreshVaultStatus(silent: false) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Refresh Local Ecosystem Status")
+                }
+            }
+
+            HStack(spacing: 8) {
+                ecosystemStatusPill(
+                    name: "Vibemux",
+                    detail: vibemuxDetail,
+                    symbol: "terminal",
+                    online: vibemuxOnline,
+                    tint: VibemuxTheme.emerald
+                )
+                ecosystemStatusPill(
+                    name: "Bluebox",
+                    detail: blueboxDetail,
+                    symbol: "waveform",
+                    online: blueboxAvailable,
+                    tint: VibemuxTheme.cyan
+                )
+                ecosystemStatusPill(
+                    name: "Nubstack",
+                    detail: nubstackDetail,
+                    symbol: "cube.transparent",
+                    online: nubstackAvailable,
+                    tint: VibemuxTheme.workingBlue
+                )
+            }
+        }
+    }
+
+    private func ecosystemStatusPill(
+        name: String,
+        detail: String,
+        symbol: String,
+        online: Bool,
+        tint: Color
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(online ? tint : .secondary)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(online ? tint : VibemuxTheme.slate.opacity(0.5))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                Text(detail)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
+        .frame(maxWidth: .infinity)
+        .background(
+            online ? tint.opacity(colorScheme == .dark ? 0.11 : 0.08) : VibemuxTheme.subtleFill(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    online ? tint.opacity(0.28) : VibemuxTheme.hairline(for: colorScheme),
+                    lineWidth: 0.75
+                )
+        )
     }
 
     private func hydrateFromDaemonConfig() {
@@ -709,5 +826,194 @@ public struct SpawnSubAgentSheetView: View {
             }
         }
         #endif
+    }
+}
+
+// MARK: - Wave E: New Antigravity Chat Sheet
+
+public struct NewAntigravityChatSheetView: View {
+    @Bindable var store: VibemuxStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var title = ""
+    @State private var prompt = ""
+    @State private var modelTier: AntigravityModelTier = .flash
+    @State private var tagsText = ""
+    @FocusState private var promptFocused: Bool
+
+    public init(store: VibemuxStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            #if os(macOS)
+            HStack {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(VibemuxTheme.violet.opacity(0.18))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.violet)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("New Antigravity Chat")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("Start a new local Antigravity conversation directly from Vibemux")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            #endif
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 13) {
+                    if let errorText = store.antigravityCreateError, !errorText.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibemuxTheme.amber)
+                                .padding(.top, 1)
+                            Text(errorText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.primary.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.14 : 0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(VibemuxTheme.amber.opacity(0.38), lineWidth: 0.75)
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Model Tier")
+                            .font(.system(size: 12, weight: .medium))
+                        Picker("Model Tier", selection: $modelTier) {
+                            ForEach(AntigravityModelTier.allCases) { tier in
+                                Text(tier.displayName).tag(tier)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Prompt")
+                            .font(.system(size: 12, weight: .medium))
+                        TextEditor(text: $prompt)
+                            .font(.system(size: 13))
+                            .focused($promptFocused)
+                            .frame(minHeight: 112, maxHeight: 170)
+                            .padding(6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(VibemuxTheme.terminalSurface(for: colorScheme))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Title (optional)")
+                            .font(.system(size: 12, weight: .medium))
+                        TextField("Auto-titled from prompt if blank", text: $title)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Tags (optional, comma-separated)")
+                            .font(.system(size: 12, weight: .medium))
+                        TextField("e.g. swift, preview, refactor", text: $tagsText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { dismiss() }
+                            .buttonStyle(.bordered)
+                            .lineLimit(1)
+
+                        Button {
+                            submit()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.isCreatingAntigravityChat {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                }
+                                Text(store.isCreatingAntigravityChat ? "Starting…" : "Start Antigravity Chat")
+                            }
+                            .lineLimit(1)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(VibemuxTheme.violet)
+                        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isCreatingAntigravityChat)
+                    }
+                    .padding(.top, 6)
+                }
+                .padding(16)
+            }
+        }
+        #if os(macOS)
+        .frame(width: 480, height: 420)
+        #else
+        .navigationTitle("New Antigravity Chat")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
+        #endif
+        .onAppear {
+            store.antigravityCreateError = nil
+            promptFocused = true
+        }
+    }
+
+    private func submit() {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return }
+        let parsedTags = tagsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        Task {
+            if await store.createAntigravityChat(
+                prompt: trimmedPrompt,
+                title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title,
+                model: modelTier,
+                tags: parsedTags.isEmpty ? nil : parsedTags
+            ) != nil {
+                dismiss()
+            }
+        }
     }
 }

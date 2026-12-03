@@ -2252,4 +2252,383 @@ struct VibemuxKitTests {
         #expect(InChatSearchMatcher.counterLabel(activeIndex: 0, total: 0) == "0 / 0")
         #expect(InChatSearchMatcher.counterLabel(activeIndex: 15, total: 3) == "3 / 3")
     }
+
+    // MARK: - Wave E: Live Web Preview & Tailscale Proxy, VNC Screen Bridge, Antigravity Control & @vault Nubstack Picker
+
+    @Test("Decodes and round-trips Wave E VaultStatusResponse, VaultSearchResponse, and @vault composer trigger/chips")
+    func waveEVaultContractsAndTriggerLogic() async throws {
+        final class CapturedTextBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ next: String?) {
+                lock.lock()
+                value = next
+                lock.unlock()
+            }
+            func get() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test_wave_e"),
+            sessionConfiguration: sessionConfig
+        )
+
+        // 1. GET /api/vault/status
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/vault/status")
+            let body = """
+            {
+              "ok": true,
+              "available": true,
+              "daemonListening": true,
+              "dbPresent": true,
+              "itemCount": 42,
+              "threadCount": 9,
+              "secretCount": 5,
+              "peopleCount": 3
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let status = try await client.fetchVaultStatus()
+        #expect(status.ok == true)
+        #expect(status.available == true)
+        #expect(status.daemonListening == true)
+        #expect(status.dbPresent == true)
+        #expect(status.itemCount == 42)
+        #expect(status.threadCount == 9)
+        #expect(status.secretCount == 5)
+        #expect(status.peopleCount == 3)
+
+        // 2. GET /api/vault/search
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/vault/search")
+            let comps = try #require(URLComponents(url: request.url!, resolvingAgainstBaseURL: false))
+            let params = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            #expect(params["q"] == "deploy")
+            #expect(params["limit"] == "12")
+            #expect(params["includeSecrets"] == "true")
+
+            let body = """
+            {
+              "ok": true,
+              "available": true,
+              "items": [
+                {
+                  "id": "itm-101",
+                  "title": "Release Checklist",
+                  "snippet": "Verify swift test and release notarization before tagging.",
+                  "kind": "note",
+                  "space": "engineering",
+                  "sourceId": "notes-local",
+                  "logicalPath": "/engineering/release-checklist.md"
+                }
+              ],
+              "secrets": [
+                {
+                  "credId": "cred-prod-key",
+                  "label": "Production API Token",
+                  "pointerTag": "[Nubstack Secret: Production API Token (cred_id: cred-prod-key) — resolve via nubstack MCP secret_handle; never print raw secret]"
+                }
+              ]
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let search = try await client.searchVault(query: "deploy", limit: 12, includeSecrets: true)
+        #expect(search.ok == true)
+        #expect(search.available == true)
+        #expect(search.items.count == 1)
+        #expect(search.items[0].displayTitle == "Release Checklist")
+        #expect(search.items[0].contextPromptLine.contains("[Nubstack Vault · Release Checklist (engineering/note)]"))
+        #expect(search.secrets.count == 1)
+        #expect(search.secrets[0].credId == "cred-prod-key")
+        #expect(search.secrets[0].pointerTag.contains("secret_handle"))
+
+        // 3. @vault / @nubstack trigger detection and clean stripping
+        #expect(VaultTriggerDetector.extractTriggerQuery(from: "@vault") == "")
+        #expect(VaultTriggerDetector.extractTriggerQuery(from: "Please check @vault deploy") == "deploy")
+        #expect(VaultTriggerDetector.extractTriggerQuery(from: "Use @nubstack stripe") == "stripe")
+        #expect(VaultTriggerDetector.extractTriggerQuery(from: "email@vault.com") == nil)
+        #expect(VaultTriggerDetector.strippingTrailingTrigger(from: "Please check @vault deploy") == "Please check")
+
+        // 4. Pending Vault & zero-leak Secret chips attach to sendPrompt and clear cleanly on send
+        let store = await MainActor.run {
+            let s = VibemuxStore(
+                config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test_wave_e"),
+                client: client
+            )
+            s.addPendingVaultItem(search.items[0], sessionId: "sess-root-1")
+            s.addPendingVaultSecret(search.secrets[0], sessionId: "sess-root-1")
+            return s
+        }
+        let pending = await MainActor.run { store.pendingVaultAttachments(for: "sess-root-1") }
+        #expect(pending.count == 2)
+        #expect(pending[0].chipTitle == "Vault · Release Checklist")
+        #expect(pending[1].chipTitle == "Secret · Production API Token")
+        #expect(pending[1].isSecret == true)
+
+        let capturedBox = CapturedTextBox()
+        MockURLProtocol.setHandler { request in
+            if request.url?.path == "/api/sessions/sess-root-1/send" {
+                let bodyData = try #require(readRequestBody(request))
+                let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+                capturedBox.set(obj["text"] as? String)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(#"{"sent":true,"queued":false}"#.utf8))
+            }
+            // Return 503 for background snapshot refresh so no unawaited follow-up Tasks leak into subsequent tests
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"snapshot skipped in unit test"}"#.utf8))
+        }
+
+        await store.sendPrompt(text: "Run staging smoke test", sessionId: "sess-root-1")
+        let sent = try #require(capturedBox.get())
+        #expect(sent.contains("Run staging smoke test"))
+        #expect(sent.contains("[Nubstack Vault · Release Checklist (engineering/note)]"))
+        #expect(sent.contains("[Nubstack Secret: Production API Token (cred_id: cred-prod-key)"))
+        let remaining = await MainActor.run {
+            let list = store.pendingVaultAttachments(for: "sess-root-1")
+            store.stop()
+            return list
+        }
+        #expect(remaining.isEmpty)
+    }
+
+    @Test("Decodes and round-trips Wave E PreviewUrlsResponse, PreviewSessionResponse, NodeScreenResponse, and AntigravityCreateResponse")
+    func waveEPreviewScreenAndAntigravityContracts() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://100.64.0.12:4390", bearerToken: "vbm_test_wave_e"),
+            sessionConfiguration: sessionConfig
+        )
+
+        // 1. GET /api/sessions/:id/preview-urls
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/sessions/sess-root-1/preview-urls")
+            let body = """
+            {
+              "ok": true,
+              "sessionId": "sess-root-1",
+              "urls": [
+                {
+                  "url": "http://localhost:5173/",
+                  "label": "localhost:5173",
+                  "isLoopback": true,
+                  "proxyPath": "/preview/5173/"
+                },
+                {
+                  "url": "https://preview.vibemux.dev/",
+                  "label": "preview.vibemux.dev",
+                  "isLoopback": false
+                }
+              ]
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let previewRes = try await client.fetchSessionPreviewUrls(sessionId: "sess-root-1")
+        #expect(previewRes.ok == true)
+        #expect(previewRes.sessionId == "sess-root-1")
+        #expect(previewRes.urls.count == 2)
+        #expect(previewRes.urls[0].isLoopback == true)
+        #expect(previewRes.urls[0].proxyPath == "/preview/5173/")
+        #expect(previewRes.urls[1].proxyPath == nil)
+
+        // 2. POST /api/preview/session
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/preview/session")
+            let body = #"{"ok":true,"token":"pt_test_abc123","expiresAt":1899999999000}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let previewSession = try await client.createPreviewSession()
+        #expect(previewSession.ok == true)
+        #expect(previewSession.token == "pt_test_abc123")
+        #expect(previewSession.expiresAt == 1899999999000)
+
+        // 3. PUT /api/nodes/:id/screen (set + clear with explicit JSON null)
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/api/nodes/mac-studio/screen")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["vncUrl"] as? String == "http://100.64.0.20:6080/vnc.html")
+            let body = #"{"ok":true,"nodeId":"mac-studio","vncUrl":"http://100.64.0.20:6080/vnc.html"}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let screenSet = try await client.setNodeScreenUrl(nodeId: "mac-studio", vncUrl: "http://100.64.0.20:6080/vnc.html")
+        #expect(screenSet.ok == true)
+        #expect(screenSet.nodeId == "mac-studio")
+        #expect(screenSet.vncUrl == "http://100.64.0.20:6080/vnc.html")
+
+        MockURLProtocol.setHandler { request in
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["vncUrl"] is NSNull)
+            let body = #"{"ok":true,"nodeId":"mac-studio","vncUrl":null}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let screenCleared = try await client.setNodeScreenUrl(nodeId: "mac-studio", vncUrl: nil)
+        #expect(screenCleared.ok == true)
+        #expect(screenCleared.vncUrl == nil)
+
+        // Verify NodeRecord decodes optional vncUrl cleanly
+        let nodeJSON = """
+        {
+          "id": "mac-studio",
+          "name": "Mac Studio",
+          "kind": "Mac",
+          "endpoint": "http://100.64.0.20:4390",
+          "online": true,
+          "capabilities": ["claude", "codex"],
+          "lastSeenAt": 1764686000000,
+          "hasToken": true,
+          "vncUrl": "vnc://mac-studio.local"
+        }
+        """
+        let decodedNode = try JSONDecoder().decode(NodeRecord.self, from: Data(nodeJSON.utf8))
+        #expect(decodedNode.vncUrl == "vnc://mac-studio.local")
+
+        // 4. POST /api/chats/antigravity/create + PATCH /api/chats/antigravity/:id
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/chats/antigravity/create")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["prompt"] as? String == "Audit WebPreviewPaneView URL security")
+            #expect(obj["title"] as? String == "Wave E Audit")
+            #expect(obj["model"] as? String == "pro")
+            #expect(obj["tags"] as? [String] == ["swift", "security"])
+
+            let body = """
+            {
+              "ok": true,
+              "conversation": {
+                "id": "ag-conv-42",
+                "title": "Wave E Audit",
+                "runState": "RUNNING"
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let created = try await client.createAntigravityChat(
+            prompt: "Audit WebPreviewPaneView URL security",
+            title: "Wave E Audit",
+            model: .pro,
+            tags: ["swift", "security"]
+        )
+        #expect(created.ok == true)
+        #expect(created.conversation.id == "ag-conv-42")
+        #expect(created.conversation.title == "Wave E Audit")
+        #expect(created.conversation.runState == "RUNNING")
+
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PATCH")
+            #expect(request.url?.path == "/api/chats/antigravity/ag-conv-42")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["pinned"] as? Bool == true)
+            #expect(obj["starred"] as? Bool == true)
+
+            let body = #"{"ok":true,"conversation":{"id":"ag-conv-42","title":"Wave E Audit","runState":"IDLE"}}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let updated = try await client.updateAntigravityChat(id: "ag-conv-42", pinned: true, starred: true)
+        #expect(updated.ok == true)
+        #expect(updated.conversation.id == "ag-conv-42")
+    }
+
+    @Test("WebPreviewURLValidator strictly enforces http(s) schemes, VNC/noVNC routing, and Tailscale preview proxy rewriting")
+    func waveEWebPreviewURLValidationAndTailscaleProxy() throws {
+        // Strict http/https allowlist for WKWebView
+        #expect(WebPreviewURLValidator.validatedHTTPURL("http://localhost:5173/")?.absoluteString == "http://localhost:5173/")
+        #expect(WebPreviewURLValidator.validatedHTTPURL("https://example.com/dashboard")?.absoluteString == "https://example.com/dashboard")
+
+        // Rejects dangerous and non-HTTP schemes strictly
+        #expect(WebPreviewURLValidator.validatedHTTPURL("javascript:alert(1)") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("file:///etc/passwd") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("data:text/html,<script>alert(1)</script>") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("vnc://mac-studio.local") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("ftp://files.example.com") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("about:blank") == nil)
+        #expect(WebPreviewURLValidator.validatedHTTPURL("   ") == nil)
+
+        // User-typed URL bar normalization accepts bare localhost:PORT while still blocking unsafe schemes
+        #expect(WebPreviewURLValidator.normalizedInputHTTPURL("localhost:3000")?.absoluteString == "http://localhost:3000")
+        #expect(WebPreviewURLValidator.normalizedInputHTTPURL("127.0.0.1:5173/app")?.absoluteString == "http://127.0.0.1:5173/app")
+        #expect(WebPreviewURLValidator.normalizedInputHTTPURL("javascript:alert(1)") == nil)
+        #expect(WebPreviewURLValidator.normalizedInputHTTPURL("data:text/plain,hello") == nil)
+        #expect(WebPreviewURLValidator.normalizedInputHTTPURL("file:///Users/dev/secret") == nil)
+
+        // Remote screen validation (vnc:// vs embedded noVNC http(s)://)
+        #expect(WebPreviewURLValidator.validatedScreenURL("vnc://mac-studio.local:5900") != nil)
+        #expect(WebPreviewURLValidator.isEmbeddedNoVNCURL("vnc://mac-studio.local:5900") == false)
+        #expect(WebPreviewURLValidator.validatedScreenURL("http://100.64.0.20:6080/vnc.html") != nil)
+        #expect(WebPreviewURLValidator.isEmbeddedNoVNCURL("http://100.64.0.20:6080/vnc.html") == true)
+        #expect(WebPreviewURLValidator.validatedScreenURL("javascript:alert(1)") == nil)
+
+        // Tailscale Preview Proxy resolution: loopback Mac loads directly, remote Tailscale client proxies with ?pt=
+        let loopbackEntry = PreviewUrlEntry(
+            url: "http://localhost:5173/",
+            label: "localhost:5173",
+            isLoopback: true,
+            proxyPath: "/preview/5173/"
+        )
+        let localResolved = WebPreviewURLValidator.resolvePreviewURL(
+            entry: loopbackEntry,
+            daemonBaseURL: "http://127.0.0.1:4390",
+            previewToken: "pt_tok_123"
+        )
+        #expect(localResolved?.absoluteString == "http://localhost:5173/")
+
+        let remoteResolved = WebPreviewURLValidator.resolvePreviewURL(
+            entry: loopbackEntry,
+            daemonBaseURL: "http://100.64.0.12:4390",
+            previewToken: "pt_tok_123"
+        )
+        #expect(remoteResolved?.absoluteString == "http://100.64.0.12:4390/preview/5173/?pt=pt_tok_123")
+
+        // Manual loopback input on remote client rewrites allowed dev ports and never proxies blocked internal ports
+        let manualRemoteDev = WebPreviewURLValidator.resolveManualPreviewURL(
+            "http://localhost:3000/settings",
+            daemonBaseURL: "http://100.64.0.12:4390",
+            previewToken: "pt_tok_123"
+        )
+        #expect(manualRemoteDev?.absoluteString == "http://100.64.0.12:4390/preview/3000/settings?pt=pt_tok_123")
+
+        let manualBlockedInternalPort = WebPreviewURLValidator.resolveManualPreviewURL(
+            "http://127.0.0.1:4390/api/snapshot",
+            daemonBaseURL: "http://100.64.0.12:4390",
+            previewToken: "pt_tok_123"
+        )
+        #expect(manualBlockedInternalPort?.absoluteString == "http://127.0.0.1:4390/api/snapshot")
+    }
 }

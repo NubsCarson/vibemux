@@ -36,12 +36,16 @@ import {
   extractBootstrapHostAlias,
   formatShortTime,
   inferBootstrapKindFromNodeKind,
+  isHttpPreviewUrl,
   isTaskPendingApproval,
+  isVncSchemeUrl,
   normalizeMcpAttachmentKind,
   parseMeshNodeKind,
   parseTerminalViewMode,
+  validateNodeScreenUrl,
 } from "../types.ts";
 import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
+import { WebPreviewPane } from "./WebPreviewPane.tsx";
 
 export interface PanelMeshProps {
   readonly state: ControlPlaneState;
@@ -798,16 +802,145 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
   );
 }
 
+interface NodeScreenInlineEditorProps {
+  readonly node: MeshNodeRecord;
+  readonly saving: boolean;
+  readonly serverError: string | null;
+  readonly onSave: (vncUrl: string | null) => Promise<boolean>;
+  readonly onClearError: () => void;
+  readonly onClose: () => void;
+}
+
+function NodeScreenInlineEditor({
+  node,
+  saving,
+  serverError,
+  onSave,
+  onClearError,
+  onClose,
+}: NodeScreenInlineEditorProps) {
+  const [draft, setDraft] = useState(node.vncUrl ?? "");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const error = localError ?? serverError;
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const check = validateNodeScreenUrl(draft);
+    if (!check.ok) {
+      setLocalError(check.error);
+      return;
+    }
+    setLocalError(null);
+    const ok = await onSave(check.url);
+    if (ok) onClose();
+  }
+
+  return (
+    <form
+      aria-label={`Screen URL editor for ${node.name}`}
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="mt-1 flex flex-col gap-2 rounded-lg border border-foreground/10 bg-background/70 p-2.5"
+    >
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={`node-screen-${node.id}`} className="text-xs text-muted-foreground">
+          Remote Screen / VNC or noVNC URL
+        </Label>
+        <Input
+          id={`node-screen-${node.id}`}
+          aria-label={`Screen URL for ${node.name}`}
+          value={draft}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            if (localError) setLocalError(null);
+            if (serverError) onClearError();
+          }}
+          placeholder="https://novnc.local:6080/vnc.html or vnc://mac-studio.local:5900"
+          className="h-8 font-mono text-xs"
+        />
+      </div>
+
+      {error ? (
+        <Alert variant="destructive" className="py-1.5 text-xs">
+          {error}
+        </Alert>
+      ) : null}
+
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        {node.vncUrl ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="min-h-9 rounded-full px-2.5 text-xs text-muted-foreground hover:text-destructive sm:h-7 sm:min-h-0"
+            disabled={saving}
+            onClick={() => {
+              void onSave(null).then((ok) => {
+                if (ok) {
+                  setDraft("");
+                  onClose();
+                }
+              });
+            }}
+          >
+            Clear
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="min-h-9 rounded-full px-2.5 text-xs sm:h-7 sm:min-h-0"
+          onClick={onClose}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          loading={saving}
+          className="min-h-9 rounded-full px-3 text-xs sm:h-7 sm:min-h-0"
+        >
+          Save Screen
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 interface NodeRowProps {
   readonly node: MeshNodeRecord;
   readonly pingResult?: NodePingResult;
   readonly busy: boolean;
+  readonly screenSaving: boolean;
+  readonly screenError: string | null;
   readonly onResetUnrestricted: () => void;
   readonly onOpenBootstrap?: () => void;
+  readonly onOpenScreenPreview: (url: string, label: string) => void;
+  readonly onSaveScreenUrl: (vncUrl: string | null) => Promise<boolean>;
+  readonly onClearScreenError: () => void;
 }
 
-function NodeRow({ node, pingResult, busy, onResetUnrestricted, onOpenBootstrap }: NodeRowProps) {
+function NodeRow({
+  node,
+  pingResult,
+  busy,
+  screenSaving,
+  screenError,
+  onResetUnrestricted,
+  onOpenBootstrap,
+  onOpenScreenPreview,
+  onSaveScreenUrl,
+  onClearScreenError,
+}: NodeRowProps) {
+  const [screenEditorOpen, setScreenEditorOpen] = useState(false);
   const showBootstrap = supportsBootstrapScript(node) && onOpenBootstrap !== undefined;
+  const vncUrl = node.vncUrl?.trim() ?? "";
+  const hasHttpScreen = vncUrl.length > 0 && isHttpPreviewUrl(vncUrl);
+  const hasVncScheme = vncUrl.length > 0 && isVncSchemeUrl(vncUrl);
+
   return (
     <li className="flex flex-col gap-1.5 px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -850,6 +983,54 @@ function NodeRow({ node, pingResult, busy, onResetUnrestricted, onOpenBootstrap 
               {node.online ? "Online" : "Offline"}
             </span>
           )}
+          {hasHttpScreen ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label={`Open screen for ${node.name}`}
+              className="min-h-11 rounded-full border-primary/25 bg-primary/10 px-2.5 text-xs text-primary hover:bg-primary/15 sm:h-7 sm:min-h-0"
+              onClick={() => onOpenScreenPreview(vncUrl, `${node.name} Screen`)}
+            >
+              Screen
+            </Button>
+          ) : hasVncScheme ? (
+            <a
+              href={vncUrl}
+              aria-label={`Open screen for ${node.name}`}
+              className={cn(
+                focusRing,
+                "inline-flex min-h-11 items-center rounded-full border border-primary/25 bg-primary/10 px-2.5 text-xs font-medium text-primary transition-colors hover:bg-primary/15 sm:h-7 sm:min-h-0",
+              )}
+            >
+              Screen ↗
+            </a>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label={`Screen for ${node.name}`}
+              aria-expanded={screenEditorOpen}
+              className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-2.5 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+              onClick={() => setScreenEditorOpen((prev) => !prev)}
+            >
+              Screen
+            </Button>
+          )}
+          {vncUrl ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={`Edit screen URL for ${node.name}`}
+              aria-expanded={screenEditorOpen}
+              className="min-h-11 rounded-full px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0"
+              onClick={() => setScreenEditorOpen((prev) => !prev)}
+            >
+              Edit Screen
+            </Button>
+          ) : null}
           {showBootstrap ? (
             <Button
               type="button"
@@ -881,8 +1062,26 @@ function NodeRow({ node, pingResult, busy, onResetUnrestricted, onOpenBootstrap 
         {node.endpoint}
       </span>
 
+      {vncUrl ? (
+        <span title={vncUrl} className="truncate font-mono text-xs text-info">
+          screen: {vncUrl}
+        </span>
+      ) : null}
+
       {pingResult && !pingResult.reachable && pingResult.error ? (
         <span className="font-mono text-xs text-destructive">{pingResult.error}</span>
+      ) : null}
+
+      {screenEditorOpen ? (
+        <NodeScreenInlineEditor
+          key={`${node.id}:${vncUrl}`}
+          node={node}
+          saving={screenSaving}
+          serverError={screenError}
+          onSave={onSaveScreenUrl}
+          onClearError={onClearScreenError}
+          onClose={() => setScreenEditorOpen(false)}
+        />
       ) : null}
 
       <div className="flex flex-wrap items-center gap-3 pt-0.5">
@@ -1503,6 +1702,7 @@ interface MeshNodesSectionProps {
   readonly pingError: string | null;
   readonly pairPeerOpen: boolean;
   readonly pairPeerError: string | null;
+  readonly screenErrorsById: Readonly<Record<string, string | null>>;
   readonly busyAction: string | null;
   readonly onTogglePairPeer: () => void;
   readonly onClosePairPeer: () => void;
@@ -1510,6 +1710,9 @@ interface MeshNodesSectionProps {
   readonly onPingAll: () => void;
   readonly onResetUnrestricted: (node: MeshNodeRecord) => void;
   readonly onOpenBootstrap: (host: string, kind: NodeBootstrapKind) => void;
+  readonly onOpenScreenPreview: (url: string, label: string) => void;
+  readonly onSaveScreenUrl: (nodeId: string, vncUrl: string | null) => Promise<boolean>;
+  readonly onClearScreenError: (nodeId: string) => void;
 }
 
 function MeshNodesSection({
@@ -1519,6 +1722,7 @@ function MeshNodesSection({
   pingError,
   pairPeerOpen,
   pairPeerError,
+  screenErrorsById,
   busyAction,
   onTogglePairPeer,
   onClosePairPeer,
@@ -1526,6 +1730,9 @@ function MeshNodesSection({
   onPingAll,
   onResetUnrestricted,
   onOpenBootstrap,
+  onOpenScreenPreview,
+  onSaveScreenUrl,
+  onClearScreenError,
 }: MeshNodesSectionProps) {
   return (
     <section className="flex flex-col gap-2">
@@ -1590,8 +1797,13 @@ function MeshNodesSection({
                 node={node}
                 {...(pingResult ? { pingResult } : {})}
                 busy={busyAction === `node-unrestrict:${node.id}`}
+                screenSaving={busyAction === `node-screen:${node.id}`}
+                screenError={screenErrorsById[node.id] ?? null}
                 onResetUnrestricted={() => onResetUnrestricted(node)}
                 onOpenBootstrap={() => onOpenBootstrap(bootstrapHost, bootstrapKind)}
+                onOpenScreenPreview={onOpenScreenPreview}
+                onSaveScreenUrl={(vncUrl) => onSaveScreenUrl(node.id, vncUrl)}
+                onClearScreenError={() => onClearScreenError(node.id)}
               />
             );
           })}
@@ -1697,11 +1909,69 @@ function PanelMeshDialogs({
   );
 }
 
+interface PanelMeshHeaderProps {
+  readonly onlineCount: number;
+  readonly totalNodes: number;
+  readonly pendingCount: number;
+  readonly mcpCount: number;
+  readonly vaultItemsCount: number | null;
+  readonly onOpenRegisterNode: () => void;
+  readonly onOpenDispatch: () => void;
+}
+
+function PanelMeshHeader({
+  onlineCount,
+  totalNodes,
+  pendingCount,
+  mcpCount,
+  vaultItemsCount,
+  onOpenRegisterNode,
+  onOpenDispatch,
+}: PanelMeshHeaderProps) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 pb-4">
+      <div className="flex min-w-0 flex-col gap-1">
+        <h1 className="text-base font-semibold tracking-tight text-foreground">
+          Mesh &amp; Approvals
+        </h1>
+        <p className="font-mono text-xs text-muted-foreground">
+          {onlineCount}/{totalNodes} nodes online · {pendingCount} pending approvals · {mcpCount} MCP
+          {vaultItemsCount !== null ? ` · Vault ${vaultItemsCount} items` : ""}
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:min-h-8"
+          onClick={onOpenRegisterNode}
+        >
+          + Register Node
+        </Button>
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          className="min-h-11 rounded-full px-4 sm:min-h-8"
+          onClick={onOpenDispatch}
+        >
+          Dispatch Task
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [attachMcpOpen, setAttachMcpOpen] = useState(false);
   const [pairPeerOpen, setPairPeerOpen] = useState(false);
+  const [screenPreview, setScreenPreview] = useState<{
+    readonly url: string;
+    readonly label: string;
+  } | null>(null);
   const [bootstrapTarget, setBootstrapTarget] = useState<{
     readonly host: string;
     readonly kind: NodeBootstrapKind;
@@ -1761,38 +2031,25 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 pb-4">
-          <div className="flex min-w-0 flex-col gap-1">
-            <h1 className="text-base font-semibold tracking-tight text-foreground">
-              Mesh &amp; Approvals
-            </h1>
-            <p className="font-mono text-xs text-muted-foreground">
-              {onlineCount}/{nodes.length} nodes online · {pendingTasks.length} pending approvals · {mcpAttachments.length} MCP
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="min-h-11 rounded-full border-foreground/15 bg-card/50 hover:bg-foreground/8 sm:min-h-8"
-              onClick={() => setRegisterNodeOpen(true)}
-            >
-              + Register Node
-            </Button>
-            <Button
-              type="button"
-              variant="primary"
-              size="sm"
-              className="min-h-11 rounded-full px-4 sm:min-h-8"
-              onClick={() => setDispatchOpen(true)}
-            >
-              Dispatch Task
-            </Button>
-          </div>
-        </div>
+    <div
+      className={cn(
+        "min-h-0 min-w-0 flex-1 overflow-hidden",
+        screenPreview
+          ? "grid grid-cols-1 divide-y divide-foreground/8 lg:grid-cols-2 lg:divide-x lg:divide-y-0"
+          : "flex flex-col",
+      )}
+    >
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+          <PanelMeshHeader
+            onlineCount={onlineCount}
+            totalNodes={nodes.length}
+            pendingCount={pendingTasks.length}
+            mcpCount={mcpAttachments.length}
+            vaultItemsCount={state.vaultStatus?.available ? state.vaultStatus.itemCount : null}
+            onOpenRegisterNode={() => setRegisterNodeOpen(true)}
+            onOpenDispatch={() => setDispatchOpen(true)}
+          />
 
         <SafetyPostureSection
           posture={state.posture}
@@ -1860,6 +2117,7 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
           pingError={state.nodePingError}
           pairPeerOpen={pairPeerOpen}
           pairPeerError={state.pairPeerError}
+          screenErrorsById={state.nodeScreenErrorById}
           busyAction={state.busyAction}
           onTogglePairPeer={() => setPairPeerOpen((prev) => !prev)}
           onClosePairPeer={() => setPairPeerOpen(false)}
@@ -1879,6 +2137,15 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
             );
           }}
           onOpenBootstrap={openBootstrapScript}
+          onOpenScreenPreview={(url, label) => {
+            setScreenPreview({ url, label });
+            store.openPreview({ url, label });
+          }}
+          onSaveScreenUrl={async (nodeId, vncUrl) => {
+            const outcome = await store.setNodeScreenUrl(nodeId, vncUrl);
+            return outcome.ok;
+          }}
+          onClearScreenError={(nodeId) => store.clearNodeScreenError(nodeId)}
         />
 
         {otherTasks.length > 0 ? (
@@ -1909,7 +2176,28 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
           audit={audit}
           onOpenAttachMcp={() => setAttachMcpOpen(true)}
         />
+        </div>
       </div>
+
+      {screenPreview ? (
+        <WebPreviewPane
+          url={screenPreview.url}
+          label={screenPreview.label}
+          detectedUrls={[]}
+          previewSession={state.previewSession}
+          onEnsurePreviewSession={store.ensurePreviewSession}
+          onChangeUrl={(nextUrl, nextLabel) => {
+            setScreenPreview((prev) =>
+              prev ? { url: nextUrl, label: nextLabel ?? prev.label } : { url: nextUrl, label: nextLabel ?? "Remote Screen" },
+            );
+            store.setPreviewUrl(nextUrl, nextLabel);
+          }}
+          onClose={() => {
+            setScreenPreview(null);
+            store.closePreview();
+          }}
+        />
+      ) : null}
 
       <PanelMeshDialogs
         state={state}

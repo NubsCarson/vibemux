@@ -396,6 +396,17 @@ function useKeyboardShortcutRef(
         } else if (key === "0" && !event.shiftKey) {
           event.preventDefault();
           store.openCoordinatorPanel();
+        } else if (key === "b" && !event.shiftKey) {
+          event.preventDefault();
+          const snapState = store.getSnapshot();
+          const targetSessionId = snapState.coordinatorActive
+            ? (snapState.snapshot.connected
+                ? (snapState.snapshot.coordinator?.sessionId ?? "vibe-coordinator")
+                : "vibe-coordinator")
+            : snapState.snapshot.connected
+              ? resolveActiveSession(snapState.snapshot, snapState.selectedSessionId, "")?.id
+              : undefined;
+          store.togglePreview(targetSessionId);
         } else if (key === "d" && !event.shiftKey) {
           event.preventDefault();
           setShowDiff((prev) => {
@@ -585,6 +596,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       void store.loadSshHosts();
       void store.loadPosture();
       void store.loadConfig();
+      void store.loadVaultStatus();
     }
   }
 

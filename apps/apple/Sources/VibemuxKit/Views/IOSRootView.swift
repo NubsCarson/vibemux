@@ -5,6 +5,7 @@ public struct IOSRootView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @State private var selectedTab = 0
     @State private var busyWorktreeId: String?
     @State private var showOnboardingQRScanner = false
@@ -58,8 +59,13 @@ public struct IOSRootView: View {
                     NewProjectSheetView(store: store)
                 case .spawnSubAgent(let projectId):
                     SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
+                case .newAntigravityChat:
+                    NewAntigravityChatSheetView(store: store)
                 }
             }
+        }
+        .sheet(isPresented: $store.showWebPreview) {
+            WebPreviewPaneView(store: store, isSheet: true)
         }
         .sheet(isPresented: $showOnboardingQRScanner) {
             IOSQRScannerView { scanned in
@@ -177,6 +183,16 @@ public struct IOSRootView: View {
                                     Spacer()
                                     if store.isLoadingDiscoveredChats {
                                         ProgressView().controlSize(.mini)
+                                    } else if store.connectionState.isOnline {
+                                        Button {
+                                            PlatformHaptics.lightImpact()
+                                            store.activeSheet = .newAntigravityChat
+                                        } label: {
+                                            Label("New", systemImage: "sparkles")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(VibemuxTheme.violet)
+                                        }
+                                        .textCase(nil)
                                     }
                                 }
                             }
@@ -263,6 +279,11 @@ public struct IOSRootView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if !store.isUnpairedMobileClient {
                         Menu {
+                            Button {
+                                store.activeSheet = .newAntigravityChat
+                            } label: {
+                                Label("New Antigravity Chat", systemImage: "sparkles")
+                            }
                             Button {
                                 store.activeSheet = .newProject
                             } label: {
@@ -755,6 +776,23 @@ public struct IOSRootView: View {
                                         .truncationMode(.tail)
                                 }
                                 Spacer()
+                                if let vncUrl = node.vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !vncUrl.isEmpty {
+                                    Button {
+                                        PlatformHaptics.lightImpact()
+                                        if WebPreviewURLValidator.isEmbeddedNoVNCURL(vncUrl) {
+                                            store.openWebPreview(url: vncUrl, title: "\(node.name) · Screen")
+                                        } else if let target = WebPreviewURLValidator.validatedScreenURL(vncUrl) {
+                                            openURL(target)
+                                        }
+                                    } label: {
+                                        Image(systemName: "display")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(VibemuxTheme.cyan)
+                                    .controlSize(.small)
+                                    .accessibilityLabel("Open Screen for \(node.name)")
+                                }
                                 Toggle(
                                     "",
                                     isOn: Binding(
@@ -1136,6 +1174,15 @@ private struct IOSSessionDetailView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        store.toggleWebPreview()
+                    } label: {
+                        Image(systemName: "globe")
+                            .foregroundStyle(store.showWebPreview ? VibemuxTheme.cyan : .primary)
+                    }
+                    .accessibilityLabel("Live Web Preview")
+
                     Button {
                         PlatformHaptics.lightImpact()
                         store.toggleInChatFind()

@@ -99,6 +99,9 @@ public struct WorkspaceCanvasView: View {
     @State private var isDropTargeted = false
     @State private var findQuery = ""
     @State private var activeMatchIndex = 0
+    @State private var showVaultPicker = false
+    @State private var vaultPickerQuery = ""
+    @State private var dismissedVaultTrigger = false
     #if os(iOS)
     @State private var selectedPhotoItem: PhotosPickerItem?
     #endif
@@ -195,11 +198,29 @@ public struct WorkspaceCanvasView: View {
                 store.voice.activeRoute = .direct
             }
             showRoutePicker = false
+            showVaultPicker = false
+            dismissedVaultTrigger = false
             #if os(macOS)
             if isActivePane && !store.voice.isOpen && resolvedTerminalMode != .terminal {
                 composerFocused = true
             }
             #endif
+        }
+        .onChange(of: draft) { _, nextDraft in
+            guard isActivePane else { return }
+            if let triggerQuery = VaultTriggerDetector.extractTriggerQuery(from: nextDraft) {
+                vaultPickerQuery = triggerQuery
+                if !dismissedVaultTrigger && !showVaultPicker {
+                    showVaultPicker = true
+                }
+            } else {
+                dismissedVaultTrigger = false
+            }
+        }
+        .onChange(of: showVaultPicker) { oldOpen, isOpen in
+            if oldOpen && !isOpen && VaultTriggerDetector.extractTriggerQuery(from: draft) != nil {
+                dismissedVaultTrigger = true
+            }
         }
         .onChange(of: findQuery) { _, _ in
             activeMatchIndex = 0
@@ -357,8 +378,9 @@ public struct WorkspaceCanvasView: View {
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
         let attachments = store.pendingAttachments(for: session.id)
+        let vaultAttachments = store.pendingVaultAttachments(for: session.id)
         let queueClearance: CGFloat = session.queuedPrompts.isEmpty ? 0 : 48
-        let attachmentClearance: CGFloat = attachments.isEmpty ? 0 : 44
+        let attachmentClearance: CGFloat = (attachments.isEmpty && vaultAttachments.isEmpty) ? 0 : 44
         let baseClearance: CGFloat = 104 + queueClearance + attachmentClearance
         #if os(macOS)
         let voiceOverlayClearance: CGFloat = (isActivePane && store.voice.isLiveVoiceActive) ? 156 : 0
@@ -1099,7 +1121,8 @@ public struct WorkspaceCanvasView: View {
     ) -> some View {
         let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.pendingAttachments(for: session.id)
-        let canSend = (!trimmedDraft.isEmpty || !attachments.isEmpty) && !session.archived
+        let vaultAttachments = store.pendingVaultAttachments(for: session.id)
+        let canSend = (!trimmedDraft.isEmpty || !attachments.isEmpty || !vaultAttachments.isEmpty) && !session.archived
 
         return LiquidGlassGroup(spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1116,10 +1139,41 @@ public struct WorkspaceCanvasView: View {
                 }
                 #endif
 
-                // Pending uploaded attachment chips (screenshots, photos, PDFs, files)
-                if !attachments.isEmpty || store.isUploadingAttachment {
+                // Pending uploaded attachment chips + Nubstack @vault memory & zero-leak secret pointer chips
+                if !attachments.isEmpty || !vaultAttachments.isEmpty || store.isUploadingAttachment {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
+                            ForEach(vaultAttachments) { entry in
+                                let tint = entry.isSecret ? VibemuxTheme.emerald : VibemuxTheme.workingBlue
+                                HStack(spacing: 6) {
+                                    Image(systemName: entry.isSecret ? "lock.shield.fill" : "cube.transparent")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(tint)
+                                    Text(entry.chipTitle)
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
+                                        .lineLimit(1)
+                                    Button {
+                                        PlatformHaptics.lightImpact()
+                                        store.removePendingVaultAttachment(id: entry.id, sessionId: session.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.60) : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(entry.isSecret ? "Remove secret pointer" : "Remove vault context")
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(tint.opacity(0.32), lineWidth: 0.75)
+                                        .allowsHitTesting(false)
+                                )
+                            }
+
                             ForEach(attachments) { att in
                                 HStack(spacing: 6) {
                                     Image(systemName: att.isImage ? "photo.fill" : "doc.fill")
@@ -1217,6 +1271,8 @@ public struct WorkspaceCanvasView: View {
                     routePickerPill(defaultHarness: session.harness, disabled: session.archived)
 
                     attachComposerButton(sessionId: session.id, disabled: session.archived)
+
+                    vaultComposerButton(sessionId: session.id, disabled: session.archived)
 
                     TextField(
                         session.archived
@@ -1340,6 +1396,92 @@ public struct WorkspaceCanvasView: View {
         }
         .disabled(disabled || store.isUploadingAttachment)
         .accessibilityLabel("Attach Photo or Screenshot")
+        #endif
+    }
+
+    @ViewBuilder
+    private func vaultComposerButton(sessionId: String, disabled: Bool) -> some View {
+        let hasVaultItems = !store.pendingVaultAttachments(for: sessionId).isEmpty
+        let isVaultLive = store.vaultStatus?.available == true
+
+        let button = Button {
+            PlatformHaptics.lightImpact()
+            vaultPickerQuery = VaultTriggerDetector.extractTriggerQuery(from: draft) ?? ""
+            showVaultPicker.toggle()
+        } label: {
+            Image(systemName: "cube.transparent")
+                .font(.system(size: 13, weight: (showVaultPicker || hasVaultItems) ? .semibold : .medium))
+                .foregroundStyle(
+                    (showVaultPicker || hasVaultItems)
+                        ? VibemuxTheme.workingBlue
+                        : (isVaultLive ? VibemuxTheme.workingBlue.opacity(0.85) : .secondary)
+                )
+                .frame(width: 28, height: 28)
+                .background(
+                    (showVaultPicker || hasVaultItems)
+                        ? VibemuxTheme.workingBlue.opacity(0.14)
+                        : Color.clear,
+                    in: Circle()
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .help("Insert Nubstack @vault memory or safe secret pointer")
+        .accessibilityLabel("Nubstack Vault")
+
+        #if os(macOS)
+        button
+            .popover(isPresented: $showVaultPicker, arrowEdge: .top) {
+                VaultPickerPopover(
+                    store: store,
+                    initialQuery: vaultPickerQuery,
+                    isSheet: false,
+                    onSelectItem: { item in
+                        store.addPendingVaultItem(item, sessionId: sessionId)
+                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                        showVaultPicker = false
+                        composerFocused = true
+                    },
+                    onSelectSecret: { secret in
+                        store.addPendingVaultSecret(secret, sessionId: sessionId)
+                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                        showVaultPicker = false
+                        composerFocused = true
+                    },
+                    onDismiss: {
+                        showVaultPicker = false
+                    }
+                )
+            }
+        #elseif os(iOS)
+        button
+            .sheet(isPresented: $showVaultPicker) {
+                VaultPickerPopover(
+                    store: store,
+                    initialQuery: vaultPickerQuery,
+                    isSheet: true,
+                    onSelectItem: { item in
+                        store.addPendingVaultItem(item, sessionId: sessionId)
+                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                        showVaultPicker = false
+                        composerFocused = true
+                    },
+                    onSelectSecret: { secret in
+                        store.addPendingVaultSecret(secret, sessionId: sessionId)
+                        draft = VaultTriggerDetector.strippingTrailingTrigger(from: draft)
+                        showVaultPicker = false
+                        composerFocused = true
+                    },
+                    onDismiss: {
+                        showVaultPicker = false
+                    }
+                )
+                .presentationDetents([.medium, .large])
+            }
+        #else
+        button
         #endif
     }
 
@@ -1744,10 +1886,13 @@ public struct WorkspaceCanvasView: View {
     private func submitDraft(mode: SendMode, sessionId: String) {
         let composed = selectedRoute.composePrompt(draft) ?? ""
         let hasAttachments = !store.pendingAttachments(for: sessionId).isEmpty
-        guard !composed.isEmpty || hasAttachments else { return }
+        let hasVaultAttachments = !store.pendingVaultAttachments(for: sessionId).isEmpty
+        guard !composed.isEmpty || hasAttachments || hasVaultAttachments else { return }
 
         let promptToSend = composed.isEmpty ? (selectedRoute.mentionPrefix ?? "") : composed
         draft = ""
+        showVaultPicker = false
+        dismissedVaultTrigger = false
         Task {
             await store.sendPrompt(text: promptToSend, mode: mode, sessionId: sessionId)
         }

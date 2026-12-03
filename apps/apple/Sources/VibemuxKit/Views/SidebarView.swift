@@ -94,7 +94,7 @@ public struct SidebarView: View {
             }
 
             // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
-            if !store.discoveredChats.isEmpty || store.isLoadingDiscoveredChats {
+            if !store.discoveredChats.isEmpty || store.isLoadingDiscoveredChats || store.connectionState.isOnline {
                 recentChatsSection
             }
 
@@ -236,6 +236,16 @@ public struct SidebarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
+            } else if store.discoveredChats.isEmpty {
+                Button {
+                    store.activeSheet = .newAntigravityChat
+                } label: {
+                    Label("New Antigravity Chat…", systemImage: "sparkles")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.violet)
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, 2)
             } else {
                 ForEach(visibleChats, id: \.compositeId) { chat in
                     recentChatRow(chat)
@@ -251,6 +261,21 @@ public struct SidebarView: View {
                             } else {
                                 Button("Open Workspace") {
                                     Task { _ = await store.openWorkspaceForDiscoveredChat(chat) }
+                                }
+                            }
+                            if chat.source == .antigravity {
+                                let isPinned = store.antigravityPinnedIds.contains(chat.id)
+                                let isStarred = store.antigravityStarredIds.contains(chat.id)
+                                Divider()
+                                Button {
+                                    Task { _ = await store.updateAntigravityChat(id: chat.id, pinned: !isPinned) }
+                                } label: {
+                                    Label(isPinned ? "Unpin Chat" : "Pin Chat", systemImage: isPinned ? "pin.slash" : "pin")
+                                }
+                                Button {
+                                    Task { _ = await store.updateAntigravityChat(id: chat.id, starred: !isStarred) }
+                                } label: {
+                                    Label(isStarred ? "Unstar Chat" : "Star Chat", systemImage: isStarred ? "star.slash" : "star")
                                 }
                             }
                             Divider()
@@ -275,9 +300,20 @@ public struct SidebarView: View {
                 }
             }
         } header: {
-            HStack {
+            HStack(spacing: 6) {
                 Text("Recent Chats")
                 Spacer()
+                if store.connectionState.isOnline {
+                    Button {
+                        store.activeSheet = .newAntigravityChat
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.violet)
+                    }
+                    .buttonStyle(.plain)
+                    .help("New Antigravity Chat")
+                }
                 Button {
                     Task { await store.refreshDiscoveredChats() }
                 } label: {

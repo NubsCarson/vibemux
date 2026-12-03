@@ -56,12 +56,17 @@ public struct MeshSheetView: View {
     public let onOpenSshSession: ((SessionRecord) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
 
     @State private var showRegisterNode = false
     @State private var showPairPeerMac = false
     @State private var showDispatchForm = false
     @State private var showAttachMcp = false
     @State private var openingSshHost: String?
+
+    // Wave E: Inline VNC / noVNC Screen URL editor state
+    @State private var editingScreenNodeId: String?
+    @State private var screenUrlDraft = ""
 
     // Pair Peer Mac fields
     @State private var peerPairingUrl = ""
@@ -860,6 +865,21 @@ public struct MeshSheetView: View {
                             .fixedSize()
                         }
 
+                        if let vnc = node.vncUrl, !vnc.isEmpty {
+                            let isNoVNC = WebPreviewURLValidator.isEmbeddedNoVNCURL(vnc)
+                            HStack(spacing: 3) {
+                                Image(systemName: "display")
+                                    .font(.system(size: 8))
+                                Text(isNoVNC ? "noVNC" : "VNC")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundStyle(isNoVNC ? VibemuxTheme.cyan : VibemuxTheme.violet)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background((isNoVNC ? VibemuxTheme.cyan : VibemuxTheme.violet).opacity(0.14), in: Capsule())
+                            .fixedSize()
+                        }
+
                         if let ping {
                             if ping.reachable {
                                 Text(ping.formattedLatency)
@@ -900,6 +920,61 @@ public struct MeshSheetView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                // Wave E: 1-Click Remote Screen (noVNC opens inside WebPreviewPaneView; vnc:// opens native Screen Sharing)
+                let configuredScreenUrl = node.vncUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let hasConfiguredScreen = !configuredScreenUrl.isEmpty
+                HStack(spacing: 4) {
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        if hasConfiguredScreen {
+                            openRemoteScreen(for: node, rawUrl: configuredScreenUrl)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if editingScreenNodeId == node.id {
+                                    editingScreenNodeId = nil
+                                } else {
+                                    editingScreenNodeId = node.id
+                                    screenUrlDraft = configuredScreenUrl
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Screen", systemImage: "display")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(hasConfiguredScreen ? VibemuxTheme.cyan : nil)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help(
+                        hasConfiguredScreen
+                            ? (WebPreviewURLValidator.isEmbeddedNoVNCURL(configuredScreenUrl)
+                                ? "Open noVNC live inside Vibemux Preview"
+                                : "Open native VNC / Screen Sharing (\(configuredScreenUrl))")
+                            : "Configure VNC or noVNC screen URL"
+                    )
+
+                    if hasConfiguredScreen {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if editingScreenNodeId == node.id {
+                                    editingScreenNodeId = nil
+                                } else {
+                                    editingScreenNodeId = node.id
+                                    screenUrlDraft = configuredScreenUrl
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Edit VNC / noVNC screen URL")
+                    }
+                }
 
                 if supportsBootstrap {
                     let hostArg = (sshTarget?.isEmpty == false ? sshTarget! : node.id)
@@ -978,9 +1053,102 @@ public struct MeshSheetView: View {
                     .lineLimit(2)
                     .padding(.leading, 32)
             }
+
+            if editingScreenNodeId == node.id {
+                inlineScreenUrlEditor(for: node)
+            }
         }
         .padding(10)
         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func openRemoteScreen(for node: NodeRecord, rawUrl: String) {
+        if WebPreviewURLValidator.isEmbeddedNoVNCURL(rawUrl) {
+            store.openWebPreview(url: rawUrl, title: "\(node.name) · Screen")
+            dismiss()
+            return
+        }
+        if let vnc = WebPreviewURLValidator.validatedScreenURL(rawUrl) {
+            openURL(vnc)
+        } else {
+            store.showBanner(.error, "Invalid screen URL: \(rawUrl)")
+        }
+    }
+
+    private func inlineScreenUrlEditor(for node: NodeRecord) -> some View {
+        let trimmed = screenUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidOrEmpty = trimmed.isEmpty || WebPreviewURLValidator.validatedScreenURL(trimmed) != nil
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "display")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.cyan)
+                Text("REMOTE SCREEN URL (VNC:// OR HTTP(S):// NOVNC)")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .tracking(0.4)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                TextField("vnc://mac-studio.local or http://100.x.y.z:6080/vnc.html", text: $screenUrlDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    #endif
+
+                if let existing = node.vncUrl, !existing.isEmpty {
+                    Button("Clear") {
+                        Task {
+                            if await store.setNodeScreenUrl(nodeId: node.id, vncUrl: nil) != nil {
+                                screenUrlDraft = ""
+                                editingScreenNodeId = nil
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isUpdatingNodeScreen)
+                }
+
+                Button("Cancel") {
+                    editingScreenNodeId = nil
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(store.isUpdatingNodeScreen ? "Saving…" : "Save") {
+                    Task {
+                        if await store.setNodeScreenUrl(
+                            nodeId: node.id,
+                            vncUrl: trimmed.isEmpty ? nil : trimmed
+                        ) != nil {
+                            editingScreenNodeId = nil
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VibemuxTheme.cyan)
+                .controlSize(.small)
+                .disabled(!isValidOrEmpty || store.isUpdatingNodeScreen)
+            }
+
+            if !isValidOrEmpty {
+                Text("URL must start with vnc://, http://, or https://")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(VibemuxTheme.amber)
+            }
+        }
+        .padding(9)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(VibemuxTheme.cyan.opacity(0.28), lineWidth: 0.75)
+        )
+        .padding(.leading, 32)
     }
 
     private func mcpRow(_ mcp: McpAttachmentRecord) -> some View {
