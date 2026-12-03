@@ -110,6 +110,8 @@ public struct DiscoveredChatView: View {
 
     // Inline continue / handoff composer
     @State private var continueDraft = ""
+    @State private var agDraft = AntigravityDraftState()
+    @State private var isCheckingEligibility = false
     @FocusState private var composerFocused: Bool
 
     // Wave D: In-Chat ⌘F Find state
@@ -164,6 +166,11 @@ public struct DiscoveredChatView: View {
         localError ?? (store.selectedDiscoveredChat?.compositeId == chat.compositeId ? store.discoveredChatError : nil)
     }
 
+    private var antigravityEligibility: AntigravityContinuationEligibility? {
+        guard chat.source == .antigravity else { return nil }
+        return store.antigravityEligibilityById[chat.id] ?? detail?.continuation
+    }
+
     public var body: some View {
         ZStack {
             VibemuxTheme.canvasBackground(for: colorScheme)
@@ -171,6 +178,12 @@ public struct DiscoveredChatView: View {
 
             VStack(spacing: 0) {
                 headerBanner
+
+                if chat.source == .antigravity {
+                    Divider()
+                        .opacity(0.22)
+                    antigravityIdentityStrip
+                }
 
                 if store.showInChatFind {
                     InChatFindBarView(
@@ -205,10 +218,14 @@ public struct DiscoveredChatView: View {
             autoFollow = true
             unreadCount = 0
             continueDraft = ""
+            agDraft.resetForConversation(chat.id)
             activeMatchIndex = 0
             lastObservedMessageCount = detail?.messages.count ?? 0
             if detail == nil {
                 await loadDetailLocally(silent: false)
+            }
+            if chat.source == .antigravity {
+                await refreshAntigravityEligibility(silent: antigravityEligibility != nil)
             }
         }
         .onChange(of: findQuery) { _, _ in
@@ -217,6 +234,9 @@ public struct DiscoveredChatView: View {
         .onChange(of: store.chatsUpdateVersion) { _, _ in
             Task {
                 await loadDetailLocally(silent: true)
+                if chat.source == .antigravity {
+                    await refreshAntigravityEligibility(silent: true)
+                }
             }
         }
         .onAppear {
@@ -265,6 +285,9 @@ public struct DiscoveredChatView: View {
             let loaded = try await store.client.fetchDiscoveredChatDetail(source: chat.source, id: chat.id)
             guard !Task.isCancelled else { return }
             localDetail = loaded
+            if chat.source == .antigravity, let continuation = loaded.continuation {
+                store.antigravityEligibilityById[chat.id] = continuation
+            }
         } catch {
             guard !Task.isCancelled else { return }
             if !silent {
@@ -274,6 +297,113 @@ public struct DiscoveredChatView: View {
         if !silent {
             localLoading = false
         }
+    }
+
+    private func refreshAntigravityEligibility(silent: Bool) async {
+        guard chat.source == .antigravity else { return }
+        if !silent {
+            isCheckingEligibility = true
+        }
+        defer {
+            if !silent {
+                isCheckingEligibility = false
+            }
+        }
+        _ = await store.fetchAntigravityEligibility(id: chat.id, silent: true)
+    }
+
+    // MARK: - Antigravity Verified Identity Strip
+
+    private var antigravityIdentityStrip: some View {
+        let eligibility = antigravityEligibility
+        let idPrefix = eligibility?.shortConversationId ?? String(chat.id.prefix(8))
+        let accountHost = eligibility?.accountHost.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let workspaceLabel = eligibility?.workspaceDisplayLabel
+            ?? (activeSummary.subtitleLabel ?? "Outside of project")
+        let dotColor: Color = {
+            guard let eligibility else { return VibemuxTheme.slate }
+            if !eligibility.eligible { return VibemuxTheme.rose }
+            return eligibility.turnActive ? VibemuxTheme.amber : VibemuxTheme.emerald
+        }()
+        let statusLabel: String = {
+            if isCheckingEligibility && eligibility == nil { return "Verifying…" }
+            guard let eligibility else { return "Unverified" }
+            if !eligibility.eligible { return "Read-only" }
+            return eligibility.normalizedRunStateLabel
+        }()
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+
+            Text(statusLabel)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(
+                    eligibility?.turnActive == true
+                        ? VibemuxTheme.amber
+                        : VibemuxTheme.primaryInk(for: colorScheme).opacity(0.90)
+                )
+                .fixedSize()
+
+            Text("·")
+                .foregroundStyle(.tertiary)
+
+            Text("ID \(idPrefix)")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .fixedSize()
+
+            if !accountHost.isEmpty {
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Text(accountHost)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Text("·")
+                .foregroundStyle(.tertiary)
+
+            Text(workspaceLabel)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 6)
+
+            if let mode = eligibility?.bridgeMode, !mode.isEmpty, mode != "unavailable" {
+                Text(mode == "sidecar_socket" ? "sidecar" : mode)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                    .fixedSize()
+            }
+
+            Button {
+                PlatformHaptics.lightImpact()
+                Task { await refreshAntigravityEligibility(silent: false) }
+            } label: {
+                if isCheckingEligibility {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Re-verify Antigravity continuation eligibility")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .background(VibemuxTheme.canvasBackground(for: colorScheme).opacity(0.92))
     }
 
     // MARK: - Header Summary, Pulsing Live Badge & Primary Action
@@ -443,7 +573,37 @@ public struct DiscoveredChatView: View {
 
     @ViewBuilder
     private func primaryActionButton(for summary: DiscoveredChatSummary) -> some View {
-        if summary.resumable {
+        if summary.source == .antigravity {
+            // Separate explicit Handoff to Coordinator action (NEVER triggered by same-ID composer).
+            HStack(spacing: 6) {
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task {
+                        if let session = await store.handoffDiscoveredChatToCoordinator(summary) {
+                            onOpenLiveSession?(session)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if store.isHandingOffDiscoveredChat {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(store.isHandingOffDiscoveredChat ? "Handing off…" : "Handoff to Coordinator")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                }
+                .vibemuxGlassButtonStyle(prominent: false)
+                .disabled(store.isHandingOffDiscoveredChat)
+                .fixedSize()
+                .help("Explicitly hand off summary context to Vibe Coordinator (separate from same-ID Antigravity continuation)")
+            }
+        } else if summary.resumable {
             Button {
                 PlatformHaptics.lightImpact()
                 Task {
@@ -712,6 +872,16 @@ public struct DiscoveredChatView: View {
                         Text(chat.source.displayName)
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(sourceColor)
+                    } else if let caption = message.attributionCaption {
+                        Text("You")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                        Text(caption)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     } else {
                         Text("You")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -791,7 +961,9 @@ public struct DiscoveredChatView: View {
         let summary = activeSummary
 
         return Group {
-            if summary.resumable {
+            if summary.source == .antigravity {
+                antigravitySameIdComposerBar(summary: summary)
+            } else if summary.resumable {
                 resumableComposerBar(summary: summary)
             } else {
                 handoffCoordinatorBar(summary: summary)
@@ -800,6 +972,174 @@ public struct DiscoveredChatView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.75))
+    }
+
+    private func antigravitySameIdComposerBar(summary: DiscoveredChatSummary) -> some View {
+        let eligibility = antigravityEligibility
+        let isEligible = eligibility?.eligible == true
+        let isTurnActive = eligibility?.turnActive == true
+        let canSend = agDraft.canSend(eligibility: eligibility) && !store.isContinuingAntigravityChat
+
+        return LiquidGlassGroup(spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
+                if let eligibility {
+                    if !eligibility.eligible {
+                        // Honest read-only / ineligible notice (NO silent replacement chat, NO false resume)
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.circle")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            Text(eligibility.reason ?? "This Antigravity conversation is not eligible for direct same-ID continuation.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else if isTurnActive {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(VibemuxTheme.amber)
+                                .frame(width: 6, height: 6)
+                            Text("Turn in progress")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.amber)
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                agDraft.allowWhileActive.toggle()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: agDraft.allowWhileActive ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(
+                                            agDraft.allowWhileActive
+                                                ? VibemuxTheme.amber
+                                                : VibemuxTheme.secondaryInk(for: colorScheme)
+                                        )
+                                    Text("Queue While Running")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(
+                                            agDraft.allowWhileActive
+                                                ? VibemuxTheme.primaryInk(for: colorScheme)
+                                                : VibemuxTheme.secondaryInk(for: colorScheme)
+                                        )
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    agDraft.allowWhileActive
+                                        ? VibemuxTheme.amber.opacity(0.16)
+                                        : VibemuxTheme.subtleFill(for: colorScheme),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                        }
+                        .padding(.horizontal, 6)
+                    }
+                } else {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Verifying Antigravity conversation identity and continuation eligibility…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                    .padding(.horizontal, 6)
+                }
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(
+                        isEligible
+                            ? "Continue Antigravity \(eligibility?.shortConversationId ?? String(summary.id.prefix(8)))…"
+                            : "Direct continuation unavailable",
+                        text: Binding(
+                            get: { agDraft.text },
+                            set: { agDraft.updateDraft($0) }
+                        ),
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .lineLimit(1 ... 4)
+                    .focused($composerFocused)
+                    .disabled(!isEligible || agDraft.isSending || store.isContinuingAntigravityChat)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: 28, alignment: .center)
+                    .onSubmit {
+                        sendAntigravitySameId(summary: summary)
+                    }
+
+                    Button {
+                        sendAntigravitySameId(summary: summary)
+                    } label: {
+                        if agDraft.isSending || store.isContinuingAntigravityChat {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 28, height: 28)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(
+                                    canSend
+                                        ? (colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                                        : Color.secondary.opacity(0.45)
+                                )
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    canSend
+                                        ? (colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface)
+                                        : Color.primary.opacity(0.08),
+                                    in: Circle()
+                                )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(!canSend)
+                    .help(
+                        isTurnActive && !agDraft.allowWhileActive
+                            ? "Turn in progress — enable Queue While Running to send"
+                            : "Send directly to original Antigravity conversation ID (agentapi)"
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .vibemuxSmokedGlassSurface(cornerRadius: 20, colorScheme: colorScheme, interactive: false)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 14, y: 4)
+                .opacity(isEligible ? 1.0 : 0.65)
+            }
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func sendAntigravitySameId(summary: DiscoveredChatSummary) {
+        guard !store.isContinuingAntigravityChat else { return }
+        guard let payload = agDraft.beginSend(eligibility: antigravityEligibility) else { return }
+        PlatformHaptics.lightImpact()
+        Task {
+            let result = await store.continueAntigravityChat(
+                id: summary.id,
+                text: payload.text,
+                idempotencyKey: payload.idempotencyKey,
+                allowWhileActive: payload.allowWhileActive
+            )
+            switch result {
+            case .success:
+                agDraft.finishSend(succeeded: true)
+                await loadDetailLocally(silent: true)
+            case .failure:
+                // Keep draft text & stable idempotencyKey intact for safe retry
+                agDraft.finishSend(succeeded: false)
+            }
+        }
     }
 
     private func resumableComposerBar(summary: DiscoveredChatSummary) -> some View {

@@ -2367,4 +2367,107 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("antigravity-sidecar --install-manifest and attach-pty --watch / --reclaim preserve host control invariants", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vibemux-cli-waveg-"));
+    const homeDir = path.join(tempRoot, "home");
+    const repoDir = path.join(tempRoot, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const running = await startDaemonServer({
+      dataDir: path.join(tempRoot, "data"),
+      host: "127.0.0.1",
+      port: 0,
+      homeDir,
+      harnessesOverride: [{ id: "shell", available: true, path: "/bin/sh" }],
+      coordinatorUsePty: false,
+      smithersBinary: "",
+    });
+    try {
+      const installed = await runJson<{
+        readonly manifestPath: string;
+        readonly manifest: { readonly command: string; readonly args: readonly string[]; readonly restart_policy: string };
+        readonly configMutated: boolean;
+      }>(["antigravity-sidecar", "--install-manifest", "--home", homeDir]);
+      expect(installed.code).toBe(0);
+      expect(installed.payload.data?.configMutated).toBe(false);
+      expect(installed.payload.data?.manifest.command).toBe("vibemux");
+      expect(installed.payload.data?.manifest.args).toContain("--serve");
+      expect(fs.existsSync(installed.payload.data?.manifestPath ?? "")).toBe(true);
+      expect(fs.existsSync(path.join(homeDir, ".gemini", "config", "config.json"))).toBe(false);
+
+      await running.daemon.registerProject({ id: "cli-pty", name: "CLI PTY", rootPath: repoDir, harness: "shell" });
+      await running.daemon.spawnSession({
+        id: "cli-pty-sess",
+        projectId: "cli-pty",
+        harness: "shell",
+        command: "/bin/sh",
+        cols: 120,
+        rows: 34,
+        usePty: true,
+      });
+
+      const taken = await running.daemon.takeOverSessionControl("cli-pty-sess", {
+        clientId: "ios-cli-test",
+        clientKind: "ios",
+        cols: 60,
+        rows: 20,
+      });
+      expect(taken.control.controllerKind).toBe("ios");
+
+      const badCombo = await runJson(["attach-pty", "cli-pty-sess", "--watch", "--reclaim", "--url", running.url]);
+      expect(badCombo.code).toBe(2);
+
+      const watchProc = spawn(process.execPath, [mainPath, "attach-pty", "cli-pty-sess", "--watch", "--url", running.url, "--json"], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let watchOut = "";
+      watchProc.stdout.on("data", (chunk: Buffer) => {
+        watchOut += chunk.toString("utf8");
+      });
+      await scheduler.wait(250);
+      watchProc.stdin.write(Buffer.from("echo SHOULD_NOT_RUN\n", "utf8"));
+      await scheduler.wait(150);
+      watchProc.stdin.write(Buffer.from([DETACH_KEY_BYTE]));
+      watchProc.stdin.end();
+      const [watchExit] = (await once(watchProc, "close")) as [number | null];
+      expect(watchExit).toBe(0);
+      const watchParsed = JSON.parse(watchOut) as { readonly ok: boolean; readonly data?: { readonly watch?: boolean; readonly reason?: string } };
+      expect(watchParsed.ok).toBe(true);
+      expect(watchParsed.data?.watch).toBe(true);
+      expect(watchParsed.data?.reason).toBe("ctrl-]");
+
+      const afterWatchCtrl = await running.daemon.getSessionControl("cli-pty-sess");
+      expect(afterWatchCtrl.control.controllerClientId).toBe("ios-cli-test");
+      expect((await running.daemon.captureSession("cli-pty-sess")).text).not.toContain("SHOULD_NOT_RUN");
+
+      const reclaimProc = spawn(
+        process.execPath,
+        [mainPath, "attach-pty", "cli-pty-sess", "--reclaim", "--url", running.url, "--json"],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let reclaimOut = "";
+      reclaimProc.stdout.on("data", (chunk: Buffer) => {
+        reclaimOut += chunk.toString("utf8");
+      });
+      await scheduler.wait(250);
+      reclaimProc.stdin.write(Buffer.from([DETACH_KEY_BYTE]));
+      reclaimProc.stdin.end();
+      const [reclaimExit] = (await once(reclaimProc, "close")) as [number | null];
+      expect(reclaimExit).toBe(0);
+      const reclaimParsed = JSON.parse(reclaimOut) as {
+        readonly ok: boolean;
+        readonly data?: { readonly reclaimed?: boolean };
+      };
+      expect(reclaimParsed.ok).toBe(true);
+      expect(reclaimParsed.data?.reclaimed).toBe(true);
+
+      const afterCtrl = await running.daemon.getSessionControl("cli-pty-sess");
+      expect(afterCtrl.control.controllerClientId).toBeNull();
+      expect(afterCtrl.control.activeCols).toBe(120);
+      expect(afterCtrl.control.activeRows).toBe(34);
+    } finally {
+      await running.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

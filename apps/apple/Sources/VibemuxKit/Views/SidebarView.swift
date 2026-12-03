@@ -4,6 +4,7 @@ import SwiftUI
 public struct SidebarView: View {
     private enum SidebarItem: Hashable {
         case coordinator
+        case automations
         case discoveredChat(String)
         case session(String)
     }
@@ -29,6 +30,9 @@ public struct SidebarView: View {
     private var selectionBinding: Binding<SidebarItem?> {
         Binding(
             get: {
+                if store.showAutomations {
+                    return .automations
+                }
                 if let chat = store.selectedDiscoveredChat {
                     return .discoveredChat(chat.compositeId)
                 }
@@ -45,6 +49,8 @@ public struct SidebarView: View {
                 switch next {
                 case .coordinator:
                     store.selectCoordinator()
+                case .automations:
+                    store.selectAutomations()
                 case .discoveredChat(let compositeId):
                     if let chat = store.discoveredChats.first(where: { $0.compositeId == compositeId }) {
                         store.selectDiscoveredChat(chat)
@@ -58,7 +64,7 @@ public struct SidebarView: View {
 
     public var body: some View {
         List(selection: selectionBinding) {
-            // Section 0: Pinned Top-Level Vibe Coordinator Master Chat (⌘0)
+            // Section 0: Pinned Top-Level Vibe Coordinator Master Chat (⌘0) + Automations
             Section {
                 coordinatorPinnedCard
                     .tag(SidebarItem.coordinator)
@@ -91,6 +97,10 @@ public struct SidebarView: View {
                             }
                         }
                     }
+
+                automationsSidebarRow
+                    .tag(SidebarItem.automations)
+                    .listRowSeparator(.hidden)
             }
 
             // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
@@ -214,6 +224,36 @@ public struct SidebarView: View {
             )
             .allowsHitTesting(false)
         )
+    }
+
+    // MARK: - Automations Sidebar Row
+
+    private var automationsSidebarRow: some View {
+        let activeTriggers = store.currentAutomationsResponse()?.triggers.filter(\.enabled).count ?? 0
+        return HStack(spacing: 8) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(store.showAutomations ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                .frame(width: 15)
+
+            Text("Automations")
+                .font(.system(size: 12.5, weight: store.showAutomations ? .semibold : .medium))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if activeTriggers > 0 {
+                Text("\(activeTriggers)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                    .fixedSize()
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - Recent Local Chats Section

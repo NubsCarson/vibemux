@@ -23,10 +23,13 @@ import {
   parsePreviewCookie,
 } from "./preview.ts";
 import {
+  parseControlClientKind,
   parseRateLimitWindow,
+  parseSessionControlRole,
   type McpAttachmentKind,
   type McpTransportKind,
   type PairingNetworkInfo,
+  type SessionControlFenceInput,
 } from "./types.vibe";
 import { parseVaultKindFilter } from "./vault.ts";
 import {
@@ -281,6 +284,49 @@ function asOptionalStringArray(body: Record<string, unknown>, key: string): stri
   const val = body[key];
   if (!Array.isArray(val)) return undefined;
   return val.filter((item): item is string => typeof item === "string");
+}
+
+function parseControlFenceFromBody(body: Record<string, unknown>): SessionControlFenceInput | undefined {
+  const clientId = asOptionalString(body, "clientId");
+  const rawKind = asOptionalString(body, "clientKind");
+  const rawRole = asOptionalString(body, "role");
+  const rawEpoch = body.controlEpoch;
+  let controlEpoch: number | undefined;
+  if (rawEpoch !== undefined && rawEpoch !== null) {
+    if (typeof rawEpoch !== "number" || !Number.isInteger(rawEpoch) || rawEpoch < 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CONTROL_EPOCH",
+        message: "controlEpoch must be a non-negative integer",
+      });
+    }
+    controlEpoch = rawEpoch;
+  }
+  const clientKind = rawKind !== undefined ? parseControlClientKind(rawKind) : undefined;
+  if (rawKind !== undefined && clientKind === undefined) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_CLIENT_KIND",
+      message: `Unsupported clientKind ${JSON.stringify(rawKind)}; expected mac, ios, web, or cli`,
+    });
+  }
+  const role = rawRole !== undefined ? parseSessionControlRole(rawRole) : undefined;
+  if (rawRole !== undefined && role === undefined) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_CONTROL_ROLE",
+      message: `Unsupported control role ${JSON.stringify(rawRole)}; expected watch or control`,
+    });
+  }
+  if (clientId === undefined && clientKind === undefined && controlEpoch === undefined && role === undefined) {
+    return undefined;
+  }
+  return {
+    ...(clientId !== undefined ? { clientId } : {}),
+    ...(clientKind !== undefined ? { clientKind } : {}),
+    ...(controlEpoch !== undefined ? { controlEpoch } : {}),
+    ...(role !== undefined ? { role } : {}),
+  };
 }
 
 function asOptionalStringRecord(body: Record<string, unknown>, key: string): Record<string, string> | undefined {
@@ -793,6 +839,226 @@ async function routeVaultAndAntigravityRequest(
     return true;
   }
 
+  const agyEligibilityMatch = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/eligibility$/.exec(path);
+  if (method === "GET" && agyEligibilityMatch) {
+    const chatId = safeDecodeParam(agyEligibilityMatch[1] ?? "");
+    const eligibility = await daemon.getAntigravityEligibility(chatId);
+    sendJson(res, 200, { ok: true, ...eligibility });
+    return true;
+  }
+
+  const agyContinueMatch = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/continue$/.exec(path);
+  if (method === "POST" && agyContinueMatch) {
+    const chatId = safeDecodeParam(agyContinueMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    if (body.title !== undefined && typeof body.title !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "title must be a string" });
+    }
+    if (body.allowWhileActive !== undefined && typeof body.allowWhileActive !== "boolean") {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "allowWhileActive must be a boolean" });
+    }
+    const continued = await daemon.continueAntigravityChat(chatId, {
+      text: typeof body.text === "string" ? body.text : "",
+      idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : "",
+      ...(typeof body.title === "string" ? { title: body.title } : {}),
+      ...(typeof body.allowWhileActive === "boolean" ? { allowWhileActive: body.allowWhileActive } : {}),
+    });
+    sendJson(res, 200, continued);
+    return true;
+  }
+
+  return false;
+}
+
+async function routeSessionControlRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const sessionControlActionMatch =
+    /^\/api\/sessions\/([^/]+)\/control(?:\/(takeover|heartbeat|release|reclaim))?$/.exec(path);
+  if (!sessionControlActionMatch) return false;
+
+  const sessionId = safeDecodeParam(sessionControlActionMatch[1] ?? "");
+  const controlAction = sessionControlActionMatch[2];
+  if (method === "GET" && controlAction === undefined) {
+    sendJson(res, 200, await daemon.getSessionControl(sessionId));
+    return true;
+  }
+  if (method === "POST" && controlAction === "takeover") {
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      await daemon.takeOverSessionControl(sessionId, {
+        clientId: asOptionalString(body, "clientId") ?? "",
+        clientKind: asOptionalString(body, "clientKind") ?? "",
+        ...(asOptionalString(body, "label") !== undefined ? { label: asOptionalString(body, "label") } : {}),
+        ...(asOptionalNumber(body, "cols") !== undefined ? { cols: asOptionalNumber(body, "cols") } : {}),
+        ...(asOptionalNumber(body, "rows") !== undefined ? { rows: asOptionalNumber(body, "rows") } : {}),
+      }),
+    );
+    return true;
+  }
+  if (method === "POST" && controlAction === "heartbeat") {
+    const body = await readJsonBody(req);
+    const controlEpoch = asOptionalNumber(body, "controlEpoch");
+    if (controlEpoch === undefined || !Number.isInteger(controlEpoch)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CONTROL_EPOCH",
+        message: "controlEpoch integer is required for control heartbeat",
+      });
+    }
+    sendJson(
+      res,
+      200,
+      await daemon.heartbeatSessionControl(sessionId, {
+        clientId: asOptionalString(body, "clientId") ?? "",
+        controlEpoch,
+      }),
+    );
+    return true;
+  }
+  if (method === "POST" && controlAction === "release") {
+    const body = await readJsonBody(req);
+    const controlEpoch = asOptionalNumber(body, "controlEpoch");
+    sendJson(
+      res,
+      200,
+      await daemon.releaseSessionControl(sessionId, {
+        clientId: asOptionalString(body, "clientId") ?? "",
+        ...(controlEpoch !== undefined && Number.isInteger(controlEpoch) ? { controlEpoch } : {}),
+      }),
+    );
+    return true;
+  }
+  if (method === "POST" && controlAction === "reclaim") {
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      await daemon.reclaimSessionControl(sessionId, {
+        ...(asOptionalString(body, "clientId") !== undefined ? { clientId: asOptionalString(body, "clientId") } : {}),
+        ...(asOptionalString(body, "clientKind") !== undefined ? { clientKind: asOptionalString(body, "clientKind") } : {}),
+        ...(asOptionalString(body, "label") !== undefined ? { label: asOptionalString(body, "label") } : {}),
+        ...(asOptionalNumber(body, "cols") !== undefined ? { cols: asOptionalNumber(body, "cols") } : {}),
+        ...(asOptionalNumber(body, "rows") !== undefined ? { rows: asOptionalNumber(body, "rows") } : {}),
+      }),
+    );
+    return true;
+  }
+  sendJson(res, 405, { error: "Method Not Allowed on session control endpoint" });
+  return true;
+}
+
+async function routeAutomationsRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+  if (method === "GET" && path === "/api/automations") {
+    const projectId = url.searchParams.get("projectId") ?? undefined;
+    sendJson(res, 200, await daemon.getProjectAutomations(projectId));
+    return true;
+  }
+  if (method === "POST" && path === "/api/automations/register") {
+    const body = await readJsonBody(req);
+    const projectId = asOptionalString(body, "projectId");
+    const result = await daemon.registerProjectAutomation(projectId, {
+      id: asOptionalString(body, "id") ?? "",
+      flowId: asOptionalString(body, "flowId") ?? "",
+      cron: asOptionalString(body, "cron") ?? "",
+      ...(asOptionalString(body, "timezone") !== undefined ? { timezone: asOptionalString(body, "timezone") } : {}),
+      ...(asOptionalString(body, "overlap") !== undefined ? { overlap: asOptionalString(body, "overlap") } : {}),
+      ...(asOptionalString(body, "catchUp") !== undefined ? { catchUp: asOptionalString(body, "catchUp") } : {}),
+      ...(asOptionalNumber(body, "maxCatchUp") !== undefined ? { maxCatchUp: asOptionalNumber(body, "maxCatchUp") } : {}),
+      enabled: asOptionalBoolean(body, "enabled") ?? false,
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+  const automationBodyActionMatch = /^\/api\/automations\/(pause|resume|fire)$/.exec(path);
+  const automationParamActionMatch = /^\/api\/automations\/([^/]+)\/(pause|resume|fire)$/.exec(path);
+  if (method === "POST" && (automationBodyActionMatch || automationParamActionMatch)) {
+    const action = (automationBodyActionMatch?.[1] ?? automationParamActionMatch?.[2]) ?? "";
+    const body = await readJsonBody(req);
+    const paramTriggerId = automationParamActionMatch ? safeDecodeParam(automationParamActionMatch[1] ?? "").trim() : "";
+    const bodyTriggerId = asOptionalString(body, "triggerId", "id")?.trim() ?? "";
+    const triggerId = paramTriggerId.length > 0 ? paramTriggerId : bodyTriggerId;
+    const projectId = asOptionalString(body, "projectId");
+    if (action === "pause") {
+      sendJson(res, 200, await daemon.pauseProjectAutomation(projectId, triggerId));
+      return true;
+    }
+    if (action === "resume") {
+      sendJson(res, 200, await daemon.resumeProjectAutomation(projectId, triggerId));
+      return true;
+    }
+    const occurrence = asOptionalNumber(body, "occurrence");
+    if (occurrence === undefined || !Number.isSafeInteger(occurrence) || occurrence <= 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_OCCURRENCE",
+        message: "occurrence must be an explicit positive integer Unix ms timestamp",
+      });
+    }
+    sendJson(res, 200, await daemon.fireProjectAutomation(projectId, triggerId, occurrence));
+    return true;
+  }
+  return false;
+}
+
+async function routeCoordinatorRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (path === "/api/coordinator") {
+    if (method === "GET") {
+      sendJson(res, 200, await daemon.getCoordinator());
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use GET /api/coordinator" }, { allow: "GET" });
+    return true;
+  }
+
+  if (path === "/api/coordinator/brain") {
+    if (method === "PUT") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await daemon.setCoordinatorBrain(body.brain));
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use PUT /api/coordinator/brain" }, { allow: "PUT" });
+    return true;
+  }
+
+  if (path === "/api/coordinator/send") {
+    if (method === "POST") {
+      const body = await readJsonBody(req);
+      sendJson(
+        res,
+        200,
+        await daemon.sendCoordinator({
+          text: typeof body.text === "string" ? body.text : "",
+          mode: asOptionalString(body, "mode"),
+          submit: asOptionalBoolean(body, "submit"),
+          paste: asOptionalBoolean(body, "paste"),
+        }),
+      );
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use POST /api/coordinator/send" }, { allow: "POST" });
+    return true;
+  }
+
   return false;
 }
 
@@ -850,50 +1116,18 @@ async function routeApiRequest(
       const unsubChanges = daemon.subscribeChanges((event) => writeEvent("change", event));
       const unsubChats = daemon.subscribeChatsUpdates((event) => writeEvent("chats.update", event));
       const unsubCoordinator = daemon.subscribeCoordinatorUpdates((event) => writeEvent("coordinator.update", event));
+      const unsubControl = daemon.subscribeControlUpdates((event) => writeEvent("control.update", event));
       return () => {
         unsubChanges();
         unsubChats();
         unsubCoordinator();
+        unsubControl();
       };
     });
     return true;
   }
 
-  if (path === "/api/coordinator") {
-    if (method === "GET") {
-      sendJson(res, 200, await daemon.getCoordinator());
-      return true;
-    }
-    sendJson(res, 405, { error: "Method Not Allowed; use GET /api/coordinator" }, { allow: "GET" });
-    return true;
-  }
-
-  if (path === "/api/coordinator/brain") {
-    if (method === "PUT") {
-      const body = await readJsonBody(req);
-      sendJson(res, 200, await daemon.setCoordinatorBrain(body.brain));
-      return true;
-    }
-    sendJson(res, 405, { error: "Method Not Allowed; use PUT /api/coordinator/brain" }, { allow: "PUT" });
-    return true;
-  }
-
-  if (path === "/api/coordinator/send") {
-    if (method === "POST") {
-      const body = await readJsonBody(req);
-      sendJson(
-        res,
-        200,
-        await daemon.sendCoordinator({
-          text: typeof body.text === "string" ? body.text : "",
-          mode: asOptionalString(body, "mode"),
-          submit: asOptionalBoolean(body, "submit"),
-          paste: asOptionalBoolean(body, "paste"),
-        }),
-      );
-      return true;
-    }
-    sendJson(res, 405, { error: "Method Not Allowed; use POST /api/coordinator/send" }, { allow: "POST" });
+  if (await routeCoordinatorRequest(daemon, req, res, method, path)) {
     return true;
   }
 
@@ -1048,6 +1282,10 @@ async function routeApiRequest(
     return true;
   }
 
+  if (await routeSessionControlRequest(daemon, req, res, path)) {
+    return true;
+  }
+
   const sessionMatch =
     /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/.exec(
       path,
@@ -1088,6 +1326,7 @@ async function routeSessionAction(
   }
   if (method === "GET" && action === "stream") {
     const captured = await daemon.captureSession(sessionId, 16384);
+    const streamClientId = url.searchParams.get("clientId")?.trim() || undefined;
     openSse(req, res, sseTracker, (writeEvent) => {
       writeEvent("chunk", {
         seq: 0,
@@ -1096,7 +1335,18 @@ async function routeSessionAction(
         status: captured.status,
         oscMessage: captured.oscMessage,
       });
-      return daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
+      const unsubClient = daemon.registerSessionStreamClient(sessionId, streamClientId);
+      const unsubStream = daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
+      const unsubControl = daemon.subscribeControlUpdates((event) => {
+        if (event.sessionId === sessionId) {
+          writeEvent("control.update", event);
+        }
+      });
+      return () => {
+        unsubControl();
+        unsubStream();
+        unsubClient();
+      };
     });
     return true;
   }
@@ -1131,28 +1381,33 @@ async function routeSessionAction(
   }
   if (method === "POST" && action === "send") {
     const body = await readJsonBody(req);
+    const controlFence = parseControlFenceFromBody(body);
     const result = await daemon.sendToSession(sessionId, {
       text: typeof body.text === "string" ? body.text : "",
       submit: asOptionalBoolean(body, "submit") ?? true,
       paste: asOptionalBoolean(body, "paste"),
       fromAgent: asOptionalString(body, "fromAgent"),
       mode: asOptionalString(body, "mode"),
+      ...(controlFence !== undefined ? { controlFence } : {}),
     });
     sendJson(res, 200, result);
     return true;
   }
   if (method === "POST" && action === "send-key") {
     const body = await readJsonBody(req);
+    const controlFence = parseControlFenceFromBody(body);
     const key = asOptionalString(body, "key") ?? "";
-    sendJson(res, 200, await daemon.sendKeyToSession(sessionId, key));
+    sendJson(res, 200, await daemon.sendKeyToSession(sessionId, key, controlFence));
     return true;
   }
   if (method === "POST" && action === "resize") {
     const body = await readJsonBody(req);
+    const controlFence = parseControlFenceFromBody(body);
     const resized = await daemon.resizeSession(
       sessionId,
       asOptionalNumber(body, "cols") ?? 120,
       asOptionalNumber(body, "rows") ?? 30,
+      controlFence,
     );
     sendJson(res, 200, resized);
     return true;
@@ -1410,6 +1665,10 @@ async function routeControlSubsystems(
       config: asOptionalStringRecord(body, "config"),
     });
     sendJson(res, 201, { attachment });
+    return true;
+  }
+
+  if (await routeAutomationsRequest(daemon, req, res, url)) {
     return true;
   }
 
@@ -1788,7 +2047,11 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
         if (error instanceof DaemonError) {
-          sendJson(res, error.status, { error: scrubSecrets(error.message), code: error.code });
+          sendJson(res, error.status, {
+            error: scrubSecrets(error.message),
+            code: error.code,
+            ...(error.details !== undefined ? error.details : {}),
+          });
           return;
         }
         const message = scrubSecrets(error instanceof Error ? error.message : String(error));

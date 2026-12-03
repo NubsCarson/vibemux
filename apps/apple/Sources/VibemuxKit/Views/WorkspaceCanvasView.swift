@@ -111,7 +111,10 @@ public struct WorkspaceCanvasView: View {
     @State private var dismissedVaultTrigger = false
     @State private var lightboxAttachment: AttachmentRecord?
     @State private var composerContainerWidth: CGFloat = 0
+    @State private var workspaceViewportSize: CGSize = .zero
     #if os(iOS)
+    @State private var rawWatchZoomScale: CGFloat = 1.0
+    @State private var rawWatchGestureMagnification: CGFloat = 1.0
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
@@ -548,6 +551,8 @@ public struct WorkspaceCanvasView: View {
                 Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             }
 
+            sessionControlBannerBar(for: session)
+
             if isFindVisible {
                 InChatFindBarView(
                     query: $findQuery,
@@ -592,6 +597,9 @@ public struct WorkspaceCanvasView: View {
                 Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             }
 
+            let control = store.controlState(for: session.id)
+            let isWatchMode = store.isWatchMode(for: session.id)
+
             ZStack {
                 if resolvedTerminalMode == .terminal {
                     InteractiveTerminalView(
@@ -600,6 +608,9 @@ public struct WorkspaceCanvasView: View {
                         fullText: rawText,
                         fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
                         isFocusedPane: isActivePane,
+                        isReadOnlyWatchMode: isWatchMode,
+                        hostCols: control?.hostCols ?? 120,
+                        hostRows: control?.hostRows ?? 36,
                         enginePreference: store.terminalEnginePreference,
                         daemonBaseURL: store.config.baseURL,
                         daemonBearerToken: store.config.bearerToken,
@@ -608,6 +619,9 @@ public struct WorkspaceCanvasView: View {
                         },
                         onResize: { cols, rows in
                             store.scheduleResize(sessionId: session.id, cols: cols, rows: rows)
+                        },
+                        onRequestTakeOver: {
+                            triggerTakeOver(for: session)
                         }
                     )
                     .overlay(alignment: .top) {
@@ -616,7 +630,8 @@ public struct WorkspaceCanvasView: View {
                                 sessionId: session.id,
                                 status: status,
                                 oscState: oscState,
-                                message: oscMessage
+                                message: oscMessage,
+                                isWatchMode: isWatchMode
                             )
                             .padding(.top, 10)
                             .padding(.horizontal, 16)
@@ -631,7 +646,7 @@ public struct WorkspaceCanvasView: View {
                         rawLines: rawLines,
                         matchedTargetIds: matchedTargetIds,
                         activeMatchTargetId: activeMatchTargetId,
-                        composerClearance: composerClearance
+                        composerClearance: isWatchMode ? 88 : composerClearance
                     )
                     .overlay(alignment: .top) {
                         if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
@@ -639,7 +654,8 @@ public struct WorkspaceCanvasView: View {
                                 sessionId: session.id,
                                 status: status,
                                 oscState: oscState,
-                                message: oscMessage
+                                message: oscMessage,
+                                isWatchMode: isWatchMode
                             )
                             .padding(.top, 12)
                             .padding(.horizontal, 16)
@@ -659,15 +675,24 @@ public struct WorkspaceCanvasView: View {
                         .allowsHitTesting(false)
                     }
                     .overlay(alignment: .bottom) {
-                        floatingLiquidGlassComposer(
-                            session: session,
-                            projectName: session.isCoordinator ? "Vibe Coordinator" : (project?.name ?? session.projectId),
-                            status: status
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 16)
+                        if isWatchMode {
+                            watchModeFooterCapsule(for: session)
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 16)
+                        } else {
+                            floatingLiquidGlassComposer(
+                                session: session,
+                                projectName: session.isCoordinator ? "Vibe Coordinator" : (project?.name ?? session.projectId),
+                                status: status
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                        }
                     }
                 }
+            }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                workspaceViewportSize = size
             }
         }
         .animation(VibemuxMotion.panelSpring, value: isFindVisible)
@@ -813,13 +838,214 @@ public struct WorkspaceCanvasView: View {
         .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.88))
     }
 
+    // MARK: - Wave G: Multi-Client PTY Control Banner (iOS Watch/Controlling & macOS Reclaim)
+
+    private func triggerTakeOver(for session: SessionRecord) {
+        let fontSize = Double(store.daemonConfig?.config.terminal.fontSize ?? 13)
+        let width = workspaceViewportSize.width > 40 ? Double(workspaceViewportSize.width) : 390.0
+        let height = workspaceViewportSize.height > 80 ? Double(workspaceViewportSize.height) : 520.0
+        let dims = TerminalDimensionsCalculator.compute(width: width, height: height, fontSize: fontSize)
+        Task {
+            _ = await store.takeOverSessionControl(
+                sessionId: session.id,
+                cols: dims.cols,
+                rows: dims.rows
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func sessionControlBannerBar(for session: SessionRecord) -> some View {
+        let control = store.controlState(for: session.id)
+        let isUpdating = store.isUpdatingControlSessionIds.contains(session.id)
+
+        if store.requiresExplicitControlLease {
+            let isControlling = store.isControllingSession(session.id)
+            let hostCols = control?.hostCols ?? 120
+            let hostRows = control?.hostRows ?? 36
+            let activeCols = control?.activeCols ?? hostCols
+            let activeRows = control?.activeRows ?? hostRows
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(isControlling ? VibemuxTheme.emerald : VibemuxTheme.slate)
+                        .frame(width: 6, height: 6)
+
+                    if isControlling {
+                        Text("Controlling · \(activeCols)×\(activeRows)")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                    } else {
+                        Text("Watching · Mac \(hostCols)×\(hostRows)")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if isControlling {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            Task { _ = await store.releaseSessionControl(sessionId: session.id) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isUpdating {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text("Release Control")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdating)
+                        .fixedSize()
+                    } else {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            triggerTakeOver(for: session)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isUpdating {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text("Take Over")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdating || session.archived)
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.92))
+
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            }
+        } else if let control, store.isRemoteControlling(session.id) {
+            let label = control.controllerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let deviceTitle = (label?.isEmpty == false ? label! : (control.controllerKind == .web ? "Web" : "iPhone"))
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(VibemuxTheme.amber)
+                        .frame(width: 6, height: 6)
+
+                    Text("Controlled by \(deviceTitle) (\(control.activeCols)×\(control.activeRows))")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        Task { _ = await store.reclaimSessionControl(sessionId: session.id) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isUpdating {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text("Reclaim Control")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(isUpdating)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.94))
+
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            }
+        }
+    }
+
+    private func watchModeFooterCapsule(for session: SessionRecord) -> some View {
+        let isUpdating = store.isUpdatingControlSessionIds.contains(session.id)
+        return HStack(spacing: 10) {
+            Image(systemName: "eye")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+
+            Text("Watch mode — tap Take Over to type")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Button {
+                PlatformHaptics.lightImpact()
+                triggerTakeOver(for: session)
+            } label: {
+                HStack(spacing: 4) {
+                    if isUpdating {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text("Take Over")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isUpdating || session.archived)
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.10), radius: 16, y: 6)
+        .frame(maxWidth: 780)
+    }
+
     // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
 
     private func floatingOscStatusCapsule(
         sessionId: String,
         status: SessionDisplayStatus,
         oscState: Osc7501State,
-        message: String
+        message: String,
+        isWatchMode: Bool = false
     ) -> some View {
         let isBlocked = (status == .blocked || oscState == .blocked)
         let displayMessage = message.isEmpty
@@ -836,7 +1062,7 @@ public struct WorkspaceCanvasView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if isBlocked {
+                if isBlocked && !isWatchMode {
                     Divider()
                         .frame(height: 12)
                         .opacity(0.35)
@@ -914,7 +1140,22 @@ public struct WorkspaceCanvasView: View {
 
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
+                #if os(iOS)
+                let isRawWatchPan = resolvedTerminalMode == .raw && store.isWatchMode(for: session.id)
+                let scrollAxes: Axis.Set = isRawWatchPan ? [.horizontal, .vertical] : .vertical
+                let hostCols = store.controlState(for: session.id)?.hostCols ?? 120
+                let rawCanvasWidth = max(CGFloat(hostCols) * 7.6 + 72, max(workspaceViewportSize.width, 360))
+                let rawScale = min(max(rawWatchZoomScale * rawWatchGestureMagnification, 0.55), 2.0)
+                let rawFitScale: CGFloat = {
+                    guard workspaceViewportSize.width > 40, rawCanvasWidth > 0 else { return 0.65 }
+                    return min(max(workspaceViewportSize.width / rawCanvasWidth, 0.55), 1.0)
+                }()
+                let rawIsFitted = abs(rawScale - rawFitScale) < 0.04 && rawFitScale < 0.96
+                #else
+                let scrollAxes: Axis.Set = .vertical
+                #endif
+
+                ScrollView(scrollAxes) {
                     Group {
                         switch resolvedTerminalMode {
                         case .clean:
@@ -928,6 +1169,27 @@ public struct WorkspaceCanvasView: View {
                                 composerClearance: composerClearance
                             )
                         case .raw, .terminal:
+                            #if os(iOS)
+                            if isRawWatchPan {
+                                rawLinesCanvas(
+                                    lines: rawLines,
+                                    matchedTargetIds: matchedTargetIds,
+                                    activeMatchTargetId: activeMatchTargetId,
+                                    topClearance: topClearance,
+                                    composerClearance: composerClearance
+                                )
+                                .frame(minWidth: rawCanvasWidth, alignment: .leading)
+                                .scaleEffect(rawScale, anchor: .topLeading)
+                            } else {
+                                rawLinesCanvas(
+                                    lines: rawLines,
+                                    matchedTargetIds: matchedTargetIds,
+                                    activeMatchTargetId: activeMatchTargetId,
+                                    topClearance: topClearance,
+                                    composerClearance: composerClearance
+                                )
+                            }
+                            #else
                             rawLinesCanvas(
                                 lines: rawLines,
                                 matchedTargetIds: matchedTargetIds,
@@ -935,9 +1197,52 @@ public struct WorkspaceCanvasView: View {
                                 topClearance: topClearance,
                                 composerClearance: composerClearance
                             )
+                            #endif
                         }
                     }
                 }
+                #if os(iOS)
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            guard isRawWatchPan else { return }
+                            rawWatchGestureMagnification = value.magnification
+                        }
+                        .onEnded { value in
+                            guard isRawWatchPan else { return }
+                            rawWatchZoomScale = min(max(rawWatchZoomScale * value.magnification, 0.55), 2.0)
+                            rawWatchGestureMagnification = 1.0
+                        }
+                )
+                .overlay(alignment: .topTrailing) {
+                    if isRawWatchPan {
+                        HStack(spacing: 4) {
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                withAnimation(VibemuxMotion.controlSpring) {
+                                    rawWatchZoomScale = rawIsFitted ? 1.0 : rawFitScale
+                                    rawWatchGestureMagnification = 1.0
+                                }
+                            } label: {
+                                Text(rawIsFitted ? "100%" : "Fit")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            Text("\(Int((rawScale * 100).rounded()))%")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .padding(.trailing, 8)
+                        }
+                        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
+                        .padding(.top, 10)
+                        .padding(.trailing, 12)
+                    }
+                }
+                #endif
                 .defaultScrollAnchor(.bottom)
                 .background(VibemuxTheme.terminalSurface(for: colorScheme))
                 .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in

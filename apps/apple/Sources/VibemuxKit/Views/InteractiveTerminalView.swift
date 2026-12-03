@@ -293,6 +293,7 @@ private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
 @MainActor
 public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegate {
     var sessionId: String
+    var isReadOnlyWatchMode: Bool
     var onSendRaw: (String) -> Void
     var onResize: (Int, Int) -> Void
     var deltaTracker = TerminalDeltaTracker()
@@ -302,10 +303,12 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
 
     init(
         sessionId: String,
+        isReadOnlyWatchMode: Bool = false,
         onSendRaw: @escaping (String) -> Void,
         onResize: @escaping (Int, Int) -> Void
     ) {
         self.sessionId = sessionId
+        self.isReadOnlyWatchMode = isReadOnlyWatchMode
         self.onSendRaw = onSendRaw
         self.onResize = onResize
     }
@@ -316,10 +319,12 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
         fullText: String,
         colorScheme: ColorScheme,
         fontSize: CGFloat,
+        isReadOnlyWatchMode: Bool,
         onSendRaw: @escaping (String) -> Void,
         onResize: @escaping (Int, Int) -> Void
     ) {
         self.sessionId = sessionId
+        self.isReadOnlyWatchMode = isReadOnlyWatchMode
         self.onSendRaw = onSendRaw
         self.onResize = onResize
 
@@ -344,6 +349,8 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
     // MARK: - TerminalViewDelegate
 
     public func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+        // HARD INVARIANT: Watch mode NEVER emits PTY resize requests.
+        guard !isReadOnlyWatchMode else { return }
         guard newCols >= 20, newRows >= 5 else { return }
         guard newCols != lastReportedCols || newRows != lastReportedRows else { return }
         lastReportedCols = newCols
@@ -356,6 +363,8 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
     public func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
 
     public func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
+        // HARD INVARIANT: Watch mode NEVER sends keyboard input.
+        guard !isReadOnlyWatchMode else { return }
         guard !data.isEmpty else { return }
         let bytes = Array(data)
         let text = String(decoding: bytes, as: UTF8.self)
@@ -385,12 +394,14 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
     let colorScheme: ColorScheme
     let fontSize: CGFloat
     let isFocusedPane: Bool
+    let isReadOnlyWatchMode: Bool
     let onSendRaw: (String) -> Void
     let onResize: (Int, Int) -> Void
 
     func makeCoordinator() -> InteractiveTerminalCoordinator {
         InteractiveTerminalCoordinator(
             sessionId: sessionId,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
@@ -409,6 +420,7 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
             fullText: fullText,
             colorScheme: colorScheme,
             fontSize: fontSize,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
@@ -422,10 +434,11 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
             fullText: fullText,
             colorScheme: colorScheme,
             fontSize: fontSize,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
-        if isFocusedPane, nsView.window?.firstResponder == nil {
+        if isFocusedPane, !isReadOnlyWatchMode, nsView.window?.firstResponder == nil {
             context.coordinator.surface?.focusTerminalSurface()
         }
     }
@@ -438,12 +451,14 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
     let colorScheme: ColorScheme
     let fontSize: CGFloat
     let isFocusedPane: Bool
+    let isReadOnlyWatchMode: Bool
     let onSendRaw: (String) -> Void
     let onResize: (Int, Int) -> Void
 
     func makeCoordinator() -> InteractiveTerminalCoordinator {
         InteractiveTerminalCoordinator(
             sessionId: sessionId,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
@@ -453,6 +468,7 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
         let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         view.terminalDelegate = context.coordinator
         view.optionAsMetaKey = true
+        view.isUserInteractionEnabled = !isReadOnlyWatchMode
         let adapter = SwiftTermSurfaceAdapter(terminalView: view)
         context.coordinator.surface = adapter
         context.coordinator.sync(
@@ -461,6 +477,7 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
             fullText: fullText,
             colorScheme: colorScheme,
             fontSize: fontSize,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
@@ -468,12 +485,19 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SwiftTerm.TerminalView, context: Context) {
+        if uiView.isUserInteractionEnabled == isReadOnlyWatchMode {
+            uiView.isUserInteractionEnabled = !isReadOnlyWatchMode
+            if isReadOnlyWatchMode && uiView.isFirstResponder {
+                uiView.resignFirstResponder()
+            }
+        }
         context.coordinator.sync(
             sessionId: sessionId,
             epoch: bufferEpoch,
             fullText: fullText,
             colorScheme: colorScheme,
             fontSize: fontSize,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
             onSendRaw: onSendRaw,
             onResize: onResize
         )
@@ -944,13 +968,22 @@ public struct InteractiveTerminalView: View {
     public let fullText: String
     public let fontSize: CGFloat
     public let isFocusedPane: Bool
+    public let isReadOnlyWatchMode: Bool
+    public let hostCols: Int
+    public let hostRows: Int
     public let enginePreference: TerminalEnginePreference
     public let daemonBaseURL: String
     public let daemonBearerToken: String
     public let onSendRaw: (String) -> Void
     public let onResize: (Int, Int) -> Void
+    public let onRequestTakeOver: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    @State private var watchZoomScale: CGFloat = 1.0
+    @State private var gestureMagnification: CGFloat = 1.0
+    @State private var watchViewportSize: CGSize = .zero
+    #endif
 
     public init(
         sessionId: String,
@@ -958,81 +991,219 @@ public struct InteractiveTerminalView: View {
         fullText: String,
         fontSize: CGFloat = 12.5,
         isFocusedPane: Bool = true,
+        isReadOnlyWatchMode: Bool = false,
+        hostCols: Int = 120,
+        hostRows: Int = 36,
         enginePreference: TerminalEnginePreference = .auto,
         daemonBaseURL: String = DaemonConnectionConfig.defaultLoopbackURL,
         daemonBearerToken: String = "",
         onSendRaw: @escaping (String) -> Void,
-        onResize: @escaping (Int, Int) -> Void
+        onResize: @escaping (Int, Int) -> Void,
+        onRequestTakeOver: (() -> Void)? = nil
     ) {
         self.sessionId = sessionId
         self.bufferEpoch = bufferEpoch
         self.fullText = fullText
         self.fontSize = fontSize
         self.isFocusedPane = isFocusedPane
+        self.isReadOnlyWatchMode = isReadOnlyWatchMode
+        self.hostCols = max(20, hostCols)
+        self.hostRows = max(5, hostRows)
         self.enginePreference = enginePreference
         self.daemonBaseURL = daemonBaseURL
         self.daemonBearerToken = daemonBearerToken
         self.onSendRaw = onSendRaw
         self.onResize = onResize
+        self.onRequestTakeOver = onRequestTakeOver
     }
 
     private var capabilities: TerminalEngineCapabilities {
         TerminalEngineCapabilities(preference: enginePreference)
     }
 
+    private var terminalBackgroundColor: SwiftUI.Color {
+        colorScheme == .dark
+            ? SwiftUI.Color(red: 0.055, green: 0.067, blue: 0.090)
+            : SwiftUI.Color(red: 0.973, green: 0.978, blue: 0.988)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            Group {
-                #if canImport(GhosttyKit)
-                if capabilities.usesGhosttyMetal {
-                    GhosttyMetalTerminalView(
-                        sessionId: sessionId,
-                        daemonBaseURL: daemonBaseURL,
-                        daemonBearerToken: daemonBearerToken,
-                        colorScheme: colorScheme,
-                        fontSize: fontSize,
-                        isFocusedPane: isFocusedPane,
-                        onResize: onResize
-                    )
-                } else {
+            #if os(iOS)
+            if isReadOnlyWatchMode {
+                iosWatchModeZoomableCanvas
+            } else {
+                interactiveTerminalSurface
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(terminalBackgroundColor)
+                iosTerminalQuickKeysBar
+            }
+            #else
+            interactiveTerminalSurface
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(terminalBackgroundColor)
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var interactiveTerminalSurface: some View {
+        #if canImport(GhosttyKit)
+        if capabilities.usesGhosttyMetal && !isReadOnlyWatchMode {
+            GhosttyMetalTerminalView(
+                sessionId: sessionId,
+                daemonBaseURL: daemonBaseURL,
+                daemonBearerToken: daemonBearerToken,
+                colorScheme: colorScheme,
+                fontSize: fontSize,
+                isFocusedPane: isFocusedPane,
+                onResize: onResize
+            )
+        } else {
+            SwiftTermPlatformView(
+                sessionId: sessionId,
+                bufferEpoch: bufferEpoch,
+                fullText: fullText,
+                colorScheme: colorScheme,
+                fontSize: fontSize,
+                isFocusedPane: isFocusedPane,
+                isReadOnlyWatchMode: isReadOnlyWatchMode,
+                onSendRaw: onSendRaw,
+                onResize: onResize
+            )
+        }
+        #else
+        SwiftTermPlatformView(
+            sessionId: sessionId,
+            bufferEpoch: bufferEpoch,
+            fullText: fullText,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            isFocusedPane: isFocusedPane,
+            isReadOnlyWatchMode: isReadOnlyWatchMode,
+            onSendRaw: onSendRaw,
+            onResize: onResize
+        )
+        #endif
+    }
+
+    #if os(iOS)
+    private var effectiveWatchScale: CGFloat {
+        min(max(watchZoomScale * gestureMagnification, 0.55), 2.0)
+    }
+
+    private var iosWatchModeZoomableCanvas: some View {
+        let baseWidth = max(CGFloat(hostCols) * fontSize * 0.62 + 24, max(watchViewportSize.width, 360))
+        let baseHeight = max(CGFloat(hostRows) * fontSize * 1.38 + 24, max(watchViewportSize.height, 420))
+        let scale = effectiveWatchScale
+        let fitScale: CGFloat = {
+            guard watchViewportSize.width > 40, baseWidth > 0 else { return 0.65 }
+            return min(max(watchViewportSize.width / baseWidth, 0.55), 1.0)
+        }()
+        let isFitted = abs(scale - fitScale) < 0.04 && fitScale < 0.96
+
+        return VStack(spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
                     SwiftTermPlatformView(
                         sessionId: sessionId,
                         bufferEpoch: bufferEpoch,
                         fullText: fullText,
                         colorScheme: colorScheme,
                         fontSize: fontSize,
-                        isFocusedPane: isFocusedPane,
-                        onSendRaw: onSendRaw,
-                        onResize: onResize
+                        isFocusedPane: false,
+                        isReadOnlyWatchMode: true,
+                        onSendRaw: { _ in },
+                        onResize: { _, _ in }
+                    )
+                    .frame(width: baseWidth, height: baseHeight)
+                    .scaleEffect(scale, anchor: .topLeading)
+                    .frame(
+                        width: max(baseWidth * scale, watchViewportSize.width),
+                        height: max(baseHeight * scale, watchViewportSize.height),
+                        alignment: .topLeading
                     )
                 }
-                #else
-                SwiftTermPlatformView(
-                    sessionId: sessionId,
-                    bufferEpoch: bufferEpoch,
-                    fullText: fullText,
-                    colorScheme: colorScheme,
-                    fontSize: fontSize,
-                    isFocusedPane: isFocusedPane,
-                    onSendRaw: onSendRaw,
-                    onResize: onResize
+                .background(terminalBackgroundColor)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                    watchViewportSize = size
+                }
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            gestureMagnification = value.magnification
+                        }
+                        .onEnded { value in
+                            watchZoomScale = min(max(watchZoomScale * value.magnification, 0.55), 2.0)
+                            gestureMagnification = 1.0
+                        }
                 )
-                #endif
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                colorScheme == .dark
-                    ? SwiftUI.Color(red: 0.055, green: 0.067, blue: 0.090)
-                    : SwiftUI.Color(red: 0.973, green: 0.978, blue: 0.988)
-            )
 
-            #if os(iOS)
-            iosTerminalQuickKeysBar
-            #endif
+                // Compact Obsidian Fit / 100% Zoom Pill (local view-only zoom, zero PTY resize)
+                HStack(spacing: 4) {
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        withAnimation(VibemuxMotion.controlSpring) {
+                            watchZoomScale = isFitted ? 1.0 : fitScale
+                            gestureMagnification = 1.0
+                        }
+                    } label: {
+                        Text(isFitted ? "100%" : "Fit")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+
+                    Text("\(Int((scale * 100).rounded()))%")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .padding(.trailing, 8)
+                }
+                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
+                .padding(.top, 10)
+                .padding(.trailing, 12)
+            }
+
+            // Calm Watch-Mode Read-Only Footer
+            HStack(spacing: 10) {
+                Image(systemName: "eye")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                Text("Watch mode — tap Take Over to type")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let onRequestTakeOver {
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        onRequestTakeOver()
+                    } label: {
+                        Text("Take Over")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(
+                                colorScheme == .dark ? VibemuxTheme.primaryInk(for: .dark) : VibemuxTheme.obsidianSurface,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme))
+            .overlay(alignment: .top) {
+                Divider().opacity(0.28)
+            }
         }
     }
 
-    #if os(iOS)
     private var iosTerminalQuickKeysBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {

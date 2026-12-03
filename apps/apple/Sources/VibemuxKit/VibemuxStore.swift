@@ -1,6 +1,9 @@
 import Foundation
 import Observation
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Navigation & Feedback Types
 
@@ -68,6 +71,11 @@ public final class VibemuxStore {
     public let client: DaemonClient
     public let voice: VoiceModeController
     public let bonjour: BonjourDiscovery
+
+    // Wave G: Stable Per-App-Launch Client Identity (mac-<uuid8> / ios-<uuid8>)
+    public let clientId: String
+    public let clientKind: ControlClientKind
+    public let clientLabel: String
 
     // Connection & Snapshot
     public var config: DaemonConnectionConfig
@@ -144,6 +152,26 @@ public final class VibemuxStore {
     private var cachedPreviewToken: String?
     private var cachedPreviewTokenExpiresAt: Double = 0
 
+    // Wave G: Same-ID Antigravity Continuation, Multi-Client PTY Control Lease & Local Smithers Automations
+    public var antigravityEligibilityById: [String: AntigravityContinuationEligibility] = [:]
+    public var isCheckingAntigravityEligibility = false
+    public var isContinuingAntigravityChat = false
+
+    public var sessionControls: [String: SessionControlState] = [:]
+    public var activeControlEpochs: [String: Int] = [:]
+    public var isUpdatingControlSessionIds: Set<String> = []
+    public var lastMeasuredHostDimensions: [String: (cols: Int, rows: Int)] = [:]
+    public var controlHeartbeatIntervalNanoseconds: UInt64 = 5_000_000_000
+
+    public var showAutomations = false
+    public var selectedAutomationsProjectId: String?
+    public var automationsByProject: [String: AutomationsResponse] = [:]
+    public var isLoadingAutomations = false
+    public var automationsError: String?
+    public var isMutatingAutomationId: String?
+    public var isRegisteringAutomation = false
+    public var automationRunNowTracker = AutomationRunNowTracker()
+
     public var terminalEngineCapabilities: TerminalEngineCapabilities {
         TerminalEngineCapabilities(preference: terminalEnginePreference)
     }
@@ -201,6 +229,8 @@ public final class VibemuxStore {
     // Internal Tasks
     private var eventsTask: Task<Void, Never>?
     private var sessionStreamTasks: [String: Task<Void, Never>] = [:]
+    private var sessionStreamRoles: [String: SessionControlRole] = [:]
+    private var controlHeartbeatTasks: [String: Task<Void, Never>] = [:]
     private var resizeDebounceTasks: [String: Task<Void, Never>] = [:]
     private var rawInputTasks: [String: Task<Void, Never>] = [:]
     private var refreshDebounceTask: Task<Void, Never>?
@@ -212,15 +242,48 @@ public final class VibemuxStore {
 
     private static let maxBufferChars = 220_000
 
+    public static var defaultClientKind: ControlClientKind {
+        #if os(iOS)
+        return .ios
+        #else
+        return .mac
+        #endif
+    }
+
+    public static var defaultClientLabel: String {
+        #if os(iOS)
+        return UIDevice.current.model
+        #else
+        return "Mac"
+        #endif
+    }
+
+    public static func makeClientId(for kind: ControlClientKind) -> String {
+        let prefix: String = switch kind {
+        case .mac: "mac"
+        case .ios: "ios"
+        case .web: "web"
+        case .cli: "cli"
+        }
+        let shortId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+        return "\(prefix)-\(shortId)"
+    }
+
     public init(
         config: DaemonConnectionConfig = .loadDefault(),
         client: DaemonClient? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        clientKind: ControlClientKind = VibemuxStore.defaultClientKind,
+        clientId: String? = nil,
+        clientLabel: String? = nil
     ) {
         self.config = config
         self.client = client ?? DaemonClient(config: config)
         self.appearanceDefaults = defaults
         self.appAppearance = AppAppearance.load(from: defaults)
+        self.clientKind = clientKind
+        self.clientId = clientId ?? Self.makeClientId(for: clientKind)
+        self.clientLabel = clientLabel ?? Self.defaultClientLabel
         self.voice = VoiceModeController()
         self.bonjour = BonjourDiscovery()
         self.voice.store = self
@@ -306,11 +369,14 @@ public final class VibemuxStore {
         if Self.sharedActive === self {
             Self.sharedActive = nil
         }
+        releaseAllControlledSessions()
         voice.close()
         bonjour.stop()
         eventsTask?.cancel()
         eventsTask = nil
         detachAllSessionStreams()
+        for task in controlHeartbeatTasks.values { task.cancel() }
+        controlHeartbeatTasks.removeAll()
         for task in resizeDebounceTasks.values { task.cancel() }
         resizeDebounceTasks.removeAll()
         for task in rawInputTasks.values { task.cancel() }
@@ -369,6 +435,16 @@ public final class VibemuxStore {
         currentDiff = nil
         checkpoints = []
         activePairing = nil
+        antigravityEligibilityById.removeAll()
+        sessionControls.removeAll()
+        activeControlEpochs.removeAll()
+        isUpdatingControlSessionIds.removeAll()
+        for task in controlHeartbeatTasks.values { task.cancel() }
+        controlHeartbeatTasks.removeAll()
+        showAutomations = false
+        selectedAutomationsProjectId = nil
+        automationsByProject.removeAll()
+        automationsError = nil
 
         eventsTask?.cancel()
         detachAllSessionStreams()
@@ -458,7 +534,7 @@ public final class VibemuxStore {
     }
 
     public var isCoordinatorSelected: Bool {
-        selectedDiscoveredChat == nil && selectedSession?.isCoordinator == true
+        !showAutomations && selectedDiscoveredChat == nil && selectedSession?.isCoordinator == true
     }
 
     public var coordinatorContextSummary: CoordinatorContextSummary {
@@ -587,6 +663,11 @@ public final class VibemuxStore {
             self.safetyPosture = snap.posture
             self.connectionState = .connected
             self.lastSyncedAt = Date()
+            for sess in snap.sessions {
+                if let control = sess.control {
+                    self.applyControlUpdate(control, sessionId: sess.id, fromSnapshot: true)
+                }
+            }
 
             // Reconcile selected session & split panes
             if let currentId = selectedSessionId, snap.sessions.contains(where: { $0.id == currentId }) {
@@ -665,6 +746,7 @@ public final class VibemuxStore {
 
     public func selectSession(_ sessionId: String) {
         let changed = selectedSessionId != sessionId
+        showAutomations = false
         selectedDiscoveredChat = nil
         selectedDiscoveredChatDetail = nil
         discoveredChatError = nil
@@ -712,6 +794,7 @@ public final class VibemuxStore {
         ) else {
             return nil
         }
+        showAutomations = false
         selectedDiscoveredChat = nil
         selectedSessionId = created.sessionId
         terminalMode = created.terminalMode
@@ -796,6 +879,7 @@ public final class VibemuxStore {
     // MARK: - Pinned Vibe Coordinator Actions
 
     public func selectCoordinator() {
+        showAutomations = false
         selectedDiscoveredChat = nil
         selectedDiscoveredChatDetail = nil
         discoveredChatError = nil
@@ -888,6 +972,7 @@ public final class VibemuxStore {
     }
 
     public func selectDiscoveredChat(_ chat: DiscoveredChatSummary) {
+        showAutomations = false
         selectedDiscoveredChat = chat
         selectedDiscoveredChatDetail = nil
         discoveredChatError = nil
@@ -897,6 +982,9 @@ public final class VibemuxStore {
         discoveredChatDetailTask = Task { [weak self] in
             guard let self else { return }
             await self.loadDiscoveredChatDetail(source: chat.source, id: chat.id, silent: false)
+            if chat.source == .antigravity {
+                _ = await self.fetchAntigravityEligibility(id: chat.id, silent: true)
+            }
         }
     }
 
@@ -912,6 +1000,9 @@ public final class VibemuxStore {
         do {
             let detail = try await client.fetchDiscoveredChatDetail(source: source, id: id)
             guard !Task.isCancelled else { return }
+            if source == .antigravity, let eligibility = detail.continuation {
+                antigravityEligibilityById[id] = eligibility
+            }
             if selectedDiscoveredChat?.id == id && selectedDiscoveredChat?.source == source {
                 selectedDiscoveredChatDetail = detail
                 selectedDiscoveredChat = detail.summary
@@ -1092,6 +1183,8 @@ public final class VibemuxStore {
                         case .coordinatorUpdate:
                             self.scheduleDebouncedRefresh(changedSessionId: SessionRecord.coordinatorSessionId)
                             Task { await self.refreshCoordinatorStatus(silent: true) }
+                        case .controlUpdate(let update):
+                            self.applyControlUpdate(update.control, sessionId: update.sessionId)
                         }
                     }
                     // Stream closed gracefully — reconnect shortly
@@ -1164,20 +1257,39 @@ public final class VibemuxStore {
 
     private func attachSessionStream(sessionId: String) {
         sessionStreamTasks[sessionId]?.cancel()
+        let initialRole = controlRole(for: sessionId)
+        sessionStreamRoles[sessionId] = initialRole
         sessionStreamTasks[sessionId] = Task { [weak self] in
             var backoff: Double = 0.8
+            var reconnectAttempt = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                let stream = await self.client.sessionStream(sessionId: sessionId)
+                // On SSE reconnect for iOS, NEVER silently reclaim control — always return to Watch mode.
+                if reconnectAttempt > 0 && self.requiresExplicitControlLease && self.activeControlEpochs[sessionId] != nil {
+                    self.dropLocalControl(sessionId: sessionId, notifyMessage: nil, reattachStream: false)
+                }
+                let role = self.controlRole(for: sessionId)
+                self.sessionStreamRoles[sessionId] = role
+                let stream = await self.client.sessionEnvelopeStream(
+                    sessionId: sessionId,
+                    clientId: self.clientId,
+                    role: role
+                )
                 do {
-                    for try await chunk in stream {
+                    for try await envelope in stream {
                         if Task.isCancelled { return }
                         backoff = 0.8
-                        self.applyStreamChunk(chunk, sessionId: sessionId)
+                        switch envelope {
+                        case .chunk(let chunk):
+                            self.applyStreamChunk(chunk, sessionId: sessionId)
+                        case .controlUpdate(let update):
+                            self.applyControlUpdate(update.control, sessionId: update.sessionId)
+                        }
                     }
                 } catch {
                     if Task.isCancelled { return }
                 }
+                reconnectAttempt += 1
                 try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
                 backoff = min(backoff * 1.8, 6.0)
             }
@@ -1189,6 +1301,7 @@ public final class VibemuxStore {
             task.cancel()
         }
         sessionStreamTasks.removeAll()
+        sessionStreamRoles.removeAll()
     }
 
     private func applyStreamChunk(_ event: SessionStreamEvent, sessionId: String) {
@@ -1279,6 +1392,10 @@ public final class VibemuxStore {
         sessionId explicitSessionId: String? = nil
     ) async {
         guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
+        if requiresExplicitControlLease && !isControllingSession(sessionId) {
+            // HARD INVARIANT: iOS Watch mode emits ZERO input requests.
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attached = pendingAttachments(for: sessionId)
         let vaultAttached = pendingVaultAttachments(for: sessionId)
@@ -1295,6 +1412,8 @@ public final class VibemuxStore {
             parts.append(attached.map(\.promptTag).joined(separator: "\n"))
         }
         let finalPayload = parts.joined(separator: "\n")
+        let controlEpoch = activeControlEpochs[sessionId]
+        let role = controlRole(for: sessionId)
 
         do {
             if sessionId == SessionRecord.coordinatorSessionId {
@@ -1304,7 +1423,15 @@ public final class VibemuxStore {
                 case .raw: .raw
                 case .auto: nil
                 }
-                let res = try await client.sendCoordinator(text: finalPayload, mode: coordMode, submit: true)
+                let res = try await client.sendCoordinator(
+                    text: finalPayload,
+                    mode: coordMode,
+                    submit: true,
+                    clientId: clientId,
+                    clientKind: clientKind,
+                    controlEpoch: controlEpoch,
+                    role: role
+                )
                 if !attached.isEmpty {
                     clearPendingAttachments(for: sessionId)
                 }
@@ -1324,7 +1451,16 @@ public final class VibemuxStore {
                 return
             }
 
-            let res = try await client.sendToSession(sessionId: sessionId, text: finalPayload, submit: true, mode: mode)
+            let res = try await client.sendToSession(
+                sessionId: sessionId,
+                text: finalPayload,
+                submit: true,
+                mode: mode,
+                clientId: clientId,
+                clientKind: clientKind,
+                controlEpoch: controlEpoch,
+                role: role
+            )
             if !attached.isEmpty {
                 clearPendingAttachments(for: sessionId)
             }
@@ -1342,35 +1478,97 @@ public final class VibemuxStore {
             }
             await refreshSnapshot()
         } catch {
+            if handleControlRejectionIfNeeded(error, sessionId: sessionId) {
+                return
+            }
             showBanner(.error, error.localizedDescription)
         }
     }
 
     public func sendRawInput(sessionId: String, text: String) {
         guard !text.isEmpty else { return }
+        if requiresExplicitControlLease && !isControllingSession(sessionId) {
+            // HARD INVARIANT: iOS Watch mode emits ZERO raw input requests.
+            return
+        }
+        let controlEpoch = activeControlEpochs[sessionId]
+        let role = controlRole(for: sessionId)
         let previous = rawInputTasks[sessionId]
         rawInputTasks[sessionId] = Task { [weak self] in
             _ = await previous?.value
             guard let self, !Task.isCancelled else { return }
+            if self.requiresExplicitControlLease && !self.isControllingSession(sessionId) {
+                return
+            }
             do {
                 if sessionId == SessionRecord.coordinatorSessionId {
-                    _ = try await self.client.sendCoordinator(text: text, mode: .raw, submit: false)
+                    _ = try await self.client.sendCoordinator(
+                        text: text,
+                        mode: .raw,
+                        submit: false,
+                        clientId: self.clientId,
+                        clientKind: self.clientKind,
+                        controlEpoch: controlEpoch,
+                        role: role
+                    )
                 } else {
-                    _ = try await self.client.sendRawInput(sessionId: sessionId, text: text)
+                    _ = try await self.client.sendRawInput(
+                        sessionId: sessionId,
+                        text: text,
+                        clientId: self.clientId,
+                        clientKind: self.clientKind,
+                        controlEpoch: controlEpoch,
+                        role: role
+                    )
                 }
             } catch {
-                // Keep interactive terminal responsive without flashing error banners on every keystroke
+                _ = self.handleControlRejectionIfNeeded(error, sessionId: sessionId)
             }
         }
     }
 
     public func scheduleResize(sessionId: String, cols: Int, rows: Int) {
         guard cols >= 20, rows >= 5 else { return }
+        if !requiresExplicitControlLease {
+            lastMeasuredHostDimensions[sessionId] = (cols, rows)
+        }
+        // HARD GUARANTEE: Watch mode on iOS MUST be a complete no-op (ZERO resize requests).
+        if requiresExplicitControlLease && !isControllingSession(sessionId) {
+            resizeDebounceTasks[sessionId]?.cancel()
+            resizeDebounceTasks.removeValue(forKey: sessionId)
+            return
+        }
+        // On macOS, suppress automatic Mac resizes while a remote client (iOS/web) holds control.
+        if isRemoteControlling(sessionId) {
+            resizeDebounceTasks[sessionId]?.cancel()
+            resizeDebounceTasks.removeValue(forKey: sessionId)
+            return
+        }
+        let controlEpoch = activeControlEpochs[sessionId]
+        let role = controlRole(for: sessionId)
         resizeDebounceTasks[sessionId]?.cancel()
         resizeDebounceTasks[sessionId] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard let self, !Task.isCancelled else { return }
-            _ = try? await self.client.resizeSession(sessionId: sessionId, cols: cols, rows: rows)
+            if self.requiresExplicitControlLease && !self.isControllingSession(sessionId) {
+                return
+            }
+            if self.isRemoteControlling(sessionId) {
+                return
+            }
+            do {
+                _ = try await self.client.resizeSession(
+                    sessionId: sessionId,
+                    cols: cols,
+                    rows: rows,
+                    clientId: self.clientId,
+                    clientKind: self.clientKind,
+                    controlEpoch: controlEpoch,
+                    role: role
+                )
+            } catch {
+                _ = self.handleControlRejectionIfNeeded(error, sessionId: sessionId)
+            }
         }
     }
 
@@ -1573,9 +1771,23 @@ public final class VibemuxStore {
 
     public func sendKey(_ key: TerminalKey, sessionId explicitSessionId: String? = nil) async {
         guard let sessionId = explicitSessionId ?? selectedSessionId else { return }
+        if requiresExplicitControlLease && !isControllingSession(sessionId) {
+            // HARD INVARIANT: iOS Watch mode emits ZERO key requests.
+            return
+        }
         do {
-            _ = try await client.sendKey(sessionId: sessionId, key: key)
+            _ = try await client.sendKey(
+                sessionId: sessionId,
+                key: key,
+                clientId: clientId,
+                clientKind: clientKind,
+                controlEpoch: activeControlEpochs[sessionId],
+                role: controlRole(for: sessionId)
+            )
         } catch {
+            if handleControlRejectionIfNeeded(error, sessionId: sessionId) {
+                return
+            }
             showBanner(.error, error.localizedDescription)
         }
     }
@@ -2480,5 +2692,505 @@ public final class VibemuxStore {
 
     public func clearPendingVaultAttachments(for sessionId: String) {
         pendingVaultAttachmentsBySession.removeValue(forKey: sessionId)
+    }
+
+    // MARK: - Wave G: Multi-Client PTY Control Lease (iPhone Watch Mode vs Explicit Take Over)
+
+    public var requiresExplicitControlLease: Bool {
+        clientKind == .ios
+    }
+
+    public func controlState(for sessionId: String) -> SessionControlState? {
+        sessionControls[sessionId] ?? session(for: sessionId)?.control
+    }
+
+    public func isControllingSession(_ sessionId: String) -> Bool {
+        if requiresExplicitControlLease {
+            guard let localEpoch = activeControlEpochs[sessionId] else { return false }
+            if let remote = controlState(for: sessionId) {
+                return remote.controllerClientId == clientId && remote.epoch == localEpoch
+            }
+            return true
+        } else {
+            return !(controlState(for: sessionId)?.isHeldByRemote ?? false)
+        }
+    }
+
+    public func isWatchMode(for sessionId: String) -> Bool {
+        requiresExplicitControlLease && !isControllingSession(sessionId)
+    }
+
+    public func isRemoteControlling(_ sessionId: String) -> Bool {
+        !requiresExplicitControlLease && (controlState(for: sessionId)?.isHeldByRemote == true)
+    }
+
+    public func controlRole(for sessionId: String) -> SessionControlRole {
+        isControllingSession(sessionId) ? .control : .watch
+    }
+
+    public func refreshSessionControl(sessionId: String) async -> SessionControlState? {
+        do {
+            let res = try await client.fetchSessionControl(sessionId: sessionId)
+            applyControlUpdate(res.control, sessionId: sessionId)
+            return res.control
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func takeOverSessionControl(
+        sessionId: String,
+        cols: Int? = nil,
+        rows: Int? = nil
+    ) async -> SessionControlState? {
+        isUpdatingControlSessionIds.insert(sessionId)
+        defer { isUpdatingControlSessionIds.remove(sessionId) }
+        do {
+            let res = try await client.takeOverSessionControl(
+                sessionId: sessionId,
+                clientId: clientId,
+                clientKind: clientKind,
+                label: clientLabel,
+                cols: cols,
+                rows: rows
+            )
+            sessionControls[sessionId] = res.control
+            activeControlEpochs[sessionId] = res.control.epoch
+            startControlHeartbeat(sessionId: sessionId, epoch: res.control.epoch)
+            if sessionStreamTasks[sessionId] != nil && sessionStreamRoles[sessionId] != .control {
+                attachSessionStream(sessionId: sessionId)
+            }
+            showBanner(.success, "Took control (\(res.control.activeDimensionsLabel))")
+            return res.control
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func releaseSessionControl(
+        sessionId: String,
+        silent: Bool = false
+    ) async -> SessionControlState? {
+        let previousEpoch = activeControlEpochs.removeValue(forKey: sessionId)
+        controlHeartbeatTasks[sessionId]?.cancel()
+        controlHeartbeatTasks.removeValue(forKey: sessionId)
+        resizeDebounceTasks[sessionId]?.cancel()
+        resizeDebounceTasks.removeValue(forKey: sessionId)
+
+        if sessionStreamTasks[sessionId] != nil && sessionStreamRoles[sessionId] != .watch {
+            attachSessionStream(sessionId: sessionId)
+        }
+
+        guard previousEpoch != nil || controlState(for: sessionId)?.controllerClientId == clientId else {
+            return controlState(for: sessionId)
+        }
+
+        isUpdatingControlSessionIds.insert(sessionId)
+        defer { isUpdatingControlSessionIds.remove(sessionId) }
+
+        do {
+            let res = try await client.releaseSessionControl(
+                sessionId: sessionId,
+                clientId: clientId,
+                controlEpoch: previousEpoch
+            )
+            sessionControls[sessionId] = res.control
+            if !silent {
+                showBanner(.info, "Returned to Watch mode")
+            }
+            return res.control
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    public func releaseAllControlledSessions() {
+        let controlledIds = Array(activeControlEpochs.keys)
+        guard !controlledIds.isEmpty else { return }
+        for sid in controlledIds {
+            let epoch = activeControlEpochs.removeValue(forKey: sid)
+            controlHeartbeatTasks[sid]?.cancel()
+            controlHeartbeatTasks.removeValue(forKey: sid)
+            resizeDebounceTasks[sid]?.cancel()
+            resizeDebounceTasks.removeValue(forKey: sid)
+            if sessionStreamTasks[sid] != nil && sessionStreamRoles[sid] != .watch {
+                attachSessionStream(sessionId: sid)
+            }
+            Task { [client, clientId] in
+                _ = try? await client.releaseSessionControl(
+                    sessionId: sid,
+                    clientId: clientId,
+                    controlEpoch: epoch
+                )
+            }
+        }
+    }
+
+    public func handleAppDidEnterBackgroundOrInactive() {
+        if requiresExplicitControlLease {
+            releaseAllControlledSessions()
+        }
+    }
+
+    @discardableResult
+    public func reclaimSessionControl(
+        sessionId: String,
+        cols: Int? = nil,
+        rows: Int? = nil
+    ) async -> SessionControlState? {
+        isUpdatingControlSessionIds.insert(sessionId)
+        defer { isUpdatingControlSessionIds.remove(sessionId) }
+
+        let measured = lastMeasuredHostDimensions[sessionId]
+        let existing = controlState(for: sessionId)
+        let targetCols = cols ?? measured?.cols ?? existing?.hostCols
+        let targetRows = rows ?? measured?.rows ?? existing?.hostRows
+
+        do {
+            let res = try await client.reclaimSessionControl(
+                sessionId: sessionId,
+                clientId: clientId,
+                clientKind: clientKind,
+                label: clientLabel,
+                cols: targetCols,
+                rows: targetRows
+            )
+            sessionControls[sessionId] = res.control
+            showBanner(.success, "Reclaimed control (\(res.control.activeDimensionsLabel))")
+            await refreshSnapshot()
+            return res.control
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func applyControlUpdate(
+        _ control: SessionControlState,
+        sessionId: String,
+        fromSnapshot: Bool = false
+    ) {
+        if fromSnapshot, let existing = sessionControls[sessionId], control.epoch < existing.epoch {
+            return
+        }
+        sessionControls[sessionId] = control
+
+        if requiresExplicitControlLease, let heldEpoch = activeControlEpochs[sessionId] {
+            let stillOwned = (control.controllerClientId == clientId && control.epoch == heldEpoch)
+            if !stillOwned {
+                let message: String
+                if control.controllerKind == .mac || control.controllerKind == nil {
+                    message = "Mac reclaimed control"
+                } else {
+                    let who = control.controllerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    message = "\(who?.isEmpty == false ? who! : "Another client") took control"
+                }
+                dropLocalControl(sessionId: sessionId, notifyMessage: message, reattachStream: true)
+            }
+        }
+    }
+
+    private func dropLocalControl(
+        sessionId: String,
+        notifyMessage: String?,
+        reattachStream: Bool
+    ) {
+        activeControlEpochs.removeValue(forKey: sessionId)
+        controlHeartbeatTasks[sessionId]?.cancel()
+        controlHeartbeatTasks.removeValue(forKey: sessionId)
+        resizeDebounceTasks[sessionId]?.cancel()
+        resizeDebounceTasks.removeValue(forKey: sessionId)
+        if reattachStream && sessionStreamTasks[sessionId] != nil && sessionStreamRoles[sessionId] != .watch {
+            attachSessionStream(sessionId: sessionId)
+        }
+        if let notifyMessage, !notifyMessage.isEmpty {
+            showBanner(.info, notifyMessage)
+        }
+    }
+
+    private func startControlHeartbeat(sessionId: String, epoch: Int) {
+        controlHeartbeatTasks[sessionId]?.cancel()
+        let intervalNs = controlHeartbeatIntervalNanoseconds
+        controlHeartbeatTasks[sessionId] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard let self, !Task.isCancelled else { return }
+                guard self.activeControlEpochs[sessionId] == epoch else { return }
+                do {
+                    let res = try await self.client.heartbeatSessionControl(
+                        sessionId: sessionId,
+                        clientId: self.clientId,
+                        controlEpoch: epoch
+                    )
+                    self.applyControlUpdate(res.control, sessionId: sessionId)
+                } catch {
+                    if self.handleControlRejectionIfNeeded(error, sessionId: sessionId) {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func handleControlRejectionIfNeeded(_ error: Error, sessionId: String) -> Bool {
+        guard let clientError = error as? DaemonClientError,
+              let code = clientError.errorCode
+        else { return false }
+
+        switch code {
+        case "STALE_CONTROL_EPOCH", "CONTROL_REQUIRED", "WATCH_MODE_READ_ONLY", "CONTROL_HELD_BY_OTHER":
+            if requiresExplicitControlLease {
+                dropLocalControl(
+                    sessionId: sessionId,
+                    notifyMessage: code == "STALE_CONTROL_EPOCH" ? "Mac reclaimed control" : "Returned to Watch mode",
+                    reattachStream: true
+                )
+            } else if code == "CONTROL_HELD_BY_OTHER" {
+                showBanner(.info, "Control is held by another device — click Reclaim Control")
+            }
+            Task { _ = await self.refreshSessionControl(sessionId: sessionId) }
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Wave G: Same-ID Antigravity Continuation
+
+    @discardableResult
+    public func fetchAntigravityEligibility(
+        id: String,
+        silent: Bool = true
+    ) async -> AntigravityContinuationEligibility? {
+        if !silent {
+            isCheckingAntigravityEligibility = true
+        }
+        defer {
+            if !silent {
+                isCheckingAntigravityEligibility = false
+            }
+        }
+        do {
+            let eligibility = try await client.fetchAntigravityEligibility(id: id)
+            antigravityEligibilityById[id] = eligibility
+            return eligibility
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    public func continueAntigravityChat(
+        id: String,
+        text: String,
+        idempotencyKey: String,
+        title: String? = nil,
+        allowWhileActive: Bool = false
+    ) async -> Result<AntigravityContinueResponse, Error> {
+        isContinuingAntigravityChat = true
+        defer { isContinuingAntigravityChat = false }
+        do {
+            let res = try await client.continueAntigravityChat(
+                id: id,
+                text: text,
+                idempotencyKey: idempotencyKey,
+                title: title,
+                allowWhileActive: allowWhileActive
+            )
+            if res.deduplicated {
+                showBanner(.info, "Message already delivered to Antigravity (\(id.prefix(8)))")
+            } else if res.queuedWhileActive {
+                showBanner(.info, "Queued into active Antigravity turn (\(id.prefix(8)))")
+            } else {
+                showBanner(.success, "Sent to Antigravity (\(id.prefix(8)))")
+            }
+            Task {
+                await refreshDiscoveredChats(silent: true)
+                await loadDiscoveredChatDetail(source: .antigravity, id: id, silent: true)
+                _ = await fetchAntigravityEligibility(id: id, silent: true)
+            }
+            return .success(res)
+        } catch let err as DaemonClientError {
+            if err.errorCode == "TURN_IN_PROGRESS" {
+                showBanner(.warning, "Turn in progress — enable Queue While Running or wait for idle")
+                Task { _ = await fetchAntigravityEligibility(id: id, silent: true) }
+            } else if err.errorCode == "CONTINUATION_INELIGIBLE" || err.errorCode == "ANTIGRAVITY_UNAVAILABLE" {
+                showBanner(.warning, err.localizedDescription)
+                Task { _ = await fetchAntigravityEligibility(id: id, silent: true) }
+            } else {
+                showBanner(.error, err.localizedDescription)
+            }
+            return .failure(err)
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Wave G: Optional Local Smithers (smthrs) Automations
+
+    public func selectAutomations(projectId: String? = nil) {
+        showAutomations = true
+        selectedDiscoveredChat = nil
+        selectedDiscoveredChatDetail = nil
+        discoveredChatError = nil
+        discoveredChatDetailTask?.cancel()
+        discoveredChatDetailTask = nil
+
+        if let projectId, !projectId.isEmpty {
+            selectedAutomationsProjectId = projectId
+        } else if selectedAutomationsProjectId == nil {
+            selectedAutomationsProjectId = selectedProject?.id ?? projects.first?.id
+        }
+
+        if let targetId = selectedAutomationsProjectId {
+            Task { _ = await refreshAutomations(projectId: targetId, silent: false) }
+        }
+    }
+
+    public func currentAutomationsResponse(for projectId: String? = nil) -> AutomationsResponse? {
+        guard let pid = projectId ?? selectedAutomationsProjectId else { return nil }
+        return automationsByProject[pid]
+    }
+
+    @discardableResult
+    public func refreshAutomations(
+        projectId explicitProjectId: String? = nil,
+        silent: Bool = false
+    ) async -> AutomationsResponse? {
+        guard let pid = explicitProjectId ?? selectedAutomationsProjectId, !pid.isEmpty else {
+            return nil
+        }
+        if !silent {
+            isLoadingAutomations = true
+            automationsError = nil
+        }
+        defer {
+            if !silent {
+                isLoadingAutomations = false
+            }
+        }
+        do {
+            let res = try await client.fetchAutomations(projectId: pid)
+            automationsByProject[pid] = res
+            automationsError = nil
+            return res
+        } catch {
+            if !silent {
+                automationsError = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func registerAutomation(
+        projectId: String,
+        id: String,
+        flowId: String,
+        cron: String,
+        timezone: String? = nil,
+        overlap: String? = nil,
+        catchUp: String? = nil,
+        maxCatchUp: Int? = nil,
+        enabled: Bool = false
+    ) async -> Bool {
+        isRegisteringAutomation = true
+        defer { isRegisteringAutomation = false }
+        do {
+            _ = try await client.registerAutomation(
+                projectId: projectId,
+                id: id,
+                flowId: flowId,
+                cron: cron,
+                timezone: timezone,
+                overlap: overlap,
+                catchUp: catchUp,
+                maxCatchUp: maxCatchUp,
+                enabled: enabled
+            )
+            showBanner(.success, enabled ? "Registered & enabled automation \(id)" : "Registered automation \(id) (paused)")
+            _ = await refreshAutomations(projectId: projectId, silent: true)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func pauseAutomation(projectId: String, id: String) async -> Bool {
+        isMutatingAutomationId = id
+        defer { if isMutatingAutomationId == id { isMutatingAutomationId = nil } }
+        do {
+            _ = try await client.pauseAutomation(projectId: projectId, id: id)
+            showBanner(.info, "Paused automation \(id)")
+            _ = await refreshAutomations(projectId: projectId, silent: true)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func resumeAutomation(projectId: String, id: String) async -> Bool {
+        isMutatingAutomationId = id
+        defer { if isMutatingAutomationId == id { isMutatingAutomationId = nil } }
+        do {
+            _ = try await client.resumeAutomation(projectId: projectId, id: id)
+            showBanner(.success, "Resumed automation \(id)")
+            _ = await refreshAutomations(projectId: projectId, silent: true)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func fireAutomation(
+        projectId: String,
+        id: String,
+        nowMs: () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) }
+    ) async -> AutomationFireResponse? {
+        guard let occurrence = automationRunNowTracker.beginOrReuseOccurrence(
+            projectId: projectId,
+            triggerId: id,
+            nowMs: nowMs
+        ) else {
+            return nil
+        }
+        isMutatingAutomationId = id
+        defer { if isMutatingAutomationId == id { isMutatingAutomationId = nil } }
+
+        do {
+            let res = try await client.fireAutomation(
+                projectId: projectId,
+                id: id,
+                occurrence: occurrence
+            )
+            automationRunNowTracker.finish(projectId: projectId, triggerId: id, succeeded: true)
+            if !res.schedulerRunning {
+                showBanner(.warning, "Queued (scheduler stopped) — start smthrs triggers serve to execute")
+            } else {
+                showBanner(.success, "Queued automation \(id)")
+            }
+            _ = await refreshAutomations(projectId: projectId, silent: true)
+            return res
+        } catch {
+            automationRunNowTracker.finish(projectId: projectId, triggerId: id, succeeded: false)
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
     }
 }

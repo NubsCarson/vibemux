@@ -3,10 +3,12 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { scrubSecrets } from "@vibemux/core";
+import type { AntigravityContinuationEligibility } from "./antigravityBridge.ts";
 import { hostName } from "./platform.ts";
 
 export type DiscoveredChatSource = "antigravity" | "claude" | "codex";
 export type DiscoveredChatSourceFilter = "all" | DiscoveredChatSource;
+export type DiscoveredChatMessageAttribution = "native_user" | "agentapi_bridge" | "assistant";
 
 export interface DiscoveredChatSummary {
   readonly id: string;
@@ -27,12 +29,15 @@ export interface DiscoveredChatMessage {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly timestamp?: number;
+  readonly attribution?: DiscoveredChatMessageAttribution;
+  readonly sender?: string;
 }
 
 export interface DiscoveredChatDetail {
   readonly summary: DiscoveredChatSummary;
   readonly messages: readonly DiscoveredChatMessage[];
   readonly truncated: boolean;
+  readonly continuation?: AntigravityContinuationEligibility;
 }
 
 export interface DiscoveredChatCounts {
@@ -370,6 +375,47 @@ function projectNameFromCwd(cwd: string | undefined): string | undefined {
   return base.length > 0 ? base : undefined;
 }
 
+const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>\s*((?:(?!<SYSTEM_MESSAGE>)[\s\S])*?)\s*<\/SYSTEM_MESSAGE>/gi;
+const AGENTAPI_MESSAGE_LINE_RE =
+  /^\[Message\]\s+timestamp=([^\s]+)\s+sender=(.+?)\s+priority=(\S+)\s+content=([\s\S]+)$/;
+const IGNORED_SYSTEM_TASK_RE = /^Task id\s+"[^"]*"\s+finished\b/i;
+
+function extractAgentApiBridgeMessages(
+  rawContent: string,
+  fallbackTs?: number,
+): readonly { readonly text: string; readonly sender: string; readonly timestamp?: number }[] {
+  if (!rawContent.includes("<SYSTEM_MESSAGE>") || !rawContent.includes("[Message]")) {
+    return [];
+  }
+  const results: { readonly text: string; readonly sender: string; readonly timestamp?: number }[] = [];
+  SYSTEM_MESSAGE_BLOCK_RE.lastIndex = 0;
+  let match = SYSTEM_MESSAGE_BLOCK_RE.exec(rawContent);
+  while (match !== null) {
+    const inner = (match[1] ?? "").trim();
+    const msgMatch = AGENTAPI_MESSAGE_LINE_RE.exec(inner);
+    if (msgMatch) {
+      const msgTs = parseTimestampMs(msgMatch[1]) ?? fallbackTs;
+      const sender = (msgMatch[2] ?? "").trim();
+      const content = (msgMatch[4] ?? "").trim();
+      const lowerContent = content.toLowerCase();
+      const isIgnoredNotice =
+        content.length === 0 ||
+        lowerContent.startsWith("[quota]") ||
+        IGNORED_SYSTEM_TASK_RE.test(content) ||
+        (sender.toLowerCase() === "system" && (lowerContent.startsWith("[swarm]") || lowerContent.startsWith("[board]")));
+      if (!isIgnoredNotice && sender.length > 0) {
+        results.push({
+          text: content,
+          sender,
+          ...(msgTs !== undefined ? { timestamp: msgTs } : {}),
+        });
+      }
+    }
+    match = SYSTEM_MESSAGE_BLOCK_RE.exec(rawContent);
+  }
+  return results;
+}
+
 function parseAntigravityEntries(
   lines: readonly string[],
   collectMessages: boolean,
@@ -406,7 +452,26 @@ function parseAntigravityEntries(
           role: "user",
           text: formatMessageText(cleaned),
           ...(ts !== undefined ? { timestamp: ts } : {}),
+          attribution: "native_user",
         });
+      }
+    } else if (type === "SYSTEM_MESSAGE" && typeof obj.content === "string") {
+      const bridgeMessages = extractAgentApiBridgeMessages(obj.content, ts);
+      for (const item of bridgeMessages) {
+        count += 1;
+        if (firstUserText === undefined) firstUserText = item.text;
+        if (detectedCwd === undefined) detectedCwd = detectExistingDirFromText(item.text);
+        lastText = item.text;
+        if (item.timestamp !== undefined) lastTimestamp = item.timestamp;
+        if (collectMessages) {
+          messages.push({
+            role: "user",
+            text: formatMessageText(item.text),
+            ...(item.timestamp !== undefined ? { timestamp: item.timestamp } : {}),
+            attribution: "agentapi_bridge",
+            sender: item.sender,
+          });
+        }
       }
     } else if (type === "PLANNER_RESPONSE" && typeof obj.content === "string") {
       const cleaned = obj.content.trim();
@@ -420,6 +485,7 @@ function parseAntigravityEntries(
           role: "assistant",
           text: formatMessageText(cleaned),
           ...(ts !== undefined ? { timestamp: ts } : {}),
+          attribution: "assistant",
         });
       }
     }

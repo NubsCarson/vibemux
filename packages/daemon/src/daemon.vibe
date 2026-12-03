@@ -31,6 +31,14 @@ import {
   type AttachmentRecord,
 } from "./attachments.ts"
 import {
+  AntigravityBridgeError,
+  checkAntigravityEligibility,
+  sendAntigravityBridgeMessage,
+  type AntigravityBridgeOptions,
+  type AntigravityContinuationEligibility,
+  type AntigravityContinueResponse,
+} from "./antigravityBridge.ts"
+import {
   dispatchNotificationWebhook,
   getVibemuxConfigResponse,
   loadVibemuxConfig,
@@ -101,6 +109,18 @@ import {
 } from "./remote.ts"
 import { CorruptMachineStateError, DaemonStore } from "./store.ts"
 import {
+  SmithersAdapterError,
+  fireProjectAutomation,
+  listProjectAutomations,
+  registerProjectAutomation,
+  setProjectAutomationEnabled,
+  type AutomationFireResponse,
+  type AutomationTriggerRecord,
+  type AutomationsResponse,
+  type RegisterAutomationInput,
+  type SmithersAdapterOptions,
+} from "./smithers.ts"
+import {
   DaemonError,
   VIBE_COORDINATOR_ID,
   coreBridgeStatusToDisplay,
@@ -114,6 +134,7 @@ import {
   normalizeNodeKind,
   parseAntigravityModelTier,
   parseBootstrapTargetKind,
+  parseControlClientKind,
   parseCoordinatorBrain,
   parseSafetyPostureId,
   providerIdToCore,
@@ -125,6 +146,7 @@ import {
   type BootstrapTargetKind,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
+  type ControlClientKind,
   type ControlPlaneSnapshot,
   type CoordinatorActiveHarness,
   type CoordinatorBrain,
@@ -155,6 +177,10 @@ import {
   type SafetyPostureId,
   type SearchHit,
   type SessionCheckpointRecord,
+  type SessionControlFenceInput,
+  type SessionControlResponse,
+  type SessionControlState,
+  type SessionControlUpdateEvent,
   type SessionDiffResult,
   type SessionDisplayStatus,
   type SessionRecord,
@@ -210,6 +236,11 @@ export interface VibemuxDaemonOptions {
   readonly probeNubstackDaemon?: boolean
   readonly antigravityLsAddress?: string
   readonly antigravityCsrfToken?: string
+  readonly antigravityAgentApiPath?: string
+  readonly antigravityBridgeSocketPath?: string
+  readonly controlLeaseTtlMs?: number
+  readonly smithersBinary?: string
+  readonly smithersSchedulerStaleMs?: number
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -304,6 +335,7 @@ interface DaemonBootState {
 
 const STREAM_COALESCE_MS = 50
 const DEFAULT_CHATS_WATCH_INTERVAL_MS = 2500
+const DEFAULT_CONTROL_LEASE_TTL_MS = 15_000
 const PAIRING_TTL_MS = 5 * 60 * 1000
 const PAIRED_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const COORDINATOR_HANDOFF_MAX_CHARS = 2400
@@ -773,7 +805,15 @@ export class VibemuxDaemon {
   private readonly changeListeners = new Set<(event: DaemonChangeEvent) => void>()
   private readonly chatsUpdateListeners = new Set<(event: LocalChatsUpdateEvent) => void>()
   private readonly coordinatorUpdateListeners = new Set<(event: CoordinatorUpdateEvent) => void>()
+  private readonly controlUpdateListeners = new Set<(event: SessionControlUpdateEvent) => void>()
   private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
+  private readonly sessionControls = new Map<string, SessionControlState>()
+  private readonly sessionStreamClients = new Map<string, Map<string, number>>()
+  private readonly antigravityContinueInFlight = new Map<
+    string,
+    { readonly conversationId: string; readonly promise: Promise<AntigravityContinueResponse> }
+  >()
+  private controlLeaseSweeperFiber: Fiber.Fiber<void, never> | null = null
   private harnessesCache: HarnessInfo[]
   private harnessProbeFiber: Fiber.Fiber<void, never> | null = null
   private chatsWatcherFiber: Fiber.Fiber<void, never> | null = null
@@ -794,6 +834,11 @@ export class VibemuxDaemon {
   private readonly probeNubstackDaemon: boolean | undefined
   private readonly antigravityLsAddress: string | undefined
   private readonly antigravityCsrfToken: string | undefined
+  private readonly antigravityAgentApiPath: string | undefined
+  private readonly antigravityBridgeSocketPath: string | undefined
+  private readonly controlLeaseTtlMs: number
+  private readonly smithersBinary: string | undefined
+  private readonly smithersSchedulerStaleMs: number | undefined
   private shuttingDown = false
   private lastQuotaClockMs: number
 
@@ -816,6 +861,11 @@ export class VibemuxDaemon {
     this.probeNubstackDaemon = options.probeNubstackDaemon
     this.antigravityLsAddress = options.antigravityLsAddress
     this.antigravityCsrfToken = options.antigravityCsrfToken
+    this.antigravityAgentApiPath = options.antigravityAgentApiPath
+    this.antigravityBridgeSocketPath = options.antigravityBridgeSocketPath
+    this.controlLeaseTtlMs = Math.max(50, Math.floor(options.controlLeaseTtlMs ?? DEFAULT_CONTROL_LEASE_TTL_MS))
+    this.smithersBinary = options.smithersBinary
+    this.smithersSchedulerStaleMs = options.smithersSchedulerStaleMs
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.checkpointsDir = boot.checkpointsDir
@@ -901,6 +951,468 @@ export class VibemuxDaemon {
     return () => {
       this.coordinatorUpdateListeners.delete(listener)
     }
+  }
+
+  subscribeControlUpdates(listener: (event: SessionControlUpdateEvent) => void): () => void {
+    this.controlUpdateListeners.add(listener)
+    return () => {
+      this.controlUpdateListeners.delete(listener)
+    }
+  }
+
+  private emitControlUpdate(sessionId: string, control: SessionControlState, reason?: string): void {
+    const payload: SessionControlUpdateEvent = {
+      sessionId,
+      control,
+      ...(reason !== undefined ? { reason } : {}),
+      ts: Date.now(),
+    }
+    for (const listener of this.controlUpdateListeners) {
+      listener(payload)
+    }
+    this.emitChange("control.update", sessionId)
+  }
+
+  private isRemoteControllerKind(kind: ControlClientKind | null): boolean {
+    return kind === "ios" || kind === "web"
+  }
+
+  private getOrInitControlState(sessionId: string): SessionControlState {
+    const existing = this.sessionControls.get(sessionId)
+    if (existing) {
+      return this.expireStaleControlIfNeeded(sessionId, existing)
+    }
+    const spec = this.spawnSpecs.get(sessionId)
+    const dims = clampTerminalDimensions(spec?.cols ?? 120, spec?.rows ?? 30)
+    const initial: SessionControlState = {
+      epoch: 1,
+      hostCols: dims.cols,
+      hostRows: dims.rows,
+      activeCols: dims.cols,
+      activeRows: dims.rows,
+      controllerClientId: null,
+      controllerKind: null,
+      controllerLabel: null,
+      acquiredAt: null,
+      lastHeartbeatAt: null,
+      leaseTtlMs: this.controlLeaseTtlMs,
+    }
+    this.sessionControls.set(sessionId, initial)
+    return initial
+  }
+
+  private restoreHostPtyDimensions(sessionId: string, hostCols: number, hostRows: number): void {
+    const prevSpec = this.spawnSpecs.get(sessionId)
+    if (prevSpec) {
+      this.spawnSpecs.set(sessionId, { ...prevSpec, cols: hostCols, rows: hostRows })
+    }
+    const handle = this.ptys.get(sessionId)
+    if (handle && handle.isAlive()) {
+      handle.resize(hostCols, hostRows)
+    }
+  }
+
+  private releaseControlInternal(sessionId: string, prev: SessionControlState, reason: string): SessionControlState {
+    const next: SessionControlState = {
+      epoch: prev.epoch + 1,
+      hostCols: prev.hostCols,
+      hostRows: prev.hostRows,
+      activeCols: prev.hostCols,
+      activeRows: prev.hostRows,
+      controllerClientId: null,
+      controllerKind: null,
+      controllerLabel: null,
+      acquiredAt: null,
+      lastHeartbeatAt: null,
+      leaseTtlMs: this.controlLeaseTtlMs,
+    }
+    this.sessionControls.set(sessionId, next)
+    this.restoreHostPtyDimensions(sessionId, next.hostCols, next.hostRows)
+    this.emitControlUpdate(sessionId, next, reason)
+    this.maybeStopControlLeaseSweeper()
+    return next
+  }
+
+  private expireStaleControlIfNeeded(sessionId: string, state: SessionControlState, now = Date.now()): SessionControlState {
+    if (
+      state.controllerClientId !== null &&
+      state.lastHeartbeatAt !== null &&
+      now - state.lastHeartbeatAt > state.leaseTtlMs
+    ) {
+      return this.releaseControlInternal(sessionId, state, "lease_expired")
+    }
+    return state
+  }
+
+  private hasActiveControlledSession(): boolean {
+    for (const state of this.sessionControls.values()) {
+      if (state.controllerClientId !== null) return true
+    }
+    return false
+  }
+
+  private ensureControlLeaseSweeper(): void {
+    if (this.controlLeaseSweeperFiber !== null || this.shuttingDown) return
+    const intervalMs = Math.min(500, Math.max(25, Math.floor(this.controlLeaseTtlMs / 3)))
+    this.controlLeaseSweeperFiber = runFork(
+      Effect.forever(
+        effect {
+          try sleep(Duration.millis(intervalMs))
+          this.sweepExpiredControlLeases()
+        },
+      ),
+    )
+  }
+
+  private maybeStopControlLeaseSweeper(): void {
+    if (this.controlLeaseSweeperFiber === null) return
+    if (this.hasActiveControlledSession()) return
+    const fiber = this.controlLeaseSweeperFiber
+    this.controlLeaseSweeperFiber = null
+    runFork(Fiber.interrupt(fiber))
+  }
+
+  private sweepExpiredControlLeases(): void {
+    if (this.shuttingDown || this.store.isClosed()) return
+    const now = Date.now()
+    for (const [sessionId, state] of [...this.sessionControls.entries()]) {
+      this.expireStaleControlIfNeeded(sessionId, state, now)
+    }
+    this.maybeStopControlLeaseSweeper()
+  }
+
+  registerSessionStreamClient(sessionId: string, clientIdRaw?: string): () => void {
+    const clientId = clientIdRaw?.trim() ?? ""
+    if (clientId.length === 0) {
+      return () => undefined
+    }
+    let sessionMap = this.sessionStreamClients.get(sessionId)
+    if (!sessionMap) {
+      sessionMap = new Map<string, number>()
+      this.sessionStreamClients.set(sessionId, sessionMap)
+    }
+    sessionMap.set(clientId, (sessionMap.get(clientId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const currentMap = this.sessionStreamClients.get(sessionId)
+      if (!currentMap) return
+      const prevCount = currentMap.get(clientId) ?? 0
+      if (prevCount <= 1) {
+        currentMap.delete(clientId)
+        if (currentMap.size === 0) {
+          this.sessionStreamClients.delete(sessionId)
+        }
+        const control = this.sessionControls.get(sessionId)
+        if (
+          !this.shuttingDown &&
+          control &&
+          control.controllerClientId === clientId &&
+          this.isRemoteControllerKind(control.controllerKind)
+        ) {
+          this.releaseControlInternal(sessionId, control, "stream_disconnected")
+        }
+      } else {
+        currentMap.set(clientId, prevCount - 1)
+      }
+    }
+  }
+
+  private effect assertControlFenceEffect(sessionId: string, fence?: SessionControlFenceInput): SessionControlState!DaemonError {
+    const state = this.getOrInitControlState(sessionId)
+    if (!fence) {
+      if (this.isRemoteControllerKind(state.controllerKind)) {
+        throw new DaemonError({
+          status: 409,
+          code: "CONTROL_HELD_BY_OTHER",
+          message: `Session "${sessionId}" is currently controlled by ${state.controllerLabel ?? state.controllerKind ?? "remote client"}; reclaim control first`,
+        })
+      }
+      return state
+    }
+    if (fence.role === "watch") {
+      throw new DaemonError({
+        status: 409,
+        code: "WATCH_MODE_READ_ONLY",
+        message: "Watch mode is read-only; take over control before resizing or sending input",
+      })
+    }
+    if (fence.controlEpoch !== undefined && fence.controlEpoch !== state.epoch) {
+      throw new DaemonError({
+        status: 409,
+        code: "STALE_CONTROL_EPOCH",
+        message: `Stale control epoch ${String(fence.controlEpoch)} (current epoch is ${String(state.epoch)})`,
+      })
+    }
+    if (fence.clientKind === "ios") {
+      const matchesController =
+        state.controllerKind === "ios" &&
+        fence.clientId !== undefined &&
+        fence.clientId.length > 0 &&
+        state.controllerClientId === fence.clientId &&
+        fence.controlEpoch === state.epoch
+      if (!matchesController) {
+        throw new DaemonError({
+          status: 409,
+          code: "CONTROL_REQUIRED",
+          message: "iOS client must explicitly take over control before resizing or sending input",
+        })
+      }
+    }
+    if (this.isRemoteControllerKind(state.controllerKind)) {
+      if (!fence.clientId || fence.clientId !== state.controllerClientId) {
+        throw new DaemonError({
+          status: 409,
+          code: "CONTROL_HELD_BY_OTHER",
+          message: `Session "${sessionId}" is currently controlled by ${state.controllerLabel ?? state.controllerKind ?? "remote client"}; reclaim control first`,
+        })
+      }
+    }
+    if (state.controllerClientId !== null && fence.clientId === state.controllerClientId) {
+      const refreshed: SessionControlState = { ...state, lastHeartbeatAt: Date.now() }
+      this.sessionControls.set(sessionId, refreshed)
+      return refreshed
+    }
+    return state
+  }
+
+  effect getSessionControlEffect(sessionId: string): SessionControlResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const control = this.getOrInitControlState(sessionId)
+    return { ok: true, sessionId, control }
+  }
+
+  async getSessionControl(sessionId: string): Promise<SessionControlResponse> {
+    return runDaemonPromise(this.getSessionControlEffect(sessionId))
+  }
+
+  effect takeOverSessionControlEffect(
+    sessionId: string,
+    input: {
+      readonly clientId: string
+      readonly clientKind: string
+      readonly label?: string
+      readonly cols?: number
+      readonly rows?: number
+    },
+  ): SessionControlResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (existing.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
+    }
+    const clientId = input.clientId.trim()
+    if (clientId.length === 0 || clientId.length > 128) {
+      throw new DaemonError({ status: 400, code: "INVALID_CLIENT_ID", message: "clientId is required (1-128 chars)" })
+    }
+    const clientKind = parseControlClientKind(input.clientKind)
+    if (clientKind === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CLIENT_KIND",
+        message: `Unsupported clientKind ${JSON.stringify(input.clientKind)}; expected mac, ios, web, or cli`,
+      })
+    }
+    const prev = this.getOrInitControlState(sessionId)
+    const now = Date.now()
+    const hasDims = input.cols !== undefined && input.rows !== undefined
+    const clamped = hasDims ? try runSyncStep(() => clampTerminalDimensions(input.cols!, input.rows!)) : undefined
+    const isRemote = this.isRemoteControllerKind(clientKind)
+
+    const hostCols = isRemote ? prev.hostCols : (clamped?.cols ?? prev.hostCols)
+    const hostRows = isRemote ? prev.hostRows : (clamped?.rows ?? prev.hostRows)
+    const activeCols = clamped?.cols ?? (isRemote ? prev.activeCols : hostCols)
+    const activeRows = clamped?.rows ?? (isRemote ? prev.activeRows : hostRows)
+    const defaultLabel = clientKind === "ios" ? "iPhone" : clientKind === "web" ? "Web" : clientKind === "cli" ? "CLI" : "Mac"
+    const label = input.label?.trim().slice(0, 80) || defaultLabel
+
+    const next: SessionControlState = {
+      epoch: prev.epoch + 1,
+      hostCols,
+      hostRows,
+      activeCols,
+      activeRows,
+      controllerClientId: clientId,
+      controllerKind: clientKind,
+      controllerLabel: label,
+      acquiredAt: now,
+      lastHeartbeatAt: now,
+      leaseTtlMs: this.controlLeaseTtlMs,
+    }
+    this.sessionControls.set(sessionId, next)
+
+    if (clamped !== undefined || activeCols !== prev.activeCols || activeRows !== prev.activeRows) {
+      if (!isRemote) {
+        const prevSpec = this.spawnSpecs.get(sessionId) ?? { permissionMode: existing.permissionMode }
+        this.spawnSpecs.set(sessionId, { ...prevSpec, cols: hostCols, rows: hostRows })
+      }
+      const handle = this.ptys.get(sessionId)
+      if (handle && handle.isAlive()) {
+        handle.resize(activeCols, activeRows)
+      }
+    }
+
+    this.ensureControlLeaseSweeper()
+    this.emitControlUpdate(sessionId, next, "takeover")
+    return { ok: true, sessionId, control: next }
+  }
+
+  async takeOverSessionControl(
+    sessionId: string,
+    input: {
+      readonly clientId: string
+      readonly clientKind: string
+      readonly label?: string
+      readonly cols?: number
+      readonly rows?: number
+    },
+  ): Promise<SessionControlResponse> {
+    return runDaemonPromise(this.takeOverSessionControlEffect(sessionId, input))
+  }
+
+  effect heartbeatSessionControlEffect(
+    sessionId: string,
+    input: { readonly clientId: string; readonly controlEpoch: number },
+  ): SessionControlResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const clientId = input.clientId.trim()
+    if (clientId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_CLIENT_ID", message: "clientId is required" })
+    }
+    const state = this.getOrInitControlState(sessionId)
+    if (state.controllerClientId !== clientId || state.epoch !== input.controlEpoch) {
+      throw new DaemonError({
+        status: 409,
+        code: "STALE_CONTROL_EPOCH",
+        message: `Control heartbeat rejected: epoch ${String(input.controlEpoch)} / client "${clientId}" does not match active lease (epoch ${String(state.epoch)})`,
+      })
+    }
+    const next: SessionControlState = {
+      ...state,
+      lastHeartbeatAt: Date.now(),
+    }
+    this.sessionControls.set(sessionId, next)
+    return { ok: true, sessionId, control: next }
+  }
+
+  async heartbeatSessionControl(
+    sessionId: string,
+    input: { readonly clientId: string; readonly controlEpoch: number },
+  ): Promise<SessionControlResponse> {
+    return runDaemonPromise(this.heartbeatSessionControlEffect(sessionId, input))
+  }
+
+  effect releaseSessionControlEffect(
+    sessionId: string,
+    input: { readonly clientId: string; readonly controlEpoch?: number },
+  ): SessionControlResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const clientId = input.clientId.trim()
+    if (clientId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_CLIENT_ID", message: "clientId is required" })
+    }
+    const state = this.getOrInitControlState(sessionId)
+    if (input.controlEpoch !== undefined && input.controlEpoch !== state.epoch) {
+      throw new DaemonError({
+        status: 409,
+        code: "STALE_CONTROL_EPOCH",
+        message: `Release rejected: stale control epoch ${String(input.controlEpoch)} (current epoch is ${String(state.epoch)})`,
+      })
+    }
+    if (state.controllerClientId !== null && state.controllerClientId !== clientId) {
+      throw new DaemonError({
+        status: 409,
+        code: "CONTROL_HELD_BY_OTHER",
+        message: `Release rejected: session "${sessionId}" is controlled by another client`,
+      })
+    }
+    if (state.controllerClientId === null) {
+      return { ok: true, sessionId, control: state }
+    }
+    const next = this.releaseControlInternal(sessionId, state, "released")
+    return { ok: true, sessionId, control: next }
+  }
+
+  async releaseSessionControl(
+    sessionId: string,
+    input: { readonly clientId: string; readonly controlEpoch?: number },
+  ): Promise<SessionControlResponse> {
+    return runDaemonPromise(this.releaseSessionControlEffect(sessionId, input))
+  }
+
+  effect reclaimSessionControlEffect(
+    sessionId: string,
+    input?: {
+      readonly clientId?: string
+      readonly clientKind?: string
+      readonly label?: string
+      readonly cols?: number
+      readonly rows?: number
+    },
+  ): SessionControlResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (input?.clientKind !== undefined && input.clientKind.trim().length > 0) {
+      const parsedKind = parseControlClientKind(input.clientKind)
+      if (parsedKind !== "mac" && parsedKind !== "cli") {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_CLIENT_KIND",
+          message: `Reclaim clientKind must be "mac" or "cli", got ${JSON.stringify(input.clientKind)}`,
+        })
+      }
+    }
+    const prev = this.getOrInitControlState(sessionId)
+    const hasDims = input?.cols !== undefined && input?.rows !== undefined
+    const clamped = hasDims ? try runSyncStep(() => clampTerminalDimensions(input!.cols!, input!.rows!)) : undefined
+    const hostCols = clamped?.cols ?? prev.hostCols
+    const hostRows = clamped?.rows ?? prev.hostRows
+
+    const next: SessionControlState = {
+      epoch: prev.epoch + 1,
+      hostCols,
+      hostRows,
+      activeCols: hostCols,
+      activeRows: hostRows,
+      controllerClientId: null,
+      controllerKind: null,
+      controllerLabel: null,
+      acquiredAt: null,
+      lastHeartbeatAt: null,
+      leaseTtlMs: this.controlLeaseTtlMs,
+    }
+    this.sessionControls.set(sessionId, next)
+    this.restoreHostPtyDimensions(sessionId, hostCols, hostRows)
+    this.emitControlUpdate(sessionId, next, "reclaimed")
+    this.maybeStopControlLeaseSweeper()
+    return { ok: true, sessionId, control: next }
+  }
+
+  async reclaimSessionControl(
+    sessionId: string,
+    input?: {
+      readonly clientId?: string
+      readonly clientKind?: string
+      readonly label?: string
+      readonly cols?: number
+      readonly rows?: number
+    },
+  ): Promise<SessionControlResponse> {
+    return runDaemonPromise(this.reclaimSessionControlEffect(sessionId, input))
   }
 
   private startChatsWatcher(): void {
@@ -1074,7 +1586,8 @@ export class VibemuxDaemon {
       ? live.getRecentOutput(8192)
       : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
     const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
-    return { ...session, alive, recentOutput, queuedPrompts }
+    const control = this.getOrInitControlState(session.id)
+    return { ...session, alive, recentOutput, queuedPrompts, control }
   }
 
   effect listSessionRecordsEffect(): SessionRecord[]!DaemonError {
@@ -1087,7 +1600,8 @@ export class VibemuxDaemon {
         ? live.getRecentOutput(8192)
         : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
       const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
-      out.push({ ...session, alive, recentOutput, queuedPrompts })
+      const control = this.getOrInitControlState(session.id)
+      out.push({ ...session, alive, recentOutput, queuedPrompts, control })
     }
     return out
   }
@@ -1514,6 +2028,20 @@ export class VibemuxDaemon {
       rows: input.rows,
     }
     this.spawnSpecs.set(sessionId, spec)
+    const initDims = try runSyncStep(() => clampTerminalDimensions(input.cols ?? 120, input.rows ?? 30))
+    this.sessionControls.set(sessionId, {
+      epoch: 1,
+      hostCols: initDims.cols,
+      hostRows: initDims.rows,
+      activeCols: initDims.cols,
+      activeRows: initDims.rows,
+      controllerClientId: null,
+      controllerKind: null,
+      controllerLabel: null,
+      acquiredAt: null,
+      lastHeartbeatAt: null,
+      leaseTtlMs: this.controlLeaseTtlMs,
+    })
     try this.attachLivePtyEffect(sessionId, project.id, harness, worktreePath, account, spec)
     this.emitChange("session.spawn", sessionId)
 
@@ -1800,6 +2328,8 @@ export class VibemuxDaemon {
       readonly fromAgent?: string
       readonly mode?: string
       readonly actor?: Bridge.BridgeActor
+      readonly controlFence?: SessionControlFenceInput
+      readonly bypassControlFence?: boolean
     },
   ): {
     readonly routedToSessionId?: string
@@ -1814,6 +2344,9 @@ export class VibemuxDaemon {
     }
     if (session.archived) {
       throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived; reopen it before sending` })
+    }
+    if (!input.bypassControlFence) {
+      try this.assertControlFenceEffect(sessionId, input.controlFence)
     }
 
     const isRawMode = typeof input.mode === "string" && input.mode.trim().toLowerCase() === "raw"
@@ -1967,6 +2500,8 @@ export class VibemuxDaemon {
       readonly fromAgent?: string
       readonly mode?: string
       readonly actor?: Bridge.BridgeActor
+      readonly controlFence?: SessionControlFenceInput
+      readonly bypassControlFence?: boolean
     },
   ): Promise<{
     readonly routedToSessionId?: string
@@ -1981,7 +2516,7 @@ export class VibemuxDaemon {
   private effect drainNextQueuedPromptEffect(sessionId: string): void!DaemonError {
     const next = try runSyncStep(() => this.store.popNextQueuedPrompt(sessionId))
     if (!next) return
-    try this.sendToSessionEffect(sessionId, { text: next.text, submit: true, mode: "immediate" })
+    try this.sendToSessionEffect(sessionId, { text: next.text, submit: true, mode: "immediate", bypassControlFence: true })
     this.emitChange("session.queue.drain", sessionId)
   }
 
@@ -2226,14 +2761,27 @@ export class VibemuxDaemon {
     sessionId: string,
     cols: number,
     rows: number,
+    controlFence?: SessionControlFenceInput,
   ): { readonly ok: true; readonly cols: number; readonly rows: number }!DaemonError {
     const existing = try runSyncStep(() => this.store.getSession(sessionId))
     if (!existing) {
       throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
     }
+    const controlState = try this.assertControlFenceEffect(sessionId, controlFence)
     const clamped = try runSyncStep(() => clampTerminalDimensions(cols, rows))
-    const prevSpec = this.spawnSpecs.get(sessionId) ?? { permissionMode: existing.permissionMode }
-    this.spawnSpecs.set(sessionId, { ...prevSpec, cols: clamped.cols, rows: clamped.rows })
+    const isRemoteActive = this.isRemoteControllerKind(controlState.controllerKind)
+    const nextControl: SessionControlState = {
+      ...controlState,
+      hostCols: isRemoteActive ? controlState.hostCols : clamped.cols,
+      hostRows: isRemoteActive ? controlState.hostRows : clamped.rows,
+      activeCols: clamped.cols,
+      activeRows: clamped.rows,
+    }
+    this.sessionControls.set(sessionId, nextControl)
+    if (!isRemoteActive) {
+      const prevSpec = this.spawnSpecs.get(sessionId) ?? { permissionMode: existing.permissionMode }
+      this.spawnSpecs.set(sessionId, { ...prevSpec, cols: clamped.cols, rows: clamped.rows })
+    }
     const handle = this.ptys.get(sessionId)
     if (handle) {
       handle.resize(clamped.cols, clamped.rows)
@@ -2241,8 +2789,13 @@ export class VibemuxDaemon {
     return { ok: true, cols: clamped.cols, rows: clamped.rows }
   }
 
-  async resizeSession(sessionId: string, cols: number, rows: number): Promise<{ readonly ok: true; readonly cols: number; readonly rows: number }> {
-    return runDaemonPromise(this.resizeSessionEffect(sessionId, cols, rows))
+  async resizeSession(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    controlFence?: SessionControlFenceInput,
+  ): Promise<{ readonly ok: true; readonly cols: number; readonly rows: number }> {
+    return runDaemonPromise(this.resizeSessionEffect(sessionId, cols, rows, controlFence))
   }
 
   effect saveSessionAttachmentEffect(
@@ -2461,6 +3014,7 @@ export class VibemuxDaemon {
   effect sendKeyToSessionEffect(
     sessionId: string,
     key: string,
+    controlFence?: SessionControlFenceInput,
   ): { readonly sessionId: string; readonly key: string; readonly sent: true }!DaemonError {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) {
@@ -2469,6 +3023,7 @@ export class VibemuxDaemon {
     if (session.archived) {
       throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
     }
+    try this.assertControlFenceEffect(sessionId, controlFence)
     if (!isValidTerminalKey(key)) {
       throw new DaemonError({ status: 400, code: "INVALID_KEY", message: `Unsupported terminal key: ${JSON.stringify(key)}` })
     }
@@ -2481,8 +3036,12 @@ export class VibemuxDaemon {
     return { sessionId, key, sent: true }
   }
 
-  async sendKeyToSession(sessionId: string, key: string): Promise<{ readonly sessionId: string; readonly key: string; readonly sent: true }> {
-    return runDaemonPromise(this.sendKeyToSessionEffect(sessionId, key))
+  async sendKeyToSession(
+    sessionId: string,
+    key: string,
+    controlFence?: SessionControlFenceInput,
+  ): Promise<{ readonly sessionId: string; readonly key: string; readonly sent: true }> {
+    return runDaemonPromise(this.sendKeyToSessionEffect(sessionId, key, controlFence))
   }
 
   effect captureSessionEffect(
@@ -4319,6 +4878,387 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.discoverLocalChatsEffect(input))
   }
 
+  private buildAntigravityBridgeOptions(): AntigravityBridgeOptions {
+    const hasExplicitDirect = this.antigravityLsAddress !== undefined || this.antigravityCsrfToken !== undefined
+    const isolateEnvForTestHome = !hasExplicitDirect && this.homeDir !== undefined
+    return {
+      ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+      accountHost: this.localDeviceName(),
+      ...(this.antigravityAgentApiPath !== undefined ? { agentApiPath: this.antigravityAgentApiPath } : {}),
+      ...(this.antigravityBridgeSocketPath !== undefined ? { bridgeSocketPath: this.antigravityBridgeSocketPath } : {}),
+      ...(hasExplicitDirect
+        ? {
+            ...(this.antigravityLsAddress !== undefined ? { antigravityLsAddress: this.antigravityLsAddress } : {}),
+            ...(this.antigravityCsrfToken !== undefined ? { antigravityCsrfToken: this.antigravityCsrfToken } : {}),
+          }
+        : isolateEnvForTestHome
+          ? { antigravityLsAddress: "", antigravityCsrfToken: "" }
+          : {}),
+    }
+  }
+
+  private buildSmithersOptions(): SmithersAdapterOptions {
+    return {
+      ...(this.smithersBinary !== undefined ? { smithersBinary: this.smithersBinary } : {}),
+      ...(this.smithersSchedulerStaleMs !== undefined ? { schedulerStaleMs: this.smithersSchedulerStaleMs } : {}),
+    }
+  }
+
+  effect getAntigravityEligibilityEffect(conversationIdRaw: string): AntigravityContinuationEligibility!DaemonError {
+    const conversationId = conversationIdRaw.trim()
+    if (!isValidDiscoveredChatId(conversationId)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CHAT_ID",
+        message: `Invalid Antigravity conversation ID: ${JSON.stringify(conversationIdRaw)}`,
+      })
+    }
+    const bridgeOptions = try runSyncStep(() => this.buildAntigravityBridgeOptions())
+    return try runAsyncStep(() => checkAntigravityEligibility(conversationId, bridgeOptions))
+  }
+
+  async getAntigravityEligibility(conversationId: string): Promise<AntigravityContinuationEligibility> {
+    return runDaemonPromise(this.getAntigravityEligibilityEffect(conversationId))
+  }
+
+  private startAntigravityContinuePromise(
+    conversationId: string,
+    idempotencyKey: string,
+    text: string,
+    title: string | undefined,
+    allowWhileActive: boolean,
+    bridgeOptions: AntigravityBridgeOptions,
+  ): Promise<AntigravityContinueResponse> {
+    const promise = (async (): Promise<AntigravityContinueResponse> => {
+      const eligibility = await checkAntigravityEligibility(conversationId, bridgeOptions)
+      if (!eligibility.eligible) {
+        const status = eligibility.bridgeMode === "unavailable" ? 503 : 409
+        const code = eligibility.bridgeMode === "unavailable" ? "ANTIGRAVITY_UNAVAILABLE" : "CONTINUATION_INELIGIBLE"
+        throw new DaemonError({
+          status,
+          code,
+          message: eligibility.reason ?? `Conversation "${conversationId}" is not eligible for same-ID continuation`,
+        })
+      }
+      if (eligibility.turnActive && !allowWhileActive) {
+        const activeRunState = eligibility.runState ?? "RUN_STATE_RUNNING"
+        throw new DaemonError({
+          status: 409,
+          code: "TURN_IN_PROGRESS",
+          message: `Conversation "${conversationId}" currently has an active turn in progress (${activeRunState})`,
+          details: { runState: activeRunState },
+        })
+      }
+      let sent: { readonly sentAt: number; readonly bridgeMode: "direct_env" | "sidecar_socket" }
+      try {
+        sent = await sendAntigravityBridgeMessage(
+          {
+            conversationId,
+            content: text,
+            ...(title !== undefined ? { title } : {}),
+          },
+          bridgeOptions,
+        )
+      } catch (error: unknown) {
+        if (error instanceof AntigravityBridgeError) {
+          throw new DaemonError({
+            status: error.status,
+            code: error.code,
+            message: error.message,
+            ...(error.runState !== undefined ? { details: { runState: error.runState } } : {}),
+          })
+        }
+        throw new DaemonError({
+          status: 503,
+          code: "ANTIGRAVITY_SEND_FAILED",
+          message: safeMessage(error),
+        })
+      }
+      const rootConversationId = eligibility.rootConversationId ?? conversationId
+      const queuedWhileActive = eligibility.turnActive
+      this.store.runInTransaction(() => {
+        this.store.saveAntigravityContinueReceipt({
+          idempotencyKey,
+          conversationId,
+          rootConversationId,
+          queuedWhileActive,
+          sentAt: sent.sentAt,
+        })
+        this.store.appendAudit(
+          "chats.antigravity.continue",
+          `Continued Antigravity conversation ${conversationId} via ${sent.bridgeMode}`,
+        )
+      })
+      this.emitLocalChatsUpdate()
+      this.emitChange("chats.continue", conversationId)
+      return {
+        ok: true,
+        conversationId,
+        rootConversationId,
+        deliveryMechanism: "agentapi_send_message",
+        attributionMode: "system_message_bridge",
+        idempotencyKey,
+        deduplicated: false,
+        queuedWhileActive,
+        sentAt: sent.sentAt,
+      }
+    })()
+    this.antigravityContinueInFlight.set(idempotencyKey, { conversationId, promise })
+    return promise
+  }
+
+  effect continueAntigravityChatEffect(
+    conversationIdRaw: string,
+    input: {
+      readonly text: string
+      readonly idempotencyKey: string
+      readonly title?: string
+      readonly allowWhileActive?: boolean
+    },
+  ): AntigravityContinueResponse!DaemonError {
+    const conversationId = conversationIdRaw.trim()
+    if (!isValidDiscoveredChatId(conversationId)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_CHAT_ID",
+        message: `Invalid Antigravity conversation ID: ${JSON.stringify(conversationIdRaw)}`,
+      })
+    }
+    const text = typeof input.text === "string" ? input.text.trim() : ""
+    if (text.length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "text is required to continue an Antigravity conversation",
+      })
+    }
+    const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : ""
+    if (idempotencyKey.length === 0 || idempotencyKey.length > 256) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "idempotencyKey is required (1-256 characters)",
+      })
+    }
+
+    const existingReceipt = try runSyncStep(() => this.store.getAntigravityContinueReceipt(idempotencyKey))
+    if (existingReceipt) {
+      if (existingReceipt.conversationId !== conversationId) {
+        throw new DaemonError({
+          status: 409,
+          code: "IDEMPOTENCY_CONFLICT",
+          message: `Idempotency key "${idempotencyKey}" was already used for conversation "${existingReceipt.conversationId}"`,
+        })
+      }
+      return {
+        ok: true,
+        conversationId: existingReceipt.conversationId,
+        rootConversationId: existingReceipt.rootConversationId,
+        deliveryMechanism: "agentapi_send_message",
+        attributionMode: "system_message_bridge",
+        idempotencyKey: existingReceipt.idempotencyKey,
+        deduplicated: true,
+        queuedWhileActive: existingReceipt.queuedWhileActive,
+        sentAt: existingReceipt.sentAt,
+      }
+    }
+
+    const inFlight = this.antigravityContinueInFlight.get(idempotencyKey)
+    if (inFlight) {
+      if (inFlight.conversationId !== conversationId) {
+        throw new DaemonError({
+          status: 409,
+          code: "IDEMPOTENCY_CONFLICT",
+          message: `Idempotency key "${idempotencyKey}" is already in flight for conversation "${inFlight.conversationId}"`,
+        })
+      }
+      const awaited = try Effect.tryPromise({
+        try: () => inFlight.promise,
+        catch: (error) =>
+          error instanceof DaemonError
+            ? error
+            : new DaemonError({ status: 503, code: "ANTIGRAVITY_SEND_FAILED", message: safeMessage(error) }),
+      })
+      return {
+        ...awaited,
+        deduplicated: true,
+      }
+    }
+
+    const allowWhileActive = input.allowWhileActive === true
+    const bridgeOptions = try runSyncStep(() => this.buildAntigravityBridgeOptions())
+    const executePromise = try runSyncStep(() =>
+      this.startAntigravityContinuePromise(
+        conversationId,
+        idempotencyKey,
+        text,
+        input.title,
+        allowWhileActive,
+        bridgeOptions,
+      ),
+    )
+    return try Effect.ensuring(
+      Effect.tryPromise({
+        try: () => executePromise,
+        catch: (error) =>
+          error instanceof DaemonError
+            ? error
+            : new DaemonError({ status: 503, code: "ANTIGRAVITY_SEND_FAILED", message: safeMessage(error) }),
+      }),
+      sync(() => {
+        this.antigravityContinueInFlight.delete(idempotencyKey)
+      }),
+    )
+  }
+
+  async continueAntigravityChat(
+    conversationId: string,
+    input: {
+      readonly text: string
+      readonly idempotencyKey: string
+      readonly title?: string
+      readonly allowWhileActive?: boolean
+    },
+  ): Promise<AntigravityContinueResponse> {
+    return runDaemonPromise(this.continueAntigravityChatEffect(conversationId, input))
+  }
+
+  private effect resolveAutomationProjectEffect(projectIdRaw: string | undefined): ProjectRecord!DaemonError {
+    const projectId = (projectIdRaw ?? "").trim()
+    if (projectId.length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "PROJECT_REQUIRED",
+        message: "An explicit projectId is required for automations",
+      })
+    }
+    const project = try runSyncStep(() => this.store.getProject(projectId))
+    if (!project) {
+      throw new DaemonError({
+        status: 404,
+        code: "PROJECT_NOT_FOUND",
+        message: `Project "${projectId}" not found`,
+      })
+    }
+    return project
+  }
+
+  effect getProjectAutomationsEffect(projectIdRaw: string | undefined): AutomationsResponse!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectIdRaw)
+    const smOptions = this.buildSmithersOptions()
+    return try Effect.tryPromise({
+      try: () => listProjectAutomations(project.id, project.rootPath, smOptions),
+      catch: (error) =>
+        error instanceof SmithersAdapterError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 502, code: "SMITHERS_ERROR", message: safeMessage(error) }),
+    })
+  }
+
+  async getProjectAutomations(projectId: string | undefined): Promise<AutomationsResponse> {
+    return runDaemonPromise(this.getProjectAutomationsEffect(projectId))
+  }
+
+  effect registerProjectAutomationEffect(
+    projectIdRaw: string | undefined,
+    input: RegisterAutomationInput,
+  ): { readonly ok: true; readonly projectId: string; readonly trigger: AutomationTriggerRecord }!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectIdRaw)
+    const smOptions = this.buildSmithersOptions()
+    const trigger = try Effect.tryPromise({
+      try: () => registerProjectAutomation(project.rootPath, input, smOptions),
+      catch: (error) =>
+        error instanceof SmithersAdapterError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 502, code: "SMITHERS_ERROR", message: safeMessage(error) }),
+    })
+    try runSyncStep(() => {
+      this.store.appendAudit(
+        "automations.register",
+        `Registered automation ${trigger.id} (${trigger.flowId}, enabled=${String(trigger.enabled)}) in project ${project.id}`,
+      )
+    })
+    this.emitChange("automations.update")
+    return { ok: true, projectId: project.id, trigger }
+  }
+
+  async registerProjectAutomation(
+    projectId: string | undefined,
+    input: RegisterAutomationInput,
+  ): Promise<{ readonly ok: true; readonly projectId: string; readonly trigger: AutomationTriggerRecord }> {
+    return runDaemonPromise(this.registerProjectAutomationEffect(projectId, input))
+  }
+
+  effect setProjectAutomationEnabledEffect(
+    projectIdRaw: string | undefined,
+    triggerId: string,
+    enabled: boolean,
+  ): { readonly ok: true; readonly projectId: string; readonly trigger: AutomationTriggerRecord }!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectIdRaw)
+    const smOptions = this.buildSmithersOptions()
+    const trigger = try Effect.tryPromise({
+      try: () => setProjectAutomationEnabled(project.rootPath, triggerId, enabled, smOptions),
+      catch: (error) =>
+        error instanceof SmithersAdapterError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 502, code: "SMITHERS_ERROR", message: safeMessage(error) }),
+    })
+    try runSyncStep(() => {
+      this.store.appendAudit(
+        enabled ? "automations.resume" : "automations.pause",
+        `${enabled ? "Resumed" : "Paused"} automation ${trigger.id} in project ${project.id}`,
+      )
+    })
+    this.emitChange("automations.update")
+    return { ok: true, projectId: project.id, trigger }
+  }
+
+  async pauseProjectAutomation(
+    projectId: string | undefined,
+    triggerId: string,
+  ): Promise<{ readonly ok: true; readonly projectId: string; readonly trigger: AutomationTriggerRecord }> {
+    return runDaemonPromise(this.setProjectAutomationEnabledEffect(projectId, triggerId, false))
+  }
+
+  async resumeProjectAutomation(
+    projectId: string | undefined,
+    triggerId: string,
+  ): Promise<{ readonly ok: true; readonly projectId: string; readonly trigger: AutomationTriggerRecord }> {
+    return runDaemonPromise(this.setProjectAutomationEnabledEffect(projectId, triggerId, true))
+  }
+
+  effect fireProjectAutomationEffect(
+    projectIdRaw: string | undefined,
+    triggerId: string,
+    occurrence: number,
+  ): AutomationFireResponse!DaemonError {
+    const project = try this.resolveAutomationProjectEffect(projectIdRaw)
+    const smOptions = this.buildSmithersOptions()
+    const fired = try Effect.tryPromise({
+      try: () => fireProjectAutomation(project.rootPath, triggerId, occurrence, smOptions),
+      catch: (error) =>
+        error instanceof SmithersAdapterError
+          ? new DaemonError({ status: error.status, code: error.code, message: error.message })
+          : new DaemonError({ status: 502, code: "SMITHERS_ERROR", message: safeMessage(error) }),
+    })
+    try runSyncStep(() => {
+      this.store.appendAudit(
+        "automations.fire",
+        `Queued manual run for automation ${fired.triggerId} (occurrence=${String(fired.occurrence)}) in project ${project.id}`,
+      )
+    })
+    this.emitChange("automations.update")
+    return fired
+  }
+
+  async fireProjectAutomation(
+    projectId: string | undefined,
+    triggerId: string,
+    occurrence: number,
+  ): Promise<AutomationFireResponse> {
+    return runDaemonPromise(this.fireProjectAutomationEffect(projectId, triggerId, occurrence))
+  }
+
   effect readDiscoveredChatEffect(sourceRaw: string, idRaw: string, maxMessages?: number): DiscoveredChatDetail!DaemonError {
     const source = parseDiscoveredChatSource(sourceRaw)
     if (source === undefined) {
@@ -4343,6 +5283,11 @@ export class VibemuxDaemon {
     )
     if (!detail) {
       throw new DaemonError({ status: 404, code: "CHAT_NOT_FOUND", message: `Discovered ${source} chat "${id}" not found` })
+    }
+    if (source === "antigravity") {
+      const bridgeOptions = try runSyncStep(() => this.buildAntigravityBridgeOptions())
+      const continuation = try runAsyncStep(() => checkAntigravityEligibility(id, bridgeOptions))
+      return { ...detail, continuation }
     }
     return detail
   }
@@ -5201,6 +6146,11 @@ export class VibemuxDaemon {
   effect shutdownEffect(): void!! {
     this.shuttingDown = true
     this.lastChatsFingerprint = null
+    if (this.controlLeaseSweeperFiber !== null) {
+      const fiber = this.controlLeaseSweeperFiber
+      this.controlLeaseSweeperFiber = null
+      try Fiber.interrupt(fiber)
+    }
     if (this.chatsWatcherFiber !== null) {
       const fiber = this.chatsWatcherFiber
       this.chatsWatcherFiber = null

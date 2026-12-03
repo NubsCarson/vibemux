@@ -239,6 +239,7 @@ public enum DaemonSSEEvent: Sendable, Equatable {
     case change(DaemonChangeEvent)
     case chatsUpdate(ChatsUpdateEvent)
     case coordinatorUpdate(CoordinatorUpdateEvent)
+    case controlUpdate(ControlUpdateEvent)
 }
 
 // MARK: - SSE Parser
@@ -428,7 +429,11 @@ public actor DaemonClient {
         submit: Bool = true,
         mode: SendMode = .auto,
         paste: Bool? = nil,
-        fromAgent: String? = nil
+        fromAgent: String? = nil,
+        clientId: String? = nil,
+        clientKind: ControlClientKind? = nil,
+        controlEpoch: Int? = nil,
+        role: SessionControlRole? = nil
     ) async throws -> SendToSessionResponse {
         struct Body: Encodable {
             let text: String
@@ -436,37 +441,102 @@ public actor DaemonClient {
             let mode: String
             let paste: Bool?
             let fromAgent: String?
+            let clientId: String?
+            let clientKind: String?
+            let controlEpoch: Int?
+            let role: String?
         }
         let encodedId = encodePathSegment(sessionId)
-        let body = Body(text: text, submit: submit, mode: mode.rawValue, paste: paste, fromAgent: fromAgent)
+        let body = Body(
+            text: text,
+            submit: submit,
+            mode: mode.rawValue,
+            paste: paste,
+            fromAgent: fromAgent,
+            clientId: clientId,
+            clientKind: clientKind?.rawValue,
+            controlEpoch: controlEpoch,
+            role: role?.rawValue
+        )
         return try await send(method: "POST", path: "/api/sessions/\(encodedId)/send", body: body)
     }
 
-    public func sendKey(sessionId: String, key: TerminalKey) async throws -> SendKeyResponse {
+    public func sendKey(
+        sessionId: String,
+        key: TerminalKey,
+        clientId: String? = nil,
+        clientKind: ControlClientKind? = nil,
+        controlEpoch: Int? = nil,
+        role: SessionControlRole? = nil
+    ) async throws -> SendKeyResponse {
         struct Body: Encodable {
             let key: String
+            let clientId: String?
+            let clientKind: String?
+            let controlEpoch: Int?
+            let role: String?
         }
         let encodedId = encodePathSegment(sessionId)
-        return try await send(method: "POST", path: "/api/sessions/\(encodedId)/send-key", body: Body(key: key.rawValue))
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/send-key",
+            body: Body(
+                key: key.rawValue,
+                clientId: clientId,
+                clientKind: clientKind?.rawValue,
+                controlEpoch: controlEpoch,
+                role: role?.rawValue
+            )
+        )
     }
 
-    public func sendRawInput(sessionId: String, text: String) async throws -> SendToSessionResponse {
+    public func sendRawInput(
+        sessionId: String,
+        text: String,
+        clientId: String? = nil,
+        clientKind: ControlClientKind? = nil,
+        controlEpoch: Int? = nil,
+        role: SessionControlRole? = nil
+    ) async throws -> SendToSessionResponse {
         struct Body: Encodable {
             let text: String
             let mode: String
+            let clientId: String?
+            let clientKind: String?
+            let controlEpoch: Int?
+            let role: String?
         }
         let encodedId = encodePathSegment(sessionId)
         return try await send(
             method: "POST",
             path: "/api/sessions/\(encodedId)/send",
-            body: Body(text: text, mode: SendMode.raw.rawValue)
+            body: Body(
+                text: text,
+                mode: SendMode.raw.rawValue,
+                clientId: clientId,
+                clientKind: clientKind?.rawValue,
+                controlEpoch: controlEpoch,
+                role: role?.rawValue
+            )
         )
     }
 
-    public func resizeSession(sessionId: String, cols: Int, rows: Int) async throws -> SessionResizeResponse {
+    public func resizeSession(
+        sessionId: String,
+        cols: Int,
+        rows: Int,
+        clientId: String? = nil,
+        clientKind: ControlClientKind? = nil,
+        controlEpoch: Int? = nil,
+        role: SessionControlRole? = nil
+    ) async throws -> SessionResizeResponse {
         struct Body: Encodable {
             let cols: Int
             let rows: Int
+            let clientId: String?
+            let clientKind: String?
+            let controlEpoch: Int?
+            let role: String?
         }
         let clampedCols = min(max(cols, 20), 400)
         let clampedRows = min(max(rows, 5), 200)
@@ -474,7 +544,117 @@ public actor DaemonClient {
         return try await send(
             method: "POST",
             path: "/api/sessions/\(encodedId)/resize",
-            body: Body(cols: clampedCols, rows: clampedRows)
+            body: Body(
+                cols: clampedCols,
+                rows: clampedRows,
+                clientId: clientId,
+                clientKind: clientKind?.rawValue,
+                controlEpoch: controlEpoch,
+                role: role?.rawValue
+            )
+        )
+    }
+
+    // MARK: - Multi-Client PTY Control Lease
+
+    public func fetchSessionControl(sessionId: String) async throws -> SessionControlResponse {
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(method: "GET", path: "/api/sessions/\(encodedId)/control")
+    }
+
+    public func takeOverSessionControl(
+        sessionId: String,
+        clientId: String,
+        clientKind: ControlClientKind,
+        label: String? = nil,
+        cols: Int? = nil,
+        rows: Int? = nil
+    ) async throws -> SessionControlResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let clientKind: String
+            let label: String?
+            let cols: Int?
+            let rows: Int?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let clampedCols = cols.map { min(max($0, 20), 400) }
+        let clampedRows = rows.map { min(max($0, 5), 200) }
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/control/takeover",
+            body: Body(
+                clientId: clientId,
+                clientKind: clientKind.rawValue,
+                label: label?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                cols: clampedCols,
+                rows: clampedRows
+            )
+        )
+    }
+
+    public func releaseSessionControl(
+        sessionId: String,
+        clientId: String,
+        controlEpoch: Int? = nil
+    ) async throws -> SessionControlResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let controlEpoch: Int?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/control/release",
+            body: Body(clientId: clientId, controlEpoch: controlEpoch)
+        )
+    }
+
+    public func reclaimSessionControl(
+        sessionId: String,
+        clientId: String? = nil,
+        clientKind: ControlClientKind = .mac,
+        label: String? = nil,
+        cols: Int? = nil,
+        rows: Int? = nil
+    ) async throws -> SessionControlResponse {
+        struct Body: Encodable {
+            let clientId: String?
+            let clientKind: String
+            let label: String?
+            let cols: Int?
+            let rows: Int?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let clampedCols = cols.map { min(max($0, 20), 400) }
+        let clampedRows = rows.map { min(max($0, 5), 200) }
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/control/reclaim",
+            body: Body(
+                clientId: clientId,
+                clientKind: clientKind.rawValue,
+                label: label?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                cols: clampedCols,
+                rows: clampedRows
+            )
+        )
+    }
+
+    public func heartbeatSessionControl(
+        sessionId: String,
+        clientId: String,
+        controlEpoch: Int
+    ) async throws -> SessionControlResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let controlEpoch: Int
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/control/heartbeat",
+            body: Body(clientId: clientId, controlEpoch: controlEpoch)
         )
     }
 
@@ -1172,13 +1352,21 @@ public actor DaemonClient {
         text: String,
         mode: CoordinatorSendMode? = nil,
         submit: Bool? = true,
-        paste: Bool? = nil
+        paste: Bool? = nil,
+        clientId: String? = nil,
+        clientKind: ControlClientKind? = nil,
+        controlEpoch: Int? = nil,
+        role: SessionControlRole? = nil
     ) async throws -> CoordinatorSendResponse {
         struct Body: Encodable {
             let text: String
             let mode: String?
             let submit: Bool?
             let paste: Bool?
+            let clientId: String?
+            let clientKind: String?
+            let controlEpoch: Int?
+            let role: String?
         }
         return try await send(
             method: "POST",
@@ -1187,7 +1375,11 @@ public actor DaemonClient {
                 text: text,
                 mode: mode?.rawValue,
                 submit: submit,
-                paste: paste
+                paste: paste,
+                clientId: clientId,
+                clientKind: clientKind?.rawValue,
+                controlEpoch: controlEpoch,
+                role: role?.rawValue
             )
         )
     }
@@ -1334,6 +1526,168 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Wave G: Same-ID Antigravity Continuation & Optional Local Smithers Automations
+
+    public func fetchAntigravityEligibility(id: String) async throws -> AntigravityContinuationEligibility {
+        struct Envelope: Decodable {
+            let eligibility: AntigravityContinuationEligibility?
+            let continuation: AntigravityContinuationEligibility?
+            let direct: AntigravityContinuationEligibility?
+
+            enum CodingKeys: String, CodingKey {
+                case eligibility
+                case continuation
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                self.eligibility = try c.decodeIfPresent(AntigravityContinuationEligibility.self, forKey: .eligibility)
+                self.continuation = try c.decodeIfPresent(AntigravityContinuationEligibility.self, forKey: .continuation)
+                if self.eligibility == nil && self.continuation == nil {
+                    self.direct = try AntigravityContinuationEligibility(from: decoder)
+                } else {
+                    self.direct = nil
+                }
+            }
+        }
+        let encodedId = encodePathSegment(id)
+        let envelope: Envelope = try await send(
+            method: "GET",
+            path: "/api/chats/discovered/antigravity/\(encodedId)/eligibility",
+            timeoutInterval: 15
+        )
+        if let resolved = envelope.eligibility ?? envelope.continuation ?? envelope.direct {
+            return resolved
+        }
+        throw DaemonClientError.decodingError("Missing Antigravity continuation eligibility payload.")
+    }
+
+    public func continueAntigravityChat(
+        id: String,
+        text: String,
+        idempotencyKey: String,
+        title: String? = nil,
+        allowWhileActive: Bool = false
+    ) async throws -> AntigravityContinueResponse {
+        struct Body: Encodable {
+            let text: String
+            let idempotencyKey: String
+            let title: String?
+            let allowWhileActive: Bool
+        }
+        let encodedId = encodePathSegment(id)
+        let body = Body(
+            text: text,
+            idempotencyKey: idempotencyKey,
+            title: title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            allowWhileActive: allowWhileActive
+        )
+        return try await send(
+            method: "POST",
+            path: "/api/chats/discovered/antigravity/\(encodedId)/continue",
+            body: body,
+            timeoutInterval: 25
+        )
+    }
+
+    public func fetchAutomations(projectId: String) async throws -> AutomationsResponse {
+        let items = [URLQueryItem(name: "projectId", value: projectId)]
+        return try await send(
+            method: "GET",
+            path: "/api/automations",
+            queryItems: items,
+            timeoutInterval: 20
+        )
+    }
+
+    public func registerAutomation(
+        projectId: String,
+        id: String,
+        flowId: String,
+        cron: String,
+        timezone: String? = nil,
+        overlap: String? = nil,
+        catchUp: String? = nil,
+        maxCatchUp: Int? = nil,
+        enabled: Bool = false
+    ) async throws -> AutomationMutationResponse {
+        struct Body: Encodable {
+            let projectId: String
+            let id: String
+            let flowId: String
+            let cron: String
+            let timezone: String?
+            let overlap: String?
+            let catchUp: String?
+            let maxCatchUp: Int?
+            let enabled: Bool
+        }
+        let body = Body(
+            projectId: projectId,
+            id: id.trimmingCharacters(in: .whitespacesAndNewlines),
+            flowId: flowId.trimmingCharacters(in: .whitespacesAndNewlines),
+            cron: cron.trimmingCharacters(in: .whitespacesAndNewlines),
+            timezone: timezone?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            overlap: overlap?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            catchUp: catchUp?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            maxCatchUp: maxCatchUp,
+            enabled: enabled
+        )
+        return try await send(
+            method: "POST",
+            path: "/api/automations/register",
+            body: body,
+            timeoutInterval: 20
+        )
+    }
+
+    public func pauseAutomation(projectId: String, id: String) async throws -> AutomationMutationResponse {
+        struct Body: Encodable {
+            let projectId: String
+            let triggerId: String
+        }
+        let encodedId = encodeStrictPathSegment(id)
+        return try await send(
+            method: "POST",
+            path: "/api/automations/\(encodedId)/pause",
+            body: Body(projectId: projectId, triggerId: id),
+            timeoutInterval: 15
+        )
+    }
+
+    public func resumeAutomation(projectId: String, id: String) async throws -> AutomationMutationResponse {
+        struct Body: Encodable {
+            let projectId: String
+            let triggerId: String
+        }
+        let encodedId = encodeStrictPathSegment(id)
+        return try await send(
+            method: "POST",
+            path: "/api/automations/\(encodedId)/resume",
+            body: Body(projectId: projectId, triggerId: id),
+            timeoutInterval: 15
+        )
+    }
+
+    public func fireAutomation(
+        projectId: String,
+        id: String,
+        occurrence: Int64
+    ) async throws -> AutomationFireResponse {
+        struct Body: Encodable {
+            let projectId: String
+            let triggerId: String
+            let occurrence: Int64
+        }
+        let encodedId = encodeStrictPathSegment(id)
+        return try await send(
+            method: "POST",
+            path: "/api/automations/\(encodedId)/fire",
+            body: Body(projectId: projectId, triggerId: id, occurrence: occurrence),
+            timeoutInterval: 20
+        )
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public static func decodeSSEEvent(
@@ -1363,6 +1717,11 @@ public actor DaemonClient {
         case "coordinator.update":
             if let update = try? decoder.decode(CoordinatorUpdateEvent.self, from: payloadData) {
                 return .coordinatorUpdate(update)
+            }
+            return nil
+        case "control.update":
+            if let update = try? decoder.decode(ControlUpdateEvent.self, from: payloadData) {
+                return .controlUpdate(update)
             }
             return nil
         default:
@@ -1410,11 +1769,52 @@ public actor DaemonClient {
         }
     }
 
-    public func sessionStream(sessionId: String) -> AsyncThrowingStream<SessionStreamEvent, Error> {
+    public func sessionStream(
+        sessionId: String,
+        clientId: String? = nil,
+        role: SessionControlRole? = nil
+    ) -> AsyncThrowingStream<SessionStreamEvent, Error> {
+        let envelopeStream = sessionEnvelopeStream(sessionId: sessionId, clientId: clientId, role: role)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await item in envelopeStream {
+                        if Task.isCancelled { break }
+                        if case .chunk(let chunk) = item {
+                            continuation.yield(chunk)
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func sessionEnvelopeStream(
+        sessionId: String,
+        clientId: String? = nil,
+        role: SessionControlRole? = nil
+    ) -> AsyncThrowingStream<SessionStreamEnvelope, Error> {
         let current = self.config
         let streamSession = self.sseSession
         let jsonDecoder = self.decoder
         let encodedId = encodePathSegment(sessionId)
+
+        var builtQueryItems: [URLQueryItem] = []
+        if let cleanClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanClientId.isEmpty {
+            builtQueryItems.append(URLQueryItem(name: "clientId", value: cleanClientId))
+        }
+        if let role {
+            builtQueryItems.append(URLQueryItem(name: "role", value: role.rawValue))
+        }
+        let queryItems = builtQueryItems
 
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -1423,7 +1823,7 @@ public actor DaemonClient {
                         config: current,
                         method: "GET",
                         path: "/api/sessions/\(encodedId)/stream",
-                        queryItems: [],
+                        queryItems: queryItems,
                         accept: "text/event-stream",
                         includeAuthHeader: true
                     )
@@ -1434,12 +1834,24 @@ public actor DaemonClient {
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         guard let frame = parser.feedLine(line),
-                              frame.event == "chunk",
                               let payloadData = frame.data.data(using: .utf8)
                         else { continue }
 
-                        if let event = try? jsonDecoder.decode(SessionStreamEvent.self, from: payloadData) {
-                            continuation.yield(event)
+                        if frame.event == "chunk",
+                           let event = try? jsonDecoder.decode(SessionStreamEvent.self, from: payloadData)
+                        {
+                            continuation.yield(.chunk(event))
+                        } else if frame.event == "control.update",
+                                  let rawUpdate = try? jsonDecoder.decode(ControlUpdateEvent.self, from: payloadData)
+                        {
+                            let resolvedSessionId = rawUpdate.sessionId.isEmpty ? sessionId : rawUpdate.sessionId
+                            let normalized = ControlUpdateEvent(
+                                sessionId: resolvedSessionId,
+                                control: rawUpdate.control,
+                                reason: rawUpdate.reason,
+                                ts: rawUpdate.ts
+                            )
+                            continuation.yield(.controlUpdate(normalized))
                         }
                     }
                     continuation.finish()
@@ -1591,6 +2003,16 @@ public actor DaemonClient {
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#")
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    /// Strict RFC-3986 unreserved percent-encoding for path segments that may contain `/` or `:` (e.g. `//:nightly`, `//packages/app:nightly`).
+    public static func encodeStrictPathSegment(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private func encodeStrictPathSegment(_ raw: String) -> String {
+        Self.encodeStrictPathSegment(raw)
     }
 }
 

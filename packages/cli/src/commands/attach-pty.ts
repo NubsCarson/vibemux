@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { clampTerminalDimensions, type SessionStreamEvent } from "@vibemux/daemon";
 import {
   DaemonHttpError,
@@ -92,8 +93,10 @@ export function parseSseChunkFrames(buffer: string): ParsedSseFrames {
 export const attachPtyCommand = defineCommand({
   name: "attach-pty",
   summary: "Attach an interactive raw TTY (Ghostty, iTerm2, macOS/Linux/Windows terminal) to a live vibemux PTY session (Ctrl-] to detach)",
-  usage: "pnpm cli attach-pty <sessionId> [--url <url>] [--token <tok>]",
+  usage: "pnpm cli attach-pty <sessionId> [--watch] [--reclaim] [--url <url>] [--token <tok>]",
   flags: {
+    watch: { kind: "boolean", description: "Read-only watch mode (zero PTY resize and zero input)" },
+    reclaim: { kind: "boolean", description: "Reclaim PTY control from any remote controller before attaching" },
     url: { kind: "string", description: "Explicit daemon base URL" },
     token: { kind: "string", description: "Explicit Bearer token override" },
   },
@@ -102,7 +105,17 @@ export const attachPtyCommand = defineCommand({
     if (sessionId.length === 0) {
       return {
         ok: false,
-        message: "Usage: pnpm cli attach-pty <sessionId> [--url <url>] [--token <tok>]",
+        message: "Usage: pnpm cli attach-pty <sessionId> [--watch] [--reclaim] [--url <url>] [--token <tok>]",
+        exitCode: 2,
+      };
+    }
+
+    const watchMode = Boolean(flags.watch);
+    const reclaimFirst = Boolean(flags.reclaim);
+    if (watchMode && reclaimFirst) {
+      return {
+        ok: false,
+        message: "Cannot combine --watch with --reclaim",
         exitCode: 2,
       };
     }
@@ -114,8 +127,30 @@ export const attachPtyCommand = defineCommand({
       return daemonErrorResult(error);
     }
 
+    const clientId = `cli-${randomBytes(4).toString("hex")}`;
+    const role = watchMode ? "watch" : "control";
     const encodedId = encodeURIComponent(sessionId);
-    const streamUrl = `${baseUrl}/api/sessions/${encodedId}/stream`;
+
+    if (reclaimFirst) {
+      try {
+        const size = process.stdout.isTTY ? resolveAttachTerminalSize(process.stdout) : undefined;
+        await daemonRequest("POST", `/api/sessions/${encodedId}/control/reclaim`, {
+          baseUrl,
+          token: flags.token,
+          body: {
+            clientId,
+            clientKind: "cli",
+            label: "CLI",
+            ...(size !== undefined ? { cols: size.cols, rows: size.rows } : {}),
+          },
+          signal: AbortSignal.timeout(5_000),
+        });
+      } catch (error: unknown) {
+        return daemonErrorResult(error);
+      }
+    }
+
+    const streamUrl = `${baseUrl}/api/sessions/${encodedId}/stream?clientId=${encodeURIComponent(clientId)}&role=${role}`;
     const authHeaders = buildAuthHeaders(flags.token, { baseUrl });
     const streamAbort = new AbortController();
 
@@ -164,13 +199,13 @@ export const attachPtyCommand = defineCommand({
     let lastRows = -1;
 
     const sendRawInput = (text: string): void => {
-      if (text.length === 0) return;
+      if (watchMode || text.length === 0) return;
       sendQueue = sendQueue.then(async () => {
         try {
           await daemonRequest("POST", `/api/sessions/${encodedId}/send`, {
             baseUrl,
             token: flags.token,
-            body: { text, mode: "raw", submit: false },
+            body: { text, mode: "raw", submit: false, clientId, clientKind: "cli", role: "control" },
             signal: AbortSignal.timeout(10_000),
           });
         } catch {
@@ -180,6 +215,7 @@ export const attachPtyCommand = defineCommand({
     };
 
     const forwardResize = (): void => {
+      if (watchMode) return;
       const { cols, rows } = resolveAttachTerminalSize(process.stdout);
       if (cols === lastCols && rows === lastRows) return;
       lastCols = cols;
@@ -187,7 +223,7 @@ export const attachPtyCommand = defineCommand({
       void daemonRequest("POST", `/api/sessions/${encodedId}/resize`, {
         baseUrl,
         token: flags.token,
-        body: { cols, rows },
+        body: { cols, rows, clientId, clientKind: "cli", role: "control" },
         signal: AbortSignal.timeout(5_000),
       }).catch(() => undefined);
     };
@@ -207,7 +243,7 @@ export const attachPtyCommand = defineCommand({
     const onStdinData = (rawChunk: Buffer | string): void => {
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
       const split = splitInputOnDetachKey(buf);
-      if (split.before.length > 0) {
+      if (!watchMode && split.before.length > 0) {
         sendRawInput(split.before.toString("utf8"));
       }
       if (split.detached) {
@@ -228,12 +264,14 @@ export const attachPtyCommand = defineCommand({
     const decoder = new TextDecoder("utf-8");
 
     try {
-      if (process.stdout.isTTY) {
+      if (!watchMode && process.stdout.isTTY) {
         forwardResize();
       }
-      process.stdout.on("resize", forwardResize);
-      if (supportsSigwinch) {
-        process.on("SIGWINCH", forwardResize);
+      if (!watchMode) {
+        process.stdout.on("resize", forwardResize);
+        if (supportsSigwinch) {
+          process.on("SIGWINCH", forwardResize);
+        }
       }
       process.on("SIGTERM", onTerminate);
       if (!stdinIsTty) {
@@ -309,6 +347,9 @@ export const attachPtyCommand = defineCommand({
       ok: true,
       data: {
         sessionId,
+        clientId,
+        watch: watchMode,
+        reclaimed: reclaimFirst,
         detached: true,
         reason: detachReason,
         chunksReceived,

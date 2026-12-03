@@ -13,6 +13,7 @@ import {
   type Worktree,
 } from "@vibemux/core";
 import { getAttachmentKind, parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
+import type { AntigravityContinueReceipt } from "./antigravityBridge.ts";
 import {
   VIBE_COORDINATOR_ID,
   parseSafetyPostureId,
@@ -488,6 +489,14 @@ CREATE TABLE IF NOT EXISTS audit_log (
   ts INTEGER NOT NULL,
   kind TEXT NOT NULL,
   summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS antigravity_continue_dedup (
+  idempotency_key TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  root_conversation_id TEXT NOT NULL,
+  queued_while_active INTEGER NOT NULL DEFAULT 0,
+  sent_at INTEGER NOT NULL
 );
 
 DROP INDEX IF EXISTS idx_checkpoints_session_turn;
@@ -1464,5 +1473,38 @@ export class DaemonStore {
       kind: asString(row.kind),
       summary: asString(row.summary),
     }));
+  }
+
+  getAntigravityContinueReceipt(idempotencyKey: string): AntigravityContinueReceipt | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at FROM antigravity_continue_dedup WHERE idempotency_key = ?",
+      )
+      .get(idempotencyKey) as SqlRow | undefined;
+    if (!row) return undefined;
+    return {
+      idempotencyKey: asString(row.idempotency_key),
+      conversationId: asString(row.conversation_id),
+      rootConversationId: asString(row.root_conversation_id),
+      queuedWhileActive: asBool(row.queued_while_active),
+      sentAt: asNumber(row.sent_at),
+    };
+  }
+
+  saveAntigravityContinueReceipt(receipt: AntigravityContinueReceipt): void {
+    this.db
+      .prepare(
+        `INSERT INTO antigravity_continue_dedup (
+           idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at
+         ) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(idempotency_key) DO NOTHING`,
+      )
+      .run(
+        receipt.idempotencyKey,
+        receipt.conversationId,
+        receipt.rootConversationId,
+        receipt.queuedWhileActive ? 1 : 0,
+        receipt.sentAt,
+      );
   }
 }

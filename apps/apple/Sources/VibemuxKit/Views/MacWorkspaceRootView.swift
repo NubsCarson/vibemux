@@ -15,6 +15,7 @@ public struct MacWorkspaceRootView: View {
         Binding(
             get: {
                 store.showDiffInspector
+                    && !store.showAutomations
                     && store.selectedSession != nil
                     && store.selectedSession?.isCoordinator != true
                     && store.selectedDiscoveredChat == nil
@@ -56,7 +57,7 @@ public struct MacWorkspaceRootView: View {
                 .navigationTitle(detailTitle)
                 .navigationSubtitle(detailSubtitle)
                 .toolbar {
-                    if store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                    if !store.showAutomations && store.selectedSession != nil && store.selectedDiscoveredChat == nil {
                         ToolbarItem(placement: .principal) {
                             Picker("Output Mode", selection: $store.terminalMode) {
                                 ForEach(TerminalRenderMode.allCases) { mode in
@@ -71,7 +72,7 @@ public struct MacWorkspaceRootView: View {
                     }
 
                     ToolbarItemGroup(placement: .primaryAction) {
-                        if store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                        if !store.showAutomations && store.selectedSession != nil && store.selectedDiscoveredChat == nil {
                             Menu {
                                 Button {
                                     _ = store.splitActivePane(axis: .horizontal)
@@ -286,7 +287,9 @@ public struct MacWorkspaceRootView: View {
 
     @ViewBuilder
     private var detailMainContent: some View {
-        if let chat = store.selectedDiscoveredChat {
+        if store.showAutomations {
+            AutomationsView(store: store)
+        } else if let chat = store.selectedDiscoveredChat {
             DiscoveredChatView(store: store, chat: chat)
         } else {
             workspacePaneGrid
@@ -364,6 +367,9 @@ public struct MacWorkspaceRootView: View {
     }
 
     private var detailTitle: String {
+        if store.showAutomations {
+            return "Automations"
+        }
         if let chat = store.selectedDiscoveredChat {
             return chat.cleanTitle
         }
@@ -380,6 +386,14 @@ public struct MacWorkspaceRootView: View {
     }
 
     private var detailSubtitle: String {
+        if store.showAutomations {
+            if let pid = store.selectedAutomationsProjectId,
+               let proj = store.projects.first(where: { $0.id == pid })
+            {
+                return proj.name
+            }
+            return "Local Smithers Flows"
+        }
         if let chat = store.selectedDiscoveredChat {
             var parts: [String] = [chat.source.displayName]
             if let proj = chat.subtitleLabel {

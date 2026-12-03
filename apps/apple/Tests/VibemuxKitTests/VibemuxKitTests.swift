@@ -15,6 +15,12 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         lock.unlock()
     }
 
+    static func setSendableHandler(_ block: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        lock.lock()
+        handler = block
+        lock.unlock()
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -58,6 +64,88 @@ private func readRequestBody(_ request: URLRequest) -> Data? {
         }
     }
     return data
+}
+
+private final class WaveGControlRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    var requests: [(method: String, path: String, body: [String: Any])] = []
+    var nextKeyErrorCode: String?
+    var takeoverCount: Int = 0
+
+    func record(method: String, path: String, body: [String: Any]) {
+        lock.lock()
+        requests.append((method, path, body))
+        lock.unlock()
+    }
+
+    func nextTakeoverEpoch() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        takeoverCount += 1
+        return takeoverCount == 1 ? 1 : (takeoverCount == 2 ? 3 : 4)
+    }
+
+    func snapshot() -> [(method: String, path: String, body: [String: Any])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+
+    func reset() {
+        lock.lock()
+        requests.removeAll()
+        lock.unlock()
+    }
+
+    func consumeNextKeyErrorCode() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let code = nextKeyErrorCode
+        nextKeyErrorCode = nil
+        return code
+    }
+
+    func setNextKeyErrorCode(_ code: String?) {
+        lock.lock()
+        nextKeyErrorCode = code
+        lock.unlock()
+    }
+}
+
+private final class WaveGAutomationRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    var urls: [String] = []
+    var bodies: [[String: Any]] = []
+    var failFirstFire = true
+
+    func record(url: String, body: [String: Any]) {
+        lock.lock()
+        urls.append(url)
+        bodies.append(body)
+        lock.unlock()
+    }
+
+    func snapshotUrls() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+
+    func snapshotBodies() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bodies
+    }
+
+    func consumeFailFirstFire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if failFirstFire {
+            failFirstFire = false
+            return true
+        }
+        return false
+    }
 }
 
 // MARK: - Snapshot Fixture Matching @vibemux/daemon
@@ -2800,5 +2888,647 @@ struct VibemuxKitTests {
         )
         store.snapshot = snap
         #expect(store.pairedHostDisplayName == "Studio Mac")
+    }
+
+    // MARK: - Wave G Tests: iOS Watch Mode, Same-ID Antigravity Continuation & Smithers Automations
+
+    @Test("iOS Watch mode enforces zero-resize and zero-input invariants, Take Over, Mac Reclaim, stale epoch rollback, and background release")
+    @MainActor
+    func iosWatchModeZeroResizeTakeOverReleaseAndMacReclaim() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+
+        let recorder = WaveGControlRequestRecorder()
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+
+        MockURLProtocol.setSendableHandler { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let rawBody = readRequestBody(request) ?? Data()
+            let jsonObj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] ?? [:]
+            recorder.record(method: method, path: path, body: jsonObj)
+
+            if path == "/api/sessions/sess-root-1/control/takeover" {
+                let cols = jsonObj["cols"] as? Int ?? 48
+                let rows = jsonObj["rows"] as? Int ?? 32
+                let cid = jsonObj["clientId"] as? String ?? "ios-test0001"
+                let epoch = recorder.nextTakeoverEpoch()
+                let body = """
+                {
+                  "ok": true,
+                  "sessionId": "sess-root-1",
+                  "control": {
+                    "epoch": \(epoch),
+                    "hostCols": 120,
+                    "hostRows": 36,
+                    "activeCols": \(cols),
+                    "activeRows": \(rows),
+                    "controllerClientId": "\(cid)",
+                    "controllerKind": "ios",
+                    "controllerLabel": "iPhone",
+                    "acquiredAt": 1764650060000,
+                    "lastHeartbeatAt": 1764650060000,
+                    "leaseTtlMs": 15000
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/sessions/sess-root-1/control/release" {
+                let body = """
+                {
+                  "ok": true,
+                  "sessionId": "sess-root-1",
+                  "control": {
+                    "epoch": 5,
+                    "hostCols": 120,
+                    "hostRows": 36,
+                    "activeCols": 120,
+                    "activeRows": 36,
+                    "controllerClientId": null,
+                    "controllerKind": null,
+                    "controllerLabel": null,
+                    "acquiredAt": null,
+                    "lastHeartbeatAt": null,
+                    "leaseTtlMs": 15000
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/sessions/sess-root-1/control/reclaim" {
+                let cols = jsonObj["cols"] as? Int ?? 144
+                let rows = jsonObj["rows"] as? Int ?? 44
+                let body = """
+                {
+                  "ok": true,
+                  "sessionId": "sess-root-1",
+                  "control": {
+                    "epoch": 6,
+                    "hostCols": \(cols),
+                    "hostRows": \(rows),
+                    "activeCols": \(cols),
+                    "activeRows": \(rows),
+                    "controllerClientId": "mac-test0001",
+                    "controllerKind": "mac",
+                    "controllerLabel": "Mac",
+                    "acquiredAt": 1764650070000,
+                    "lastHeartbeatAt": 1764650070000,
+                    "leaseTtlMs": 15000
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/sessions/sess-root-1/send-key" {
+                if let errCode = recorder.consumeNextKeyErrorCode() {
+                    let body = """
+                    {"error": "Control epoch mismatch", "code": "\(errCode)"}
+                    """
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                    return (resp, Data(body.utf8))
+                }
+                let body = #"{"sessionId":"sess-root-1","key":"Enter","sent":true}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/sessions/sess-root-1/send" {
+                let body = #"{"sent":true,"queued":false}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/sessions/sess-root-1/control" {
+                let body = """
+                {
+                  "ok": true,
+                  "sessionId": "sess-root-1",
+                  "control": {
+                    "epoch": 2,
+                    "hostCols": 120,
+                    "hostRows": 36,
+                    "activeCols": 120,
+                    "activeRows": 36,
+                    "controllerClientId": "mac-host",
+                    "controllerKind": "mac",
+                    "controllerLabel": "Mac",
+                    "leaseTtlMs": 15000
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/snapshot" {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(sampleSnapshotJSON.utf8))
+            }
+
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data("{\"ok\":true,\"cols\":48,\"rows\":32}".utf8))
+        }
+
+        // 1. iOS starts strictly in Watch Mode: ZERO resizes, ZERO inputs
+        let iosStore = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            client: client,
+            clientKind: .ios,
+            clientId: "ios-test0001",
+            clientLabel: "iPhone"
+        )
+        iosStore.selectedSessionId = "sess-root-1"
+        iosStore.controlHeartbeatIntervalNanoseconds = 60_000_000_000
+
+        #expect(iosStore.requiresExplicitControlLease == true)
+        #expect(iosStore.isWatchMode(for: "sess-root-1") == true)
+        #expect(iosStore.isControllingSession("sess-root-1") == false)
+        #expect(iosStore.controlRole(for: "sess-root-1") == .watch)
+
+        // Simulate phone rotation, keyboard resize, raw keystrokes, key press, and prompt send while in Watch mode
+        iosStore.scheduleResize(sessionId: "sess-root-1", cols: 48, rows: 24)
+        iosStore.scheduleResize(sessionId: "sess-root-1", cols: 82, rows: 16)
+        iosStore.sendRawInput(sessionId: "sess-root-1", text: "ls\r")
+        await iosStore.sendKey(.enter, sessionId: "sess-root-1")
+        await iosStore.sendPrompt(text: "should not send in watch mode", sessionId: "sess-root-1")
+        try await Task.sleep(nanoseconds: 220_000_000)
+
+        #expect(recorder.snapshot().isEmpty)
+
+        // 2. Explicit Take Over -> single takeover call sizing phone once + epoch tracking + fenced inputs
+        let taken = await iosStore.takeOverSessionControl(sessionId: "sess-root-1", cols: 48, rows: 32)
+        #expect(taken?.epoch == 1)
+        #expect(taken?.activeCols == 48)
+        #expect(taken?.activeRows == 32)
+        #expect(iosStore.isControllingSession("sess-root-1") == true)
+        #expect(iosStore.isWatchMode(for: "sess-root-1") == false)
+        #expect(iosStore.activeControlEpochs["sess-root-1"] == 1)
+        #expect(iosStore.controlRole(for: "sess-root-1") == .control)
+
+        let takeoverReq = try #require(recorder.snapshot().first(where: { $0.path.hasSuffix("/takeover") }))
+        #expect(takeoverReq.body["clientId"] as? String == "ios-test0001")
+        #expect(takeoverReq.body["clientKind"] as? String == "ios")
+        #expect(takeoverReq.body["cols"] as? Int == 48)
+        #expect(takeoverReq.body["rows"] as? Int == 32)
+
+        await iosStore.sendKey(.enter, sessionId: "sess-root-1")
+        let keyReq = try #require(recorder.snapshot().last(where: { $0.path.hasSuffix("/send-key") }))
+        #expect(keyReq.body["clientId"] as? String == "ios-test0001")
+        #expect(keyReq.body["clientKind"] as? String == "ios")
+        #expect(keyReq.body["controlEpoch"] as? Int == 1)
+        #expect(keyReq.body["role"] as? String == "control")
+
+        // 3. SSE control.update from Mac reclaim -> immediate drop to Watch mode + "Mac reclaimed control"
+        let sseFrame = SSEFrame(
+            event: "control.update",
+            data: #"{"sessionId":"sess-root-1","control":{"epoch":2,"hostCols":120,"hostRows":36,"activeCols":120,"activeRows":36,"controllerClientId":"mac-host","controllerKind":"mac","controllerLabel":"Mac","leaseTtlMs":15000},"ts":1764650065000}"#
+        )
+        let decodedEvent = DaemonClient.decodeSSEEvent(frame: sseFrame)
+        guard case .controlUpdate(let controlEvent) = decodedEvent else {
+            Issue.record("Expected control.update SSE event")
+            return
+        }
+        iosStore.applyControlUpdate(controlEvent.control, sessionId: controlEvent.sessionId)
+        #expect(iosStore.isControllingSession("sess-root-1") == false)
+        #expect(iosStore.isWatchMode(for: "sess-root-1") == true)
+        #expect(iosStore.activeControlEpochs["sess-root-1"] == nil)
+        #expect(iosStore.banner?.message == "Mac reclaimed control")
+
+        // Post-reclaim resize/input MUST emit 0 requests
+        recorder.reset()
+        iosStore.scheduleResize(sessionId: "sess-root-1", cols: 50, rows: 30)
+        await iosStore.sendKey(.ctrlC, sessionId: "sess-root-1")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(recorder.snapshot().isEmpty)
+
+        // 4. Stale epoch 409 rollback on sendKey
+        _ = await iosStore.takeOverSessionControl(sessionId: "sess-root-1", cols: 48, rows: 32)
+        #expect(iosStore.activeControlEpochs["sess-root-1"] == 3)
+        recorder.setNextKeyErrorCode("STALE_CONTROL_EPOCH")
+        await iosStore.sendKey(.enter, sessionId: "sess-root-1")
+        #expect(iosStore.isControllingSession("sess-root-1") == false)
+        #expect(iosStore.isWatchMode(for: "sess-root-1") == true)
+
+        // 5. Backgrounding immediately releases active control lease
+        _ = await iosStore.takeOverSessionControl(sessionId: "sess-root-1", cols: 48, rows: 32)
+        #expect(iosStore.activeControlEpochs["sess-root-1"] == 4)
+        recorder.reset()
+        iosStore.handleAppDidEnterBackgroundOrInactive()
+        #expect(iosStore.isControllingSession("sess-root-1") == false)
+        #expect(iosStore.activeControlEpochs.isEmpty)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let releaseReq = try #require(recorder.snapshot().first(where: { $0.path.hasSuffix("/release") }))
+        #expect(releaseReq.body["clientId"] as? String == "ios-test0001")
+        #expect(releaseReq.body["controlEpoch"] as? Int == 4)
+
+        // 6. macOS suppresses automatic resize while remote iPhone holds control, and Reclaim restores Mac size
+        let macStore = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            client: client,
+            clientKind: .mac,
+            clientId: "mac-test0001",
+            clientLabel: "Mac"
+        )
+        macStore.applyControlUpdate(
+            SessionControlState(
+                epoch: 4,
+                hostCols: 120,
+                hostRows: 36,
+                activeCols: 48,
+                activeRows: 32,
+                controllerClientId: "ios-test0001",
+                controllerKind: .ios,
+                controllerLabel: "iPhone"
+            ),
+            sessionId: "sess-root-1"
+        )
+        #expect(macStore.isRemoteControlling("sess-root-1") == true)
+        recorder.reset()
+        macStore.scheduleResize(sessionId: "sess-root-1", cols: 144, rows: 44)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(recorder.snapshot().isEmpty) // Suppressed while iPhone holds control, yet dimensions recorded!
+        #expect(macStore.lastMeasuredHostDimensions["sess-root-1"]?.cols == 144)
+        #expect(macStore.lastMeasuredHostDimensions["sess-root-1"]?.rows == 44)
+
+        let reclaimed = await macStore.reclaimSessionControl(sessionId: "sess-root-1")
+        #expect(reclaimed?.activeCols == 144)
+        #expect(reclaimed?.activeRows == 44)
+        #expect(macStore.isRemoteControlling("sess-root-1") == false)
+        let reclaimReq = try #require(recorder.snapshot().first(where: { $0.path.hasSuffix("/reclaim") }))
+        #expect(reclaimReq.body["cols"] as? Int == 144)
+        #expect(reclaimReq.body["rows"] as? Int == 44)
+        iosStore.stop()
+        macStore.stop()
+    }
+
+    @Test("Antigravity same-ID continuation verifies eligibility, keeps stable draft idempotencyKey across retries, guards active turns, and renders honest agentapi attribution")
+    @MainActor
+    func antigravitySameIdContinuationEligibilityIdempotencyAndAttribution() async throws {
+        // 1. Honest attribution captions
+        let bridgeMsgJSON = #"{"role":"user","text":"Continue tests","timestamp":1764650050000,"attribution":"agentapi_bridge","sender":"Vibemux"}"#
+        let nativeMsgJSON = #"{"role":"user","text":"Hello from desktop","timestamp":1764650040000,"attribution":"native_user"}"#
+        let assistantMsgJSON = #"{"role":"assistant","text":"Running suite","timestamp":1764650045000,"attribution":"assistant"}"#
+
+        let bridgeMsg = try JSONDecoder().decode(DiscoveredChatMessage.self, from: Data(bridgeMsgJSON.utf8))
+        let nativeMsg = try JSONDecoder().decode(DiscoveredChatMessage.self, from: Data(nativeMsgJSON.utf8))
+        let assistantMsg = try JSONDecoder().decode(DiscoveredChatMessage.self, from: Data(assistantMsgJSON.utf8))
+
+        #expect(bridgeMsg.isAgentApiBridge == true)
+        #expect(bridgeMsg.attributionCaption == "Sent via Vibemux (agentapi)")
+        #expect(bridgeMsg.sender == "Vibemux")
+        #expect(nativeMsg.isAgentApiBridge == false)
+        #expect(nativeMsg.attributionCaption == nil)
+        #expect(assistantMsg.isAgentApiBridge == false)
+        #expect(assistantMsg.attributionCaption == nil)
+
+        // 2. Eligibility decoding + workspace fallback ("Outside of project") + Draft idempotency & active-turn guard
+        let activeEligibility = AntigravityContinuationEligibility(
+            eligible: true,
+            conversationId: "9eaa2f81-ed7b-46fa-a004-b5f7417e1375",
+            rootConversationId: "9eaa2f81-ed7b-46fa-a004-b5f7417e1375",
+            isInteractive: true,
+            workspaceUris: [],
+            accountHost: "local-mac",
+            runState: "RUN_STATE_RUNNING",
+            turnActive: true,
+            bridgeMode: "sidecar_socket"
+        )
+        #expect(activeEligibility.shortConversationId == "9eaa2f81")
+        #expect(activeEligibility.workspaceDisplayLabel == "Outside of project")
+        #expect(activeEligibility.normalizedRunStateLabel == "Turn in progress")
+
+        let ineligible = AntigravityContinuationEligibility(
+            eligible: false,
+            conversationId: "subagent-1234",
+            parentConversationId: "root-9999",
+            bridgeMode: "sidecar_socket",
+            reason: "Subagent conversations cannot be continued directly."
+        )
+
+        var keyCounter = 0
+        let nextKey: () -> String = {
+            keyCounter += 1
+            return "ag-draft-key-\(keyCounter)"
+        }
+
+        var draft = AntigravityDraftState(conversationId: activeEligibility.conversationId)
+        draft.updateDraft("Check failing spec", keyGenerator: nextKey)
+        #expect(draft.idempotencyKey == "ag-draft-key-1")
+
+        // Blocked when ineligible
+        #expect(draft.canSend(eligibility: ineligible) == false)
+        let blockedIneligible = draft.beginSend(eligibility: ineligible, keyGenerator: nextKey)
+        #expect(blockedIneligible == nil)
+
+        // Blocked when turnActive == true without explicit Queue While Running opt-in
+        #expect(draft.canSend(eligibility: activeEligibility) == false)
+        let blockedActive = draft.beginSend(eligibility: activeEligibility, keyGenerator: nextKey)
+        #expect(blockedActive == nil)
+
+        // Explicit opt-in enables send with stable idempotencyKey
+        draft.allowWhileActive = true
+        #expect(draft.canSend(eligibility: activeEligibility) == true)
+        let firstAttemptRaw = draft.beginSend(eligibility: activeEligibility, keyGenerator: nextKey)
+        let firstAttempt = try #require(firstAttemptRaw)
+        #expect(firstAttempt.idempotencyKey == "ag-draft-key-1")
+        #expect(firstAttempt.allowWhileActive == true)
+
+        // Double-tap while in flight is rejected
+        let doubleTapAttempt = draft.beginSend(eligibility: activeEligibility, keyGenerator: nextKey)
+        #expect(doubleTapAttempt == nil)
+
+        // Failed send preserves draft AND exact same idempotencyKey for retry
+        draft.finishSend(succeeded: false)
+        #expect(draft.text == "Check failing spec")
+        #expect(draft.idempotencyKey == "ag-draft-key-1")
+        let retryAttemptRaw = draft.beginSend(eligibility: activeEligibility, keyGenerator: nextKey)
+        let retryAttempt = try #require(retryAttemptRaw)
+        #expect(retryAttempt.idempotencyKey == "ag-draft-key-1")
+
+        // Confirmed success clears draft and key so next message gets a fresh key
+        draft.finishSend(succeeded: true)
+        #expect(draft.text.isEmpty)
+        #expect(draft.idempotencyKey == nil)
+        draft.updateDraft("Follow-up prompt", keyGenerator: nextKey)
+        #expect(draft.idempotencyKey == "ag-draft-key-2")
+
+        // 3. HTTP round-trip: eligibility, same-ID continue, and separate Handoff endpoint
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+
+        MockURLProtocol.setSendableHandler { request in
+            let path = request.url?.path ?? ""
+            let rawBody = readRequestBody(request) ?? Data()
+            let jsonObj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] ?? [:]
+
+            if path == "/api/chats/discovered/antigravity/ag-conv-1/eligibility" {
+                let body = """
+                {
+                  "ok": true,
+                  "eligible": true,
+                  "provider": "antigravity",
+                  "conversationId": "ag-conv-1",
+                  "rootConversationId": "ag-conv-1",
+                  "isInteractive": true,
+                  "workspaceUris": ["file:///Users/dev/code/vibemux"],
+                  "accountHost": "dev-mac",
+                  "runState": "RUN_STATE_IDLE",
+                  "turnActive": false,
+                  "bridgeMode": "sidecar_socket",
+                  "deliveryMechanism": "agentapi_send_message",
+                  "attributionMode": "system_message_bridge"
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/chats/discovered/antigravity/ag-conv-1/continue" {
+                #expect(jsonObj["idempotencyKey"] as? String == "ag-draft-key-1")
+                #expect(jsonObj["text"] as? String == "Ship it")
+                let body = """
+                {
+                  "ok": true,
+                  "conversationId": "ag-conv-1",
+                  "rootConversationId": "ag-conv-1",
+                  "deliveryMechanism": "agentapi_send_message",
+                  "attributionMode": "system_message_bridge",
+                  "idempotencyKey": "ag-draft-key-1",
+                  "deduplicated": false,
+                  "queuedWhileActive": false,
+                  "sentAt": 1764650099000
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if path == "/api/chats/discovered/antigravity/ag-conv-1/handoff" {
+                let snapData = Data(sampleSnapshotJSON.utf8)
+                let snap = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: snapData)
+                let coordSession = snap.sessions[0]
+                let summary = DiscoveredChatSummary(id: "ag-conv-1", source: .antigravity, title: "Ag Chat", updatedAt: 1764650050000)
+                let payload = HandoffDiscoveredChatResponse(ok: true, session: coordSession, summary: summary)
+                let encoded = try JSONEncoder().encode(payload)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, encoded)
+            }
+
+            throw URLError(.badURL)
+        }
+
+        let fetchedEligibility = try await client.fetchAntigravityEligibility(id: "ag-conv-1")
+        #expect(fetchedEligibility.eligible == true)
+        #expect(fetchedEligibility.workspaceDisplayLabel == "vibemux")
+
+        let continueRes = try await client.continueAntigravityChat(
+            id: "ag-conv-1",
+            text: "Ship it",
+            idempotencyKey: "ag-draft-key-1",
+            allowWhileActive: false
+        )
+        #expect(continueRes.conversationId == "ag-conv-1")
+        #expect(continueRes.deliveryMechanism == "agentapi_send_message")
+        #expect(continueRes.attributionMode == "system_message_bridge")
+
+        let handoffRes = try await client.handoffDiscoveredChatToCoordinator(source: .antigravity, id: "ag-conv-1")
+        #expect(handoffRes.ok == true)
+        #expect(handoffRes.summary.id == "ag-conv-1")
+    }
+
+    @Test("Automations decode not_installed, scheduler-stopped, and waiting-approval cards, preserve stable Run Now occurrence, and strict-encode Bazel-style trigger IDs")
+    @MainActor
+    func automationsDecodingStableOccurrenceAndBazelTriggerEncoding() async throws {
+        // 1. Decode not_installed honest state
+        let notInstalledJSON = #"""
+        {
+          "ok": true,
+          "projectId": "vibemux-demo",
+          "projectRoot": "/Users/dev/code/vibemux-demo",
+          "smithers": {
+            "available": false,
+            "status": "not_installed",
+            "schedulerRunning": false,
+            "reason": "smthrs binary not found in PATH"
+          },
+          "triggers": [],
+          "flows": [],
+          "pendingApprovalsCount": 0
+        }
+        """#
+        let notInstalled = try JSONDecoder().decode(AutomationsResponse.self, from: Data(notInstalledJSON.utf8))
+        #expect(notInstalled.smithers.available == false)
+        #expect(notInstalled.smithers.isNotInstalled == true)
+        #expect(notInstalled.smithers.reason == "smthrs binary not found in PATH")
+        #expect(notInstalled.triggers.isEmpty)
+
+        // 2. Decode ready + scheduler stopped + waiting-approval card with Bazel-style trigger ID "//:nightly"
+        let readyStoppedJSON = #"""
+        {
+          "ok": true,
+          "projectId": "vibemux-demo",
+          "projectRoot": "/Users/dev/code/vibemux-demo",
+          "smithers": {
+            "available": true,
+            "status": "ready",
+            "version": "1.0.0-rc.23",
+            "binaryPath": "/usr/local/bin/smthrs",
+            "schedulerRunning": false,
+            "schedulerLastTickAt": null
+          },
+          "triggers": [
+            {
+              "id": "//:nightly",
+              "flowId": "nightly-qa",
+              "cron": "0 9 * * *",
+              "timezone": "America/Los_Angeles",
+              "overlap": "skip",
+              "catchUp": "none",
+              "maxCatchUp": 1,
+              "enabled": true,
+              "revision": 2,
+              "nextRunAt": 1764752400000,
+              "pendingOccurrenceAt": 1764666000000,
+              "lastFire": {
+                "occurrenceAt": 1764579600000,
+                "outcome": "succeeded",
+                "runId": "run-42"
+              },
+              "approvalStatus": "waiting-approval",
+              "approvalSummary": "Budget gate: awaiting human approval for $12.00 cap"
+            }
+          ],
+          "flows": [
+            { "id": "nightly-qa", "name": "Nightly QA", "path": "flows/nightly-qa.ts" }
+          ],
+          "pendingApprovalsCount": 1
+        }
+        """#
+        let readyStopped = try JSONDecoder().decode(AutomationsResponse.self, from: Data(readyStoppedJSON.utf8))
+        #expect(readyStopped.smithers.available == true)
+        #expect(readyStopped.smithers.versionBadgeLabel == "smthrs 1.0.0-rc.23")
+        #expect(readyStopped.schedulerRunning == false)
+        #expect(readyStopped.pendingApprovalsCount == 1)
+        #expect(readyStopped.triggers.count == 1)
+        let trig = readyStopped.triggers[0]
+        #expect(trig.id == "//:nightly")
+        #expect(trig.isQueued == true)
+        #expect(trig.isWaitingApproval == true)
+        #expect(trig.lastFire?.status == "succeeded")
+        #expect(trig.approvalSummary?.contains("Budget gate") == true)
+
+        // 3. Strict RFC-3986 path encoding & triggerId JSON body for "//:nightly" and "//packages/app:nightly" + stable Run Now occurrence across retry
+        #expect(DaemonClient.encodeStrictPathSegment("//:nightly") == "%2F%2F%3Anightly")
+        #expect(DaemonClient.encodeStrictPathSegment("//packages/app:nightly") == "%2F%2Fpackages%2Fapp%3Anightly")
+
+        let rec = WaveGAutomationRequestRecorder()
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: sessionConfig
+        )
+
+        MockURLProtocol.setSendableHandler { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            let rawBody = readRequestBody(request) ?? Data()
+            let jsonObj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] ?? [:]
+            rec.record(url: urlStr, body: jsonObj)
+
+            if urlStr.contains("/api/automations?") {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(readyStoppedJSON.utf8))
+            }
+
+            if urlStr.hasSuffix("/pause") || urlStr.hasSuffix("/resume") {
+                let body = #"{"ok":true,"projectId":"vibemux-demo"}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            if urlStr.hasSuffix("/fire") {
+                if rec.consumeFailFirstFire() {
+                    let errBody = #"{"error":"Temporary daemon timeout","code":"TIMEOUT"}"#
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                    return (resp, Data(errBody.utf8))
+                }
+                let occ = (jsonObj["occurrence"] as? NSNumber)?.int64Value ?? 0
+                let tid = jsonObj["triggerId"] as? String ?? "//:nightly"
+                let body = """
+                {
+                  "ok": true,
+                  "triggerId": "\(tid)",
+                  "occurrence": \(occ),
+                  "queued": true,
+                  "idempotencyKey": "idem-\(occ)",
+                  "schedulerRunning": false
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+
+            throw URLError(.badURL)
+        }
+
+        // Verify pause & resume for "//:nightly" encode path strictly without splitting AND include triggerId in JSON body
+        _ = try await client.pauseAutomation(projectId: "vibemux-demo", id: "//:nightly")
+        _ = try await client.resumeAutomation(projectId: "vibemux-demo", id: "//:nightly")
+        let initialUrls = rec.snapshotUrls()
+        let initialBodies = rec.snapshotBodies()
+        #expect(initialUrls[0].hasSuffix("/api/automations/%2F%2F%3Anightly/pause"))
+        #expect(initialBodies[0]["triggerId"] as? String == "//:nightly")
+        #expect(initialBodies[0]["projectId"] as? String == "vibemux-demo")
+        #expect(initialUrls[1].hasSuffix("/api/automations/%2F%2F%3Anightly/resume"))
+        #expect(initialBodies[1]["triggerId"] as? String == "//:nightly")
+
+        // Verify store.fireAutomation keeps ONE stable occurrence across retry after failure, clears on success, and encodes "//packages/app:nightly"
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            client: client
+        )
+        var clockMs: Int64 = 1_764_700_000_000
+        let firstFailed = await store.fireAutomation(projectId: "vibemux-demo", id: "//packages/app:nightly", nowMs: { clockMs })
+        #expect(firstFailed == nil)
+        #expect(store.automationRunNowTracker.hasPendingRetry(projectId: "vibemux-demo", triggerId: "//packages/app:nightly") == true)
+
+        // Advance clock by 5 seconds before retry — retry MUST still send the ORIGINAL occurrence!
+        clockMs += 5_000
+        let retrySucceeded = await store.fireAutomation(projectId: "vibemux-demo", id: "//packages/app:nightly", nowMs: { clockMs })
+        #expect(retrySucceeded?.occurrence == 1_764_700_000_000)
+        #expect(retrySucceeded?.schedulerRunning == false)
+        #expect(store.banner?.message.contains("Queued (scheduler stopped)") == true)
+        #expect(store.automationRunNowTracker.hasPendingRetry(projectId: "vibemux-demo", triggerId: "//packages/app:nightly") == false)
+
+        // Verify encoded URL for "//packages/app:nightly"
+        let fireUrls = rec.snapshotUrls().filter { $0.hasSuffix("/fire") }
+        #expect(fireUrls.count == 2)
+        #expect(fireUrls[0].hasSuffix("/api/automations/%2F%2Fpackages%2Fapp%3Anightly/fire"))
+        #expect(fireUrls[1].hasSuffix("/api/automations/%2F%2Fpackages%2Fapp%3Anightly/fire"))
+
+        let fireBodies = rec.snapshotBodies().filter { $0["occurrence"] != nil }
+        #expect((fireBodies[0]["occurrence"] as? NSNumber)?.int64Value == 1_764_700_000_000)
+        #expect((fireBodies[1]["occurrence"] as? NSNumber)?.int64Value == 1_764_700_000_000)
+        #expect(fireBodies[0]["triggerId"] as? String == "//packages/app:nightly")
+
+        // Next fresh gesture after success gets a brand new occurrence timestamp
+        clockMs += 5_000
+        let freshRun = await store.fireAutomation(projectId: "vibemux-demo", id: "//packages/app:nightly", nowMs: { clockMs })
+        #expect(freshRun?.occurrence == 1_764_700_010_000)
+        store.stop()
     }
 }

@@ -81,6 +81,8 @@ public struct IOSRootView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 store.handleAppDidBecomeActive()
+            } else if phase == .background || phase == .inactive {
+                store.handleAppDidEnterBackgroundOrInactive()
             }
         }
     }
@@ -106,6 +108,12 @@ public struct IOSRootView: View {
                     Label("Quotas", systemImage: "gauge.with.dots.needle.67percent")
                 }
                 .tag(2)
+
+            automationsTab
+                .tabItem {
+                    Label("Automations", systemImage: "calendar.badge.clock")
+                }
+                .tag(3)
         }
 
         if #available(iOS 26.0, *) {
@@ -1091,6 +1099,29 @@ public struct IOSRootView: View {
         }
     }
 
+    // MARK: - Tab 4: Automations (Local Smithers Flow Schedules)
+
+    private var automationsTab: some View {
+        NavigationStack {
+            AutomationsView(store: store)
+                .navigationTitle("Automations")
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            store.activeSheet = .pair
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                        }
+                        Button {
+                            store.activeSheet = .settings
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                    }
+                }
+        }
+    }
+
     private func iosBannerToast(_ banner: VibemuxBanner) -> some View {
         let accent: Color = switch banner.kind {
         case .info: VibemuxTheme.workingBlue
@@ -1212,21 +1243,37 @@ private struct IOSSessionDetailView: View {
                     }
 
                     Menu {
+                        let isControlling = store.isControllingSession(sessionId)
                         Button {
-                            Task { await store.sendKey(.enter) }
+                            Task { await store.sendKey(.enter, sessionId: sessionId) }
                         } label: {
                             Label("Send Enter", systemImage: "return")
                         }
+                        .disabled(!isControlling)
+
                         Button {
-                            Task { await store.sendKey(.ctrlC) }
+                            Task { await store.sendKey(.ctrlC, sessionId: sessionId) }
                         } label: {
                             Label("Send Ctrl-C", systemImage: "stop.circle")
                         }
+                        .disabled(!isControlling)
+
                         Button {
-                            Task { await store.sendKey(.escape) }
+                            Task { await store.sendKey(.escape, sessionId: sessionId) }
                         } label: {
                             Label("Send Escape", systemImage: "escape")
                         }
+                        .disabled(!isControlling)
+
+                        if isControlling {
+                            Divider()
+                            Button {
+                                Task { _ = await store.releaseSessionControl(sessionId: sessionId) }
+                            } label: {
+                                Label("Release Control", systemImage: "eye")
+                            }
+                        }
+
                         Divider()
                         Button(role: .destructive) {
                             Task { await store.stopSession(sessionId) }
@@ -1256,8 +1303,12 @@ private struct IOSSessionDetailView: View {
                 } else {
                     store.selectSession(sessionId)
                 }
+                Task { _ = await store.refreshSessionControl(sessionId: sessionId) }
             }
             .onDisappear {
+                if store.isControllingSession(sessionId) {
+                    Task { _ = await store.releaseSessionControl(sessionId: sessionId, silent: true) }
+                }
                 if store.voice.isOpen {
                     store.voice.close()
                 }

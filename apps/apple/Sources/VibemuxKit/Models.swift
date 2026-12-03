@@ -432,6 +432,7 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public let lineCount: Int
     public let recentOutput: String
     public let queuedPrompts: [QueuedPromptRecord]
+    public let control: SessionControlState?
 
     public static let coordinatorSessionId = "vibe-coordinator"
 
@@ -468,7 +469,8 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         updatedAt: Double,
         lineCount: Int,
         recentOutput: String,
-        queuedPrompts: [QueuedPromptRecord]
+        queuedPrompts: [QueuedPromptRecord],
+        control: SessionControlState? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -490,6 +492,7 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         self.lineCount = lineCount
         self.recentOutput = recentOutput
         self.queuedPrompts = queuedPrompts
+        self.control = control
     }
 }
 
@@ -1612,19 +1615,41 @@ public struct DiscoveredChatMessage: Codable, Sendable, Hashable, Identifiable {
     public let role: String
     public let text: String
     public let timestamp: Double?
+    public let attribution: String?
+    public let sender: String?
 
     public var id: String {
-        "\(role)-\(timestamp ?? 0)-\(text.prefix(32).hashValue)"
+        "\(role)-\(attribution ?? "")-\(timestamp ?? 0)-\(text.prefix(32).hashValue)"
     }
 
     public var isUser: Bool {
         role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user"
     }
 
-    public init(role: String, text: String, timestamp: Double? = nil) {
+    public var isAgentApiBridge: Bool {
+        attribution?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "agentapi_bridge"
+    }
+
+    /// Honest attribution caption for messages delivered through the Vibemux agentapi bridge.
+    public var attributionCaption: String? {
+        if isAgentApiBridge {
+            return "Sent via Vibemux (agentapi)"
+        }
+        return nil
+    }
+
+    public init(
+        role: String,
+        text: String,
+        timestamp: Double? = nil,
+        attribution: String? = nil,
+        sender: String? = nil
+    ) {
         self.role = role
         self.text = text
         self.timestamp = timestamp
+        self.attribution = attribution
+        self.sender = sender
     }
 }
 
@@ -1632,11 +1657,18 @@ public struct DiscoveredChatDetail: Codable, Sendable, Hashable {
     public let summary: DiscoveredChatSummary
     public let messages: [DiscoveredChatMessage]
     public let truncated: Bool
+    public let continuation: AntigravityContinuationEligibility?
 
-    public init(summary: DiscoveredChatSummary, messages: [DiscoveredChatMessage], truncated: Bool = false) {
+    public init(
+        summary: DiscoveredChatSummary,
+        messages: [DiscoveredChatMessage],
+        truncated: Bool = false,
+        continuation: AntigravityContinuationEligibility? = nil
+    ) {
         self.summary = summary
         self.messages = messages
         self.truncated = truncated
+        self.continuation = continuation
     }
 }
 
@@ -3746,5 +3778,1010 @@ public enum VaultTriggerDetector {
 
         guard let start = bestStart else { return nil }
         return start ..< draft.endIndex
+    }
+}
+
+// MARK: - Wave G: Same-ID Antigravity Continuation DTOs & Draft Idempotency
+
+public struct AntigravityContinuationEligibility: Codable, Sendable, Hashable {
+    public let eligible: Bool
+    public let provider: String
+    public let conversationId: String
+    public let rootConversationId: String?
+    public let parentConversationId: String?
+    public let isInteractive: Bool?
+    public let workspaceUris: [String]
+    public let accountHost: String
+    public let projectId: String?
+    public let runState: String?
+    public let turnActive: Bool
+    public let bridgeMode: String
+    public let deliveryMechanism: String
+    public let attributionMode: String
+    public let reason: String?
+
+    public var shortConversationId: String {
+        String(conversationId.prefix(8))
+    }
+
+    public var workspaceDisplayLabel: String {
+        guard let first = workspaceUris.first?.trimmingCharacters(in: .whitespacesAndNewlines), !first.isEmpty else {
+            return "Outside of project"
+        }
+        if let url = URL(string: first), url.isFileURL {
+            let name = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        if first.hasPrefix("/") {
+            let name = URL(fileURLWithPath: first).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        return first
+    }
+
+    public var normalizedRunStateLabel: String {
+        if turnActive {
+            return "Turn in progress"
+        }
+        if let raw = runState?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let upper = raw.uppercased()
+            if upper.contains("RUNNING") || upper.contains("WORKING") {
+                return "Turn in progress"
+            }
+            if upper.contains("IDLE") || upper.contains("DONE") || upper.contains("COMPLETED") {
+                return "Idle"
+            }
+            return raw
+        }
+        return eligible ? "Idle" : "Unavailable"
+    }
+
+    public init(
+        eligible: Bool,
+        provider: String = "antigravity",
+        conversationId: String,
+        rootConversationId: String? = nil,
+        parentConversationId: String? = nil,
+        isInteractive: Bool? = nil,
+        workspaceUris: [String] = [],
+        accountHost: String = "",
+        projectId: String? = nil,
+        runState: String? = nil,
+        turnActive: Bool = false,
+        bridgeMode: String = "unavailable",
+        deliveryMechanism: String = "agentapi_send_message",
+        attributionMode: String = "system_message_bridge",
+        reason: String? = nil
+    ) {
+        self.eligible = eligible
+        self.provider = provider
+        self.conversationId = conversationId
+        self.rootConversationId = rootConversationId
+        self.parentConversationId = parentConversationId
+        self.isInteractive = isInteractive
+        self.workspaceUris = workspaceUris
+        self.accountHost = accountHost
+        self.projectId = projectId
+        self.runState = runState
+        self.turnActive = turnActive
+        self.bridgeMode = bridgeMode
+        self.deliveryMechanism = deliveryMechanism
+        self.attributionMode = attributionMode
+        self.reason = reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case eligible
+        case provider
+        case conversationId
+        case rootConversationId
+        case parentConversationId
+        case isInteractive
+        case workspaceUris
+        case accountHost
+        case projectId
+        case runState
+        case turnActive
+        case bridgeMode
+        case deliveryMechanism
+        case attributionMode
+        case reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.eligible = try c.decodeIfPresent(Bool.self, forKey: .eligible) ?? false
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "antigravity"
+        self.conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        self.rootConversationId = try c.decodeIfPresent(String.self, forKey: .rootConversationId)
+        self.parentConversationId = try c.decodeIfPresent(String.self, forKey: .parentConversationId)
+        self.isInteractive = try c.decodeIfPresent(Bool.self, forKey: .isInteractive)
+        self.workspaceUris = try c.decodeIfPresent([String].self, forKey: .workspaceUris) ?? []
+        self.accountHost = try c.decodeIfPresent(String.self, forKey: .accountHost) ?? ""
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.runState = try c.decodeIfPresent(String.self, forKey: .runState)
+        self.turnActive = try c.decodeIfPresent(Bool.self, forKey: .turnActive) ?? false
+        self.bridgeMode = try c.decodeIfPresent(String.self, forKey: .bridgeMode) ?? "unavailable"
+        self.deliveryMechanism = try c.decodeIfPresent(String.self, forKey: .deliveryMechanism) ?? "agentapi_send_message"
+        self.attributionMode = try c.decodeIfPresent(String.self, forKey: .attributionMode) ?? "system_message_bridge"
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
+public struct AntigravityContinueResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let conversationId: String
+    public let rootConversationId: String
+    public let deliveryMechanism: String
+    public let attributionMode: String
+    public let idempotencyKey: String
+    public let deduplicated: Bool
+    public let queuedWhileActive: Bool
+    public let sentAt: Double
+
+    public init(
+        ok: Bool = true,
+        conversationId: String,
+        rootConversationId: String? = nil,
+        deliveryMechanism: String = "agentapi_send_message",
+        attributionMode: String = "system_message_bridge",
+        idempotencyKey: String,
+        deduplicated: Bool = false,
+        queuedWhileActive: Bool = false,
+        sentAt: Double = 0
+    ) {
+        self.ok = ok
+        self.conversationId = conversationId
+        self.rootConversationId = rootConversationId ?? conversationId
+        self.deliveryMechanism = deliveryMechanism
+        self.attributionMode = attributionMode
+        self.idempotencyKey = idempotencyKey
+        self.deduplicated = deduplicated
+        self.queuedWhileActive = queuedWhileActive
+        self.sentAt = sentAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case conversationId
+        case rootConversationId
+        case deliveryMechanism
+        case attributionMode
+        case idempotencyKey
+        case deduplicated
+        case queuedWhileActive
+        case sentAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        let cid = try c.decode(String.self, forKey: .conversationId)
+        self.conversationId = cid
+        self.rootConversationId = try c.decodeIfPresent(String.self, forKey: .rootConversationId) ?? cid
+        self.deliveryMechanism = try c.decodeIfPresent(String.self, forKey: .deliveryMechanism) ?? "agentapi_send_message"
+        self.attributionMode = try c.decodeIfPresent(String.self, forKey: .attributionMode) ?? "system_message_bridge"
+        self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
+        self.deduplicated = try c.decodeIfPresent(Bool.self, forKey: .deduplicated) ?? false
+        self.queuedWhileActive = try c.decodeIfPresent(Bool.self, forKey: .queuedWhileActive) ?? false
+        self.sentAt = try c.decodeIfPresent(Double.self, forKey: .sentAt) ?? 0
+    }
+}
+
+/// Manages one stable per-draft idempotency key for same-ID Antigravity continuation.
+/// Generated once when the draft becomes non-empty, reused across retries/double-taps,
+/// and cleared ONLY after confirmed delivery (or when the user clears the draft while idle).
+public struct AntigravityDraftState: Equatable, Sendable {
+    public var conversationId: String
+    public var text: String
+    public private(set) var idempotencyKey: String?
+    public var allowWhileActive: Bool
+    public private(set) var isSending: Bool
+
+    public init(
+        conversationId: String = "",
+        text: String = "",
+        idempotencyKey: String? = nil,
+        allowWhileActive: Bool = false,
+        isSending: Bool = false
+    ) {
+        self.conversationId = conversationId
+        self.text = text
+        self.idempotencyKey = idempotencyKey
+        self.allowWhileActive = allowWhileActive
+        self.isSending = isSending
+    }
+
+    public mutating func resetForConversation(_ newConversationId: String) {
+        guard conversationId != newConversationId else { return }
+        conversationId = newConversationId
+        text = ""
+        idempotencyKey = nil
+        allowWhileActive = false
+        isSending = false
+    }
+
+    public mutating func updateDraft(
+        _ newText: String,
+        keyGenerator: () -> String = { "ag-\(UUID().uuidString.lowercased())" }
+    ) {
+        text = newText
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if !isSending {
+                idempotencyKey = nil
+            }
+        } else if idempotencyKey == nil {
+            idempotencyKey = keyGenerator()
+        }
+    }
+
+    public func canSend(eligibility: AntigravityContinuationEligibility?) -> Bool {
+        guard let eligibility, eligibility.eligible, !isSending else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if eligibility.turnActive && !allowWhileActive {
+            return false
+        }
+        return true
+    }
+
+    public mutating func beginSend(
+        eligibility: AntigravityContinuationEligibility?,
+        keyGenerator: () -> String = { "ag-\(UUID().uuidString.lowercased())" }
+    ) -> (text: String, idempotencyKey: String, allowWhileActive: Bool)? {
+        guard canSend(eligibility: eligibility) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key: String
+        if let existing = idempotencyKey, !existing.isEmpty {
+            key = existing
+        } else {
+            key = keyGenerator()
+            idempotencyKey = key
+        }
+        isSending = true
+        return (trimmed, key, allowWhileActive)
+    }
+
+    public mutating func finishSend(succeeded: Bool) {
+        isSending = false
+        if succeeded {
+            text = ""
+            idempotencyKey = nil
+            allowWhileActive = false
+        }
+    }
+}
+
+// MARK: - Wave G: Multi-Client PTY Control Lease (iPhone Watch Mode vs Explicit Take Over)
+
+public enum ControlClientKind: String, Codable, Sendable, CaseIterable, Hashable {
+    case mac
+    case ios
+    case web
+    case cli
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = ControlClientKind(rawValue: raw) ?? .cli
+    }
+}
+
+public enum SessionControlRole: String, Codable, Sendable, Hashable {
+    case watch
+    case control
+}
+
+public struct SessionControlState: Codable, Sendable, Hashable {
+    public let epoch: Int
+    public let hostCols: Int
+    public let hostRows: Int
+    public let activeCols: Int
+    public let activeRows: Int
+    public let controllerClientId: String?
+    public let controllerKind: ControlClientKind?
+    public let controllerLabel: String?
+    public let acquiredAt: Double?
+    public let lastHeartbeatAt: Double?
+    public let leaseTtlMs: Double
+
+    public var isHeldByRemote: Bool {
+        controllerKind == .ios || controllerKind == .web
+    }
+
+    public var hostDimensionsLabel: String {
+        "\(hostCols)×\(hostRows)"
+    }
+
+    public var activeDimensionsLabel: String {
+        "\(activeCols)×\(activeRows)"
+    }
+
+    public init(
+        epoch: Int = 0,
+        hostCols: Int = 120,
+        hostRows: Int = 36,
+        activeCols: Int? = nil,
+        activeRows: Int? = nil,
+        controllerClientId: String? = nil,
+        controllerKind: ControlClientKind? = nil,
+        controllerLabel: String? = nil,
+        acquiredAt: Double? = nil,
+        lastHeartbeatAt: Double? = nil,
+        leaseTtlMs: Double = 15_000
+    ) {
+        self.epoch = epoch
+        self.hostCols = hostCols
+        self.hostRows = hostRows
+        self.activeCols = activeCols ?? hostCols
+        self.activeRows = activeRows ?? hostRows
+        self.controllerClientId = controllerClientId
+        self.controllerKind = controllerKind
+        self.controllerLabel = controllerLabel
+        self.acquiredAt = acquiredAt
+        self.lastHeartbeatAt = lastHeartbeatAt
+        self.leaseTtlMs = leaseTtlMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case epoch
+        case hostCols
+        case hostRows
+        case activeCols
+        case activeRows
+        case controllerClientId
+        case controllerKind
+        case controllerLabel
+        case acquiredAt
+        case lastHeartbeatAt
+        case leaseTtlMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.epoch = try c.decodeIfPresent(Int.self, forKey: .epoch) ?? 0
+        let hCols = try c.decodeIfPresent(Int.self, forKey: .hostCols) ?? 120
+        let hRows = try c.decodeIfPresent(Int.self, forKey: .hostRows) ?? 36
+        self.hostCols = hCols
+        self.hostRows = hRows
+        self.activeCols = try c.decodeIfPresent(Int.self, forKey: .activeCols) ?? hCols
+        self.activeRows = try c.decodeIfPresent(Int.self, forKey: .activeRows) ?? hRows
+        self.controllerClientId = try c.decodeIfPresent(String.self, forKey: .controllerClientId)
+        self.controllerKind = try c.decodeIfPresent(ControlClientKind.self, forKey: .controllerKind)
+        self.controllerLabel = try c.decodeIfPresent(String.self, forKey: .controllerLabel)
+        self.acquiredAt = try c.decodeIfPresent(Double.self, forKey: .acquiredAt)
+        self.lastHeartbeatAt = try c.decodeIfPresent(Double.self, forKey: .lastHeartbeatAt)
+        self.leaseTtlMs = try c.decodeIfPresent(Double.self, forKey: .leaseTtlMs) ?? 15_000
+    }
+}
+
+public struct SessionControlResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let control: SessionControlState
+
+    public init(ok: Bool = true, sessionId: String, control: SessionControlState) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.control = control
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case sessionId
+        case control
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.control = try c.decode(SessionControlState.self, forKey: .control)
+    }
+}
+
+public struct ControlUpdateEvent: Codable, Sendable, Hashable {
+    public let sessionId: String
+    public let control: SessionControlState
+    public let reason: String?
+    public let ts: Double?
+
+    public init(sessionId: String, control: SessionControlState, reason: String? = nil, ts: Double? = nil) {
+        self.sessionId = sessionId
+        self.control = control
+        self.reason = reason
+        self.ts = ts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId
+        case control
+        case reason
+        case ts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.ts = try c.decodeIfPresent(Double.self, forKey: .ts)
+        if let nested = try? c.decode(SessionControlState.self, forKey: .control) {
+            self.control = nested
+        } else {
+            self.control = try SessionControlState(from: decoder)
+        }
+    }
+}
+
+public enum SessionStreamEnvelope: Sendable, Equatable {
+    case chunk(SessionStreamEvent)
+    case controlUpdate(ControlUpdateEvent)
+}
+
+public enum TerminalDimensionsCalculator {
+    /// Computes clamped `(cols, rows)` for a given viewport size and monospace font size.
+    public static func compute(width: Double, height: Double, fontSize: Double = 12.5) -> (cols: Int, rows: Int) {
+        let safeFont = max(8.0, min(fontSize, 28.0))
+        let cellWidth = safeFont * 0.62
+        let cellHeight = safeFont * 1.38
+        let usableWidth = max(120.0, width - 20.0)
+        let usableHeight = max(100.0, height - 20.0)
+        let cols = min(max(Int(floor(usableWidth / cellWidth)), 20), 400)
+        let rows = min(max(Int(floor(usableHeight / cellHeight)), 5), 200)
+        return (cols, rows)
+    }
+}
+
+// MARK: - Wave G: Optional Local Smithers (smthrs) Automations DTOs & Run Now Idempotency
+
+private func decodeFlexibleEpochMs<K: CodingKey>(
+    from container: KeyedDecodingContainer<K>,
+    forKey key: K
+) -> Double? {
+    if let d = try? container.decodeIfPresent(Double.self, forKey: key) {
+        return d
+    }
+    if let i = try? container.decodeIfPresent(Int64.self, forKey: key) {
+        return Double(i)
+    }
+    if let str = try? container.decodeIfPresent(String.self, forKey: key) {
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let numeric = Double(trimmed) {
+            return numeric
+        }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = isoFrac.date(from: trimmed) {
+            return date.timeIntervalSince1970 * 1000.0
+        }
+        let isoBasic = ISO8601DateFormatter()
+        if let date = isoBasic.date(from: trimmed) {
+            return date.timeIntervalSince1970 * 1000.0
+        }
+    }
+    return nil
+}
+
+public struct SmithersStatusInfo: Codable, Sendable, Hashable {
+    public let available: Bool
+    public let status: String
+    public let binaryPath: String?
+    public let version: String?
+    public let reason: String?
+    public let schedulerRunning: Bool
+    public let schedulerLastTickAt: Double?
+
+    public var isNotInstalled: Bool {
+        !available && status.lowercased() == "not_installed"
+    }
+
+    public var isIncompatible: Bool {
+        !available && status.lowercased() == "incompatible"
+    }
+
+    public var versionBadgeLabel: String {
+        if let version, !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let clean = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.lowercased().hasPrefix("smthrs") || clean.lowercased().hasPrefix("smithers")
+                ? clean
+                : "smthrs \(clean)"
+        }
+        return "smthrs"
+    }
+
+    public init(
+        available: Bool,
+        status: String = "ready",
+        binaryPath: String? = nil,
+        version: String? = nil,
+        reason: String? = nil,
+        schedulerRunning: Bool = false,
+        schedulerLastTickAt: Double? = nil
+    ) {
+        self.available = available
+        self.status = status
+        self.binaryPath = binaryPath
+        self.version = version
+        self.reason = reason
+        self.schedulerRunning = schedulerRunning
+        self.schedulerLastTickAt = schedulerLastTickAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case available
+        case status
+        case binaryPath
+        case binary
+        case version
+        case reason
+        case schedulerRunning
+        case schedulerLastTickAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let avail = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        self.available = avail
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? (avail ? "ready" : "not_installed")
+        self.binaryPath = try c.decodeIfPresent(String.self, forKey: .binaryPath)
+            ?? c.decodeIfPresent(String.self, forKey: .binary)
+        self.version = try c.decodeIfPresent(String.self, forKey: .version)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.schedulerRunning = try c.decodeIfPresent(Bool.self, forKey: .schedulerRunning) ?? false
+        self.schedulerLastTickAt = decodeFlexibleEpochMs(from: c, forKey: .schedulerLastTickAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(available, forKey: .available)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(binaryPath, forKey: .binaryPath)
+        try c.encodeIfPresent(version, forKey: .version)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encode(schedulerRunning, forKey: .schedulerRunning)
+        try c.encodeIfPresent(schedulerLastTickAt, forKey: .schedulerLastTickAt)
+    }
+}
+
+public struct AutomationLastFire: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let triggerId: String?
+    public let status: String
+    public let runId: String?
+    public let occurrence: Double?
+    public let firedAt: Double?
+    public let completedAt: Double?
+    public let summary: String?
+    public let error: String?
+
+    public var effectiveTimestampMs: Double? {
+        completedAt ?? firedAt ?? occurrence
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        triggerId: String? = nil,
+        status: String,
+        runId: String? = nil,
+        occurrence: Double? = nil,
+        firedAt: Double? = nil,
+        completedAt: Double? = nil,
+        summary: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.triggerId = triggerId
+        self.status = status
+        self.runId = runId
+        self.occurrence = occurrence
+        self.firedAt = firedAt
+        self.completedAt = completedAt
+        self.summary = summary
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case triggerId
+        case status
+        case outcome
+        case runId
+        case occurrence
+        case occurrenceAt
+        case firedAt
+        case createdAt
+        case timestamp
+        case completedAt
+        case summary
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.triggerId = try c.decodeIfPresent(String.self, forKey: .triggerId)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status)
+            ?? c.decodeIfPresent(String.self, forKey: .outcome)
+            ?? "unknown"
+        self.runId = try c.decodeIfPresent(String.self, forKey: .runId)
+        let occ = decodeFlexibleEpochMs(from: c, forKey: .occurrence)
+            ?? decodeFlexibleEpochMs(from: c, forKey: .occurrenceAt)
+        self.occurrence = occ
+        let fired = decodeFlexibleEpochMs(from: c, forKey: .firedAt)
+            ?? decodeFlexibleEpochMs(from: c, forKey: .timestamp)
+            ?? decodeFlexibleEpochMs(from: c, forKey: .createdAt)
+        self.firedAt = fired
+        self.completedAt = decodeFlexibleEpochMs(from: c, forKey: .completedAt)
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        let rawId = try c.decodeIfPresent(String.self, forKey: .id)
+        self.id = rawId ?? "\(self.triggerId ?? "fire")-\(Int64((fired ?? occ ?? 0).rounded()))-\(self.status)"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(triggerId, forKey: .triggerId)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(runId, forKey: .runId)
+        try c.encodeIfPresent(occurrence, forKey: .occurrence)
+        try c.encodeIfPresent(firedAt, forKey: .firedAt)
+        try c.encodeIfPresent(completedAt, forKey: .completedAt)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(error, forKey: .error)
+    }
+}
+
+public struct AutomationTriggerRecord: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let flowId: String
+    public let cron: String
+    public let timezone: String
+    public let enabled: Bool
+    public let overlap: String?
+    public let catchUp: String?
+    public let maxCatchUp: Int?
+    public let revision: Int?
+    public let registeredAt: Double?
+    public let nextRunAt: Double?
+    public let pendingOccurrenceAt: Double?
+    public let activeRunId: String?
+    public let lastFire: AutomationLastFire?
+    public let approvalStatus: String?
+    public let approvalSummary: String?
+
+    public var isQueued: Bool {
+        pendingOccurrenceAt != nil
+    }
+
+    public var isWaitingApproval: Bool {
+        guard let raw = approvalStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        return raw.contains("wait") || raw.contains("pending") || raw.contains("approval") || raw.contains("budget")
+    }
+
+    public init(
+        id: String,
+        flowId: String,
+        cron: String,
+        timezone: String = "UTC",
+        enabled: Bool = false,
+        overlap: String? = nil,
+        catchUp: String? = nil,
+        maxCatchUp: Int? = nil,
+        revision: Int? = nil,
+        registeredAt: Double? = nil,
+        nextRunAt: Double? = nil,
+        pendingOccurrenceAt: Double? = nil,
+        activeRunId: String? = nil,
+        lastFire: AutomationLastFire? = nil,
+        approvalStatus: String? = nil,
+        approvalSummary: String? = nil
+    ) {
+        self.id = id
+        self.flowId = flowId
+        self.cron = cron
+        self.timezone = timezone
+        self.enabled = enabled
+        self.overlap = overlap
+        self.catchUp = catchUp
+        self.maxCatchUp = maxCatchUp
+        self.revision = revision
+        self.registeredAt = registeredAt
+        self.nextRunAt = nextRunAt
+        self.pendingOccurrenceAt = pendingOccurrenceAt
+        self.activeRunId = activeRunId
+        self.lastFire = lastFire
+        self.approvalStatus = approvalStatus
+        self.approvalSummary = approvalSummary
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case flowId
+        case cron
+        case timezone
+        case enabled
+        case overlap
+        case catchUp
+        case maxCatchUp
+        case revision
+        case registeredAt
+        case nextRunAt
+        case pendingOccurrenceAt
+        case activeRunId
+        case lastFire
+        case approvalStatus
+        case approvalSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.flowId = try c.decodeIfPresent(String.self, forKey: .flowId) ?? ""
+        self.cron = try c.decodeIfPresent(String.self, forKey: .cron) ?? ""
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "UTC"
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.overlap = try c.decodeIfPresent(String.self, forKey: .overlap)
+        self.catchUp = try c.decodeIfPresent(String.self, forKey: .catchUp)
+        self.maxCatchUp = try c.decodeIfPresent(Int.self, forKey: .maxCatchUp)
+        self.revision = try c.decodeIfPresent(Int.self, forKey: .revision)
+        self.registeredAt = decodeFlexibleEpochMs(from: c, forKey: .registeredAt)
+        self.nextRunAt = decodeFlexibleEpochMs(from: c, forKey: .nextRunAt)
+        self.pendingOccurrenceAt = decodeFlexibleEpochMs(from: c, forKey: .pendingOccurrenceAt)
+        self.activeRunId = try c.decodeIfPresent(String.self, forKey: .activeRunId)
+        self.lastFire = try c.decodeIfPresent(AutomationLastFire.self, forKey: .lastFire)
+        self.approvalStatus = try c.decodeIfPresent(String.self, forKey: .approvalStatus)
+        self.approvalSummary = try c.decodeIfPresent(String.self, forKey: .approvalSummary)
+    }
+}
+
+public struct AutomationFlowOption: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String?
+    public let description: String?
+    public let path: String?
+
+    public var displayName: String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    public init(id: String, name: String? = nil, description: String? = nil, path: String? = nil) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.path = path
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case flowId
+        case name
+        case description
+        case path
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id)
+            ?? c.decode(String.self, forKey: .flowId)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.path = try c.decodeIfPresent(String.self, forKey: .path)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(path, forKey: .path)
+    }
+}
+
+public struct AutomationsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let projectId: String
+    public let projectName: String?
+    public let projectRoot: String?
+    public let smithers: SmithersStatusInfo
+    public let schedulerRunning: Bool
+    public let schedulerLastTickAt: Double?
+    public let triggers: [AutomationTriggerRecord]
+    public let flows: [AutomationFlowOption]
+    public let history: [AutomationLastFire]
+    public let pendingApprovalsCount: Int
+
+    public init(
+        ok: Bool = true,
+        projectId: String,
+        projectName: String? = nil,
+        projectRoot: String? = nil,
+        smithers: SmithersStatusInfo,
+        schedulerRunning: Bool? = nil,
+        schedulerLastTickAt: Double? = nil,
+        triggers: [AutomationTriggerRecord] = [],
+        flows: [AutomationFlowOption] = [],
+        history: [AutomationLastFire] = [],
+        pendingApprovalsCount: Int = 0
+    ) {
+        self.ok = ok
+        self.projectId = projectId
+        self.projectName = projectName
+        self.projectRoot = projectRoot
+        self.smithers = smithers
+        self.schedulerRunning = schedulerRunning ?? smithers.schedulerRunning
+        self.schedulerLastTickAt = schedulerLastTickAt ?? smithers.schedulerLastTickAt
+        self.triggers = triggers
+        self.flows = flows
+        self.history = history
+        self.pendingApprovalsCount = pendingApprovalsCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case projectId
+        case projectName
+        case projectRoot
+        case rootPath
+        case smithers
+        case schedulerRunning
+        case schedulerLastTickAt
+        case triggers
+        case flows
+        case history
+        case pendingApprovalsCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId) ?? ""
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+        self.projectRoot = try c.decodeIfPresent(String.self, forKey: .projectRoot)
+            ?? c.decodeIfPresent(String.self, forKey: .rootPath)
+        let sm = try c.decodeIfPresent(SmithersStatusInfo.self, forKey: .smithers)
+            ?? SmithersStatusInfo(available: false, status: "not_installed")
+        self.smithers = sm
+        self.schedulerRunning = try c.decodeIfPresent(Bool.self, forKey: .schedulerRunning) ?? sm.schedulerRunning
+        self.schedulerLastTickAt = decodeFlexibleEpochMs(from: c, forKey: .schedulerLastTickAt) ?? sm.schedulerLastTickAt
+        self.triggers = try c.decodeIfPresent([AutomationTriggerRecord].self, forKey: .triggers) ?? []
+        self.flows = try c.decodeIfPresent([AutomationFlowOption].self, forKey: .flows) ?? []
+        self.history = try c.decodeIfPresent([AutomationLastFire].self, forKey: .history) ?? []
+        self.pendingApprovalsCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(projectId, forKey: .projectId)
+        try c.encodeIfPresent(projectName, forKey: .projectName)
+        try c.encodeIfPresent(projectRoot, forKey: .projectRoot)
+        try c.encode(smithers, forKey: .smithers)
+        try c.encode(schedulerRunning, forKey: .schedulerRunning)
+        try c.encodeIfPresent(schedulerLastTickAt, forKey: .schedulerLastTickAt)
+        try c.encode(triggers, forKey: .triggers)
+        try c.encode(flows, forKey: .flows)
+        try c.encode(history, forKey: .history)
+        try c.encode(pendingApprovalsCount, forKey: .pendingApprovalsCount)
+    }
+}
+
+public struct AutomationFireResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let triggerId: String
+    public let occurrence: Int64
+    public let queued: Bool
+    public let idempotencyKey: String?
+    public let schedulerRunning: Bool
+
+    public init(
+        ok: Bool = true,
+        triggerId: String,
+        occurrence: Int64,
+        queued: Bool = true,
+        idempotencyKey: String? = nil,
+        schedulerRunning: Bool = false
+    ) {
+        self.ok = ok
+        self.triggerId = triggerId
+        self.occurrence = occurrence
+        self.queued = queued
+        self.idempotencyKey = idempotencyKey
+        self.schedulerRunning = schedulerRunning
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case triggerId
+        case occurrence
+        case queued
+        case idempotencyKey
+        case schedulerRunning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.triggerId = try c.decode(String.self, forKey: .triggerId)
+        if let intVal = try? c.decode(Int64.self, forKey: .occurrence) {
+            self.occurrence = intVal
+        } else if let dblVal = try? c.decode(Double.self, forKey: .occurrence) {
+            self.occurrence = Int64(dblVal.rounded())
+        } else {
+            self.occurrence = 0
+        }
+        self.queued = try c.decodeIfPresent(Bool.self, forKey: .queued) ?? true
+        self.idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+        self.schedulerRunning = try c.decodeIfPresent(Bool.self, forKey: .schedulerRunning) ?? false
+    }
+}
+
+public struct AutomationMutationResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let trigger: AutomationTriggerRecord?
+
+    public init(ok: Bool = true, trigger: AutomationTriggerRecord? = nil) {
+        self.ok = ok
+        self.trigger = trigger
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case trigger
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.trigger = try c.decodeIfPresent(AutomationTriggerRecord.self, forKey: .trigger)
+    }
+}
+
+/// Ensures every "Run Now" button gesture keeps ONE stable Unix ms `occurrence` across retries & double-taps,
+/// clearing it only once the daemon confirms the fire succeeded.
+public struct AutomationRunNowTracker: Equatable, Sendable {
+    public private(set) var pendingOccurrenceByTriggerKey: [String: Int64] = [:]
+    public private(set) var inFlightTriggerKeys: Set<String> = []
+
+    public init() {}
+
+    public static func key(projectId: String, triggerId: String) -> String {
+        "\(projectId)::\(triggerId)"
+    }
+
+    public func hasPendingRetry(projectId: String, triggerId: String) -> Bool {
+        let k = Self.key(projectId: projectId, triggerId: triggerId)
+        return pendingOccurrenceByTriggerKey[k] != nil && !inFlightTriggerKeys.contains(k)
+    }
+
+    public func isInFlight(projectId: String, triggerId: String) -> Bool {
+        inFlightTriggerKeys.contains(Self.key(projectId: projectId, triggerId: triggerId))
+    }
+
+    public mutating func beginOrReuseOccurrence(
+        projectId: String,
+        triggerId: String,
+        nowMs: () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) }
+    ) -> Int64? {
+        let k = Self.key(projectId: projectId, triggerId: triggerId)
+        guard !inFlightTriggerKeys.contains(k) else { return nil }
+        inFlightTriggerKeys.insert(k)
+        if let existing = pendingOccurrenceByTriggerKey[k] {
+            return existing
+        }
+        let generated = nowMs()
+        pendingOccurrenceByTriggerKey[k] = generated
+        return generated
+    }
+
+    public mutating func finish(projectId: String, triggerId: String, succeeded: Bool) {
+        let k = Self.key(projectId: projectId, triggerId: triggerId)
+        inFlightTriggerKeys.remove(k)
+        if succeeded {
+            pendingOccurrenceByTriggerKey.removeValue(forKey: k)
+        }
     }
 }

@@ -153,6 +153,7 @@ describe("project CLI", () => {
       "config",
       "attach",
       "attach-pty",
+      "antigravity-sidecar",
       "mcp",
       "skill",
       "doctor",

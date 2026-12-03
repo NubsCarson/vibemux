@@ -39,6 +39,7 @@ export error DaemonError {
   status: number
   code: string
   message: string
+  details?: Record<string, unknown>
 }
 
 export const VIBE_COORDINATOR_ID = "vibe-coordinator"
@@ -51,6 +52,42 @@ export type BridgeTaskDisplayStatus = "pending_approval" | "queued" | "running" 
 export type SafetyPostureId = "paranoid" | "supervised" | "autonomous"
 export type McpAttachmentKind = "nubstack" | "smthrs" | "bluebox" | "custom"
 export type McpTransportKind = "stdio" | "http"
+export type ControlClientKind = "mac" | "ios" | "web" | "cli"
+export type SessionControlRole = "watch" | "control"
+
+export interface SessionControlState {
+  readonly epoch: number
+  readonly hostCols: number
+  readonly hostRows: number
+  readonly activeCols: number
+  readonly activeRows: number
+  readonly controllerClientId: string | null
+  readonly controllerKind: ControlClientKind | null
+  readonly controllerLabel: string | null
+  readonly acquiredAt: number | null
+  readonly lastHeartbeatAt: number | null
+  readonly leaseTtlMs: number
+}
+
+export interface SessionControlResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly control: SessionControlState
+}
+
+export interface SessionControlUpdateEvent {
+  readonly sessionId: string
+  readonly control: SessionControlState
+  readonly reason?: string
+  readonly ts: number
+}
+
+export interface SessionControlFenceInput {
+  readonly clientId?: string
+  readonly clientKind?: ControlClientKind
+  readonly controlEpoch?: number
+  readonly role?: SessionControlRole
+}
 
 export interface QueuedPromptRecord {
   readonly id: string
@@ -146,6 +183,7 @@ export interface SessionRecord {
   readonly lineCount: number
   readonly recentOutput: string
   readonly queuedPrompts: readonly QueuedPromptRecord[]
+  readonly control?: SessionControlState
 }
 
 export interface SessionChunkRecord {
@@ -526,6 +564,20 @@ export function parseAntigravityModelTier(raw: unknown): AntigravityModelTier | 
   if (typeof raw !== "string") return undefined
   const value = raw.trim().toLowerCase()
   if (value === "flash" || value === "pro" || value === "flash_lite") return value
+  return undefined
+}
+
+export function parseControlClientKind(raw: unknown): ControlClientKind | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "mac" || value === "ios" || value === "web" || value === "cli") return value
+  return undefined
+}
+
+export function parseSessionControlRole(raw: unknown): SessionControlRole | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "watch" || value === "control") return value
   return undefined
 }
 

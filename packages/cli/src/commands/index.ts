@@ -1,4 +1,5 @@
 import type { RegisteredCommand } from "../runner.ts";
+import { antigravitySidecarCommand } from "./antigravity-sidecar.ts";
 import { attachPtyCommand } from "./attach-pty.ts";
 import { attachCommand } from "./attach.ts";
 import { chatsCommand } from "./chats.ts";
@@ -61,6 +62,7 @@ export const commands: readonly RegisteredCommand[] = [
   configCommand,
   attachCommand,
   attachPtyCommand,
+  antigravitySidecarCommand,
   mcpCommand,
   skillCommand,
   doctorCommand,
