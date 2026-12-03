@@ -489,18 +489,49 @@ public struct QRCodeImageView: View {
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
     }
 
-    private static func renderQRImage(for string: String) -> Image? {
-        guard let data = string.data(using: .utf8) else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = data
-        filter.correctionLevel = "M"
+    private final class QRImageCache: @unchecked Sendable {
+        static let shared = QRImageCache()
 
-        guard let outputImage = filter.outputImage else { return nil }
-        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        private let lock = NSLock()
+        private let ciContext = CIContext()
+        private var lastPayload: String?
+        private var lastCGImage: CGImage?
+
+        func cgImage(for string: String) -> CGImage? {
+            lock.lock()
+            if lastPayload == string, let cached = lastCGImage {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            guard let data = string.data(using: .utf8) else { return nil }
+            let filter = CIFilter.qrCodeGenerator()
+            filter.message = data
+            filter.correctionLevel = "M"
+
+            guard let outputImage = filter.outputImage else { return nil }
+            let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+
+            lock.lock()
+            defer { lock.unlock() }
+            if lastPayload == string, let cached = lastCGImage {
+                return cached
+            }
+            guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+            lastPayload = string
+            lastCGImage = cgImage
+            return cgImage
+        }
+    }
+
+    private static func renderQRImage(for string: String) -> Image? {
+        guard let cgImage = QRImageCache.shared.cgImage(for: string) else { return nil }
         #if os(macOS)
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+        let nsImage = NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: cgImage.width, height: cgImage.height)
+        )
         return Image(nsImage: nsImage)
         #elseif os(iOS)
         let uiImage = UIImage(cgImage: cgImage)
@@ -562,12 +593,28 @@ public enum PlatformHaptics {
 }
 
 public enum VibemuxFormat {
+    private final class RelativeFormatterBox: @unchecked Sendable {
+        static let shared = RelativeFormatterBox()
+        private let lock = NSLock()
+        private let formatter: RelativeDateTimeFormatter
+
+        private init() {
+            let f = RelativeDateTimeFormatter()
+            f.unitsStyle = .abbreviated
+            self.formatter = f
+        }
+
+        func string(for date: Date, relativeTo now: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.localizedString(for: date, relativeTo: now)
+        }
+    }
+
     public static func relativeTime(fromEpochMs ms: Double) -> String {
         guard ms > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return RelativeFormatterBox.shared.string(for: date, relativeTo: Date())
     }
 
     public static func uptime(_ uptimeMs: Double) -> String {

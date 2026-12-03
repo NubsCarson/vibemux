@@ -73,8 +73,44 @@ import { assertRealpathContained } from "./worktrees.ts";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_CONCURRENT_SSE_CLIENTS = 64;
+const EMPTY_BUFFER = Buffer.alloc(0);
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+const CONTENT_LENGTH_DIGITS_RE = /^\d+$/;
+const LEADING_SLASHES_RE = /^\/+/;
+const ATTACHMENT_ITEM_PATH_RE = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)$/;
+const ATTACHMENTS_COLLECTION_PATH_RE = /^\/api\/sessions\/([^/]+)\/attachments$/;
+const VAULT_ITEM_PATH_RE = /^\/api\/vault\/items\/([^/]+)$/;
+const AGY_UPDATE_PATH_RE = /^\/api\/chats\/antigravity\/([^/]+)$/;
+const AGY_ELIGIBILITY_PATH_RE = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/eligibility$/;
+const AGY_CONTINUE_PATH_RE = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/continue$/;
+const SESSION_CONTROL_ACTION_PATH_RE = /^\/api\/sessions\/([^/]+)\/control(?:\/(takeover|heartbeat|release|reclaim))?$/;
+const FUSION_DETAIL_PATH_RE = /^\/api\/automations\/fusions\/([^/]+)$/;
+const AUTOMATION_BODY_ACTION_PATH_RE = /^\/api\/automations\/(pause|resume|fire)$/;
+const AUTOMATION_PARAM_ACTION_PATH_RE = /^\/api\/automations\/([^/]+)\/(pause|resume|fire)$/;
+const DISCOVERED_RESUME_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/resume$/;
+const DISCOVERED_HANDOFF_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/handoff$/;
+const DISCOVERED_DETAIL_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/;
+const SESSION_QUEUE_DELETE_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/;
+const SESSION_QUEUE_STEER_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/;
+const SESSION_ACTION_PATH_RE =
+  /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/;
+const ACCOUNT_AUTH_STATUS_PATH_RE = /^\/api\/accounts\/([^/]+)\/auth-status$/;
+const ACCOUNT_REAUTH_PATH_RE = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/;
+const PROJECT_ACCOUNT_PATH_RE = /^\/api\/projects\/([^/]+)\/account$/;
+const ACCOUNT_QUOTA_ACTION_PATH_RE = /^\/api\/accounts\/([^/]+)\/(rate-limit|usage)$/;
+const WORKTREE_ACTION_PATH_RE = /^\/api\/worktrees\/([^/]+)\/(verify|merge|backup|prune)$/;
+const NODE_SCREEN_PATH_RE = /^\/api\/nodes\/([^/]+)\/screen$/;
+const NODE_POLICY_PATH_RE = /^\/api\/nodes\/([^/]+)\/policy$/;
+const BRIDGE_TASK_DECISION_PATH_RE = /^\/api\/bridge\/tasks\/([^/]+)\/(approve|reject)$/;
+const ENROLLMENT_CLAIM_PATH_RE = /^\/api\/pair\/enrollments\/([^/]+)\/claim$/;
+const DEVICE_GRANT_ITEM_PATH_RE = /^\/api\/pair\/grants\/([^/]+)$/;
+const ENROLLMENT_DECISION_PATH_RE = /^\/api\/pair\/enrollments\/([^/]+)\/(approve|deny)$/;
+const WINDOW_GLASS_SESSION_ACTION_PATH_RE =
+  /^\/api\/window-glass\/sessions\/([^/]+)(?:\/(state|stop|frames|stream|host-events|keyframe|input|control\/takeover|control\/release))?$/;
+const PREVIEW_PROXY_PATH_RE = /^\/preview\/(\d+)(\/.*)?$/;
+const SESSION_STREAM_PATH_RE = /^\/api\/sessions\/[^/]+\/stream$/;
+const WINDOW_GLASS_STREAM_PATH_RE = /^\/api\/window-glass\/sessions\/[^/]+\/(?:stream|host-events)$/;
 const SKILL_DISCOVERY_PATHS = new Set(["/SKILL.md", "/.well-known/agent-skills/vibemux/SKILL.md"]);
 const PROXY_HEADERS = [
   "x-forwarded-for",
@@ -128,14 +164,25 @@ const PREVIEW_FORWARDED_REQUEST_HEADERS = [
   "cache-control",
 ] as const;
 
-function buildSecurityHeaders(noStore: boolean): Record<string, string> {
-  return {
-    "x-content-type-options": "nosniff",
-    "x-frame-options": "DENY",
-    "referrer-policy": "no-referrer",
-    "content-security-policy": CONTENT_SECURITY_POLICY,
-    ...(noStore ? { "cache-control": "no-store" } : {}),
-  };
+const SECURITY_HEADERS_BASE: Readonly<Record<string, string>> = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": CONTENT_SECURITY_POLICY,
+};
+
+const SECURITY_HEADERS_NO_STORE: Readonly<Record<string, string>> = {
+  ...SECURITY_HEADERS_BASE,
+  "cache-control": "no-store",
+};
+
+const JSON_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
+  ...SECURITY_HEADERS_NO_STORE,
+  "content-type": "application/json; charset=utf-8",
+};
+
+function buildSecurityHeaders(noStore: boolean): Readonly<Record<string, string>> {
+  return noStore ? SECURITY_HEADERS_NO_STORE : SECURITY_HEADERS_BASE;
 }
 
 function isLoopbackBindHost(host: string): boolean {
@@ -253,11 +300,7 @@ function requireCallerScope(caller: ApiCallerIdentity, scope: DeviceGrantScope):
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
   const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    ...buildSecurityHeaders(true),
-    "content-type": "application/json; charset=utf-8",
-    ...extraHeaders,
-  });
+  res.writeHead(status, extraHeaders ? { ...JSON_RESPONSE_HEADERS, ...extraHeaders } : JSON_RESPONSE_HEADERS);
   res.end(payload);
 }
 
@@ -271,14 +314,17 @@ function safeDecodeParam(raw: string): string {
 
 async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const declared = req.headers["content-length"];
-  if (typeof declared === "string" && /^\d+$/.test(declared.trim())) {
-    const declaredBytes = Number.parseInt(declared.trim(), 10);
-    if (Number.isSafeInteger(declaredBytes) && declaredBytes > maxBytes) {
-      throw new DaemonError({
-        status: 413,
-        code: "PAYLOAD_TOO_LARGE",
-        message: `Request body exceeds ${String(maxBytes)} bytes`,
-      });
+  if (typeof declared === "string") {
+    const trimmed = declared.trim();
+    if (CONTENT_LENGTH_DIGITS_RE.test(trimmed)) {
+      const declaredBytes = Number.parseInt(trimmed, 10);
+      if (Number.isSafeInteger(declaredBytes) && declaredBytes > maxBytes) {
+        throw new DaemonError({
+          status: 413,
+          code: "PAYLOAD_TOO_LARGE",
+          message: `Request body exceeds ${String(maxBytes)} bytes`,
+        });
+      }
     }
   }
   const chunks: Buffer[] = [];
@@ -293,9 +339,13 @@ async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buff
         message: `Request body exceeds ${String(maxBytes)} bytes`,
       });
     }
-    chunks.push(buf);
+    if (buf.length > 0) {
+      chunks.push(buf);
+    }
   }
-  return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+  if (total === 0) return EMPTY_BUFFER;
+  if (chunks.length === 1 && chunks[0] !== undefined) return chunks[0];
+  return Buffer.concat(chunks, total);
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
@@ -453,10 +503,10 @@ function openSse(
   tracker: SseTracker,
   setup: (writeEvent: (event: string, data: unknown) => void) => () => void,
   grantId: string | null = null,
-): void {
+): boolean {
   if (tracker.active >= MAX_CONCURRENT_SSE_CLIENTS) {
     sendJson(res, 503, { error: "Too many concurrent SSE streams", code: "SSE_LIMIT_REACHED" });
-    return;
+    return false;
   }
   tracker.active += 1;
   res.writeHead(200, {
@@ -486,6 +536,9 @@ function openSse(
   const cleanup = (): void => {
     if (cleaned) return;
     cleaned = true;
+    req.off("close", cleanup);
+    res.off("close", cleanup);
+    res.off("error", cleanup);
     tracker.connections.delete(connHandle);
     tracker.active = Math.max(0, tracker.active - 1);
     unsubscribe();
@@ -524,6 +577,7 @@ function openSse(
   req.once("close", cleanup);
   res.once("close", cleanup);
   res.once("error", cleanup);
+  return true;
 }
 
 function serveStaticFile(staticDir: string, pathname: string, res: ServerResponse, headOnly = false): boolean {
@@ -535,7 +589,7 @@ function serveStaticFile(staticDir: string, pathname: string, res: ServerRespons
   } catch {
     return false;
   }
-  const cleanPath = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+  const cleanPath = decodedPath === "/" ? "index.html" : decodedPath.replace(LEADING_SLASHES_RE, "");
   let candidate = resolve(canonicalRoot, cleanPath);
   try {
     candidate = assertRealpathContained(candidate, [canonicalRoot]);
@@ -740,7 +794,11 @@ async function routePostureConfigAndAttachmentRequest(
     return true;
   }
 
-  const attachmentItemMatch = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
+  if (!path.startsWith("/api/sessions/")) {
+    return false;
+  }
+
+  const attachmentItemMatch = ATTACHMENT_ITEM_PATH_RE.exec(path);
   if ((method === "GET" || method === "HEAD") && attachmentItemMatch) {
     const sessionId = safeDecodeParam(attachmentItemMatch[1] ?? "");
     const attachmentId = safeDecodeParam(attachmentItemMatch[2] ?? "");
@@ -788,7 +846,7 @@ async function routePostureConfigAndAttachmentRequest(
     return true;
   }
 
-  const attachmentsCollectionMatch = /^\/api\/sessions\/([^/]+)\/attachments$/.exec(path);
+  const attachmentsCollectionMatch = ATTACHMENTS_COLLECTION_PATH_RE.exec(path);
   if (attachmentsCollectionMatch) {
     const sessionId = safeDecodeParam(attachmentsCollectionMatch[1] ?? "");
     if (method === "GET") {
@@ -863,6 +921,9 @@ async function routeVaultAndAntigravityRequest(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
+  if (!path.startsWith("/api/vault/") && path !== "/api/preview/session" && !path.startsWith("/api/chats/")) {
+    return false;
+  }
 
   if (method === "GET" && path === "/api/vault/status") {
     const status = await daemon.getVaultStatus();
@@ -890,7 +951,7 @@ async function routeVaultAndAntigravityRequest(
     return true;
   }
 
-  const vaultItemMatch = /^\/api\/vault\/items\/([^/]+)$/.exec(path);
+  const vaultItemMatch = VAULT_ITEM_PATH_RE.exec(path);
   if (method === "GET" && vaultItemMatch) {
     const itemId = safeDecodeParam(vaultItemMatch[1] ?? "");
     const item = await daemon.getVaultItem(itemId);
@@ -933,7 +994,7 @@ async function routeVaultAndAntigravityRequest(
     return true;
   }
 
-  const agyUpdateMatch = /^\/api\/chats\/antigravity\/([^/]+)$/.exec(path);
+  const agyUpdateMatch = AGY_UPDATE_PATH_RE.exec(path);
   if (method === "PATCH" && agyUpdateMatch) {
     const conversationId = safeDecodeParam(agyUpdateMatch[1] ?? "");
     const body = await readJsonBody(req);
@@ -959,7 +1020,7 @@ async function routeVaultAndAntigravityRequest(
     return true;
   }
 
-  const agyEligibilityMatch = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/eligibility$/.exec(path);
+  const agyEligibilityMatch = AGY_ELIGIBILITY_PATH_RE.exec(path);
   if (method === "GET" && agyEligibilityMatch) {
     const chatId = safeDecodeParam(agyEligibilityMatch[1] ?? "");
     const eligibility = await daemon.getAntigravityEligibility(chatId);
@@ -967,7 +1028,7 @@ async function routeVaultAndAntigravityRequest(
     return true;
   }
 
-  const agyContinueMatch = /^\/api\/chats\/discovered\/antigravity\/([^/]+)\/continue$/.exec(path);
+  const agyContinueMatch = AGY_CONTINUE_PATH_RE.exec(path);
   if (method === "POST" && agyContinueMatch) {
     const chatId = safeDecodeParam(agyContinueMatch[1] ?? "");
     const body = await readJsonBody(req);
@@ -997,8 +1058,8 @@ async function routeSessionControlRequest(
   path: string,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
-  const sessionControlActionMatch =
-    /^\/api\/sessions\/([^/]+)\/control(?:\/(takeover|heartbeat|release|reclaim))?$/.exec(path);
+  if (!path.startsWith("/api/sessions/")) return false;
+  const sessionControlActionMatch = SESSION_CONTROL_ACTION_PATH_RE.exec(path);
   if (!sessionControlActionMatch) return false;
 
   const sessionId = safeDecodeParam(sessionControlActionMatch[1] ?? "");
@@ -1082,6 +1143,7 @@ async function routeAutomationsRequest(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
+  if (!path.startsWith("/api/automations")) return false;
   if (method === "GET" && path === "/api/automations/fusions") {
     const projectId = url.searchParams.get("projectId") ?? undefined;
     const scope = url.searchParams.get("scope") ?? undefined;
@@ -1100,7 +1162,7 @@ async function routeAutomationsRequest(
     sendJson(res, result.deduplicated ? 200 : 202, result);
     return true;
   }
-  const fusionDetailMatch = /^\/api\/automations\/fusions\/([^/]+)$/.exec(path);
+  const fusionDetailMatch = FUSION_DETAIL_PATH_RE.exec(path);
   if (method === "GET" && fusionDetailMatch) {
     const runId = safeDecodeParam(fusionDetailMatch[1] ?? "");
     sendJson(res, 200, await daemon.getFusionReview(runId, url.searchParams.get("projectId") ?? undefined));
@@ -1127,8 +1189,8 @@ async function routeAutomationsRequest(
     sendJson(res, 201, result);
     return true;
   }
-  const automationBodyActionMatch = /^\/api\/automations\/(pause|resume|fire)$/.exec(path);
-  const automationParamActionMatch = /^\/api\/automations\/([^/]+)\/(pause|resume|fire)$/.exec(path);
+  const automationBodyActionMatch = AUTOMATION_BODY_ACTION_PATH_RE.exec(path);
+  const automationParamActionMatch = AUTOMATION_PARAM_ACTION_PATH_RE.exec(path);
   if (method === "POST" && (automationBodyActionMatch || automationParamActionMatch)) {
     const action = (automationBodyActionMatch?.[1] ?? automationParamActionMatch?.[2]) ?? "";
     const body = await readJsonBody(req);
@@ -1165,6 +1227,7 @@ async function routeCoordinatorRequest(
   method: string,
   path: string,
 ): Promise<boolean> {
+  if (!path.startsWith("/api/coordinator")) return false;
   if (path === "/api/coordinator") {
     if (method === "GET") {
       sendJson(res, 200, await daemon.getCoordinator());
@@ -1348,42 +1411,44 @@ async function routeApiRequest(
     return true;
   }
 
-  const discoveredResumeMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/resume$/.exec(path);
-  if (method === "POST" && discoveredResumeMatch) {
-    const source = safeDecodeParam(discoveredResumeMatch[1] ?? "");
-    const chatId = safeDecodeParam(discoveredResumeMatch[2] ?? "");
-    const body = await readJsonBody(req);
-    const result = await daemon.resumeDiscoveredChat(source, chatId, {
-      cwd: asOptionalString(body, "cwd"),
-      permissionMode: asOptionalString(body, "permissionMode"),
-    });
-    sendJson(res, 201, result);
-    return true;
-  }
+  if (path.startsWith("/api/chats/discovered/")) {
+    const discoveredResumeMatch = DISCOVERED_RESUME_PATH_RE.exec(path);
+    if (method === "POST" && discoveredResumeMatch) {
+      const source = safeDecodeParam(discoveredResumeMatch[1] ?? "");
+      const chatId = safeDecodeParam(discoveredResumeMatch[2] ?? "");
+      const body = await readJsonBody(req);
+      const result = await daemon.resumeDiscoveredChat(source, chatId, {
+        cwd: asOptionalString(body, "cwd"),
+        permissionMode: asOptionalString(body, "permissionMode"),
+      });
+      sendJson(res, 201, result);
+      return true;
+    }
 
-  const discoveredHandoffMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/handoff$/.exec(path);
-  if (method === "POST" && discoveredHandoffMatch) {
-    const source = safeDecodeParam(discoveredHandoffMatch[1] ?? "");
-    const chatId = safeDecodeParam(discoveredHandoffMatch[2] ?? "");
-    const body = await readJsonBody(req);
-    const result = await daemon.handoffDiscoveredChat(source, chatId, asOptionalString(body, "prompt"));
-    sendJson(res, 200, result);
-    return true;
-  }
+    const discoveredHandoffMatch = DISCOVERED_HANDOFF_PATH_RE.exec(path);
+    if (method === "POST" && discoveredHandoffMatch) {
+      const source = safeDecodeParam(discoveredHandoffMatch[1] ?? "");
+      const chatId = safeDecodeParam(discoveredHandoffMatch[2] ?? "");
+      const body = await readJsonBody(req);
+      const result = await daemon.handoffDiscoveredChat(source, chatId, asOptionalString(body, "prompt"));
+      sendJson(res, 200, result);
+      return true;
+    }
 
-  const discoveredDetailMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/.exec(path);
-  if (method === "GET" && discoveredDetailMatch) {
-    const source = safeDecodeParam(discoveredDetailMatch[1] ?? "");
-    const chatId = safeDecodeParam(discoveredDetailMatch[2] ?? "");
-    const rawMax = url.searchParams.get("maxMessages");
-    const parsedMax = rawMax !== null && rawMax.trim().length > 0 ? Number(rawMax) : undefined;
-    const chat = await daemon.readDiscoveredChat(
-      source,
-      chatId,
-      parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined,
-    );
-    sendJson(res, 200, { ok: true, chat });
-    return true;
+    const discoveredDetailMatch = DISCOVERED_DETAIL_PATH_RE.exec(path);
+    if (method === "GET" && discoveredDetailMatch) {
+      const source = safeDecodeParam(discoveredDetailMatch[1] ?? "");
+      const chatId = safeDecodeParam(discoveredDetailMatch[2] ?? "");
+      const rawMax = url.searchParams.get("maxMessages");
+      const parsedMax = rawMax !== null && rawMax.trim().length > 0 ? Number(rawMax) : undefined;
+      const chat = await daemon.readDiscoveredChat(
+        source,
+        chatId,
+        parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined,
+      );
+      sendJson(res, 200, { ok: true, chat });
+      return true;
+    }
   }
 
   if (method === "GET" && path === "/api/devices/ssh-hosts") {
@@ -1472,42 +1537,41 @@ async function routeApiRequest(
     return true;
   }
 
-  const queueDeleteMatch = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/.exec(path);
-  if (method === "DELETE" && queueDeleteMatch) {
-    const sessionId = safeDecodeParam(queueDeleteMatch[1] ?? "");
-    const queueId = safeDecodeParam(queueDeleteMatch[2] ?? "");
-    sendJson(res, 200, await daemon.cancelQueuedPrompt(sessionId, queueId));
-    return true;
-  }
+  if (path.startsWith("/api/sessions/")) {
+    const queueDeleteMatch = SESSION_QUEUE_DELETE_PATH_RE.exec(path);
+    if (method === "DELETE" && queueDeleteMatch) {
+      const sessionId = safeDecodeParam(queueDeleteMatch[1] ?? "");
+      const queueId = safeDecodeParam(queueDeleteMatch[2] ?? "");
+      sendJson(res, 200, await daemon.cancelQueuedPrompt(sessionId, queueId));
+      return true;
+    }
 
-  const queueSteerMatch = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/.exec(path);
-  if (method === "POST" && queueSteerMatch) {
-    const sessionId = safeDecodeParam(queueSteerMatch[1] ?? "");
-    const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
-    await readJsonBody(req);
-    sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
-    return true;
-  }
+    const queueSteerMatch = SESSION_QUEUE_STEER_PATH_RE.exec(path);
+    if (method === "POST" && queueSteerMatch) {
+      const sessionId = safeDecodeParam(queueSteerMatch[1] ?? "");
+      const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
+      await readJsonBody(req);
+      sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
+      return true;
+    }
 
-  if (await routeSessionControlRequest(daemon, req, res, path)) {
-    return true;
-  }
+    if (await routeSessionControlRequest(daemon, req, res, path)) {
+      return true;
+    }
 
-  const sessionMatch =
-    /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/.exec(
-      path,
-    );
-  if (sessionMatch) {
-    return routeSessionAction(
-      daemon,
-      req,
-      res,
-      url,
-      safeDecodeParam(sessionMatch[1] ?? ""),
-      sessionMatch[2] ?? "",
-      sseTracker,
-      caller,
-    );
+    const sessionMatch = SESSION_ACTION_PATH_RE.exec(path);
+    if (sessionMatch) {
+      return routeSessionAction(
+        daemon,
+        req,
+        res,
+        url,
+        safeDecodeParam(sessionMatch[1] ?? ""),
+        sessionMatch[2] ?? "",
+        sseTracker,
+        caller,
+      );
+    }
   }
 
   if (await routeVoiceRequest(daemon, req, res, url, blueboxUrl)) {
@@ -1690,6 +1754,7 @@ async function routeAccountAuthRequest(
   authToken: string,
   loopbackOnly: boolean,
 ): Promise<boolean> {
+  if (!path.startsWith("/api/accounts/")) return false;
   const isScopedGrant = caller.kind === "device_grant";
   if (method === "GET" && path === "/api/accounts/auth-profiles") {
     const profiles = await daemon.listAccountAuthProfiles();
@@ -1699,7 +1764,7 @@ async function routeAccountAuthRequest(
     });
     return true;
   }
-  const authStatusMatch = /^\/api\/accounts\/([^/]+)\/auth-status$/.exec(path);
+  const authStatusMatch = ACCOUNT_AUTH_STATUS_PATH_RE.exec(path);
   if (method === "GET" && authStatusMatch) {
     const accountId = safeDecodeParam(authStatusMatch[1] ?? "");
     const profile = await daemon.getAccountAuthStatus(accountId);
@@ -1709,7 +1774,7 @@ async function routeAccountAuthRequest(
     });
     return true;
   }
-  const reauthMatch = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/.exec(path);
+  const reauthMatch = ACCOUNT_REAUTH_PATH_RE.exec(path);
   if (!reauthMatch) return false;
   const accountId = safeDecodeParam(reauthMatch[1] ?? "");
   const action = reauthMatch[2] ?? "";
@@ -1754,7 +1819,7 @@ async function routeControlSubsystems(
   method: string,
   path: string,
 ): Promise<boolean> {
-  const projectAccountMatch = /^\/api\/projects\/([^/]+)\/account$/.exec(path);
+  const projectAccountMatch = PROJECT_ACCOUNT_PATH_RE.exec(path);
   if (method === "PATCH" && projectAccountMatch) {
     const projectId = safeDecodeParam(projectAccountMatch[1] ?? "");
     const body = await readJsonBody(req);
@@ -1791,7 +1856,7 @@ async function routeControlSubsystems(
     return true;
   }
 
-  const accountMatch = /^\/api\/accounts\/([^/]+)\/(rate-limit|usage)$/.exec(path);
+  const accountMatch = ACCOUNT_QUOTA_ACTION_PATH_RE.exec(path);
   if (method === "POST" && accountMatch) {
     const accountId = safeDecodeParam(accountMatch[1] ?? "");
     const action = accountMatch[2] ?? "";
@@ -1837,7 +1902,7 @@ async function routeControlSubsystems(
     return true;
   }
 
-  const wtMatch = /^\/api\/worktrees\/([^/]+)\/(verify|merge|backup|prune)$/.exec(path);
+  const wtMatch = WORKTREE_ACTION_PATH_RE.exec(path);
   if (method === "POST" && wtMatch) {
     const worktreeId = safeDecodeParam(wtMatch[1] ?? "");
     const action = wtMatch[2] ?? "";
@@ -1912,7 +1977,7 @@ async function routeControlSubsystems(
     return true;
   }
 
-  const nodeScreenMatch = /^\/api\/nodes\/([^/]+)\/screen$/.exec(path);
+  const nodeScreenMatch = NODE_SCREEN_PATH_RE.exec(path);
   if (method === "PUT" && nodeScreenMatch) {
     const nodeId = safeDecodeParam(nodeScreenMatch[1] ?? "");
     const body = await readJsonBody(req);
@@ -1921,7 +1986,7 @@ async function routeControlSubsystems(
     return true;
   }
 
-  const nodePolicyMatch = /^\/api\/nodes\/([^/]+)\/policy$/.exec(path);
+  const nodePolicyMatch = NODE_POLICY_PATH_RE.exec(path);
   if (method === "POST" && nodePolicyMatch) {
     const nodeId = safeDecodeParam(nodePolicyMatch[1] ?? "");
     const body = await readJsonBody(req);
@@ -1964,7 +2029,7 @@ async function routeControlSubsystems(
     return true;
   }
 
-  const taskMatch = /^\/api\/bridge\/tasks\/([^/]+)\/(approve|reject)$/.exec(path);
+  const taskMatch = BRIDGE_TASK_DECISION_PATH_RE.exec(path);
   if (method === "POST" && taskMatch) {
     const taskId = safeDecodeParam(taskMatch[1] ?? "");
     const action = taskMatch[2] ?? "";
@@ -2058,8 +2123,9 @@ async function handleUnauthenticatedBootstrapRoutes(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
-  const isBootstrapRedeem = method === "POST" && path === "/api/pair/bootstrap/redeem";
-  const claimMatch = method === "POST" ? /^\/api\/pair\/enrollments\/([^/]+)\/claim$/.exec(path) : null;
+  if (method !== "POST" || !path.startsWith("/api/pair/")) return false;
+  const isBootstrapRedeem = path === "/api/pair/bootstrap/redeem";
+  const claimMatch = isBootstrapRedeem ? null : ENROLLMENT_CLAIM_PATH_RE.exec(path);
   if (!isBootstrapRedeem && !claimMatch) return false;
 
   const transport = transportCheck(req);
@@ -2111,6 +2177,7 @@ async function routeDeviceGrantsAndEnrollmentsRequest(
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   const path = url.pathname;
+  if (!path.startsWith("/api/pair/")) return false;
 
   if (method === "GET" && path === "/api/pair/bootstrap/status") {
     if (!callerHasScope(caller, "read") && !callerHasScope(caller, "glass:watch")) {
@@ -2144,7 +2211,7 @@ async function routeDeviceGrantsAndEnrollmentsRequest(
     sendJson(res, 200, { ok: true, grants: daemon.deviceGrants.listDeviceGrants() });
     return true;
   }
-  const grantDeleteMatch = /^\/api\/pair\/grants\/([^/]+)$/.exec(path);
+  const grantDeleteMatch = DEVICE_GRANT_ITEM_PATH_RE.exec(path);
   if (method === "DELETE" && grantDeleteMatch) {
     requireAdminCaller(caller, "Host admin required to revoke device grants");
     const grantId = safeDecodeParam(grantDeleteMatch[1] ?? "");
@@ -2157,7 +2224,7 @@ async function routeDeviceGrantsAndEnrollmentsRequest(
     sendJson(res, 200, { ok: true, enrollments: daemon.deviceGrants.listPendingEnrollments(includeAll) });
     return true;
   }
-  const enrollmentDecisionMatch = /^\/api\/pair\/enrollments\/([^/]+)\/(approve|deny)$/.exec(path);
+  const enrollmentDecisionMatch = ENROLLMENT_DECISION_PATH_RE.exec(path);
   if (method === "POST" && enrollmentDecisionMatch) {
     requireAdminCaller(caller, "Host admin required to approve or deny enrollments");
     const enrollmentId = safeDecodeParam(enrollmentDecisionMatch[1] ?? "");
@@ -2249,6 +2316,20 @@ function openWindowGlassViewerStream(
           res.write(packet);
         }
       },
+      writeFrame: (header, payload) => {
+        if (res.writableEnded || res.destroyed) return;
+        if (payload.byteLength === 0) {
+          res.write(header);
+          return;
+        }
+        res.cork();
+        try {
+          res.write(header);
+          res.write(payload);
+        } finally {
+          res.uncork();
+        }
+      },
       close: () => {
         if (!res.writableEnded && !res.destroyed) {
           res.end();
@@ -2257,9 +2338,15 @@ function openWindowGlassViewerStream(
     },
     caller,
   );
-  req.once("close", detach);
-  res.once("close", detach);
-  res.once("error", detach);
+  const cleanup = (): void => {
+    req.off("close", cleanup);
+    res.off("close", cleanup);
+    res.off("error", cleanup);
+    detach();
+  };
+  req.once("close", cleanup);
+  res.once("close", cleanup);
+  res.once("error", cleanup);
 }
 
 async function routeWindowGlassSessionAction(
@@ -2339,7 +2426,7 @@ async function routeWindowGlassSessionAction(
     );
     req.socket.setNoDelay(true);
     res.socket?.setNoDelay(true);
-    openSse(req, res, sseTracker, (writeEvent) => {
+    const opened = openSse(req, res, sseTracker, (writeEvent) => {
       emit = writeEvent;
       writeEvent("ready", { sessionId: session.sessionId, epoch: session.epoch, status: session.status, ts: Date.now() });
       for (const item of buffered.splice(0, buffered.length)) {
@@ -2347,6 +2434,9 @@ async function routeWindowGlassSessionAction(
       }
       return unsubscribe;
     });
+    if (!opened) {
+      unsubscribe();
+    }
     return true;
   }
   if (action === "keyframe" && method === "POST") {
@@ -2477,10 +2567,7 @@ async function routeWindowGlassRequest(
     return true;
   }
 
-  const match =
-    /^\/api\/window-glass\/sessions\/([^/]+)(?:\/(state|stop|frames|stream|host-events|keyframe|input|control\/takeover|control\/release))?$/.exec(
-      path,
-    );
+  const match = WINDOW_GLASS_SESSION_ACTION_PATH_RE.exec(path);
   if (!match) return false;
   const sessionId = safeDecodeParam(match[1] ?? "");
   const action = match[2];
@@ -2545,7 +2632,7 @@ async function handlePreviewProxyRequest(
     return;
   }
 
-  const match = /^\/preview\/(\d+)(\/.*)?$/.exec(url.pathname);
+  const match = PREVIEW_PROXY_PATH_RE.exec(url.pathname);
   if (!match) {
     sendJson(res, 404, { error: `Not found: ${url.pathname}`, code: "NOT_FOUND" });
     return;
@@ -2573,8 +2660,7 @@ async function handlePreviewProxyRequest(
     return;
   }
 
-  const blockedExtra = new Set<number>([boundPort]);
-  if (!isAllowedPreviewPort(portNum, blockedExtra)) {
+  if (portNum === boundPort || !isAllowedPreviewPort(portNum)) {
     sendJson(res, 403, {
       error: `Preview proxy port ${String(portNum)} is blocked`,
       code: "PREVIEW_PORT_BLOCKED",
@@ -2639,7 +2725,12 @@ async function handlePreviewProxyRequest(
 
   let bodyBuf: Buffer;
   try {
-    bodyBuf = method === "HEAD" ? Buffer.alloc(0) : Buffer.from(await upstreamRes.arrayBuffer());
+    if (method === "HEAD") {
+      await upstreamRes.body?.cancel().catch(() => undefined);
+      bodyBuf = EMPTY_BUFFER;
+    } else {
+      bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
+    }
   } catch {
     sendJson(res, 502, {
       error: `Failed to read response from local preview server on port ${String(portNum)}`,
@@ -2810,10 +2901,6 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
 
         const isPairCreate = method === "POST" && (url.pathname === "/api/pair/create" || url.pathname === "/api/pairing/create");
         const isPairRedeem = method === "POST" && (url.pathname === "/api/pair/redeem" || url.pathname === "/api/pairing/redeem");
-        const isSsePath =
-          url.pathname === "/api/events" ||
-          /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname) ||
-          /^\/api\/window-glass\/sessions\/[^/]+\/(?:stream|host-events)$/.test(url.pathname);
         const isPublicStaticRequest =
           (method === "GET" || method === "HEAD") &&
           Boolean(options.staticDir) &&
@@ -2830,7 +2917,12 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        if (isSsePath && url.searchParams.has("token")) {
+        if (
+          url.searchParams.has("token") &&
+          (url.pathname === "/api/events" ||
+            SESSION_STREAM_PATH_RE.test(url.pathname) ||
+            WINDOW_GLASS_STREAM_PATH_RE.test(url.pathname))
+        ) {
           sendJson(res, 401, {
             error: "Query-string token authentication is disabled; send Authorization: Bearer header",
             code: "QUERY_TOKEN_FORBIDDEN",
@@ -2927,13 +3019,21 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
     })();
   });
 
-  await new Promise<void>((resolveReady, rejectReady) => {
-    server.once("error", rejectReady);
-    server.listen(requestedPort, host, () => {
-      server.off("error", rejectReady);
-      resolveReady();
+  try {
+    await new Promise<void>((resolveReady, rejectReady) => {
+      server.once("error", rejectReady);
+      server.listen(requestedPort, host, () => {
+        server.off("error", rejectReady);
+        resolveReady();
+      });
     });
-  });
+  } catch (error) {
+    unregisterSseRevokeHook();
+    if (ownsDaemon) {
+      await daemon.shutdown();
+    }
+    throw error;
+  }
 
   const address = server.address() as AddressInfo | null;
   const actualPort = address ? address.port : requestedPort;

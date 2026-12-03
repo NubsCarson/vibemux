@@ -182,13 +182,68 @@ interface InternalReauthState {
   cleanupTimeout: (() => void) | null;
 }
 
+const ACCOUNT_BROWSER_PROFILE_UUID_NAMESPACE_BYTES = Buffer.from(
+  ACCOUNT_BROWSER_PROFILE_UUID_NAMESPACE.replaceAll("-", ""),
+  "hex",
+);
 const OFFICIAL_AUTH_HOSTS_SET = new Set<string>(OFFICIAL_AUTH_ALLOWED_HOSTS);
+const EMPTY_HOST_SET: ReadonlySet<string> = new Set<string>();
 const MAX_URL_LENGTH = 2048;
 const MAX_SAFE_OUTPUT_TAIL_CHARS = 2000;
 const MAX_RAW_OUTPUT_BUFFER_CHARS = 8192;
 const MAX_SCAN_WINDOW_CHARS = 4096;
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
 const DEFAULT_REAUTH_TIMEOUT_MS = 300_000;
+
+const PROVIDER_AUTH_DESCRIPTORS: Readonly<Record<"anthropic" | "openai" | "google" | "opencode", ProviderAuthDescriptor>> = {
+  anthropic: {
+    officialLoginUrl: "https://claude.ai/login",
+    allowedAuthHosts: ["claude.ai", "console.anthropic.com", "accounts.google.com"],
+    cliBinaryName: "claude",
+    cliLoginArgs: ["auth", "login"],
+    cliStatusArgs: ["auth", "status"],
+    cliLoginCommand: "claude auth login",
+    storageIsolationNote:
+      "Local isolated CLI profile (CLAUDE_CONFIG_DIR) and per-account browser profile (local only, never synced, credentials never read or exported).",
+  },
+  openai: {
+    officialLoginUrl: "https://chatgpt.com",
+    allowedAuthHosts: ["auth.openai.com", "chatgpt.com", "platform.openai.com", "accounts.google.com"],
+    cliBinaryName: "codex",
+    cliLoginArgs: ["login"],
+    cliStatusArgs: ["login", "status"],
+    cliLoginCommand: "codex login",
+    storageIsolationNote:
+      "Local isolated CLI profile (CODEX_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
+  },
+  google: {
+    officialLoginUrl: "https://accounts.google.com",
+    allowedAuthHosts: ["accounts.google.com"],
+    cliBinaryName: "agy",
+    cliLoginArgs: ["auth", "login"],
+    cliStatusArgs: ["auth", "status"],
+    cliLoginCommand: "agy auth login",
+    storageIsolationNote:
+      "Local isolated CLI profile (AGY_CONFIG_DIR / XDG_CONFIG_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
+  },
+  opencode: {
+    officialLoginUrl: "https://opencode.ai",
+    allowedAuthHosts: OFFICIAL_AUTH_ALLOWED_HOSTS,
+    cliBinaryName: "opencode",
+    cliLoginArgs: ["auth", "login"],
+    cliStatusArgs: ["auth", "status"],
+    cliLoginCommand: "opencode auth login",
+    storageIsolationNote:
+      "Local isolated CLI profile (XDG_CONFIG_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
+  },
+};
+
+const PROVIDER_ALLOWED_HOST_SETS: Readonly<Record<"anthropic" | "openai" | "google" | "opencode", ReadonlySet<string>>> = {
+  anthropic: new Set(PROVIDER_AUTH_DESCRIPTORS.anthropic.allowedAuthHosts),
+  openai: new Set(PROVIDER_AUTH_DESCRIPTORS.openai.allowedAuthHosts),
+  google: new Set(PROVIDER_AUTH_DESCRIPTORS.google.allowedAuthHosts),
+  opencode: OFFICIAL_AUTH_HOSTS_SET,
+};
 
 const SENSITIVE_AUTH_URL_QUERY_PARAMS = new Set<string>([
   "access_token",
@@ -257,6 +312,11 @@ const STRIPPED_ISOLATION_PREFIX_ENV = [
 ] as const;
 
 const URL_CANDIDATE_RE = /https:\/\/[^\s"'<>)\]]+/gi;
+const URL_TRAILING_PUNCT_RE = /[.,;:!)\]>'"]+$/;
+const AUTHORITY_DELIMITER_RE = /[/?#]/;
+const WHITESPACE_RE = /\s/;
+const CLI_SIGNED_OUT_RE = /\b(?:not logged in|logged out|signed out|unauthenticated|login required)\b/i;
+const CLI_SIGNED_IN_RE = /\b(?:logged in|authenticated|signed in)\b/i;
 const DEVICE_CODE_RE = /(?<![A-Za-z0-9-])([A-Z0-9]{4}-[A-Z0-9]{4})(?![A-Za-z0-9-])/;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const ANTHROPIC_OAUTH_RE = /\bsk-ant-(?:oat|ort|api)[A-Za-z0-9_-]{8,}\b/g;
@@ -332,61 +392,18 @@ function normalizeProviderKey(provider: string): string {
 
 export function getProviderAuthDescriptor(provider: string): ProviderAuthDescriptor {
   const key = normalizeProviderKey(provider);
-  if (key === "anthropic") {
-    return {
-      officialLoginUrl: "https://claude.ai/login",
-      allowedAuthHosts: ["claude.ai", "console.anthropic.com", "accounts.google.com"],
-      cliBinaryName: "claude",
-      cliLoginArgs: ["auth", "login"],
-      cliStatusArgs: ["auth", "status"],
-      cliLoginCommand: "claude auth login",
-      storageIsolationNote:
-        "Local isolated CLI profile (CLAUDE_CONFIG_DIR) and per-account browser profile (local only, never synced, credentials never read or exported).",
-    };
+  if (key === "anthropic" || key === "openai" || key === "google") {
+    return PROVIDER_AUTH_DESCRIPTORS[key];
   }
-  if (key === "openai") {
-    return {
-      officialLoginUrl: "https://chatgpt.com",
-      allowedAuthHosts: ["auth.openai.com", "chatgpt.com", "platform.openai.com", "accounts.google.com"],
-      cliBinaryName: "codex",
-      cliLoginArgs: ["login"],
-      cliStatusArgs: ["login", "status"],
-      cliLoginCommand: "codex login",
-      storageIsolationNote:
-        "Local isolated CLI profile (CODEX_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
-    };
-  }
-  if (key === "google") {
-    return {
-      officialLoginUrl: "https://accounts.google.com",
-      allowedAuthHosts: ["accounts.google.com"],
-      cliBinaryName: "agy",
-      cliLoginArgs: ["auth", "login"],
-      cliStatusArgs: ["auth", "status"],
-      cliLoginCommand: "agy auth login",
-      storageIsolationNote:
-        "Local isolated CLI profile (AGY_CONFIG_DIR / XDG_CONFIG_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
-    };
-  }
-  return {
-    officialLoginUrl: "https://opencode.ai",
-    allowedAuthHosts: [...OFFICIAL_AUTH_ALLOWED_HOSTS],
-    cliBinaryName: "opencode",
-    cliLoginArgs: ["auth", "login"],
-    cliStatusArgs: ["auth", "status"],
-    cliLoginCommand: "opencode auth login",
-    storageIsolationNote:
-      "Local isolated CLI profile (XDG_CONFIG_HOME) and per-account browser profile (local only, never synced, credentials never read or exported).",
-  };
+  return PROVIDER_AUTH_DESCRIPTORS.opencode;
 }
 
 export function deriveAccountBrowserProfileUuid(accountId: string): string {
   if (typeof accountId !== "string" || accountId.length === 0) {
     throw new AccountAuthError(400, "INVALID_ACCOUNT_ID", "Account ID must be a non-empty string.");
   }
-  const nsBytes = Buffer.from(ACCOUNT_BROWSER_PROFILE_UUID_NAMESPACE.replaceAll("-", ""), "hex");
   const nameBytes = Buffer.from(ACCOUNT_BROWSER_PROFILE_NAME_PREFIX + accountId, "utf8");
-  const hash = createHash("sha1").update(nsBytes).update(nameBytes).digest();
+  const hash = createHash("sha1").update(ACCOUNT_BROWSER_PROFILE_UUID_NAMESPACE_BYTES).update(nameBytes).digest();
   const bytes = Buffer.from(hash.subarray(0, 16));
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
@@ -398,14 +415,14 @@ function getAllowedHostSetForProvider(provider?: string): ReadonlySet<string> {
   if (provider === undefined) return OFFICIAL_AUTH_HOSTS_SET;
   const key = normalizeProviderKey(provider);
   if (key === "anthropic" || key === "openai" || key === "google" || key === "opencode") {
-    return new Set(getProviderAuthDescriptor(key).allowedAuthHosts);
+    return PROVIDER_ALLOWED_HOST_SETS[key];
   }
-  return new Set<string>();
+  return EMPTY_HOST_SET;
 }
 
 function extractRawAuthority(trimmedUrl: string): string {
   const afterScheme = trimmedUrl.slice("https://".length);
-  const slashIdx = afterScheme.search(/[/?#]/);
+  const slashIdx = afterScheme.search(AUTHORITY_DELIMITER_RE);
   return slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
 }
 
@@ -443,7 +460,7 @@ export function validateOfficialAuthUrl(rawUrl: string, provider?: string): stri
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_URL_LENGTH) return null;
-  if (hasControlChars(trimmed) || /\s/.test(trimmed) || trimmed.includes("\\")) return null;
+  if (hasControlChars(trimmed) || WHITESPACE_RE.test(trimmed) || trimmed.includes("\\")) return null;
   if (!trimmed.toLowerCase().startsWith("https://")) return null;
   const rawAuthority = extractRawAuthority(trimmed);
   if (rawAuthority.length === 0 || rawAuthority.includes("@") || rawAuthority.includes("%")) return null;
@@ -484,7 +501,7 @@ export function extractOfficialAuthUrlFromText(text: string, provider?: string):
   const matches = clean.match(URL_CANDIDATE_RE);
   if (!matches) return null;
   for (const rawMatch of matches) {
-    const candidate = rawMatch.replace(/[.,;:!)\]>'"]+$/, "");
+    const candidate = rawMatch.replace(URL_TRAILING_PUNCT_RE, "");
     const validated = validateOfficialAuthUrl(candidate, provider);
     if (validated !== null) return validated;
   }
@@ -640,10 +657,10 @@ function interpretCliStatusOutput(
       return { authState: "needs_reauth", reason: `${label} CLI profile is signed out and requires re-authentication.` };
     }
   }
-  if (/\b(?:not logged in|logged out|signed out|unauthenticated|login required)\b/i.test(combined)) {
+  if (CLI_SIGNED_OUT_RE.test(combined)) {
     return { authState: "needs_reauth", reason: `${label} CLI profile is signed out and requires re-authentication.` };
   }
-  if (exitCode === 0 && /\b(?:logged in|authenticated|signed in)\b/i.test(combined)) {
+  if (exitCode === 0 && CLI_SIGNED_IN_RE.test(combined)) {
     return { authState: "ready", reason: `Signed in via official ${label} CLI profile.` };
   }
   return { authState: "unknown", reason: `Could not confirm ${label} CLI login status.` };
@@ -673,19 +690,25 @@ function runReadOnlyCliStatusProbe(
       stdio: ["ignore", "pipe", "pipe"],
     });
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const onTimeout = (): void => {
-      timedOut = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        finish({ authState: "unknown", reason: `${descriptor.cliBinaryName} CLI auth status probe timed out.` });
-      }
-    };
     const finish = (result: AccountAuthProbeResult): void => {
       if (settled) return;
       settled = true;
       timeoutSignal.removeEventListener("abort", onTimeout);
       resolveProbe(result);
+    };
+    const onTimeout = (): void => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(interpretCliStatusOutput(account.provider, null, stdout, stderr, true));
+        return;
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(interpretCliStatusOutput(account.provider, null, stdout, stderr, true));
     };
     timeoutSignal.addEventListener("abort", onTimeout, { once: true });
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -892,6 +915,18 @@ export class AccountReauthManager {
     }
   }
 
+  private cancelRunState(state: InternalReauthState, now = Date.now()): void {
+    this.clearRunTimers(state);
+    state.scanWindow = "";
+    state.rawOutputBuffer = "";
+    if (!isTerminalRunStatus(state.status)) {
+      state.status = "cancelled";
+      state.updatedAt = now;
+      state.finishedAt = now;
+    }
+    this.terminateRunHandle(state);
+  }
+
   private handleProcessChunk(state: InternalReauthState, rawChunk: Buffer | string): void {
     if (isTerminalRunStatus(state.status)) return;
     const text = String(rawChunk);
@@ -923,6 +958,7 @@ export class AccountReauthManager {
     const timeoutMs = Math.max(250, Math.floor(this.options.reauthTimeoutMs ?? DEFAULT_REAUTH_TIMEOUT_MS));
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const onTimeout = (): void => {
+      this.clearRunTimers(state);
       if (isTerminalRunStatus(state.status)) return;
       const now = Date.now();
       state.status = "failed";
@@ -980,13 +1016,7 @@ export class AccountReauthManager {
     const descriptor = getProviderAuthDescriptor(account.provider);
     const existing = this.runs.get(account.id);
     if (existing && !isTerminalRunStatus(existing.status)) {
-      this.clearRunTimers(existing);
-      existing.status = "cancelled";
-      existing.scanWindow = "";
-      existing.rawOutputBuffer = "";
-      existing.updatedAt = Date.now();
-      existing.finishedAt = existing.updatedAt;
-      this.terminateRunHandle(existing);
+      this.cancelRunState(existing);
     }
 
     const now = Date.now();
@@ -1058,14 +1088,7 @@ export class AccountReauthManager {
   ): Promise<{ readonly run: AccountReauthRunPublic | null; readonly profile: AccountAuthProfileStatus }> {
     const existing = this.runs.get(account.id);
     if (existing && !isTerminalRunStatus(existing.status)) {
-      const now = Date.now();
-      this.clearRunTimers(existing);
-      existing.status = "cancelled";
-      existing.scanWindow = "";
-      existing.rawOutputBuffer = "";
-      existing.updatedAt = now;
-      existing.finishedAt = now;
-      this.terminateRunHandle(existing);
+      this.cancelRunState(existing);
     }
     const profile = await this.inspectAccount(account);
     return {
@@ -1096,17 +1119,9 @@ export class AccountReauthManager {
   }
 
   shutdown(): void {
+    const now = Date.now();
     for (const state of this.runs.values()) {
-      this.clearRunTimers(state);
-      state.scanWindow = "";
-      state.rawOutputBuffer = "";
-      if (!isTerminalRunStatus(state.status)) {
-        const now = Date.now();
-        state.status = "cancelled";
-        state.updatedAt = now;
-        state.finishedAt = now;
-      }
-      this.terminateRunHandle(state);
+      this.cancelRunState(state, now);
       state.handle = null;
     }
   }

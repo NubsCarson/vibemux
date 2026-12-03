@@ -61,7 +61,12 @@ function accepts(host: string, port: number): Promise<boolean> {
 
 async function servesApp(baseUrl: string, root: string): Promise<boolean> {
   const response = await fetch(new URL(APP_DIR_PATH, baseUrl), { signal: AbortSignal.timeout(PROBE_MS) }).catch(() => undefined);
-  return response?.ok === true && (await response.text().catch(() => undefined)) === root;
+  if (!response) return false;
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  return (await response.text().catch(() => undefined)) === root;
 }
 
 function answerAppDir(root: string): Plugin {

@@ -5,11 +5,13 @@ import {
   buildAuthHeaders,
   daemonErrorResult,
   daemonRequest,
+  parseDaemonHttpErrorResponse,
   resolveDaemonUrl,
 } from "../client.ts";
 import { defineCommand } from "../runner.ts";
 
 export const DETACH_KEY_BYTE = 0x1d;
+const LINE_SPLIT_RE = /\r?\n/;
 
 export interface ParsedSseFrames {
   readonly events: readonly SessionStreamEvent[];
@@ -42,7 +44,7 @@ export function resolveAttachTerminalSize(stream?: {
 function parseSingleSseFrame(frame: string): SessionStreamEvent | undefined {
   let eventName = "message";
   const dataLines: string[] = [];
-  for (const rawLine of frame.split(/\r?\n/)) {
+  for (const rawLine of frame.split(LINE_SPLIT_RE)) {
     if (rawLine.length === 0 || rawLine.startsWith(":")) continue;
     if (rawLine.startsWith("event:")) {
       eventName = rawLine.slice("event:".length).trim();
@@ -176,19 +178,9 @@ export const attachPtyCommand = defineCommand({
     }
 
     if (!response.ok || !response.body) {
-      const rawText = await response.text().catch(() => "");
-      let message = `Failed to attach PTY stream (HTTP ${String(response.status)})`;
-      let code = `HTTP_${String(response.status)}`;
-      if (rawText.trim().length > 0) {
-        try {
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
-          if (typeof parsed.error === "string" && parsed.error.trim().length > 0) message = parsed.error.trim();
-          if (typeof parsed.code === "string" && parsed.code.trim().length > 0) code = parsed.code.trim();
-        } catch {
-          message = rawText.trim();
-        }
-      }
-      return daemonErrorResult(new DaemonHttpError(response.status, code, message));
+      return daemonErrorResult(
+        await parseDaemonHttpErrorResponse(response, `Failed to attach PTY stream (HTTP ${String(response.status)})`),
+      );
     }
 
     let detachReason = "stream-ended";

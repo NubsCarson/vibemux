@@ -6,7 +6,7 @@ export interface HighlightSegment {
   readonly matched: boolean;
 }
 
-export function normalizeSearchNeedle(query: string): string {
+function normalizeSearchNeedle(query: string): string {
   return query.trim().toLowerCase();
 }
 

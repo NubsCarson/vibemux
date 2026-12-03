@@ -30,6 +30,7 @@ import {
   type NodeBootstrapScript,
   type NodePingResult,
   type PairPeerRequest,
+  type PreviewUrlEntry,
   type SafetyPosture,
   type SshHostRecord,
   type TerminalViewMode,
@@ -53,6 +54,8 @@ export interface PanelMeshProps {
   readonly onOpenSession?: (projectId: string, sessionId: string) => void;
 }
 
+const EMPTY_PREVIEW_URLS: readonly PreviewUrlEntry[] = [];
+
 function parseCapabilityCsv(raw: string): string[] {
   return raw
     .split(",")
@@ -60,14 +63,11 @@ function parseCapabilityCsv(raw: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function copyTextToClipboard(text: string): Promise<boolean> {
+function copyTextToClipboard(text: string): Promise<void> {
   if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-    return Promise.resolve(false);
+    return Promise.resolve();
   }
-  return navigator.clipboard
-    .writeText(text)
-    .then(() => true)
-    .catch(() => false);
+  return navigator.clipboard.writeText(text).catch(() => undefined);
 }
 
 function supportsBootstrapScript(node: MeshNodeRecord): boolean {
@@ -2186,7 +2186,7 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
         <WebPreviewPane
           url={screenPreview.url}
           label={screenPreview.label}
-          detectedUrls={[]}
+          detectedUrls={EMPTY_PREVIEW_URLS}
           previewSession={state.previewSession}
           onEnsurePreviewSession={store.ensurePreviewSession}
           onChangeUrl={(nextUrl, nextLabel) => {

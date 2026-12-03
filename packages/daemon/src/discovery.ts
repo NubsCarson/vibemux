@@ -275,23 +275,27 @@ function parseJsonLine(line: string): Record<string, unknown> | undefined {
   }
 }
 
-function stripXmlTagBlock(text: string, tagName: string): string {
-  const re = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "gi");
-  return text.replace(re, "");
-}
+const ANTIGRAVITY_STRIPPED_XML_BLOCKS_RE =
+  /<(CONTEXT_SUMMARY|SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const ANTIGRAVITY_USER_REQUEST_BLOCK_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
+const ANTIGRAVITY_USER_REQUEST_TAG_RE = /<\/?USER_REQUEST>/gi;
+const CLAUDE_STR_XML_BLOCKS_RE =
+  /<(system-reminder|task-notification|local-command-caveat|local-command-stdout)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const CLAUDE_BLOCK_XML_BLOCKS_RE = /<(system-reminder|task-notification)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const CODEX_USER_XML_BLOCKS_RE =
+  /<(app-context|multi_agent_role|multi_agent_mode|environment_context|codex_apps_client_time_context|permissions instructions|collaboration_mode|turn_aborted|heartbeat|recommended_plugins|task-notification|subagent_notification|skill|system-reminder|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const CODEX_AGENTS_MD_PREFIX_RE = /^#\s*AGENTS\.md instructions\s*/i;
+const CODEX_HEARTBEAT_MESSAGE_RE = /<message>([\s\S]*?)<\/message>/i;
+const CODEX_HEARTBEAT_BLOCK_RE = /<heartbeat\b[^>]*>[\s\S]*?<\/heartbeat>/gi;
 
 function cleanAntigravityText(raw: string): string {
-  let text = raw;
-  text = stripXmlTagBlock(text, "CONTEXT_SUMMARY");
-  text = stripXmlTagBlock(text, "SYSTEM_MESSAGE");
-  text = stripXmlTagBlock(text, "ADDITIONAL_METADATA");
-  text = stripXmlTagBlock(text, "USER_SETTINGS_CHANGE");
-  text = stripXmlTagBlock(text, "EPHEMERAL_MESSAGE");
-  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
+  if (!raw.includes("<")) return raw.trim();
+  let text = raw.replace(ANTIGRAVITY_STRIPPED_XML_BLOCKS_RE, "");
+  const reqMatch = ANTIGRAVITY_USER_REQUEST_BLOCK_RE.exec(text);
   if (reqMatch && reqMatch[1] !== undefined) {
     text = reqMatch[1];
   } else {
-    text = text.replace(/<\/?USER_REQUEST>/gi, "");
+    text = text.replace(ANTIGRAVITY_USER_REQUEST_TAG_RE, "");
   }
   return text.trim();
 }
@@ -515,7 +519,10 @@ async function fetchLiveAntigravityMetadata(
       body: JSON.stringify({ pageSize: 100, includeArchived: false }),
       signal: AbortSignal.timeout(250),
     });
-    if (!response.ok) return map;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return map;
+    }
     const payload: unknown = await response.json();
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return map;
     const conversations = (payload as Record<string, unknown>).conversations;
@@ -685,10 +692,7 @@ function isSyntheticClaudeFile(fileName: string): boolean {
 
 function extractClaudeText(content: unknown, role: "user" | "assistant"): string {
   if (typeof content === "string") {
-    let stripped = stripXmlTagBlock(content, "system-reminder");
-    stripped = stripXmlTagBlock(stripped, "task-notification");
-    stripped = stripXmlTagBlock(stripped, "local-command-caveat");
-    stripped = stripXmlTagBlock(stripped, "local-command-stdout").trim();
+    const stripped = (content.includes("<") ? content.replace(CLAUDE_STR_XML_BLOCKS_RE, "") : content).trim();
     if (
       stripped.length === 0 ||
       stripped.startsWith("<command-name>") ||
@@ -706,8 +710,7 @@ function extractClaudeText(content: unknown, role: "user" | "assistant"): string
     if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
     const block = item as Record<string, unknown>;
     if (block.type === "text" && typeof block.text === "string") {
-      let cleaned = stripXmlTagBlock(block.text, "system-reminder");
-      cleaned = stripXmlTagBlock(cleaned, "task-notification").trim();
+      const cleaned = (block.text.includes("<") ? block.text.replace(CLAUDE_BLOCK_XML_BLOCKS_RE, "") : block.text).trim();
       if (
         cleaned.length > 0 &&
         !(role === "user" && (cleaned.startsWith("<command-name>") || cleaned.startsWith("<task-notification>")))
@@ -885,23 +888,8 @@ function scanClaudeChats(homeDir: string, maxItems: number, nodeId: string, devi
 }
 
 function cleanCodexUserText(raw: string): string {
-  let text = raw;
-  text = stripXmlTagBlock(text, "app-context");
-  text = stripXmlTagBlock(text, "multi_agent_role");
-  text = stripXmlTagBlock(text, "multi_agent_mode");
-  text = stripXmlTagBlock(text, "environment_context");
-  text = stripXmlTagBlock(text, "codex_apps_client_time_context");
-  text = stripXmlTagBlock(text, "permissions instructions");
-  text = stripXmlTagBlock(text, "collaboration_mode");
-  text = stripXmlTagBlock(text, "turn_aborted");
-  text = stripXmlTagBlock(text, "heartbeat");
-  text = stripXmlTagBlock(text, "recommended_plugins");
-  text = stripXmlTagBlock(text, "task-notification");
-  text = stripXmlTagBlock(text, "subagent_notification");
-  text = stripXmlTagBlock(text, "skill");
-  text = stripXmlTagBlock(text, "system-reminder");
-  text = stripXmlTagBlock(text, "INSTRUCTIONS");
-  text = text.replace(/^#\s*AGENTS\.md instructions\s*/i, "");
+  let text = raw.includes("<") ? raw.replace(CODEX_USER_XML_BLOCKS_RE, "") : raw;
+  text = text.replace(CODEX_AGENTS_MD_PREFIX_RE, "");
   text = text.trim();
   if (
     text.length === 0 ||
@@ -924,11 +912,11 @@ function cleanCodexUserText(raw: string): string {
 function cleanCodexAssistantText(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith("<heartbeat>")) {
-    const msgMatch = /<message>([\s\S]*?)<\/message>/i.exec(trimmed);
+    const msgMatch = CODEX_HEARTBEAT_MESSAGE_RE.exec(trimmed);
     if (msgMatch && msgMatch[1] && msgMatch[1].trim().length > 0) {
       return msgMatch[1].trim();
     }
-    return stripXmlTagBlock(trimmed, "heartbeat").trim();
+    return trimmed.replace(CODEX_HEARTBEAT_BLOCK_RE, "").trim();
   }
   return trimmed;
 }

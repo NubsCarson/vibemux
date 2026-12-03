@@ -192,11 +192,52 @@ public final class WindowGlassSystemSafetyMonitor {
     public private(set) var isScreenLocked: Bool = false
     public private(set) var isSecureInputActive: Bool = false
 
-    private var distributedLockObserver: NSObjectProtocol?
-    private var distributedUnlockObserver: NSObjectProtocol?
-    private var workspaceResignObserver: NSObjectProtocol?
-    private var workspaceBecomeActiveObserver: NSObjectProtocol?
-    private var secureInputPollTask: Task<Void, Never>?
+    private final class CleanupBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var distributedObservers: [NSObjectProtocol] = []
+        private var workspaceObservers: [NSObjectProtocol] = []
+        private var pollTask: Task<Void, Never>?
+
+        func set(
+            distributed: [NSObjectProtocol],
+            workspace: [NSObjectProtocol],
+            pollTask: Task<Void, Never>
+        ) {
+            cleanup()
+            lock.lock()
+            distributedObservers = distributed
+            workspaceObservers = workspace
+            self.pollTask = pollTask
+            lock.unlock()
+        }
+
+        func cleanup() {
+            lock.lock()
+            let dist = distributedObservers
+            let ws = workspaceObservers
+            let task = pollTask
+            distributedObservers.removeAll()
+            workspaceObservers.removeAll()
+            pollTask = nil
+            lock.unlock()
+
+            task?.cancel()
+            if !dist.isEmpty {
+                let dnc = DistributedNotificationCenter.default()
+                for obs in dist { dnc.removeObserver(obs) }
+            }
+            if !ws.isEmpty {
+                let wsnc = NSWorkspace.shared.notificationCenter
+                for obs in ws { wsnc.removeObserver(obs) }
+            }
+        }
+
+        deinit {
+            cleanup()
+        }
+    }
+
+    private let cleanupBag = CleanupBag()
     private var onChange: ((Bool, Bool) -> Void)?
 
     public init() {}
@@ -212,7 +253,7 @@ public final class WindowGlassSystemSafetyMonitor {
         self.isSecureInputActive = Self.querySystemSecureEventInputEnabled()
 
         let dnc = DistributedNotificationCenter.default()
-        distributedLockObserver = dnc.addObserver(
+        let lockObs = dnc.addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"),
             object: nil,
             queue: .main
@@ -222,7 +263,7 @@ public final class WindowGlassSystemSafetyMonitor {
             }
         }
 
-        distributedUnlockObserver = dnc.addObserver(
+        let unlockObs = dnc.addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: .main
@@ -233,7 +274,7 @@ public final class WindowGlassSystemSafetyMonitor {
         }
 
         let wsnc = NSWorkspace.shared.notificationCenter
-        workspaceResignObserver = wsnc.addObserver(
+        let resignObs = wsnc.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification,
             object: nil,
             queue: .main
@@ -243,7 +284,7 @@ public final class WindowGlassSystemSafetyMonitor {
             }
         }
 
-        workspaceBecomeActiveObserver = wsnc.addObserver(
+        let becomeActiveObs = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -254,7 +295,7 @@ public final class WindowGlassSystemSafetyMonitor {
         }
 
         // Poll IsSecureEventInputEnabled() at 250ms so password/Keychain fields immediately halt input.
-        secureInputPollTask = Task { [weak self] in
+        let pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard !Task.isCancelled, let self else { break }
@@ -265,22 +306,16 @@ public final class WindowGlassSystemSafetyMonitor {
                 }
             }
         }
+
+        cleanupBag.set(
+            distributed: [lockObs, unlockObs],
+            workspace: [resignObs, becomeActiveObs],
+            pollTask: pollTask
+        )
     }
 
     public func stop() {
-        secureInputPollTask?.cancel()
-        secureInputPollTask = nil
-        let dnc = DistributedNotificationCenter.default()
-        if let obs = distributedLockObserver { dnc.removeObserver(obs) }
-        if let obs = distributedUnlockObserver { dnc.removeObserver(obs) }
-        distributedLockObserver = nil
-        distributedUnlockObserver = nil
-
-        let wsnc = NSWorkspace.shared.notificationCenter
-        if let obs = workspaceResignObserver { wsnc.removeObserver(obs) }
-        if let obs = workspaceBecomeActiveObserver { wsnc.removeObserver(obs) }
-        workspaceResignObserver = nil
-        workspaceBecomeActiveObserver = nil
+        cleanupBag.cleanup()
         onChange = nil
     }
 

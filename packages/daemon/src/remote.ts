@@ -43,6 +43,7 @@ export interface RemoteBridgeExecutionResult {
 
 const SSH_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}$/;
 const SSH_PART_START_RE = /^[a-zA-Z0-9]/;
+const TRAILING_SLASHES_RE = /\/+$/;
 const MAX_SSH_CONFIG_BYTES = 512 * 1024;
 const MAX_REMOTE_OUTPUT_BYTES = 64 * 1024;
 const DEFAULT_SSH_TIMEOUT_MS = 45_000;
@@ -375,6 +376,7 @@ async function runSshRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<Re
     stderr = appendCapped(stderr, chunk.toString("utf8"), MAX_REMOTE_OUTPUT_BYTES);
   });
 
+  let killFiber: Fiber.Fiber<unknown, never> | null = null;
   const killChild = (): void => {
     if (child.exitCode !== null || child.killed) return;
     try {
@@ -382,21 +384,23 @@ async function runSshRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<Re
     } catch {
       return;
     }
-    Effect.runFork(
-      Effect.sleep(Duration.millis(300)).pipe(
-        Effect.andThen(
-          Effect.sync(() => {
-            if (child.exitCode === null) {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                return;
+    if (killFiber === null) {
+      killFiber = Effect.runFork(
+        Effect.sleep(Duration.millis(300)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (child.exitCode === null) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  return;
+                }
               }
-            }
-          }),
+            }),
+          ),
         ),
-      ),
-    );
+      );
+    }
   };
 
   const onAbort = (): void => {
@@ -429,6 +433,9 @@ async function runSshRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<Re
 
   input.signal?.removeEventListener("abort", onAbort);
   await Effect.runPromise(Fiber.interrupt(timeoutFiber));
+  if (killFiber !== null) {
+    await Effect.runPromise(Fiber.interrupt(killFiber));
+  }
 
   const combined = scrubSecrets([stdout.trim(), stderr.trim()].filter((s) => s.length > 0).join("\n")).trim();
   if (aborted) {
@@ -454,7 +461,7 @@ async function runSshRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<Re
 
 async function runHttpRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<RemoteBridgeExecutionResult> {
   const parsed = validateRemoteHttpEndpoint(input.endpoint);
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const cleanPath = parsed.pathname.replace(TRAILING_SLASHES_RE, "");
   const askUrl = cleanPath.endsWith("/api/ask") ? `${parsed.origin}${cleanPath}` : `${parsed.origin}${cleanPath}/api/ask`;
   const envMap = input.env ?? process.env;
   const tokenKey = normalizeNodeTokenEnvKey(input.nodeId);

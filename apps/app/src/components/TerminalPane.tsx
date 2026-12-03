@@ -22,8 +22,6 @@ import { AttachmentLightboxDialog, InlineAttachmentCardList } from "./Attachment
 import { StatusDot } from "./StatusPrimitives.tsx";
 import { HighlightedText, TranscriptSearchBar } from "./TranscriptSearchBar.tsx";
 
-export type { TerminalViewMode };
-
 export interface TerminalPaneProps {
   readonly output: string;
   readonly lineCount: number;
@@ -386,6 +384,13 @@ export const TerminalPane = memo(function TerminalPane({
     [activeLineNumber, navSeq, scrollTargetIntoView],
   );
 
+  const handleCloseSearchBar = useCallback(() => {
+    setSearchQuery("");
+    setRawMatchIndex(0);
+    setFilterOnly(false);
+    onCloseSearch?.();
+  }, [onCloseSearch]);
+
   const totalLines = Math.max(lineCount, rawLines.length);
   const hasRawContent = useMemo(
     () => rawLines.some((line) => line.segments.some((segment) => segment.text.trim().length > 0)),
@@ -422,12 +427,7 @@ export const TerminalPane = memo(function TerminalPane({
             setSearchQuery("");
             setRawMatchIndex(0);
           }}
-          onClose={() => {
-            setSearchQuery("");
-            setRawMatchIndex(0);
-            setFilterOnly(false);
-            onCloseSearch?.();
-          }}
+          onClose={handleCloseSearchBar}
         />
       ) : null}
 

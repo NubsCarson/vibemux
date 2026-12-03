@@ -32,6 +32,9 @@ import { defineCommand, type CommandResult } from "../runner.ts";
 const VALID_WAIT_STATES = new Set<string>(["idle", "done", "blocked"]);
 const VALID_SEND_MODES = new Set<SendMode | "raw">(["auto", "queue", "immediate", "raw"]);
 const SSE_FRAME_SEPARATOR_RE = /\r?\n\r?\n/;
+const LINE_SPLIT_RE = /\r?\n/;
+const WHITESPACE_RE = /\s/;
+const WHITESPACE_RUN_RE = /\s+/g;
 
 interface CapturePayload {
   readonly sessionId: string;
@@ -87,7 +90,7 @@ function formatSessions(sessions: readonly SessionRecord[]): readonly string[] {
 
 function clipLines(text: string, maxLines: number): { readonly text: string; readonly returnedLines: number } {
   if (text.length === 0) return { text: "", returnedLines: 0 };
-  const allLines = text.split(/\r?\n/);
+  const allLines = text.split(LINE_SPLIT_RE);
   if (allLines.length <= maxLines) {
     return { text, returnedLines: allLines.length };
   }
@@ -123,7 +126,7 @@ function sessionMatchesTargets(session: SessionRecord, targets: ReadonlySet<stri
 function parseSseBlock(block: string): { readonly event: string; readonly data: string } | undefined {
   let eventName = "message";
   const dataLines: string[] = [];
-  for (const rawLine of block.split(/\r?\n/)) {
+  for (const rawLine of block.split(LINE_SPLIT_RE)) {
     if (rawLine.startsWith(":")) continue;
     if (rawLine.startsWith("event:")) {
       eventName = rawLine.slice("event:".length).trim();
@@ -141,7 +144,7 @@ function resolveCommandArgs(
 ): { readonly command?: string; readonly args?: readonly string[] } {
   let command: string | undefined = rawCommand?.trim() || undefined;
   let args: readonly string[] | undefined = positionals.length > 0 ? positionals : undefined;
-  if (command !== undefined && args === undefined && /\s/.test(command)) {
+  if (command !== undefined && args === undefined && WHITESPACE_RE.test(command)) {
     args = ["-c", command];
     command = "/bin/sh";
   }
@@ -267,6 +270,7 @@ async function openDaemonEventsSse(
     });
     if (!sseResponse.ok || !sseResponse.body) {
       controller.abort();
+      await sseResponse.body?.cancel().catch(() => undefined);
       return {
         ok: false,
         result: {
@@ -308,10 +312,12 @@ async function waitForSessionOverSse(options: {
     const initial = await findSession();
     if (!initial) {
       controller.abort();
+      await sseResponse.body?.cancel().catch(() => undefined);
       return { ok: false, result: { ok: false, message: `[HTTP 404] Session "${sessionId}" not found.`, exitCode: 1 } };
     }
     if (sessionMatchesTargets(initial, targets)) {
       controller.abort();
+      await sseResponse.body?.cancel().catch(() => undefined);
       return {
         ok: true,
         data: {
@@ -838,6 +844,7 @@ export const runCommand = defineCommand({
       };
     } catch (error: unknown) {
       sseHandle?.controller.abort();
+      await sseHandle?.sseResponse.body?.cancel().catch(() => undefined);
       return daemonErrorResult(error);
     }
   },
@@ -923,7 +930,7 @@ export const searchCommand = defineCommand({
           ? [`No transcript matches for "${query}".`]
           : response.results.map(
               (hit) =>
-                `${hit.sessionId} (${hit.projectId}${hit.archived ? ", archived" : ""}): ${hit.snippet.replace(/\s+/g, " ").trim()}`,
+                `${hit.sessionId} (${hit.projectId}${hit.archived ? ", archived" : ""}): ${hit.snippet.replace(WHITESPACE_RUN_RE, " ").trim()}`,
             );
       return { ok: true, data: { query, results: response.results }, lines };
     } catch (error: unknown) {

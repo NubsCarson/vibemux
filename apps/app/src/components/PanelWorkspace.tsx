@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { Button, EmptyState, Input, cn, focusRing } from "@repo/ui";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -8,9 +8,12 @@ import {
   resolveSessionTerminalOutput,
 } from "../controlPlaneStore.ts";
 import {
+  type AttachmentRecord,
   type ConnectedSnapshot,
+  type PreviewUrlEntry,
   type QueuedPromptRecord,
   type SendMode,
+  type SessionCheckpointRecord,
   type SessionRecord,
   type TerminalViewMode,
   buildComposerRouteGroups,
@@ -40,6 +43,10 @@ export interface PanelWorkspaceProps {
   readonly onCloseDiff: () => void;
   readonly onOpenAddProject: () => void;
 }
+
+const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
+const EMPTY_CHECKPOINTS: readonly SessionCheckpointRecord[] = [];
+const EMPTY_PREVIEW_URLS: readonly PreviewUrlEntry[] = [];
 
 interface PromptQueueStripProps {
   readonly sessionId: string;
@@ -202,7 +209,7 @@ function SecondarySplitPane({
           alive={session.alive}
           viewMode={splitViewMode}
           ariaLabel="Split session terminal output"
-          sessionAttachments={state.sessionAttachmentsBySession[session.id] ?? []}
+          sessionAttachments={state.sessionAttachmentsBySession[session.id] ?? EMPTY_ATTACHMENTS}
           attachmentBlobUrlById={state.attachmentBlobUrlById}
           onChangeViewMode={setSplitViewMode}
           onBrowseHistory={store.markBrowsingHistory}
@@ -440,7 +447,7 @@ function PrimaryWorkspacePane({
   onChangeViewMode,
 }: PrimaryWorkspacePaneProps) {
   const terminalOutput = resolveSessionTerminalOutput(state, activeSession);
-  const routeGroups = buildComposerRouteGroups(snapshot);
+  const routeGroups = useMemo(() => buildComposerRouteGroups(snapshot), [snapshot]);
   const queuedPrompts = activeSession.queuedPrompts ?? [];
   const primarySelectableSessions = snapshot.sessions.filter(
     (s) => !s.archived || s.id === activeSession.id,
@@ -496,7 +503,7 @@ function PrimaryWorkspacePane({
           alive={activeSession.alive}
           viewMode={viewMode}
           searchOpen={searchOpen}
-          sessionAttachments={state.sessionAttachmentsBySession[activeSession.id] ?? []}
+          sessionAttachments={state.sessionAttachmentsBySession[activeSession.id] ?? EMPTY_ATTACHMENTS}
           attachmentBlobUrlById={state.attachmentBlobUrlById}
           onCloseSearch={onCloseSearch}
           onChangeViewMode={onChangeViewMode}
@@ -555,6 +562,40 @@ function PrimaryWorkspacePane({
   );
 }
 
+function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneStore) {
+  const onRefresh = useCallback(
+    (fromTurn?: number, toTurn?: number) => {
+      if (!activeSessionId) return;
+      void store.loadDiffAndCheckpoints(activeSessionId, fromTurn, toTurn);
+    },
+    [activeSessionId, store],
+  );
+
+  const onRollback = useCallback(
+    (turn: number) => {
+      if (!activeSessionId) return;
+      void store.rollbackSession(activeSessionId, turn);
+    },
+    [activeSessionId, store],
+  );
+
+  const onSendReviewPrompt = useCallback(
+    async (promptText: string) => {
+      if (!activeSessionId) return false;
+      const res = await store.runAction(
+        `send:${activeSessionId}`,
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/send`,
+        { text: promptText, submit: true, mode: "auto" },
+        `Sent diff review comments to ${activeSessionId}`,
+      );
+      return res.ok;
+    },
+    [activeSessionId, store],
+  );
+
+  return { onRefresh, onRollback, onSendReviewPrompt };
+}
+
 export function PanelWorkspace({
   appState,
   state,
@@ -584,6 +625,17 @@ export function PanelWorkspace({
     };
   }, []);
 
+  const activeSession = state.snapshot.connected
+    ? resolveActiveSession(state.snapshot, state.selectedSessionId, selectedProjectId)
+    : undefined;
+  const activeSessionId = activeSession?.id ?? "";
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const diffHandlers = useWorkspaceDiffHandlers(activeSessionId, store);
+
   if (!state.snapshot.connected) {
     return (
       <OfflinePanelState
@@ -598,7 +650,6 @@ export function PanelWorkspace({
   }
 
   const snapshot = state.snapshot;
-  const activeSession = resolveActiveSession(snapshot, state.selectedSessionId, selectedProjectId);
 
   if (!activeSession) {
     return (
@@ -625,14 +676,14 @@ export function PanelWorkspace({
   const projectLabel = activeProject ? formatProjectLabel(activeProject) : activeSession.projectId;
   const isRootSession = activeSession.parentId === null;
   const oscState = normalizeOscState(activeSession);
-  const checkpoints = state.checkpointsBySession[activeSession.id] ?? [];
+  const checkpoints = state.checkpointsBySession[activeSession.id] ?? EMPTY_CHECKPOINTS;
   const sessionDiff = state.diffBySession[activeSession.id] ?? null;
   const permissionMode = activeSession.permissionMode ?? "supervised";
   const terminalFontSize = state.configData?.config.terminal.fontSize ?? 13;
   const splitSession = state.splitOpen
     ? (snapshot.sessions.find((s) => s.id === state.splitSessionId) ?? activeSession)
     : null;
-  const detectedPreviewUrls = state.previewUrlsBySession[activeSession.id] ?? [];
+  const detectedPreviewUrls = state.previewUrlsBySession[activeSession.id] ?? EMPTY_PREVIEW_URLS;
 
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -655,11 +706,9 @@ export function PanelWorkspace({
         archiveLoading={state.busyAction === `archive:${activeSession.id}`}
         onChangeViewMode={setViewMode}
         onToggleSearch={() => {
-          setSearchOpen((prev) => {
-            const next = !prev;
-            if (next && viewMode === "terminal") setViewMode("clean");
-            return next;
-          });
+          const next = !searchOpen;
+          setSearchOpen(next);
+          if (next && viewMode === "terminal") setViewMode("clean");
         }}
         onToggleSplit={() => {
           if (state.splitOpen) store.closeSplit();
@@ -719,7 +768,7 @@ export function PanelWorkspace({
             searchOpen={searchOpen}
             splitActive={splitSession !== null}
             terminalFontSize={terminalFontSize}
-            onCloseSearch={() => setSearchOpen(false)}
+            onCloseSearch={handleCloseSearch}
             onChangeViewMode={setViewMode}
           />
 
@@ -762,21 +811,9 @@ export function PanelWorkspace({
             loading={state.diffLoading}
             busyAction={state.busyAction}
             rollbackError={state.rollbackError}
-            onRefresh={(fromTurn, toTurn) => {
-              void store.loadDiffAndCheckpoints(activeSession.id, fromTurn, toTurn);
-            }}
-            onRollback={(turn) => {
-              void store.rollbackSession(activeSession.id, turn);
-            }}
-            onSendReviewPrompt={async (promptText) => {
-              const res = await store.runAction(
-                `send:${activeSession.id}`,
-                `/api/sessions/${encodeURIComponent(activeSession.id)}/send`,
-                { text: promptText, submit: true, mode: "auto" },
-                `Sent diff review comments to ${activeSession.id}`,
-              );
-              return res.ok;
-            }}
+            onRefresh={diffHandlers.onRefresh}
+            onRollback={diffHandlers.onRollback}
+            onSendReviewPrompt={diffHandlers.onSendReviewPrompt}
             onClose={onCloseDiff}
           />
         ) : null}

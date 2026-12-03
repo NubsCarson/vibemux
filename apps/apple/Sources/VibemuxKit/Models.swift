@@ -4368,6 +4368,29 @@ public enum TerminalDimensionsCalculator {
 
 // MARK: - Wave G: Optional Local Smithers (smthrs) Automations DTOs & Run Now Idempotency
 
+private final class FlexibleISO8601DateCache: @unchecked Sendable {
+    static let shared = FlexibleISO8601DateCache()
+    private let lock = NSLock()
+    private let fractional: ISO8601DateFormatter
+    private let basic: ISO8601DateFormatter
+
+    private init() {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.fractional = frac
+        self.basic = ISO8601DateFormatter()
+    }
+
+    func parseEpochMs(_ raw: String) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let date = fractional.date(from: raw) ?? basic.date(from: raw) {
+            return date.timeIntervalSince1970 * 1000.0
+        }
+        return nil
+    }
+}
+
 private func decodeFlexibleEpochMs<K: CodingKey>(
     from container: KeyedDecodingContainer<K>,
     forKey key: K
@@ -4383,14 +4406,8 @@ private func decodeFlexibleEpochMs<K: CodingKey>(
         if let numeric = Double(trimmed) {
             return numeric
         }
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = isoFrac.date(from: trimmed) {
-            return date.timeIntervalSince1970 * 1000.0
-        }
-        let isoBasic = ISO8601DateFormatter()
-        if let date = isoBasic.date(from: trimmed) {
-            return date.timeIntervalSince1970 * 1000.0
+        if let epochMs = FlexibleISO8601DateCache.shared.parseEpochMs(trimmed) {
+            return epochMs
         }
     }
     return nil

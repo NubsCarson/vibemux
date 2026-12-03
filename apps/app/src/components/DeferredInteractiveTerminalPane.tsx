@@ -13,32 +13,45 @@ interface LoaderSnapshot {
 
 let snapshot: LoaderSnapshot = { status: "idle", component: null };
 let inFlight = false;
+let loadGeneration = 0;
 const listeners = new Set<() => void>();
 
 function emit(next: LoaderSnapshot): void {
   snapshot = next;
-  for (const listener of listeners) listener();
+  if (listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    listener();
+  }
 }
 
-function loadTerminalModule(): Promise<TerminalComponent> {
+function loadTerminalModule(token: number): Promise<TerminalComponent> {
   return import("./InteractiveTerminalPane.tsx")
-    .catch(() => import("./InteractiveTerminalPane.tsx"))
+    .catch((err: unknown) => {
+      if (token !== loadGeneration || listeners.size === 0) {
+        throw err instanceof Error ? err : new Error("Interactive terminal load aborted");
+      }
+      return import("./InteractiveTerminalPane.tsx");
+    })
     .then((mod) => mod.InteractiveTerminalPane);
 }
 
 function requestLoad(emitLoading: boolean): void {
   if (snapshot.component || inFlight) return;
   inFlight = true;
+  const token = loadGeneration;
   if (emitLoading) {
     emit({ status: "loading", component: null });
   }
-  void loadTerminalModule()
+  void loadTerminalModule(token)
     .then((component) => {
-      inFlight = false;
-      emit({ status: "ready", component });
+      if (token === loadGeneration) inFlight = false;
+      if (!snapshot.component) {
+        emit({ status: "ready", component });
+      }
     })
     .catch(() => {
-      inFlight = false;
+      if (token === loadGeneration) inFlight = false;
+      if (token !== loadGeneration || listeners.size === 0 || snapshot.component) return;
       emit({ status: "failed", component: null });
     });
 }
@@ -50,6 +63,13 @@ function subscribe(listener: () => void): () => void {
   }
   return () => {
     listeners.delete(listener);
+    if (listeners.size === 0) {
+      loadGeneration += 1;
+      inFlight = false;
+      if (!snapshot.component && snapshot.status !== "idle") {
+        snapshot = { status: "idle", component: null };
+      }
+    }
   };
 }
 

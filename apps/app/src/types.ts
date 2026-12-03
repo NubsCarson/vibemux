@@ -20,7 +20,7 @@ export type CoordinatorSendMode = "steer" | "queue" | "raw";
 export type ControlPlaneSseEvent = "change" | "chats.update" | "coordinator.update";
 
 export const VIBE_COORDINATOR_SESSION_ID = "vibe-coordinator";
-export const LIVE_CHAT_RECENCY_MS = 2 * 60 * 1000;
+const LIVE_CHAT_RECENCY_MS = 2 * 60 * 1000;
 
 export interface SnapshotCoordinatorInfo {
   readonly sessionId: string;
@@ -241,6 +241,23 @@ export interface SessionDiffResult {
   readonly truncated: boolean;
 }
 
+export type PairingLanPostureMode =
+  | "tls_lan_direct"
+  | "tls_lan_with_vpn"
+  | "tailscale"
+  | "http_lan"
+  | "loopback_only";
+
+export interface PairingLanPosture {
+  readonly lanIp: string | null;
+  readonly vpnTunnelInterfaces: readonly string[];
+  readonly vpnActive: boolean;
+  readonly directLanReachableHint: boolean;
+  readonly tlsEnabled: boolean;
+  readonly mode: PairingLanPostureMode;
+  readonly summary: string;
+}
+
 export interface PairingNetworkInfo {
   readonly preferredKind: PairingNetworkKind;
   readonly baseUrl: string;
@@ -248,6 +265,9 @@ export interface PairingNetworkInfo {
   readonly tailscaleIpv6?: string;
   readonly lanIp?: string;
   readonly loopbackUrl: string;
+  readonly tls?: boolean;
+  readonly tlsFingerprintSha256?: string;
+  readonly lanPosture?: PairingLanPosture;
 }
 
 export interface PairingCreateResult {
@@ -258,6 +278,7 @@ export interface PairingCreateResult {
   readonly qrSvg: string;
   readonly qrAscii: string;
   readonly network: PairingNetworkInfo;
+  readonly tlsFingerprintSha256?: string;
 }
 
 export interface PairingRedeemResult {
@@ -269,6 +290,7 @@ export interface PairingRedeemResult {
 export interface ParsedPairFragment {
   readonly url: string;
   readonly code: string;
+  readonly tlsFingerprintSha256?: string;
 }
 
 export interface HarnessStatus {
@@ -931,15 +953,15 @@ export type NormalizedOscState = "working" | "idle" | "blocked" | "done" | "arch
 
 export const DEFAULT_OFFLINE_REASON = "Daemon offline on :4390 — start with: vibemux daemon start";
 export const AUTH_REQUIRED_REASON = "Authentication required — pair mobile or supply a valid Bearer token";
-export const DEFAULT_BLUEBOX_URL = "http://127.0.0.1:4290";
+const DEFAULT_BLUEBOX_URL = "http://127.0.0.1:4290";
 export const DEFAULT_TTS_MODEL = "paradee-8m";
-export const DEFAULT_STT_MODEL = "phonon-2";
-export const DEFAULT_VOICE_ID = "af_heart";
-export const DEFAULT_TTS_MODELS: readonly string[] = ["paradee-8m", "kokoro-82m"];
-export const DEFAULT_STT_MODELS: readonly string[] = ["phonon-2", "parakeet-v3", "faster-whisper"];
-export const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
-export const MAX_AUDIO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-export const MAX_VIDEO_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const DEFAULT_STT_MODEL = "phonon-2";
+const DEFAULT_VOICE_ID = "af_heart";
+const DEFAULT_TTS_MODELS: readonly string[] = ["paradee-8m", "kokoro-82m"];
+const DEFAULT_STT_MODELS: readonly string[] = ["phonon-2", "parakeet-v3", "faster-whisper"];
+const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+const MAX_AUDIO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const ALLOWED_ATTACHMENT_MIME_TYPES: readonly string[] = [
   "image/png",
   "image/jpeg",
@@ -974,7 +996,7 @@ export function inferAttachmentKind(mimeType: string): AttachmentKind {
   return "file";
 }
 
-export function parseAttachmentKind(raw: unknown, fallbackMimeType: string): AttachmentKind {
+function parseAttachmentKind(raw: unknown, fallbackMimeType: string): AttachmentKind {
   if (raw === "image" || raw === "video" || raw === "audio" || raw === "file") return raw;
   return inferAttachmentKind(fallbackMimeType);
 }
@@ -1001,7 +1023,7 @@ export function maxAttachmentBytesForKind(kind: AttachmentKind): number {
   }
 }
 
-export function parseSafetyPosture(raw: unknown): SafetyPosture {
+function parseSafetyPosture(raw: unknown): SafetyPosture {
   if (raw === "paranoid" || raw === "supervised" || raw === "autonomous") return raw;
   return "supervised";
 }
@@ -1342,6 +1364,47 @@ function parseNetworkKind(raw: unknown): PairingNetworkKind {
   return "loopback";
 }
 
+function normalizeTlsFingerprintSha256(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.trim().replace(/^sha256:/i, "").replace(/[:\s-]/g, "").toUpperCase();
+  return /^[0-9A-F]{64}$/.test(cleaned) ? cleaned : undefined;
+}
+
+export function formatShortTlsFingerprint(raw: string): string {
+  const normalized = normalizeTlsFingerprintSha256(raw);
+  if (!normalized) return raw.slice(0, 16);
+  const prefix = normalized.slice(0, 16);
+  return `${prefix.slice(0, 4)}:${prefix.slice(4, 8)}:${prefix.slice(8, 12)}:${prefix.slice(12, 16)}…`;
+}
+
+function parsePairingLanPostureMode(raw: unknown): PairingLanPostureMode | null {
+  if (
+    raw === "tls_lan_direct" ||
+    raw === "tls_lan_with_vpn" ||
+    raw === "tailscale" ||
+    raw === "http_lan" ||
+    raw === "loopback_only"
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function parsePairingLanPosture(raw: unknown): PairingLanPosture | undefined {
+  if (!isRecord(raw)) return undefined;
+  const mode = parsePairingLanPostureMode(raw.mode);
+  if (!mode) return undefined;
+  return {
+    lanIp: readNullableString(raw, "lanIp"),
+    vpnTunnelInterfaces: readStringArray(raw, "vpnTunnelInterfaces"),
+    vpnActive: readBoolean(raw, "vpnActive"),
+    directLanReachableHint: readBoolean(raw, "directLanReachableHint"),
+    tlsEnabled: readBoolean(raw, "tlsEnabled"),
+    mode,
+    summary: readString(raw, "summary"),
+  };
+}
+
 export function isSafeQrSvg(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("<svg") || !trimmed.endsWith("</svg>")) return false;
@@ -1369,6 +1432,11 @@ export function parsePairingCreate(input: unknown): PairingCreateResult | null {
   const tailscaleIp = readString(net, "tailscaleIp");
   const tailscaleIpv6 = readString(net, "tailscaleIpv6");
   const lanIp = readString(net, "lanIp");
+  const lanPosture = parsePairingLanPosture(net.lanPosture);
+  const networkFingerprint = normalizeTlsFingerprintSha256(net.tlsFingerprintSha256);
+  const topFingerprint = normalizeTlsFingerprintSha256(input.tlsFingerprintSha256);
+  const tlsFingerprintSha256 = topFingerprint ?? networkFingerprint;
+  const tls = net.tls === true ? true : undefined;
   return {
     url: readString(input, "url", fragmentUrl),
     fragmentUrl,
@@ -1383,7 +1451,11 @@ export function parsePairingCreate(input: unknown): PairingCreateResult | null {
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       ...(lanIp ? { lanIp } : {}),
       loopbackUrl: readString(net, "loopbackUrl"),
+      ...(tls ? { tls } : {}),
+      ...(networkFingerprint ? { tlsFingerprintSha256: networkFingerprint } : {}),
+      ...(lanPosture ? { lanPosture } : {}),
     },
+    ...(tlsFingerprintSha256 ? { tlsFingerprintSha256 } : {}),
   };
 }
 
@@ -1415,7 +1487,12 @@ export function parsePairFragment(hash: string): ParsedPairFragment | null {
     const code = readString(parsed, "code").trim();
     const url = readString(parsed, "url").trim();
     if (!code) return null;
-    return { url, code };
+    const tlsFingerprintSha256 = normalizeTlsFingerprintSha256(parsed.tlsFingerprintSha256);
+    return {
+      url,
+      code,
+      ...(tlsFingerprintSha256 ? { tlsFingerprintSha256 } : {}),
+    };
   } catch {
     return null;
   }
@@ -1620,16 +1697,6 @@ export function normalizeProvider(provider: string): "claude" | "codex" | "agy" 
   if (canonical === "openai") return "codex";
   if (canonical === "google") return "agy";
   return "claude";
-}
-
-export function formatUptime(uptimeMs: number): string {
-  const seconds = Math.max(0, Math.floor(uptimeMs / 1000));
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const secs = seconds % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${secs}s`;
-  return `${secs}s`;
 }
 
 export function formatShortTime(ts: number): string {
@@ -1894,7 +1961,7 @@ function dedupeHarnesses(items: readonly string[]): readonly string[] {
   return out;
 }
 
-export function resolveNodeAllowedHarnesses(node: MeshNodeRecord): readonly string[] {
+function resolveNodeAllowedHarnesses(node: MeshNodeRecord): readonly string[] {
   const caps = dedupeHarnesses(node.capabilities);
   if (node.allowedCapabilities === undefined) return caps;
   if (node.allowedCapabilities.length === 0) return [];
@@ -2200,7 +2267,7 @@ function parseStringRecord(raw: unknown): Readonly<Record<string, string>> {
   return out;
 }
 
-export function parseVibemuxConfig(raw: unknown): VibemuxConfig {
+function parseVibemuxConfig(raw: unknown): VibemuxConfig {
   const obj = isRecord(raw) ? raw : {};
   const voiceObj = isRecord(obj.voice) ? obj.voice : {};
   const notifObj = isRecord(obj.notifications) ? obj.notifications : {};
@@ -2327,12 +2394,12 @@ export function parseSessionResize(
   };
 }
 
-export function parseCoordinatorBrainWire(raw: unknown): CoordinatorBrainWire {
+function parseCoordinatorBrainWire(raw: unknown): CoordinatorBrainWire {
   if (raw === "auto" || raw === "claude" || raw === "codex") return raw;
   return "auto";
 }
 
-export function parseCoordinatorHarness(raw: unknown): CoordinatorHarness {
+function parseCoordinatorHarness(raw: unknown): CoordinatorHarness {
   if (raw === "claude" || raw === "codex" || raw === "shell") return raw;
   return "shell";
 }
@@ -2365,7 +2432,7 @@ export function isDiscoveredChatLive(
   return Number.isFinite(chat.updatedAt) && chat.updatedAt > 0 && now - chat.updatedAt <= LIVE_CHAT_RECENCY_MS;
 }
 
-export function parseSnapshotCoordinator(raw: unknown): SnapshotCoordinatorInfo | undefined {
+function parseSnapshotCoordinator(raw: unknown): SnapshotCoordinatorInfo | undefined {
   if (!isRecord(raw)) return undefined;
   const sessionId = readString(raw, "sessionId", VIBE_COORDINATOR_SESSION_ID);
   return {
@@ -2520,7 +2587,7 @@ export function parseMeshNodeKind(raw: unknown): MeshNodeKind {
   return "Mac";
 }
 
-export function parseNodeBootstrapKind(raw: unknown): NodeBootstrapKind {
+function parseNodeBootstrapKind(raw: unknown): NodeBootstrapKind {
   if (raw === "LinuxVps" || raw === "RaspberryPi" || raw === "Mac") return raw;
   return "LinuxVps";
 }
@@ -3006,11 +3073,6 @@ export function parsePreviewSession(
       expiresAt: readNumber(input, "expiresAt"),
     },
   };
-}
-
-export function parseAntigravityModelTier(raw: unknown): AntigravityModelTier {
-  if (raw === "flash" || raw === "pro" || raw === "flash_lite") return raw;
-  return "flash";
 }
 
 export function parseAntigravityConversation(

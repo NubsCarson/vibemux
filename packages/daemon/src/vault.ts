@@ -357,6 +357,7 @@ export async function probeNubstackDaemonListening(healthUrl = DEFAULT_NUBSTACK_
       redirect: "manual",
       signal: AbortSignal.timeout(NUBSTACK_HEALTH_TIMEOUT_MS),
     });
+    await response.body?.cancel().catch(() => undefined);
     return response.ok;
   } catch {
     return false;

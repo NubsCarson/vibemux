@@ -499,6 +499,12 @@ function ChatTranscriptReader({
     };
   }, []);
 
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+    setRawMatchIndex(0);
+  }, []);
+
   const locationLabel =
     activeSummary.projectName || (activeSummary.cwd ? formatCompactPath(activeSummary.cwd, 3) : "");
   const isLive = isDiscoveredChatLive(activeSummary);
@@ -518,13 +524,11 @@ function ChatTranscriptReader({
         updatingAntigravity={updatingAntigravity}
         onBack={onBack}
         onToggleSearch={() => {
-          setSearchOpen((prev) => {
-            if (prev) {
-              setSearchQuery("");
-              setRawMatchIndex(0);
-            }
-            return !prev;
-          });
+          if (searchOpen) {
+            setSearchQuery("");
+            setRawMatchIndex(0);
+          }
+          setSearchOpen(!searchOpen);
         }}
         onResume={onResume}
         onHandoff={onHandoff}
@@ -555,11 +559,7 @@ function ChatTranscriptReader({
             setSearchQuery("");
             setRawMatchIndex(0);
           }}
-          onClose={() => {
-            setSearchOpen(false);
-            setSearchQuery("");
-            setRawMatchIndex(0);
-          }}
+          onClose={handleCloseSearch}
         />
       ) : null}
 
@@ -813,10 +813,8 @@ export function PanelChats({
         newAgyOpen={newAgyOpen}
         onSelectFilter={(filter) => store.setDiscoveredChatFilter(filter)}
         onToggleNewAgy={() => {
-          setNewAgyOpen((prev) => {
-            if (!prev) store.clearAntigravityCreateError();
-            return !prev;
-          });
+          if (!newAgyOpen) store.clearAntigravityCreateError();
+          setNewAgyOpen(!newAgyOpen);
         }}
         onRefresh={() => {
           void store.loadDiscoveredChats();

@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -7,10 +6,11 @@ import {
   type AttachmentRecord,
 } from "@vibemux/daemon";
 import {
-  DaemonHttpError,
   buildAuthHeaders,
+  buildDaemonHttpError,
   daemonErrorResult,
-  lstatIfPresent,
+  parseDaemonJsonBody,
+  readRegularFileSafe,
   resolveDaemonUrl,
 } from "../client.ts";
 import { defineCommand } from "../runner.ts";
@@ -33,39 +33,6 @@ const EXTENSION_MIMES: Readonly<Record<string, AttachmentMimeType>> = {
 interface AttachmentUploadResponse {
   readonly ok: true;
   readonly attachment: AttachmentRecord;
-}
-
-function readRegularAttachmentFile(filePath: string): Buffer {
-  const resolved = path.resolve(filePath);
-  const stat = lstatIfPresent(resolved);
-  if (!stat) {
-    throw new Error(`Attachment file not found: ${resolved}`);
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(`Refusing symlink or non-regular attachment file: ${resolved}`);
-  }
-  if (stat.size === 0) {
-    throw new Error(`Attachment file is empty: ${resolved}`);
-  }
-  if (stat.size > MAX_ATTACHMENT_BYTES) {
-    throw new Error(`Attachment file exceeds ${String(MAX_ATTACHMENT_BYTES)} bytes (${String(stat.size)} bytes).`);
-  }
-  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const fdStat = fs.fstatSync(fd);
-    if (!fdStat.isFile()) {
-      throw new Error(`Refusing non-regular attachment file: ${resolved}`);
-    }
-    if (fdStat.size === 0) {
-      throw new Error(`Attachment file is empty: ${resolved}`);
-    }
-    if (fdStat.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`Attachment file exceeds ${String(MAX_ATTACHMENT_BYTES)} bytes (${String(fdStat.size)} bytes).`);
-    }
-    return fs.readFileSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
 }
 
 export const attachCommand = defineCommand({
@@ -108,7 +75,10 @@ export const attachCommand = defineCommand({
     }
 
     try {
-      const bytes = readRegularAttachmentFile(filePath);
+      const bytes = readRegularFileSafe(filePath, {
+        label: "Attachment file",
+        maxBytes: MAX_ATTACHMENT_BYTES,
+      });
       const baseUrl = resolveDaemonUrl({ url: flags.url });
       const filename = flags.filename?.trim() || path.basename(filePath);
       const query = new URLSearchParams({ filename });
@@ -123,23 +93,13 @@ export const attachCommand = defineCommand({
         body: new Uint8Array(bytes),
         signal: AbortSignal.timeout(ATTACH_TIMEOUT_MS),
       });
-      const rawText = await response.text();
-      let parsed: unknown;
-      if (rawText.trim().length > 0) {
-        try {
-          parsed = JSON.parse(rawText) as unknown;
-        } catch {
-          parsed = { error: rawText.trim() };
-        }
-      }
+      const parsed = await parseDaemonJsonBody(response);
       if (!response.ok) {
-        const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-        const message =
-          typeof record.error === "string" && record.error.trim().length > 0
-            ? record.error
-            : `Attachment upload failed with HTTP ${String(response.status)}`;
-        const code = typeof record.code === "string" && record.code.length > 0 ? record.code : `HTTP_${String(response.status)}`;
-        throw new DaemonHttpError(response.status, code, message, parsed);
+        throw buildDaemonHttpError(
+          response.status,
+          parsed,
+          `Attachment upload failed with HTTP ${String(response.status)}`,
+        );
       }
       const result = parsed as AttachmentUploadResponse;
       return {

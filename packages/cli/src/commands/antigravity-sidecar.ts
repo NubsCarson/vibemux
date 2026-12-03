@@ -33,7 +33,9 @@ export const antigravitySidecarCommand = defineCommand({
       });
       return {
         ok: true,
-        message: `Installed Antigravity sidecar manifest at ${installed.manifestPath} (enable "vibemux-bridge" in ~/.gemini/config/config.json to activate).`,
+        lines: [
+          `Installed Antigravity sidecar manifest at ${installed.manifestPath} (enable "vibemux-bridge" in ~/.gemini/config/config.json to activate).`,
+        ],
         data: {
           manifestPath: installed.manifestPath,
           manifest: installed.manifest,

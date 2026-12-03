@@ -13,7 +13,13 @@ import {
 } from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
-import { formatShortTime } from "../types.ts";
+import {
+  type PairingCreateResult,
+  type PairingLanPosture,
+  formatShortTime,
+  formatShortTlsFingerprint,
+} from "../types.ts";
+import { StatusDot } from "./StatusPrimitives.tsx";
 
 export interface PairMobileDialogProps {
   readonly open: boolean;
@@ -27,6 +33,78 @@ const NETWORK_TONES = {
   lan: "border border-foreground/10 bg-foreground/5 text-muted-foreground",
   loopback: "border border-warn/25 bg-warn/12 text-warn",
 } as const;
+
+function resolveTlsPostureTag(lanPosture: PairingLanPosture | undefined): string | null {
+  if (!lanPosture) return null;
+  switch (lanPosture.mode) {
+    case "tls_lan_with_vpn":
+      return "Mullvad-Friendly LAN";
+    case "tls_lan_direct":
+      return "Direct LAN";
+    case "tailscale":
+      return "Tailscale";
+    case "loopback_only":
+      return "Loopback";
+    case "http_lan":
+      return lanPosture.vpnActive ? "VPN Active" : null;
+    default: {
+      const exhaustive: never = lanPosture.mode;
+      return exhaustive;
+    }
+  }
+}
+
+function PairingTransportStatus({ pairing }: { readonly pairing: PairingCreateResult }) {
+  const tlsFingerprint = pairing.tlsFingerprintSha256 ?? pairing.network.tlsFingerprintSha256;
+  const lanPosture = pairing.network.lanPosture;
+  const tlsEnabled = Boolean(tlsFingerprint || pairing.network.tls || lanPosture?.tlsEnabled);
+
+  if (tlsEnabled) {
+    const postureTag = resolveTlsPostureTag(lanPosture);
+    return (
+      <div
+        role="status"
+        aria-label="Host TLS pairing status"
+        className="flex flex-col gap-1 rounded-lg border border-foreground/10 bg-foreground/5 px-3 py-2 text-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <StatusDot tone="ok" label="TLS certificate pinned" />
+            <span>TLS Cert-Pinned</span>
+          </span>
+          {postureTag ? (
+            <span className="rounded-full border border-foreground/10 bg-background/60 px-2 py-0.5 font-mono text-xs text-muted-foreground">
+              {postureTag}
+            </span>
+          ) : null}
+        </div>
+        {tlsFingerprint ? (
+          <span
+            title={`sha256:${tlsFingerprint}`}
+            className="truncate font-mono text-xs tabular-nums text-muted-foreground"
+          >
+            SHA-256 {formatShortTlsFingerprint(tlsFingerprint)}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (lanPosture && lanPosture.mode === "http_lan" && lanPosture.vpnActive && lanPosture.summary) {
+    return (
+      <div
+        role="status"
+        aria-label="LAN posture notice"
+        className="flex items-center gap-2 rounded-lg border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn"
+      >
+        <StatusDot tone="warn" label="VPN active over HTTP LAN" />
+        <span className="min-w-0 flex-1">{lanPosture.summary}</span>
+      </div>
+    );
+  }
+
+  return null;
+}
 
 interface BaseUrlOverrideFormProps {
   readonly value: string;
@@ -161,6 +239,8 @@ export function PairMobileDialog({ open, onOpenChange, state, store }: PairMobil
                 Expires {formatShortTime(pairing.expiresAt)}
               </span>
             </div>
+
+            <PairingTransportStatus pairing={pairing} />
 
             <div className="mx-auto rounded-xl border border-foreground/10 bg-card/80 p-3 shadow-sm">
               <img

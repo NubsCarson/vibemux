@@ -151,6 +151,12 @@ function probeLocalHttpsHealth(
     ...buildAuthHeaders(token, { baseUrl, dataDir }),
   };
   return new Promise((resolveProbe) => {
+    let settled = false;
+    const finish = (value: DaemonHealthResponse | undefined): void => {
+      if (settled) return;
+      settled = true;
+      resolveProbe(value);
+    };
     const req = https.request(
       {
         host,
@@ -163,24 +169,25 @@ function probeLocalHttpsHealth(
       },
       (res) => {
         const chunks: Buffer[] = [];
+        res.once("error", () => finish(undefined));
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           if (res.statusCode !== 200) {
-            resolveProbe(undefined);
+            finish(undefined);
             return;
           }
           try {
-            resolveProbe(JSON.parse(Buffer.concat(chunks).toString("utf8")) as DaemonHealthResponse);
+            finish(JSON.parse(Buffer.concat(chunks).toString("utf8")) as DaemonHealthResponse);
           } catch {
-            resolveProbe(undefined);
+            finish(undefined);
           }
         });
       },
     );
-    req.once("error", () => resolveProbe(undefined));
+    req.once("error", () => finish(undefined));
     req.once("timeout", () => {
       req.destroy();
-      resolveProbe(undefined);
+      finish(undefined);
     });
     req.end();
   });

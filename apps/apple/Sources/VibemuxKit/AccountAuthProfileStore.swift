@@ -12,34 +12,36 @@ public enum AccountBrowserProfileIdentity {
     public static let namespaceUUID = UUID(uuidString: namespaceString)!
 
     /// Fixed 16-byte network-order namespace bytes for `7f2b4b7e-8a61-4d39-9f4e-3a72c5e61b01`.
-    private static let namespaceBytes: [UInt8] = [
+    private static let namespaceData = Data([
         0x7f, 0x2b, 0x4b, 0x7e,
         0x8a, 0x61,
         0x4d, 0x39,
         0x9f, 0x4e,
         0x3a, 0x72, 0xc5, 0xe6, 0x1b, 0x01,
-    ]
+    ])
 
     /// Computes exact RFC-4122 UUIDv5 over `namespaceBytes || utf8("vibemux:account:" + accountId)`.
     /// Matches `@vibemux/daemon`'s `deriveAccountBrowserProfileUuid(accountId)` byte-for-byte.
     public static func uuid(forAccountId accountId: String) -> UUID {
-        let name = "vibemux:account:\(accountId)"
+        var name = "vibemux:account:\(accountId)"
         var hasher = Insecure.SHA1()
-        hasher.update(data: Data(namespaceBytes))
-        hasher.update(data: Data(name.utf8))
-        let digest = Array(hasher.finalize())
-
-        var bytes = Array(digest.prefix(16))
-        // RFC-4122 Section 4.3: version 5 (0101xxxx) and variant 1 (10xxxxxx).
-        bytes[6] = (bytes[6] & 0x0F) | 0x50
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-
-        return UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11],
-            bytes[12], bytes[13], bytes[14], bytes[15]
-        ))
+        hasher.update(data: namespaceData)
+        name.withUTF8 { ptr in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(ptr))
+        }
+        let digest = hasher.finalize()
+        return digest.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            // RFC-4122 Section 4.3: version 5 (0101xxxx) and variant 1 (10xxxxxx).
+            let b6 = (b[6] & 0x0F) | 0x50
+            let b8 = (b[8] & 0x3F) | 0x80
+            return UUID(uuid: (
+                b[0], b[1], b[2], b[3],
+                b[4], b[5], b6, b[7],
+                b8, b[9], b[10], b[11],
+                b[12], b[13], b[14], b[15]
+            ))
+        }
     }
 
     /// Lowercase canonical RFC-4122 UUID string (`xxxxxxxx-xxxx-5xxx-xxxx-xxxxxxxxxxxx`).
@@ -183,12 +185,16 @@ public enum OfficialAuthURLValidator {
         }
 
         let host = rawHost.lowercased()
-        let normalizedAllowed = Set(
-            allowedHosts
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty && !$0.hasSuffix(".") }
-        )
-        guard normalizedAllowed.contains(host),
+        let isAllowedHost: Bool
+        if allowedHosts.contains(host) {
+            isAllowedHost = true
+        } else {
+            isAllowedHost = allowedHosts.contains { candidate in
+                let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !cleaned.isEmpty && !cleaned.hasSuffix(".") && cleaned == host
+            }
+        }
+        guard isAllowedHost,
               let url = components.url,
               url.scheme?.lowercased() == "https",
               url.host?.lowercased() == host,

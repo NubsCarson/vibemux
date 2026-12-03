@@ -1049,12 +1049,34 @@ public final class ExternalWindowGlassHostController {
     private var encoder: WindowGlassHardwareEncoder?
     private let safetyMonitor = WindowGlassSystemSafetyMonitor()
     private let accessGuard = WindowGlassAccessGuard()
-    private var workspaceActivateObserver: NSObjectProtocol?
+    private final class WorkspaceObserverBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observer: NSObjectProtocol?
+
+        func replace(with newObserver: NSObjectProtocol?) {
+            lock.lock()
+            let old = observer
+            observer = newObserver
+            lock.unlock()
+            if let old {
+                NSWorkspace.shared.notificationCenter.removeObserver(old)
+            }
+        }
+
+        deinit {
+            replace(with: nil)
+        }
+    }
+
+    private let workspaceObserverBag = WorkspaceObserverBag()
     private var hostEventsTask: Task<Void, Never>?
     private var frameLoopTask: Task<Void, Never>?
     private var windowPollTask: Task<Void, Never>?
     private var pacing = GlassFramePacingState()
     private var wakeContinuation: CheckedContinuation<Void, Never>?
+    private var wakeToken: UInt64 = 0
+    private var isSyncingWindowState = false
+    private var pendingWindowStateResync = false
     private var recentActiveFrameTimesNs: [UInt64] = []
     private weak var boundStore: VibemuxStore?
 
@@ -1168,10 +1190,9 @@ public final class ExternalWindowGlassHostController {
         streamOutputBridge = nil
         detachPickerObserver()
 
-        if let wake = wakeContinuation {
-            wakeContinuation = nil
-            wake.resume()
-        }
+        isSyncingWindowState = false
+        pendingWindowStateResync = false
+        resumeWakeContinuation()
 
         frameLoopTask?.cancel()
         frameLoopTask = nil
@@ -1180,10 +1201,7 @@ public final class ExternalWindowGlassHostController {
         windowPollTask?.cancel()
         windowPollTask = nil
 
-        if let obs = workspaceActivateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            workspaceActivateObserver = nil
-        }
+        workspaceObserverBag.replace(with: nil)
 
         safetyMonitor.stop()
         frameSlot.clear()
@@ -1468,15 +1486,17 @@ public final class ExternalWindowGlassHostController {
                 Task { await self.pollAndSyncLiveWindowState() }
             }
 
-            workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didActivateApplicationNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.pollAndSyncLiveWindowState()
+            workspaceObserverBag.replace(
+                with: NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didActivateApplicationNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        await self?.pollAndSyncLiveWindowState()
+                    }
                 }
-            }
+            )
 
             startWindowStatePollingLoop()
             startHostEventsLoop(store: store, sessionId: created.session.sessionId, hostSecret: created.hostSecret)
@@ -1513,8 +1533,23 @@ public final class ExternalWindowGlassHostController {
     }
 
     private func pollAndSyncLiveWindowState() async {
-        guard isSharing,
-              let target = selectedTarget,
+        guard isSharing else { return }
+        if isSyncingWindowState {
+            pendingWindowStateResync = true
+            return
+        }
+        isSyncingWindowState = true
+        defer {
+            isSyncingWindowState = false
+            if pendingWindowStateResync, isSharing {
+                pendingWindowStateResync = false
+                Task { [weak self] in
+                    await self?.pollAndSyncLiveWindowState()
+                }
+            }
+        }
+
+        guard let target = selectedTarget,
               let activeSession = session,
               let store = boundStore
         else { return }
@@ -1592,12 +1627,6 @@ public final class ExternalWindowGlassHostController {
 
         guard changed else { return }
 
-        lastPushedFocused = focusedNow
-        lastPushedMinimized = inspection.windowMinimized
-        lastPushedSecureInput = secureNow
-        lastPushedScreenLocked = systemScreenLocked
-        lastPushedAccessibility = axGranted
-
         if !axGranted {
             statusMessage = ExternalWindowInputFence.watchOnlyAccessibilityBanner
         } else if statusMessage == ExternalWindowInputFence.watchOnlyAccessibilityBanner {
@@ -1617,11 +1646,18 @@ public final class ExternalWindowGlassHostController {
                     accessibilityGranted: axGranted
                 )
             )
+            guard isSharing, session?.sessionId == activeSession.sessionId else { return }
+            lastPushedFocused = focusedNow
+            lastPushedMinimized = inspection.windowMinimized
+            lastPushedSecureInput = secureNow
+            lastPushedScreenLocked = systemScreenLocked
+            lastPushedAccessibility = axGranted
             session = updated
             if updated.status == .stopped {
                 await stopSharing(reason: updated.stopReason ?? .hostStopped)
             }
         } catch {
+            guard isSharing, session?.sessionId == activeSession.sessionId else { return }
             statusMessage = error.localizedDescription
         }
     }
@@ -1767,13 +1803,20 @@ public final class ExternalWindowGlassHostController {
 
     // MARK: - Single Serialized Monotonic-Deadline Publisher (ContinuousClock, 60 Hz Slot)
 
-    private func signalPublisherDirty(forceKeyframe: Bool) {
-        pacing.markDirty(echoInputSeq: lastInputSeq, forceKeyframe: forceKeyframe)
-        coalescedFrames = pacing.coalescedFrames
+    private func resumeWakeContinuation(matchingToken expectedToken: UInt64? = nil) {
+        if let expectedToken, expectedToken != wakeToken {
+            return
+        }
         if let wake = wakeContinuation {
             wakeContinuation = nil
             wake.resume()
         }
+    }
+
+    private func signalPublisherDirty(forceKeyframe: Bool) {
+        pacing.markDirty(echoInputSeq: lastInputSeq, forceKeyframe: forceKeyframe)
+        coalescedFrames = pacing.coalescedFrames
+        resumeWakeContinuation()
     }
 
     private func startSerializedPublisherLoop() {
@@ -1832,21 +1875,31 @@ public final class ExternalWindowGlassHostController {
     }
 
     private func waitUntilWakeOr(deadline: ContinuousClock.Instant, clock: ContinuousClock) async {
-        guard !pacing.dirty, !pacing.pendingKeyframe, isSharing else { return }
+        guard !pacing.dirty, !pacing.pendingKeyframe, isSharing, !Task.isCancelled else { return }
+        wakeToken &+= 1
+        let token = wakeToken
         let timerTask = Task { [weak self] in
-            try? await clock.sleep(until: deadline)
+            do {
+                try await clock.sleep(until: deadline)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                if let wake = self?.wakeContinuation {
-                    self?.wakeContinuation = nil
-                    wake.resume()
-                }
+                self?.resumeWakeContinuation(matchingToken: token)
             }
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if pacing.dirty || pacing.pendingKeyframe || !isSharing || Task.isCancelled {
-                continuation.resume()
-            } else {
-                wakeContinuation = continuation
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if pacing.dirty || pacing.pendingKeyframe || !isSharing || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    wakeContinuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeWakeContinuation(matchingToken: token)
             }
         }
         timerTask.cancel()
@@ -1888,6 +1941,7 @@ public final class ExternalWindowGlassHostController {
                         hostSecret: hostSecret,
                         state: GlassStateUpdateRequest(widthPx: pbWidth, heightPx: pbHeight)
                     )
+                    guard isSharing, session?.sessionId == activeSession.sessionId else { return }
                 }
             } catch {
                 statusMessage = error.localizedDescription

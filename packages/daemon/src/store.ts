@@ -77,6 +77,7 @@ const MAX_CHUNKS_PER_SESSION = 20_000;
 const MAX_QUOTA_EVENTS = 50_000;
 const QUOTA_EVENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const USED_GRANT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const WHITESPACE_RE = /\s+/;
 
 function asString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
@@ -151,7 +152,7 @@ function toFtsQuery(raw: string): string {
   const bounded = raw.trim().slice(0, MAX_FTS_QUERY_CHARS);
   if (bounded.length === 0) return "";
   const tokens = bounded
-    .split(/\s+/)
+    .split(WHITESPACE_RE)
     .map((token) => token.replaceAll('"', "").replaceAll("\u0000", "").trim().slice(0, MAX_FTS_TOKEN_CHARS))
     .filter((token) => token.length > 0)
     .slice(0, MAX_FTS_TOKENS);
@@ -663,26 +664,7 @@ export class DaemonStore {
   private auditWriteCount = 0;
   private quotaEventWriteCount = 0;
   private readonly chunkWriteCounts = new Map<string, number>();
-
-  private readonly stmtLoadMachine: StatementSync;
-  private readonly stmtSaveMachine: StatementSync;
-  private readonly stmtGetProject: StatementSync;
-  private readonly stmtGetSession: StatementSync;
-  private readonly stmtGetWorktree: StatementSync;
-  private readonly stmtGetNode: StatementSync;
-  private readonly stmtGetNodeSecret: StatementSync;
-  private readonly stmtSetNodeSecret: StatementSync;
-  private readonly stmtDeleteNodeSecret: StatementSync;
-  private readonly stmtGetNodeScreenUrl: StatementSync;
-  private readonly stmtSetNodeScreenUrl: StatementSync;
-  private readonly stmtDeleteNodeScreenUrl: StatementSync;
-  private readonly stmtGetAccount: StatementSync;
-  private readonly stmtGetBridgeTask: StatementSync;
-  private readonly stmtChunksTailFirst: StatementSync;
-  private readonly stmtChunksTailBefore: StatementSync;
-  private readonly stmtRollingUsage: StatementSync;
-  private readonly stmtPopNextPrompt: StatementSync;
-  private readonly stmtPopPromptById: StatementSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -710,78 +692,24 @@ export class DaemonStore {
     this.db
       .prepare("INSERT OR IGNORE INTO bridge_policy (id, safety_posture, updated_at) VALUES (1, 'supervised', ?)")
       .run(Date.now());
-
-    this.stmtLoadMachine = this.db.prepare("SELECT state_json FROM machine_states WHERE name = ?");
-    this.stmtSaveMachine = this.db.prepare(
-      `INSERT INTO machine_states (name, state_json, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
-    );
-    this.stmtGetProject = this.db.prepare(
-      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
-              (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
-       FROM projects p WHERE p.id = ?`,
-    );
-    this.stmtGetSession = this.db.prepare("SELECT * FROM sessions WHERE id = ?");
-    this.stmtGetWorktree = this.db.prepare("SELECT * FROM worktrees WHERE id = ?");
-    this.stmtGetNode = this.db.prepare(
-      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
-       FROM nodes n
-       LEFT JOIN node_secrets s ON s.node_id = n.id
-       LEFT JOIN node_screen_urls u ON u.node_id = n.id
-       WHERE n.id = ?`,
-    );
-    this.stmtGetNodeSecret = this.db.prepare("SELECT bearer_token FROM node_secrets WHERE node_id = ?");
-    this.stmtSetNodeSecret = this.db.prepare(
-      `INSERT INTO node_secrets (node_id, bearer_token, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(node_id) DO UPDATE SET
-         bearer_token = excluded.bearer_token,
-         updated_at = excluded.updated_at`,
-    );
-    this.stmtDeleteNodeSecret = this.db.prepare("DELETE FROM node_secrets WHERE node_id = ?");
-    this.stmtGetNodeScreenUrl = this.db.prepare("SELECT vnc_url FROM node_screen_urls WHERE node_id = ?");
-    this.stmtSetNodeScreenUrl = this.db.prepare(
-      `INSERT INTO node_screen_urls (node_id, vnc_url, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(node_id) DO UPDATE SET
-         vnc_url = excluded.vnc_url,
-         updated_at = excluded.updated_at`,
-    );
-    this.stmtDeleteNodeScreenUrl = this.db.prepare("DELETE FROM node_screen_urls WHERE node_id = ?");
-    this.stmtGetAccount = this.db.prepare("SELECT * FROM accounts WHERE id = ?");
-    this.stmtGetBridgeTask = this.db.prepare("SELECT * FROM bridge_tasks WHERE id = ?");
-    this.stmtChunksTailFirst = this.db.prepare(
-      "SELECT seq, text FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 64",
-    );
-    this.stmtChunksTailBefore = this.db.prepare(
-      "SELECT seq, text FROM session_chunks WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT 64",
-    );
-    this.stmtRollingUsage = this.db.prepare(
-      `SELECT COALESCE(SUM(CASE WHEN ts >= ? THEN tokens ELSE 0 END), 0) AS used_5h,
-              COALESCE(SUM(tokens), 0) AS used_weekly
-       FROM quota_events
-       WHERE account_id = ? AND kind = 'usage' AND ts >= ?`,
-    );
-    this.stmtPopNextPrompt = this.db.prepare(
-      `DELETE FROM session_prompt_queue
-       WHERE id = (
-         SELECT id FROM session_prompt_queue
-         WHERE session_id = ?
-         ORDER BY created_at ASC, rowid ASC
-         LIMIT 1
-       )
-       RETURNING id, text, created_at`,
-    );
-    this.stmtPopPromptById = this.db.prepare(
-      "DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ? RETURNING id, text, created_at",
-    );
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
     const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as SqlRow[];
     if (rows.some((row) => asString(row.name) === column)) return;
     this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+
+  private prepareCached(sql: string): StatementSync {
+    if (this.closed) {
+      throw new Error("DaemonStore is closed");
+    }
+    let stmt = this.stmtCache.get(sql);
+    if (stmt === undefined) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
   }
 
   /** @throws {never} */
@@ -792,6 +720,8 @@ export class DaemonStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stmtCache.clear();
+    this.chunkWriteCounts.clear();
     this.db.close();
   }
 
@@ -820,7 +750,9 @@ export class DaemonStore {
   }
 
   loadMachineState(name: MachineName): unknown {
-    const row = this.stmtLoadMachine.get(name) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT state_json FROM machine_states WHERE name = ?").get(name) as
+      | SqlRow
+      | undefined;
     if (!row) return undefined;
     const raw = asString(row.state_json);
     if (raw.trim().length === 0) {
@@ -850,137 +782,135 @@ export class DaemonStore {
   }
 
   saveMachineState(name: MachineName, state: unknown): void {
-    this.stmtSaveMachine.run(name, JSON.stringify(state), Date.now());
+    this.prepareCached(
+      `INSERT INTO machine_states (name, state_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+    ).run(name, JSON.stringify(state), Date.now());
   }
 
   upsertProject(project: Omit<ProjectRecord, "activeSessions">): void {
-    this.db
-      .prepare(
-        `INSERT INTO projects (id, name, root_path, root_session_id, default_branch, auto_merge, pinned_account_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           root_path = excluded.root_path,
-           root_session_id = excluded.root_session_id,
-           default_branch = excluded.default_branch,
-           auto_merge = excluded.auto_merge,
-           pinned_account_id = excluded.pinned_account_id`,
-      )
-      .run(
-        project.id,
-        project.name,
-        project.rootPath,
-        project.rootSessionId,
-        project.defaultBranch,
-        project.autoMerge ? 1 : 0,
-        project.pinnedAccountId ?? null,
-        project.createdAt,
-      );
+    this.prepareCached(
+      `INSERT INTO projects (id, name, root_path, root_session_id, default_branch, auto_merge, pinned_account_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         root_path = excluded.root_path,
+         root_session_id = excluded.root_session_id,
+         default_branch = excluded.default_branch,
+         auto_merge = excluded.auto_merge,
+         pinned_account_id = excluded.pinned_account_id`,
+    ).run(
+      project.id,
+      project.name,
+      project.rootPath,
+      project.rootSessionId,
+      project.defaultBranch,
+      project.autoMerge ? 1 : 0,
+      project.pinnedAccountId ?? null,
+      project.createdAt,
+    );
   }
 
   setProjectPinnedAccount(projectId: string, accountId: string | null): ProjectRecord | undefined {
-    const res = this.db
-      .prepare("UPDATE projects SET pinned_account_id = ? WHERE id = ?")
-      .run(accountId, projectId);
+    const res = this.prepareCached("UPDATE projects SET pinned_account_id = ? WHERE id = ?").run(accountId, projectId);
     if (res.changes === 0) return undefined;
     return this.getProject(projectId);
   }
 
   listProjects(): ProjectRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
-                (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
-         FROM projects p WHERE p.id != ? ORDER BY p.created_at ASC`,
-      )
-      .all(VIBE_COORDINATOR_ID) as SqlRow[];
+    const rows = this.prepareCached(
+      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
+              (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
+       FROM projects p WHERE p.id != ? ORDER BY p.created_at ASC`,
+    ).all(VIBE_COORDINATOR_ID) as SqlRow[];
     return rows.map(mapProjectRow);
   }
 
   getProject(id: string): ProjectRecord | undefined {
-    const row = this.stmtGetProject.get(id) as SqlRow | undefined;
+    const row = this.prepareCached(
+      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
+              (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
+       FROM projects p WHERE p.id = ?`,
+    ).get(id) as SqlRow | undefined;
     return row ? mapProjectRow(row) : undefined;
   }
 
   upsertSession(session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">): void {
-    this.db
-      .prepare(
-        `INSERT INTO sessions (
-           id, project_id, parent_id, root_id, harness, permission_mode, model_connection_id, account_id, worktree_path, branch,
-           status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           harness = excluded.harness,
-           permission_mode = excluded.permission_mode,
-           model_connection_id = excluded.model_connection_id,
-           account_id = excluded.account_id,
-           worktree_path = excluded.worktree_path,
-           branch = excluded.branch,
-           status = excluded.status,
-           osc_state = excluded.osc_state,
-           osc_message = excluded.osc_message,
-           pid = excluded.pid,
-           archived = excluded.archived,
-           updated_at = excluded.updated_at,
-           line_count = excluded.line_count`,
-      )
-      .run(
-        session.id,
-        session.projectId,
-        session.parentId,
-        session.rootId,
-        session.harness,
-        session.permissionMode,
-        session.modelConnectionId ?? null,
-        session.accountId,
-        session.worktreePath,
-        session.branch,
-        session.status,
-        session.oscState,
-        session.oscMessage,
-        session.pid,
-        session.archived ? 1 : 0,
-        session.createdAt,
-        session.updatedAt,
-        session.lineCount,
-      );
+    this.prepareCached(
+      `INSERT INTO sessions (
+         id, project_id, parent_id, root_id, harness, permission_mode, model_connection_id, account_id, worktree_path, branch,
+         status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         harness = excluded.harness,
+         permission_mode = excluded.permission_mode,
+         model_connection_id = excluded.model_connection_id,
+         account_id = excluded.account_id,
+         worktree_path = excluded.worktree_path,
+         branch = excluded.branch,
+         status = excluded.status,
+         osc_state = excluded.osc_state,
+         osc_message = excluded.osc_message,
+         pid = excluded.pid,
+         archived = excluded.archived,
+         updated_at = excluded.updated_at,
+         line_count = excluded.line_count`,
+    ).run(
+      session.id,
+      session.projectId,
+      session.parentId,
+      session.rootId,
+      session.harness,
+      session.permissionMode,
+      session.modelConnectionId ?? null,
+      session.accountId,
+      session.worktreePath,
+      session.branch,
+      session.status,
+      session.oscState,
+      session.oscMessage,
+      session.pid,
+      session.archived ? 1 : 0,
+      session.createdAt,
+      session.updatedAt,
+      session.lineCount,
+    );
   }
 
   listSessions(): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">[] {
-    const rows = this.db.prepare("SELECT * FROM sessions ORDER BY created_at ASC").all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM sessions ORDER BY created_at ASC").all() as SqlRow[];
     return rows.map(mapSessionRow);
   }
 
   getSession(id: string): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> | undefined {
-    const row = this.stmtGetSession.get(id) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | undefined;
     return row ? mapSessionRow(row) : undefined;
   }
 
   insertCheckpoint(checkpoint: SessionCheckpointRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO session_checkpoints (session_id, turn, ref_name, commit_sha, label, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id, turn) DO UPDATE SET
-           ref_name = excluded.ref_name,
-           commit_sha = excluded.commit_sha,
-           label = excluded.label,
-           created_at = excluded.created_at`,
-      )
-      .run(
-        checkpoint.sessionId,
-        checkpoint.turn,
-        checkpoint.refName,
-        checkpoint.commitSha,
-        checkpoint.label,
-        checkpoint.createdAt,
-      );
+    this.prepareCached(
+      `INSERT INTO session_checkpoints (session_id, turn, ref_name, commit_sha, label, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id, turn) DO UPDATE SET
+         ref_name = excluded.ref_name,
+         commit_sha = excluded.commit_sha,
+         label = excluded.label,
+         created_at = excluded.created_at`,
+    ).run(
+      checkpoint.sessionId,
+      checkpoint.turn,
+      checkpoint.refName,
+      checkpoint.commitSha,
+      checkpoint.label,
+      checkpoint.createdAt,
+    );
   }
 
   listCheckpoints(sessionId: string): SessionCheckpointRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM session_checkpoints WHERE session_id = ? ORDER BY turn ASC")
-      .all(sessionId) as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM session_checkpoints WHERE session_id = ? ORDER BY turn ASC").all(
+      sessionId,
+    ) as SqlRow[];
     return rows.map((row) => ({
       sessionId: asString(row.session_id),
       turn: asNumber(row.turn),
@@ -992,9 +922,10 @@ export class DaemonStore {
   }
 
   getCheckpoint(sessionId: string, turn: number): SessionCheckpointRecord | undefined {
-    const row = this.db
-      .prepare("SELECT * FROM session_checkpoints WHERE session_id = ? AND turn = ?")
-      .get(sessionId, turn) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM session_checkpoints WHERE session_id = ? AND turn = ?").get(
+      sessionId,
+      turn,
+    ) as SqlRow | undefined;
     if (!row) return undefined;
     return {
       sessionId: asString(row.session_id),
@@ -1007,25 +938,28 @@ export class DaemonStore {
   }
 
   getNextCheckpointTurn(sessionId: string): number {
-    const row = this.db
-      .prepare("SELECT COALESCE(MAX(turn), 0) AS max_turn FROM session_checkpoints WHERE session_id = ?")
-      .get(sessionId) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "SELECT COALESCE(MAX(turn), 0) AS max_turn FROM session_checkpoints WHERE session_id = ?",
+    ).get(sessionId) as SqlRow | undefined;
     return asNumber(row?.max_turn, 0) + 1;
   }
 
   enqueuePrompt(sessionId: string, id: string, text: string): QueuedPromptRecord {
     const createdAt = Date.now();
     const safeText = scrubSecrets(text);
-    this.db
-      .prepare("INSERT INTO session_prompt_queue (id, session_id, text, created_at) VALUES (?, ?, ?, ?)")
-      .run(id, sessionId, safeText, createdAt);
+    this.prepareCached("INSERT INTO session_prompt_queue (id, session_id, text, created_at) VALUES (?, ?, ?, ?)").run(
+      id,
+      sessionId,
+      safeText,
+      createdAt,
+    );
     return { id, text: safeText, createdAt };
   }
 
   listQueuedPrompts(sessionId: string): QueuedPromptRecord[] {
-    const rows = this.db
-      .prepare("SELECT id, text, created_at FROM session_prompt_queue WHERE session_id = ? ORDER BY created_at ASC, rowid ASC")
-      .all(sessionId) as SqlRow[];
+    const rows = this.prepareCached(
+      "SELECT id, text, created_at FROM session_prompt_queue WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+    ).all(sessionId) as SqlRow[];
     return rows.map((row) => ({
       id: asString(row.id),
       text: asString(row.text),
@@ -1034,14 +968,24 @@ export class DaemonStore {
   }
 
   deleteQueuedPrompt(sessionId: string, queueId: string): boolean {
-    const result = this.db
-      .prepare("DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ?")
-      .run(sessionId, queueId);
+    const result = this.prepareCached("DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ?").run(
+      sessionId,
+      queueId,
+    );
     return Number(result.changes) > 0;
   }
 
   popNextQueuedPrompt(sessionId: string): QueuedPromptRecord | undefined {
-    const row = this.stmtPopNextPrompt.get(sessionId) as SqlRow | undefined;
+    const row = this.prepareCached(
+      `DELETE FROM session_prompt_queue
+       WHERE id = (
+         SELECT id FROM session_prompt_queue
+         WHERE session_id = ?
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1
+       )
+       RETURNING id, text, created_at`,
+    ).get(sessionId) as SqlRow | undefined;
     if (!row) return undefined;
     return {
       id: asString(row.id),
@@ -1051,7 +995,9 @@ export class DaemonStore {
   }
 
   popQueuedPromptById(sessionId: string, queueId: string): QueuedPromptRecord | undefined {
-    const row = this.stmtPopPromptById.get(sessionId, queueId) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "DELETE FROM session_prompt_queue WHERE session_id = ? AND id = ? RETURNING id, text, created_at",
+    ).get(sessionId, queueId) as SqlRow | undefined;
     if (!row) return undefined;
     return {
       id: asString(row.id),
@@ -1062,26 +1008,26 @@ export class DaemonStore {
 
   appendSessionChunk(sessionId: string, projectId: string, text: string, oscState: Osc7501State): SessionChunkRecord {
     const ts = Date.now();
-    const result = this.db
-      .prepare("INSERT INTO session_chunks (session_id, project_id, ts, text, osc_state) VALUES (?, ?, ?, ?, ?)")
-      .run(sessionId, projectId, ts, text, oscState);
+    const result = this.prepareCached(
+      "INSERT INTO session_chunks (session_id, project_id, ts, text, osc_state) VALUES (?, ?, ?, ?, ?)",
+    ).run(sessionId, projectId, ts, text, oscState);
     const addedLines = text.length === 0 ? 0 : text.split("\n").length - 1 + (text.endsWith("\n") ? 0 : 1);
-    this.db
-      .prepare("UPDATE sessions SET line_count = line_count + ?, updated_at = ? WHERE id = ?")
-      .run(addedLines, ts, sessionId);
+    this.prepareCached("UPDATE sessions SET line_count = line_count + ?, updated_at = ? WHERE id = ?").run(
+      addedLines,
+      ts,
+      sessionId,
+    );
     const nextCount = (this.chunkWriteCounts.get(sessionId) ?? 0) + 1;
     this.chunkWriteCounts.set(sessionId, nextCount);
     if (nextCount % 256 === 0) {
-      this.db
-        .prepare(
-          `DELETE FROM session_chunks
-           WHERE session_id = ?
-             AND seq < COALESCE(
-               (SELECT seq FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?),
-               0
-             )`,
-        )
-        .run(sessionId, sessionId, MAX_CHUNKS_PER_SESSION);
+      this.prepareCached(
+        `DELETE FROM session_chunks
+         WHERE session_id = ?
+           AND seq < COALESCE(
+             (SELECT seq FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?),
+             0
+           )`,
+      ).run(sessionId, sessionId, MAX_CHUNKS_PER_SESSION);
     }
     return {
       seq: Number(result.lastInsertRowid),
@@ -1100,12 +1046,16 @@ export class DaemonStore {
     const reversedParts: string[] = [];
     let collected = 0;
     let cursorSeq: number | undefined;
+    const stmtFirst = this.prepareCached(
+      "SELECT seq, text FROM session_chunks WHERE session_id = ? ORDER BY seq DESC LIMIT 64",
+    );
+    const stmtBefore = this.prepareCached(
+      "SELECT seq, text FROM session_chunks WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT 64",
+    );
 
     while (collected < targetChars) {
       const rows = (
-        cursorSeq === undefined
-          ? this.stmtChunksTailFirst.all(sessionId)
-          : this.stmtChunksTailBefore.all(sessionId, cursorSeq)
+        cursorSeq === undefined ? stmtFirst.all(sessionId) : stmtBefore.all(sessionId, cursorSeq)
       ) as SqlRow[];
       if (rows.length === 0) break;
       for (const row of rows) {
@@ -1128,19 +1078,17 @@ export class DaemonStore {
     const ftsQuery = toFtsQuery(query);
     if (ftsQuery.length === 0) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT sc.session_id, sc.project_id,
-                snippet(session_chunks_fts, 2, '[', ']', '...', 18) AS snippet,
-                s.archived, s.updated_at
-         FROM session_chunks_fts
-         JOIN session_chunks sc ON sc.seq = session_chunks_fts.rowid
-         JOIN sessions s ON s.id = sc.session_id
-         WHERE session_chunks_fts MATCH ?
-         ORDER BY bm25(session_chunks_fts), sc.seq DESC
-         LIMIT ?`,
-      )
-      .all(ftsQuery, safeLimit) as SqlRow[];
+    const rows = this.prepareCached(
+      `SELECT sc.session_id, sc.project_id,
+              snippet(session_chunks_fts, 2, '[', ']', '...', 18) AS snippet,
+              s.archived, s.updated_at
+       FROM session_chunks_fts
+       JOIN session_chunks sc ON sc.seq = session_chunks_fts.rowid
+       JOIN sessions s ON s.id = sc.session_id
+       WHERE session_chunks_fts MATCH ?
+       ORDER BY bm25(session_chunks_fts), sc.seq DESC
+       LIMIT ?`,
+    ).all(ftsQuery, safeLimit) as SqlRow[];
     return rows.map((row) => ({
       sessionId: asString(row.session_id),
       projectId: asString(row.project_id),
@@ -1151,69 +1099,63 @@ export class DaemonStore {
   }
 
   upsertAccount(account: AccountRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO accounts (
-           id, provider, label, profile_dir, used_5h, cap_5h, used_weekly, cap_weekly,
-           cooldown_until, active, disabled, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           provider = excluded.provider,
-           label = excluded.label,
-           profile_dir = excluded.profile_dir,
-           used_5h = excluded.used_5h,
-           cap_5h = excluded.cap_5h,
-           used_weekly = excluded.used_weekly,
-           cap_weekly = excluded.cap_weekly,
-           cooldown_until = excluded.cooldown_until,
-           active = excluded.active,
-           disabled = excluded.disabled,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        account.id,
-        account.provider,
-        account.label,
-        account.profileDir,
-        account.used5h,
-        account.cap5h,
-        account.usedWeekly,
-        account.capWeekly,
-        account.cooldownUntil,
-        account.active ? 1 : 0,
-        account.disabled ? 1 : 0,
-        Date.now(),
-      );
+    this.prepareCached(
+      `INSERT INTO accounts (
+         id, provider, label, profile_dir, used_5h, cap_5h, used_weekly, cap_weekly,
+         cooldown_until, active, disabled, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         provider = excluded.provider,
+         label = excluded.label,
+         profile_dir = excluded.profile_dir,
+         used_5h = excluded.used_5h,
+         cap_5h = excluded.cap_5h,
+         used_weekly = excluded.used_weekly,
+         cap_weekly = excluded.cap_weekly,
+         cooldown_until = excluded.cooldown_until,
+         active = excluded.active,
+         disabled = excluded.disabled,
+         updated_at = excluded.updated_at`,
+    ).run(
+      account.id,
+      account.provider,
+      account.label,
+      account.profileDir,
+      account.used5h,
+      account.cap5h,
+      account.usedWeekly,
+      account.capWeekly,
+      account.cooldownUntil,
+      account.active ? 1 : 0,
+      account.disabled ? 1 : 0,
+      Date.now(),
+    );
   }
 
   listAccounts(): AccountRecord[] {
-    const rows = this.db.prepare("SELECT * FROM accounts ORDER BY rowid ASC").all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM accounts ORDER BY rowid ASC").all() as SqlRow[];
     return rows.map(mapAccountRow);
   }
 
   getAccount(id: string): AccountRecord | undefined {
-    const row = this.stmtGetAccount.get(id) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM accounts WHERE id = ?").get(id) as SqlRow | undefined;
     return row ? mapAccountRow(row) : undefined;
   }
 
   recordQuotaEvent(event: Omit<QuotaEventRecord, "id" | "ts">): QuotaEventRecord {
     const ts = Date.now();
-    const result = this.db
-      .prepare(
-        `INSERT INTO quota_events (account_id, kind, tokens, window, cooldown_seconds, note, ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(event.accountId, event.kind, event.tokens, event.window, event.cooldownSeconds, event.note, ts);
+    const result = this.prepareCached(
+      `INSERT INTO quota_events (account_id, kind, tokens, window, cooldown_seconds, note, ts)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(event.accountId, event.kind, event.tokens, event.window, event.cooldownSeconds, event.note, ts);
     this.quotaEventWriteCount += 1;
     if (this.quotaEventWriteCount % 200 === 0) {
       const cutoff = ts - QUOTA_EVENT_RETENTION_MS;
-      this.db
-        .prepare(
-          `DELETE FROM quota_events
-           WHERE ts < ?
-              OR id < COALESCE((SELECT id FROM quota_events ORDER BY id DESC LIMIT 1 OFFSET ?), 0)`,
-        )
-        .run(cutoff, MAX_QUOTA_EVENTS);
+      this.prepareCached(
+        `DELETE FROM quota_events
+         WHERE ts < ?
+            OR id < COALESCE((SELECT id FROM quota_events ORDER BY id DESC LIMIT 1 OFFSET ?), 0)`,
+      ).run(cutoff, MAX_QUOTA_EVENTS);
     }
     return {
       id: Number(result.lastInsertRowid),
@@ -1225,7 +1167,12 @@ export class DaemonStore {
   getRollingUsage(accountId: string, now = Date.now()): { readonly used5h: number; readonly usedWeekly: number } {
     const fiveHoursAgo = now - 5 * 60 * 60 * 1000;
     const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
-    const row = this.stmtRollingUsage.get(fiveHoursAgo, accountId, sevenDaysAgo) as SqlRow | undefined;
+    const row = this.prepareCached(
+      `SELECT COALESCE(SUM(CASE WHEN ts >= ? THEN tokens ELSE 0 END), 0) AS used_5h,
+              COALESCE(SUM(tokens), 0) AS used_weekly
+       FROM quota_events
+       WHERE account_id = ? AND kind = 'usage' AND ts >= ?`,
+    ).get(fiveHoursAgo, accountId, sevenDaysAgo) as SqlRow | undefined;
     return {
       used5h: asNumber(row?.used_5h),
       usedWeekly: asNumber(row?.used_weekly),
@@ -1236,10 +1183,11 @@ export class DaemonStore {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = (
       accountId
-        ? this.db
-            .prepare("SELECT * FROM quota_events WHERE account_id = ? ORDER BY id DESC LIMIT ?")
-            .all(accountId, safeLimit)
-        : this.db.prepare("SELECT * FROM quota_events ORDER BY id DESC LIMIT ?").all(safeLimit)
+        ? this.prepareCached("SELECT * FROM quota_events WHERE account_id = ? ORDER BY id DESC LIMIT ?").all(
+            accountId,
+            safeLimit,
+          )
+        : this.prepareCached("SELECT * FROM quota_events ORDER BY id DESC LIMIT ?").all(safeLimit)
     ) as SqlRow[];
     return rows.map((row) => ({
       id: asNumber(row.id),
@@ -1254,49 +1202,52 @@ export class DaemonStore {
   }
 
   getAllowCrossProviderFailover(): boolean {
-    const row = this.db.prepare("SELECT allow_cross_provider_failover FROM quota_policy WHERE id = 1").get() as SqlRow | undefined;
+    const row = this.prepareCached("SELECT allow_cross_provider_failover FROM quota_policy WHERE id = 1").get() as
+      | SqlRow
+      | undefined;
     return asBool(row?.allow_cross_provider_failover);
   }
 
   setAllowCrossProviderFailover(allow: boolean): void {
-    this.db
-      .prepare("UPDATE quota_policy SET allow_cross_provider_failover = ?, updated_at = ? WHERE id = 1")
-      .run(allow ? 1 : 0, Date.now());
+    this.prepareCached("UPDATE quota_policy SET allow_cross_provider_failover = ?, updated_at = ? WHERE id = 1").run(
+      allow ? 1 : 0,
+      Date.now(),
+    );
   }
 
   getSafetyPosture(): SafetyPostureId {
-    const row = this.db.prepare("SELECT safety_posture FROM bridge_policy WHERE id = 1").get() as SqlRow | undefined;
+    const row = this.prepareCached("SELECT safety_posture FROM bridge_policy WHERE id = 1").get() as SqlRow | undefined;
     return parseSafetyPostureId(row?.safety_posture) ?? "supervised";
   }
 
   setSafetyPosture(posture: SafetyPostureId): void {
-    this.db
-      .prepare("UPDATE bridge_policy SET safety_posture = ?, updated_at = ? WHERE id = 1")
-      .run(posture, Date.now());
+    this.prepareCached("UPDATE bridge_policy SET safety_posture = ?, updated_at = ? WHERE id = 1").run(
+      posture,
+      Date.now(),
+    );
   }
 
   insertSessionAttachment(attachment: AttachmentRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO session_attachments (id, session_id, filename, mime_type, bytes, path, url, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        attachment.id,
-        attachment.sessionId,
-        attachment.filename,
-        attachment.mimeType,
-        attachment.bytes,
-        attachment.path,
-        attachment.url,
-        attachment.createdAt,
-      );
+    this.prepareCached(
+      `INSERT INTO session_attachments (id, session_id, filename, mime_type, bytes, path, url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      attachment.id,
+      attachment.sessionId,
+      attachment.filename,
+      attachment.mimeType,
+      attachment.bytes,
+      attachment.path,
+      attachment.url,
+      attachment.createdAt,
+    );
   }
 
   getSessionAttachment(sessionId: string, attachmentId: string): AttachmentRecord | undefined {
-    const row = this.db
-      .prepare("SELECT * FROM session_attachments WHERE session_id = ? AND id = ?")
-      .get(sessionId, attachmentId) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM session_attachments WHERE session_id = ? AND id = ?").get(
+      sessionId,
+      attachmentId,
+    ) as SqlRow | undefined;
     if (!row) return undefined;
     const mimeType = parseAttachmentMimeType(asString(row.mime_type));
     if (!mimeType) return undefined;
@@ -1314,9 +1265,9 @@ export class DaemonStore {
   }
 
   listSessionAttachments(sessionId: string): AttachmentRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM session_attachments WHERE session_id = ? ORDER BY created_at ASC")
-      .all(sessionId) as SqlRow[];
+    const rows = this.prepareCached(
+      "SELECT * FROM session_attachments WHERE session_id = ? ORDER BY created_at ASC",
+    ).all(sessionId) as SqlRow[];
     const out: AttachmentRecord[] = [];
     for (const row of rows) {
       const mimeType = parseAttachmentMimeType(asString(row.mime_type));
@@ -1337,125 +1288,141 @@ export class DaemonStore {
   }
 
   upsertWorktree(worktree: WorktreeRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO worktrees (
-           id, project_id, repo_root, path, branch, size_mb, dirty, unpushed_commits,
-           merged_to_develop, tests_passed, backed_up, backup_ref, pruned, external, source, status, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           project_id = excluded.project_id,
-           repo_root = excluded.repo_root,
-           path = excluded.path,
-           branch = excluded.branch,
-           size_mb = excluded.size_mb,
-           dirty = excluded.dirty,
-           unpushed_commits = excluded.unpushed_commits,
-           merged_to_develop = excluded.merged_to_develop,
-           tests_passed = excluded.tests_passed,
-           backed_up = excluded.backed_up,
-           backup_ref = excluded.backup_ref,
-           pruned = excluded.pruned,
-           external = excluded.external,
-           source = excluded.source,
-           status = excluded.status,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        worktree.id,
-        worktree.projectId,
-        worktree.repoRoot,
-        worktree.path,
-        worktree.branch,
-        worktree.sizeMb,
-        worktree.dirty ? 1 : 0,
-        worktree.unpushedCommits,
-        worktree.mergedToDevelop ? 1 : 0,
-        worktree.testsPassed ? 1 : 0,
-        worktree.backedUp ? 1 : 0,
-        worktree.backupRef,
-        worktree.pruned ? 1 : 0,
-        worktree.external ? 1 : 0,
-        worktree.source,
-        worktree.status,
-        Date.now(),
-      );
+    this.prepareCached(
+      `INSERT INTO worktrees (
+         id, project_id, repo_root, path, branch, size_mb, dirty, unpushed_commits,
+         merged_to_develop, tests_passed, backed_up, backup_ref, pruned, external, source, status, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         project_id = excluded.project_id,
+         repo_root = excluded.repo_root,
+         path = excluded.path,
+         branch = excluded.branch,
+         size_mb = excluded.size_mb,
+         dirty = excluded.dirty,
+         unpushed_commits = excluded.unpushed_commits,
+         merged_to_develop = excluded.merged_to_develop,
+         tests_passed = excluded.tests_passed,
+         backed_up = excluded.backed_up,
+         backup_ref = excluded.backup_ref,
+         pruned = excluded.pruned,
+         external = excluded.external,
+         source = excluded.source,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    ).run(
+      worktree.id,
+      worktree.projectId,
+      worktree.repoRoot,
+      worktree.path,
+      worktree.branch,
+      worktree.sizeMb,
+      worktree.dirty ? 1 : 0,
+      worktree.unpushedCommits,
+      worktree.mergedToDevelop ? 1 : 0,
+      worktree.testsPassed ? 1 : 0,
+      worktree.backedUp ? 1 : 0,
+      worktree.backupRef,
+      worktree.pruned ? 1 : 0,
+      worktree.external ? 1 : 0,
+      worktree.source,
+      worktree.status,
+      Date.now(),
+    );
   }
 
   listWorktrees(): WorktreeRecord[] {
-    const rows = this.db.prepare("SELECT * FROM worktrees ORDER BY rowid ASC").all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM worktrees ORDER BY rowid ASC").all() as SqlRow[];
     return rows.map(mapWorktreeRow);
   }
 
   getWorktree(id: string): WorktreeRecord | undefined {
-    const row = this.stmtGetWorktree.get(id) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM worktrees WHERE id = ?").get(id) as SqlRow | undefined;
     return row ? mapWorktreeRow(row) : undefined;
   }
 
   upsertNode(node: NodeRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO nodes (id, name, kind, endpoint, online, capabilities_json, allowed_capabilities_json, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           kind = excluded.kind,
-           endpoint = excluded.endpoint,
-           online = excluded.online,
-           capabilities_json = excluded.capabilities_json,
-           allowed_capabilities_json = excluded.allowed_capabilities_json,
-           last_seen_at = excluded.last_seen_at`,
-      )
-      .run(
-        node.id,
-        node.name,
-        node.kind,
-        node.endpoint,
-        node.online ? 1 : 0,
-        JSON.stringify(node.capabilities),
-        node.allowedCapabilities !== undefined ? JSON.stringify(node.allowedCapabilities) : null,
-        node.lastSeenAt,
-      );
+    this.prepareCached(
+      `INSERT INTO nodes (id, name, kind, endpoint, online, capabilities_json, allowed_capabilities_json, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         kind = excluded.kind,
+         endpoint = excluded.endpoint,
+         online = excluded.online,
+         capabilities_json = excluded.capabilities_json,
+         allowed_capabilities_json = excluded.allowed_capabilities_json,
+         last_seen_at = excluded.last_seen_at`,
+    ).run(
+      node.id,
+      node.name,
+      node.kind,
+      node.endpoint,
+      node.online ? 1 : 0,
+      JSON.stringify(node.capabilities),
+      node.allowedCapabilities !== undefined ? JSON.stringify(node.allowedCapabilities) : null,
+      node.lastSeenAt,
+    );
   }
 
   listNodes(): NodeRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
-         FROM nodes n
-         LEFT JOIN node_secrets s ON s.node_id = n.id
-         LEFT JOIN node_screen_urls u ON u.node_id = n.id
-         ORDER BY n.rowid ASC`,
-      )
-      .all() as SqlRow[];
+    const rows = this.prepareCached(
+      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
+       FROM nodes n
+       LEFT JOIN node_secrets s ON s.node_id = n.id
+       LEFT JOIN node_screen_urls u ON u.node_id = n.id
+       ORDER BY n.rowid ASC`,
+    ).all() as SqlRow[];
     return rows.map(mapNodeRow);
   }
 
   getNode(id: string): NodeRecord | undefined {
-    const row = this.stmtGetNode.get(id) as SqlRow | undefined;
+    const row = this.prepareCached(
+      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token, u.vnc_url AS vnc_url
+       FROM nodes n
+       LEFT JOIN node_secrets s ON s.node_id = n.id
+       LEFT JOIN node_screen_urls u ON u.node_id = n.id
+       WHERE n.id = ?`,
+    ).get(id) as SqlRow | undefined;
     return row ? mapNodeRow(row) : undefined;
   }
 
   setNodeScreenUrl(nodeId: string, vncUrl: string | null, now = Date.now()): void {
     if (vncUrl === null || vncUrl.trim().length === 0) {
-      this.stmtDeleteNodeScreenUrl.run(nodeId);
+      this.prepareCached("DELETE FROM node_screen_urls WHERE node_id = ?").run(nodeId);
       return;
     }
-    this.stmtSetNodeScreenUrl.run(nodeId, vncUrl.trim(), now);
+    this.prepareCached(
+      `INSERT INTO node_screen_urls (node_id, vnc_url, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(node_id) DO UPDATE SET
+         vnc_url = excluded.vnc_url,
+         updated_at = excluded.updated_at`,
+    ).run(nodeId, vncUrl.trim(), now);
   }
 
   getNodeScreenUrl(nodeId: string): string | undefined {
-    const row = this.stmtGetNodeScreenUrl.get(nodeId) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT vnc_url FROM node_screen_urls WHERE node_id = ?").get(nodeId) as
+      | SqlRow
+      | undefined;
     const url = row ? asString(row.vnc_url).trim() : "";
     return url.length > 0 ? url : undefined;
   }
 
   setNodeSecret(nodeId: string, bearerToken: string, now = Date.now()): void {
-    this.stmtSetNodeSecret.run(nodeId, bearerToken, now);
+    this.prepareCached(
+      `INSERT INTO node_secrets (node_id, bearer_token, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(node_id) DO UPDATE SET
+         bearer_token = excluded.bearer_token,
+         updated_at = excluded.updated_at`,
+    ).run(nodeId, bearerToken, now);
   }
 
   getNodeSecret(nodeId: string): string | undefined {
-    const row = this.stmtGetNodeSecret.get(nodeId) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT bearer_token FROM node_secrets WHERE node_id = ?").get(nodeId) as
+      | SqlRow
+      | undefined;
     const token = row ? asString(row.bearer_token).trim() : "";
     return token.length > 0 ? token : undefined;
   }
@@ -1465,75 +1432,70 @@ export class DaemonStore {
   }
 
   deleteNodeSecret(nodeId: string): void {
-    this.stmtDeleteNodeSecret.run(nodeId);
+    this.prepareCached("DELETE FROM node_secrets WHERE node_id = ?").run(nodeId);
   }
 
   pruneExpiredPairingGrants(now = Date.now()): void {
-    this.db
-      .prepare("DELETE FROM pairing_grants WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at < ?)")
-      .run(now, now - USED_GRANT_RETENTION_MS);
+    this.prepareCached(
+      "DELETE FROM pairing_grants WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at < ?)",
+    ).run(now, now - USED_GRANT_RETENTION_MS);
   }
 
   createPairingGrant(codeHash: string, expiresAt: number): void {
     const now = Date.now();
     this.pruneExpiredPairingGrants(now);
-    this.db
-      .prepare("INSERT INTO pairing_grants (code_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, NULL)")
-      .run(codeHash, now, expiresAt);
+    this.prepareCached("INSERT INTO pairing_grants (code_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, NULL)").run(
+      codeHash,
+      now,
+      expiresAt,
+    );
   }
 
   consumePairingGrant(codeHash: string, now = Date.now()): boolean {
-    const result = this.db
-      .prepare("UPDATE pairing_grants SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?")
-      .run(now, codeHash, now);
+    const result = this.prepareCached(
+      "UPDATE pairing_grants SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?",
+    ).run(now, codeHash, now);
     this.pruneExpiredPairingGrants(now);
     return Number(result.changes) === 1;
   }
 
   savePairedToken(tokenHash: string, label: string, expiresAt: number | null): void {
     const now = Date.now();
-    this.db
-      .prepare("DELETE FROM paired_tokens WHERE (expires_at IS NOT NULL AND expires_at <= ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)")
-      .run(now, now - USED_GRANT_RETENTION_MS);
-    this.db
-      .prepare("INSERT INTO paired_tokens (token_hash, label, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)")
-      .run(tokenHash, label, now, expiresAt);
+    this.prepareCached(
+      "DELETE FROM paired_tokens WHERE (expires_at IS NOT NULL AND expires_at <= ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+    ).run(now, now - USED_GRANT_RETENTION_MS);
+    this.prepareCached(
+      "INSERT INTO paired_tokens (token_hash, label, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)",
+    ).run(tokenHash, label, now, expiresAt);
   }
 
   revokePairedToken(tokenHash: string, now = Date.now()): boolean {
-    const result = this.db
-      .prepare("UPDATE paired_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
-      .run(now, tokenHash);
+    const result = this.prepareCached(
+      "UPDATE paired_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+    ).run(now, tokenHash);
     return Number(result.changes) > 0;
   }
 
   isValidPairedToken(tokenHash: string, now = Date.now()): boolean {
-    const row = this.db
-      .prepare(
-        "SELECT token_hash FROM paired_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-      )
-      .get(tokenHash, now) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "SELECT token_hash FROM paired_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+    ).get(tokenHash, now) as SqlRow | undefined;
     return row !== undefined;
   }
 
   getOrInitBootstrapEnrollment(): BootstrapEnrollmentRecord {
-    const existing = this.db
-      .prepare("SELECT * FROM bootstrap_enrollments WHERE id = ?")
-      .get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
+    const selectBootstrap = this.prepareCached("SELECT * FROM bootstrap_enrollments WHERE id = ?");
+    const existing = selectBootstrap.get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
     if (existing) {
       return mapBootstrapEnrollmentRow(existing);
     }
     const hostId = generateHostId();
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO bootstrap_enrollments (
-           id, enabled, host_id, secret_hash, rotated_at, expires_at, redemptions_count, revoked_at
-         ) VALUES (?, 0, ?, '', 0, NULL, 0, NULL)`,
-      )
-      .run(BOOTSTRAP_PRIMARY_ROW_ID, hostId);
-    const created = this.db
-      .prepare("SELECT * FROM bootstrap_enrollments WHERE id = ?")
-      .get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
+    this.prepareCached(
+      `INSERT OR IGNORE INTO bootstrap_enrollments (
+         id, enabled, host_id, secret_hash, rotated_at, expires_at, redemptions_count, revoked_at
+       ) VALUES (?, 0, ?, '', 0, NULL, 0, NULL)`,
+    ).run(BOOTSTRAP_PRIMARY_ROW_ID, hostId);
+    const created = selectBootstrap.get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
     if (!created) {
       return {
         id: BOOTSTRAP_PRIMARY_ROW_ID,
@@ -1551,161 +1513,148 @@ export class DaemonStore {
 
   enableBootstrapEnrollment(secretHash: string, expiresAt: number | null, now = Date.now()): BootstrapEnrollmentRecord {
     const current = this.getOrInitBootstrapEnrollment();
-    this.db
-      .prepare(
-        `UPDATE bootstrap_enrollments
-         SET enabled = 1, secret_hash = ?, rotated_at = ?, expires_at = ?, revoked_at = NULL
-         WHERE id = ?`,
-      )
-      .run(secretHash, now, expiresAt, current.id);
+    this.prepareCached(
+      `UPDATE bootstrap_enrollments
+       SET enabled = 1, secret_hash = ?, rotated_at = ?, expires_at = ?, revoked_at = NULL
+       WHERE id = ?`,
+    ).run(secretHash, now, expiresAt, current.id);
     return this.getOrInitBootstrapEnrollment();
   }
 
   disableBootstrapEnrollment(now = Date.now()): BootstrapEnrollmentRecord {
     const current = this.getOrInitBootstrapEnrollment();
-    this.db
-      .prepare(
-        `UPDATE bootstrap_enrollments
-         SET enabled = 0, secret_hash = '', revoked_at = ?
-         WHERE id = ?`,
-      )
-      .run(now, current.id);
+    this.prepareCached(
+      `UPDATE bootstrap_enrollments
+       SET enabled = 0, secret_hash = '', revoked_at = ?
+       WHERE id = ?`,
+    ).run(now, current.id);
     return this.getOrInitBootstrapEnrollment();
   }
 
   incrementBootstrapRedemptions(): void {
-    this.db
-      .prepare("UPDATE bootstrap_enrollments SET redemptions_count = redemptions_count + 1 WHERE id = ?")
-      .run(BOOTSTRAP_PRIMARY_ROW_ID);
+    this.prepareCached("UPDATE bootstrap_enrollments SET redemptions_count = redemptions_count + 1 WHERE id = ?").run(
+      BOOTSTRAP_PRIMARY_ROW_ID,
+    );
   }
 
   createDeviceGrant(record: DeviceGrantRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO device_grants (
-           grant_id, device_id, device_label, token_hash, scopes_json, source,
-           created_at, last_used_at, expires_at, revoked_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        record.grantId,
-        record.deviceId,
-        record.deviceLabel,
-        record.tokenHash,
-        JSON.stringify(record.scopes),
-        record.source,
-        record.createdAt,
-        record.lastUsedAt,
-        record.expiresAt,
-        record.revokedAt,
-      );
+    this.prepareCached(
+      `INSERT INTO device_grants (
+         grant_id, device_id, device_label, token_hash, scopes_json, source,
+         created_at, last_used_at, expires_at, revoked_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.grantId,
+      record.deviceId,
+      record.deviceLabel,
+      record.tokenHash,
+      JSON.stringify(record.scopes),
+      record.source,
+      record.createdAt,
+      record.lastUsedAt,
+      record.expiresAt,
+      record.revokedAt,
+    );
   }
 
   listDeviceGrants(): DeviceGrantRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM device_grants ORDER BY created_at DESC, rowid DESC")
-      .all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM device_grants ORDER BY created_at DESC, rowid DESC").all() as SqlRow[];
     return rows.map(mapDeviceGrantRow);
   }
 
   listActiveDeviceGrants(): DeviceGrantRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM device_grants WHERE revoked_at IS NULL ORDER BY created_at DESC")
-      .all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM device_grants WHERE revoked_at IS NULL ORDER BY created_at DESC").all() as SqlRow[];
     return rows.map(mapDeviceGrantRow);
   }
 
   getDeviceGrant(grantId: string): DeviceGrantRecord | undefined {
-    const row = this.db
-      .prepare("SELECT * FROM device_grants WHERE grant_id = ?")
-      .get(grantId) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM device_grants WHERE grant_id = ?").get(grantId) as SqlRow | undefined;
+    return row ? mapDeviceGrantRow(row) : undefined;
+  }
+
+  getDeviceGrantByTokenHash(tokenHash: string): DeviceGrantRecord | undefined {
+    const row = this.prepareCached("SELECT * FROM device_grants WHERE token_hash = ?").get(tokenHash) as
+      | SqlRow
+      | undefined;
     return row ? mapDeviceGrantRow(row) : undefined;
   }
 
   touchDeviceGrantLastUsed(grantId: string, now = Date.now()): void {
-    this.db
-      .prepare("UPDATE device_grants SET last_used_at = ? WHERE grant_id = ?")
-      .run(now, grantId);
+    this.prepareCached("UPDATE device_grants SET last_used_at = ? WHERE grant_id = ?").run(now, grantId);
   }
 
   revokeDeviceGrant(grantId: string, now = Date.now()): DeviceGrantRecord | undefined {
     const existing = this.getDeviceGrant(grantId);
     if (!existing) return undefined;
     if (existing.revokedAt === null) {
-      this.db
-        .prepare("UPDATE device_grants SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL")
-        .run(now, grantId);
+      this.prepareCached("UPDATE device_grants SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL").run(
+        now,
+        grantId,
+      );
+      return this.getDeviceGrant(grantId);
     }
-    return this.getDeviceGrant(grantId);
+    return existing;
   }
 
   countActiveDeviceGrants(now = Date.now()): number {
-    const row = this.db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM device_grants WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-      )
-      .get(now) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "SELECT COUNT(*) AS cnt FROM device_grants WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+    ).get(now) as SqlRow | undefined;
     return asNumber(row?.cnt, 0);
   }
 
   updateDeviceGrantTokenHash(grantId: string, tokenHash: string): void {
-    this.db
-      .prepare("UPDATE device_grants SET token_hash = ? WHERE grant_id = ?")
-      .run(tokenHash, grantId);
+    this.prepareCached("UPDATE device_grants SET token_hash = ? WHERE grant_id = ?").run(tokenHash, grantId);
   }
 
   createPendingEnrollment(record: PendingDeviceEnrollmentRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO pending_device_enrollments (
-           enrollment_id, device_id, device_label, device_public_key, device_key_fingerprint,
-           approval_code, claim_secret_hash, requested_scopes_json, approved_scopes_json,
-           status, issued_grant_id, created_at, expires_at, decided_at, claimed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        record.enrollmentId,
-        record.deviceId,
-        record.deviceLabel,
-        record.devicePublicKey,
-        record.deviceKeyFingerprint,
-        record.approvalCode,
-        record.claimSecretHash,
-        JSON.stringify(record.requestedScopes),
-        record.approvedScopes ? JSON.stringify(record.approvedScopes) : null,
-        record.status,
-        record.issuedGrantId,
-        record.createdAt,
-        record.expiresAt,
-        record.decidedAt,
-        record.claimedAt,
-      );
+    this.prepareCached(
+      `INSERT INTO pending_device_enrollments (
+         enrollment_id, device_id, device_label, device_public_key, device_key_fingerprint,
+         approval_code, claim_secret_hash, requested_scopes_json, approved_scopes_json,
+         status, issued_grant_id, created_at, expires_at, decided_at, claimed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.enrollmentId,
+      record.deviceId,
+      record.deviceLabel,
+      record.devicePublicKey,
+      record.deviceKeyFingerprint,
+      record.approvalCode,
+      record.claimSecretHash,
+      JSON.stringify(record.requestedScopes),
+      record.approvedScopes ? JSON.stringify(record.approvedScopes) : null,
+      record.status,
+      record.issuedGrantId,
+      record.createdAt,
+      record.expiresAt,
+      record.decidedAt,
+      record.claimedAt,
+    );
   }
 
   getPendingEnrollment(enrollmentId: string): PendingDeviceEnrollmentRecord | undefined {
-    const row = this.db
-      .prepare("SELECT * FROM pending_device_enrollments WHERE enrollment_id = ?")
-      .get(enrollmentId) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM pending_device_enrollments WHERE enrollment_id = ?").get(
+      enrollmentId,
+    ) as SqlRow | undefined;
     return row ? mapPendingEnrollmentRow(row) : undefined;
   }
 
   listPendingEnrollments(includeAll = false, now = Date.now()): PendingDeviceEnrollmentRecord[] {
     const rows = includeAll
-      ? (this.db
-          .prepare("SELECT * FROM pending_device_enrollments ORDER BY created_at DESC, rowid DESC LIMIT 100")
-          .all() as SqlRow[])
-      : (this.db
-          .prepare(
-            "SELECT * FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ? ORDER BY created_at DESC, rowid DESC",
-          )
-          .all(now) as SqlRow[]);
+      ? (this.prepareCached(
+          "SELECT * FROM pending_device_enrollments ORDER BY created_at DESC, rowid DESC LIMIT 100",
+        ).all() as SqlRow[])
+      : (this.prepareCached(
+          "SELECT * FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ? ORDER BY created_at DESC, rowid DESC",
+        ).all(now) as SqlRow[]);
     return rows.map(mapPendingEnrollmentRow);
   }
 
   countPendingEnrollments(now = Date.now()): number {
-    const row = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ?")
-      .get(now) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "SELECT COUNT(*) AS cnt FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ?",
+    ).get(now) as SqlRow | undefined;
     return asNumber(row?.cnt, 0);
   }
 
@@ -1715,117 +1664,105 @@ export class DaemonStore {
     issuedGrantId: string,
     now = Date.now(),
   ): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE pending_device_enrollments
-         SET status = 'approved', approved_scopes_json = ?, issued_grant_id = ?, decided_at = ?
-         WHERE enrollment_id = ? AND status = 'pending_approval' AND expires_at > ?`,
-      )
-      .run(JSON.stringify(approvedScopes), issuedGrantId, now, enrollmentId, now);
+    const result = this.prepareCached(
+      `UPDATE pending_device_enrollments
+       SET status = 'approved', approved_scopes_json = ?, issued_grant_id = ?, decided_at = ?
+       WHERE enrollment_id = ? AND status = 'pending_approval' AND expires_at > ?`,
+    ).run(JSON.stringify(approvedScopes), issuedGrantId, now, enrollmentId, now);
     return Number(result.changes) === 1;
   }
 
   denyPendingEnrollment(enrollmentId: string, now = Date.now()): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE pending_device_enrollments
-         SET status = 'denied', decided_at = ?
-         WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')`,
-      )
-      .run(now, enrollmentId);
+    const result = this.prepareCached(
+      `UPDATE pending_device_enrollments
+       SET status = 'denied', decided_at = ?
+       WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')`,
+    ).run(now, enrollmentId);
     return Number(result.changes) === 1;
   }
 
   markPendingEnrollmentClaimed(enrollmentId: string, now = Date.now()): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE pending_device_enrollments
-         SET status = 'claimed', claimed_at = ?
-         WHERE enrollment_id = ? AND status = 'approved' AND claimed_at IS NULL AND expires_at > ?`,
-      )
-      .run(now, enrollmentId, now);
+    const result = this.prepareCached(
+      `UPDATE pending_device_enrollments
+       SET status = 'claimed', claimed_at = ?
+       WHERE enrollment_id = ? AND status = 'approved' AND claimed_at IS NULL AND expires_at > ?`,
+    ).run(now, enrollmentId, now);
     return Number(result.changes) === 1;
   }
 
   markPendingEnrollmentExpired(enrollmentId: string): void {
-    this.db
-      .prepare(
-        "UPDATE pending_device_enrollments SET status = 'expired' WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')",
-      )
-      .run(enrollmentId);
+    this.prepareCached(
+      "UPDATE pending_device_enrollments SET status = 'expired' WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')",
+    ).run(enrollmentId);
   }
 
   upsertBridgeTask(task: BridgeTaskRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO bridge_tasks (
-           id, idempotency_key, source_harness, target_node_id, target_harness, prompt,
-           requires_approval, status, approved, decided_by, response, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           status = excluded.status,
-           approved = excluded.approved,
-           decided_by = excluded.decided_by,
-           response = excluded.response,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        task.id,
-        task.idempotencyKey,
-        task.sourceHarness,
-        task.targetNodeId,
-        task.targetHarness,
-        task.prompt,
-        task.requiresApproval ? 1 : 0,
-        task.status,
-        task.approved ? 1 : 0,
-        task.decidedBy ?? "ActorAgent",
-        task.response,
-        task.createdAt,
-        task.updatedAt,
-      );
+    this.prepareCached(
+      `INSERT INTO bridge_tasks (
+         id, idempotency_key, source_harness, target_node_id, target_harness, prompt,
+         requires_approval, status, approved, decided_by, response, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         approved = excluded.approved,
+         decided_by = excluded.decided_by,
+         response = excluded.response,
+         updated_at = excluded.updated_at`,
+    ).run(
+      task.id,
+      task.idempotencyKey,
+      task.sourceHarness,
+      task.targetNodeId,
+      task.targetHarness,
+      task.prompt,
+      task.requiresApproval ? 1 : 0,
+      task.status,
+      task.approved ? 1 : 0,
+      task.decidedBy ?? "ActorAgent",
+      task.response,
+      task.createdAt,
+      task.updatedAt,
+    );
   }
 
   listBridgeTasks(): BridgeTaskRecord[] {
-    const rows = this.db.prepare("SELECT * FROM bridge_tasks ORDER BY created_at DESC").all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM bridge_tasks ORDER BY created_at DESC").all() as SqlRow[];
     return rows.map(mapBridgeTaskRow);
   }
 
   getBridgeTask(id: string): BridgeTaskRecord | undefined {
-    const row = this.stmtGetBridgeTask.get(id) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT * FROM bridge_tasks WHERE id = ?").get(id) as SqlRow | undefined;
     return row ? mapBridgeTaskRow(row) : undefined;
   }
 
   upsertMcpAttachment(attachment: McpAttachmentRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO mcp_attachments (id, kind, name, transport, command_or_url, status, tools_count, config_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           kind = excluded.kind,
-           name = excluded.name,
-           transport = excluded.transport,
-           command_or_url = excluded.command_or_url,
-           status = excluded.status,
-           tools_count = excluded.tools_count,
-           config_json = excluded.config_json,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        attachment.id,
-        attachment.kind,
-        attachment.name,
-        attachment.transport,
-        attachment.commandOrUrl,
-        attachment.status,
-        attachment.toolsCount,
-        JSON.stringify(attachment.config ?? {}),
-        Date.now(),
-      );
+    this.prepareCached(
+      `INSERT INTO mcp_attachments (id, kind, name, transport, command_or_url, status, tools_count, config_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         kind = excluded.kind,
+         name = excluded.name,
+         transport = excluded.transport,
+         command_or_url = excluded.command_or_url,
+         status = excluded.status,
+         tools_count = excluded.tools_count,
+         config_json = excluded.config_json,
+         updated_at = excluded.updated_at`,
+    ).run(
+      attachment.id,
+      attachment.kind,
+      attachment.name,
+      attachment.transport,
+      attachment.commandOrUrl,
+      attachment.status,
+      attachment.toolsCount,
+      JSON.stringify(attachment.config ?? {}),
+      Date.now(),
+    );
   }
 
   listMcpAttachments(): McpAttachmentRecord[] {
-    const rows = this.db.prepare("SELECT * FROM mcp_attachments ORDER BY rowid ASC").all() as SqlRow[];
+    const rows = this.prepareCached("SELECT * FROM mcp_attachments ORDER BY rowid ASC").all() as SqlRow[];
     return rows.map((row) => ({
       id: asString(row.id),
       kind: asString(row.kind, "custom") as McpAttachmentKind,
@@ -1841,14 +1778,16 @@ export class DaemonStore {
   appendAudit(kind: string, summary: string): AuditRecord {
     const ts = Date.now();
     const safeSummary = scrubSecrets(summary);
-    const result = this.db
-      .prepare("INSERT INTO audit_log (ts, kind, summary) VALUES (?, ?, ?)")
-      .run(ts, kind, safeSummary);
+    const result = this.prepareCached("INSERT INTO audit_log (ts, kind, summary) VALUES (?, ?, ?)").run(
+      ts,
+      kind,
+      safeSummary,
+    );
     this.auditWriteCount += 1;
     if (this.auditWriteCount % 100 === 0) {
-      this.db
-        .prepare("DELETE FROM audit_log WHERE id < COALESCE((SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?), 0)")
-        .run(MAX_AUDIT_ROWS);
+      this.prepareCached(
+        "DELETE FROM audit_log WHERE id < COALESCE((SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?), 0)",
+      ).run(MAX_AUDIT_ROWS);
     }
     return {
       id: Number(result.lastInsertRowid),
@@ -1860,9 +1799,9 @@ export class DaemonStore {
 
   listAudit(limit = 100): AuditRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    const rows = this.db
-      .prepare("SELECT id, ts, kind, summary FROM audit_log ORDER BY id DESC LIMIT ?")
-      .all(safeLimit) as SqlRow[];
+    const rows = this.prepareCached("SELECT id, ts, kind, summary FROM audit_log ORDER BY id DESC LIMIT ?").all(
+      safeLimit,
+    ) as SqlRow[];
     return rows.map((row) => ({
       id: asNumber(row.id),
       ts: asNumber(row.ts),
@@ -1872,11 +1811,9 @@ export class DaemonStore {
   }
 
   getAntigravityContinueReceipt(idempotencyKey: string): AntigravityContinueReceipt | undefined {
-    const row = this.db
-      .prepare(
-        "SELECT idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at FROM antigravity_continue_dedup WHERE idempotency_key = ?",
-      )
-      .get(idempotencyKey) as SqlRow | undefined;
+    const row = this.prepareCached(
+      "SELECT idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at FROM antigravity_continue_dedup WHERE idempotency_key = ?",
+    ).get(idempotencyKey) as SqlRow | undefined;
     if (!row) return undefined;
     return {
       idempotencyKey: asString(row.idempotency_key),
@@ -1888,46 +1825,42 @@ export class DaemonStore {
   }
 
   saveAntigravityContinueReceipt(receipt: AntigravityContinueReceipt): void {
-    this.db
-      .prepare(
-        `INSERT INTO antigravity_continue_dedup (
-           idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at
-         ) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(idempotency_key) DO NOTHING`,
-      )
-      .run(
-        receipt.idempotencyKey,
-        receipt.conversationId,
-        receipt.rootConversationId,
-        receipt.queuedWhileActive ? 1 : 0,
-        receipt.sentAt,
-      );
+    this.prepareCached(
+      `INSERT INTO antigravity_continue_dedup (
+         idempotency_key, conversation_id, root_conversation_id, queued_while_active, sent_at
+       ) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    ).run(
+      receipt.idempotencyKey,
+      receipt.conversationId,
+      receipt.rootConversationId,
+      receipt.queuedWhileActive ? 1 : 0,
+      receipt.sentAt,
+    );
   }
 
   upsertFusionReview(run: FusionReviewRun): void {
-    this.db
-      .prepare(
-        `INSERT INTO fusion_reviews (
-           id, project_id, idempotency_key, scope, diff_hash, status, payload_json, created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           status = excluded.status,
-           payload_json = excluded.payload_json,
-           updated_at = excluded.updated_at,
-           completed_at = excluded.completed_at`,
-      )
-      .run(
-        run.id,
-        run.projectId,
-        run.idempotencyKey,
-        run.scope,
-        run.diffHash,
-        run.status,
-        JSON.stringify(run),
-        run.createdAt,
-        run.updatedAt,
-        run.completedAt ?? null,
-      );
+    this.prepareCached(
+      `INSERT INTO fusion_reviews (
+         id, project_id, idempotency_key, scope, diff_hash, status, payload_json, created_at, updated_at, completed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at,
+         completed_at = excluded.completed_at`,
+    ).run(
+      run.id,
+      run.projectId,
+      run.idempotencyKey,
+      run.scope,
+      run.diffHash,
+      run.status,
+      JSON.stringify(run),
+      run.createdAt,
+      run.updatedAt,
+      run.completedAt ?? null,
+    );
   }
 
   private parseFusionReviewRow(row: SqlRow | undefined): FusionReviewRun | undefined {
@@ -1942,15 +1875,14 @@ export class DaemonStore {
   }
 
   getFusionReview(id: string): FusionReviewRun | undefined {
-    const row = this.db
-      .prepare("SELECT payload_json FROM fusion_reviews WHERE id = ?")
-      .get(id) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT payload_json FROM fusion_reviews WHERE id = ?").get(id) as SqlRow | undefined;
     return this.parseFusionReviewRow(row);
   }
 
   findFusionRetry(request: Pick<FusionReviewRun, "projectId" | "scope" | "judgeModel" | "diffHash" | "idempotencyKey">): FusionReviewRun | undefined {
-    const row = this.db.prepare("SELECT run_id FROM fusion_review_requests WHERE idempotency_key = ?")
-      .get(request.idempotencyKey) as SqlRow | undefined;
+    const row = this.prepareCached("SELECT run_id FROM fusion_review_requests WHERE idempotency_key = ?").get(
+      request.idempotencyKey,
+    ) as SqlRow | undefined;
     if (!row) return undefined;
     const run = this.getFusionReview(asString(row.run_id));
     if (!run) {
@@ -1966,33 +1898,39 @@ export class DaemonStore {
     return this.runInTransaction(() => {
       const retry = this.findFusionRetry(request);
       if (retry) return { ok: true, run: retry, deduplicated: true };
-      const row = this.db.prepare(`SELECT payload_json FROM fusion_reviews
-        WHERE project_id = ? AND scope = ? AND diff_hash = ? AND status = 'running'
-        AND json_extract(payload_json, '$.judgeModel') = ? LIMIT 1`)
-        .get(request.projectId, request.scope, request.diffHash, request.judgeModel) as SqlRow | undefined;
+      const row = this.prepareCached(
+        `SELECT payload_json FROM fusion_reviews
+         WHERE project_id = ? AND scope = ? AND diff_hash = ? AND status = 'running'
+         AND json_extract(payload_json, '$.judgeModel') = ? LIMIT 1`,
+      ).get(request.projectId, request.scope, request.diffHash, request.judgeModel) as SqlRow | undefined;
       const running = this.parseFusionReviewRow(row);
       const run = running ?? request;
       if (!running) {
         this.upsertFusionReview(run);
         this.appendAudit("automations.fusion.start", `Started Review with Claude + Codex (${run.id}, scope=${run.scope}, judge=${run.judgeModel}) for project ${run.projectId}`);
       }
-      this.db.prepare("INSERT INTO fusion_review_requests (idempotency_key, run_id) VALUES (?, ?)").run(request.idempotencyKey, run.id);
+      this.prepareCached("INSERT INTO fusion_review_requests (idempotency_key, run_id) VALUES (?, ?)").run(
+        request.idempotencyKey,
+        run.id,
+      );
       return { ok: true, run, deduplicated: running !== undefined };
     });
   }
 
   trimFusionHistory(projectId: string): void {
-    this.db.prepare(`DELETE FROM fusion_reviews WHERE id IN (
-      SELECT id FROM fusion_reviews WHERE project_id = ? AND status != 'running'
-      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 20
-    )`).run(projectId);
+    this.prepareCached(
+      `DELETE FROM fusion_reviews WHERE id IN (
+         SELECT id FROM fusion_reviews WHERE project_id = ? AND status != 'running'
+         ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 20
+       )`,
+    ).run(projectId);
   }
 
   listFusionReviews(projectId: string, limit = 20): FusionReviewRun[] {
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.db
-      .prepare("SELECT payload_json FROM fusion_reviews WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
-      .all(projectId, safeLimit) as SqlRow[];
+    const rows = this.prepareCached(
+      "SELECT payload_json FROM fusion_reviews WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    ).all(projectId, safeLimit) as SqlRow[];
     const runs: FusionReviewRun[] = [];
     for (const row of rows) {
       const parsed = this.parseFusionReviewRow(row);
@@ -2002,9 +1940,7 @@ export class DaemonStore {
   }
 
   failInterruptedFusionReviews(reason = "Fusion review was interrupted by daemon restart. Retry to run it again."): number {
-    const rows = this.db
-      .prepare("SELECT payload_json FROM fusion_reviews WHERE status = 'running'")
-      .all() as SqlRow[];
+    const rows = this.prepareCached("SELECT payload_json FROM fusion_reviews WHERE status = 'running'").all() as SqlRow[];
     let count = 0;
     const now = Date.now();
     for (const row of rows) {

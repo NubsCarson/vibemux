@@ -275,6 +275,7 @@ export interface GlassViewerSink {
   readonly legacyTokenId?: string | null;
   readonly getQueuedBytes: () => number;
   readonly write: (packet: Buffer) => void;
+  readonly writeFrame?: (header: Buffer, payload: Buffer) => void;
   readonly close: () => void;
 }
 
@@ -318,12 +319,14 @@ export function parseGlassCodec(raw: unknown): GlassCodec | undefined {
   return undefined;
 }
 
+const DIGITS_ONLY_RE = /^\d+$/;
+
 /** @throws {never} */
 export function parseGlassFlagsHeader(raw: string | undefined): number {
   if (!raw) return 0;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed.length === 0) return 0;
-  if (/^\d+$/.test(trimmed)) {
+  if (DIGITS_ONLY_RE.test(trimmed)) {
     return Number.parseInt(trimmed, 10) & 0xff;
   }
   let mask = 0;
@@ -335,8 +338,37 @@ export function parseGlassFlagsHeader(raw: string | undefined): number {
   return mask;
 }
 
-export function encodeGlassFramePacket(input: GlassFrameEncodeInput, payload: Uint8Array | Buffer): Buffer {
-  if (payload.byteLength > GLASS_FRAME_MAX_PAYLOAD_BYTES) {
+function writeGlassFrameHeader(
+  target: Buffer,
+  input: GlassFrameEncodeInput,
+  payloadByteLength: number,
+  version: number,
+): void {
+  let flags = (input.flags ?? 0) & 0xff;
+  if (input.isKeyframe) flags |= GLASS_FLAG_KEYFRAME;
+  if (input.isCodecConfig) flags |= GLASS_FLAG_CODEC_CONFIG;
+  const codecByte = input.codec === "hevc" ? GLASS_CODEC_HEVC : GLASS_CODEC_H264;
+  target[0] = GLASS_FRAME_MAGIC_BYTES[0];
+  target[1] = GLASS_FRAME_MAGIC_BYTES[1];
+  target[2] = GLASS_FRAME_MAGIC_BYTES[2];
+  target[3] = GLASS_FRAME_MAGIC_BYTES[3];
+  target[4] = version & 0xff;
+  target[5] = flags & 0xff;
+  target[6] = codecByte;
+  target[7] = 0;
+  target.writeUInt32BE(clampUint32(input.frameSeq), 8);
+  target.writeUInt32BE(clampUint32(input.echoInputSeq), 12);
+  target.writeBigUInt64BE(clampEpochMs(input.captureMs), 16);
+  target.writeUInt32BE(clampUint32(input.encodeUs), 24);
+  target.writeUInt32BE(clampUint32(input.serverRelayUs), 28);
+  target.writeUInt32BE(clampUint32(input.widthPx), 32);
+  target.writeUInt32BE(clampUint32(input.heightPx), 36);
+  target.writeUInt32BE(payloadByteLength >>> 0, 40);
+  target.writeUInt32BE(clampUint32(input.controlEpoch), 44);
+}
+
+function validateGlassFrameEncodeArgs(input: GlassFrameEncodeInput, payloadByteLength: number): number {
+  if (payloadByteLength > GLASS_FRAME_MAX_PAYLOAD_BYTES) {
     throw new WindowGlassError(
       413,
       "FRAME_TOO_LARGE",
@@ -347,30 +379,34 @@ export function encodeGlassFramePacket(input: GlassFrameEncodeInput, payload: Ui
   if (version !== GLASS_FRAME_VERSION) {
     throw new WindowGlassError(400, "UNSUPPORTED_FRAME_VERSION", `Unsupported VGLS version: ${String(version)}`);
   }
-  let flags = (input.flags ?? 0) & 0xff;
-  if (input.isKeyframe) flags |= GLASS_FLAG_KEYFRAME;
-  if (input.isCodecConfig) flags |= GLASS_FLAG_CODEC_CONFIG;
-  const codecByte = input.codec === "hevc" ? GLASS_CODEC_HEVC : GLASS_CODEC_H264;
+  return version;
+}
+
+function encodeGlassFrameHeader(input: GlassFrameEncodeInput, payloadByteLength: number): Buffer {
+  const version = validateGlassFrameEncodeArgs(input, payloadByteLength);
+  const header = Buffer.allocUnsafe(GLASS_FRAME_HEADER_BYTES);
+  writeGlassFrameHeader(header, input, payloadByteLength, version);
+  return header;
+}
+
+function concatGlassFrame(header: Buffer, payload: Buffer): Buffer {
+  if (payload.byteLength === 0) return header;
   const packet = Buffer.allocUnsafe(GLASS_FRAME_HEADER_BYTES + payload.byteLength);
-  packet[0] = GLASS_FRAME_MAGIC_BYTES[0];
-  packet[1] = GLASS_FRAME_MAGIC_BYTES[1];
-  packet[2] = GLASS_FRAME_MAGIC_BYTES[2];
-  packet[3] = GLASS_FRAME_MAGIC_BYTES[3];
-  packet[4] = version & 0xff;
-  packet[5] = flags & 0xff;
-  packet[6] = codecByte;
-  packet[7] = 0;
-  packet.writeUInt32BE(clampUint32(input.frameSeq), 8);
-  packet.writeUInt32BE(clampUint32(input.echoInputSeq), 12);
-  packet.writeBigUInt64BE(clampEpochMs(input.captureMs), 16);
-  packet.writeUInt32BE(clampUint32(input.encodeUs), 24);
-  packet.writeUInt32BE(clampUint32(input.serverRelayUs), 28);
-  packet.writeUInt32BE(clampUint32(input.widthPx), 32);
-  packet.writeUInt32BE(clampUint32(input.heightPx), 36);
-  packet.writeUInt32BE(payload.byteLength >>> 0, 40);
-  packet.writeUInt32BE(clampUint32(input.controlEpoch), 44);
+  header.copy(packet, 0, 0, GLASS_FRAME_HEADER_BYTES);
+  payload.copy(packet, GLASS_FRAME_HEADER_BYTES);
+  return packet;
+}
+
+export function encodeGlassFramePacket(input: GlassFrameEncodeInput, payload: Uint8Array | Buffer): Buffer {
+  const version = validateGlassFrameEncodeArgs(input, payload.byteLength);
+  const packet = Buffer.allocUnsafe(GLASS_FRAME_HEADER_BYTES + payload.byteLength);
+  writeGlassFrameHeader(packet, input, payload.byteLength, version);
   if (payload.byteLength > 0) {
-    Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).copy(packet, GLASS_FRAME_HEADER_BYTES);
+    if (Buffer.isBuffer(payload)) {
+      payload.copy(packet, GLASS_FRAME_HEADER_BYTES);
+    } else {
+      packet.set(payload, GLASS_FRAME_HEADER_BYTES);
+    }
   }
   return packet;
 }
@@ -437,8 +473,13 @@ export function decodeGlassFramePacket(raw: Uint8Array | Buffer, offset = 0): De
 }
 
 function restampPacketControlEpoch(packet: Buffer, controlEpoch: number): Buffer {
-  const copy = Buffer.from(packet);
-  copy.writeUInt32BE(clampUint32(controlEpoch), 44);
+  const stampedEpoch = clampUint32(controlEpoch);
+  if (packet.byteLength >= GLASS_FRAME_HEADER_BYTES && packet.readUInt32BE(44) === stampedEpoch) {
+    return packet;
+  }
+  const copy = Buffer.allocUnsafe(packet.byteLength);
+  packet.copy(copy);
+  copy.writeUInt32BE(stampedEpoch, 44);
   return copy;
 }
 
@@ -516,6 +557,12 @@ interface RegisteredViewer extends GlassViewerSink {
   readonly viewerId: string;
 }
 
+interface StoredGlassFrame {
+  readonly header: Buffer;
+  readonly payload: Buffer;
+  combined: Buffer | null;
+}
+
 interface GlassSessionInternal {
   readonly sessionId: string;
   readonly hostSecret: string;
@@ -539,8 +586,8 @@ interface GlassSessionInternal {
   droppedFrames: number;
   readonly createdAt: number;
   updatedAt: number;
-  latestCodecConfigPacket: Buffer | null;
-  latestKeyframePacket: Buffer | null;
+  latestCodecConfigFrame: StoredGlassFrame | null;
+  latestKeyframeFrame: StoredGlassFrame | null;
   latestKeyframeFrameSeq: number;
   latestCodecConfigAndKeyframeSame: boolean;
   readonly viewers: Map<string, RegisteredViewer>;
@@ -618,7 +665,8 @@ export class WindowGlassManager {
   }
 
   private emitHostEvent(session: GlassSessionInternal, event: GlassHostSseEvent): void {
-    for (const listener of [...session.hostEventListeners]) {
+    if (session.hostEventListeners.size === 0) return;
+    for (const listener of session.hostEventListeners) {
       try {
         listener(event);
       } catch {
@@ -644,6 +692,7 @@ export class WindowGlassManager {
   }
 
   private closeAllViewers(session: GlassSessionInternal): void {
+    if (session.viewers.size === 0) return;
     const activeViewers = [...session.viewers.values()];
     session.viewers.clear();
     for (const viewer of activeViewers) {
@@ -711,6 +760,9 @@ export class WindowGlassManager {
     session.controllerLabel = null;
     session.epoch += 1;
     session.updatedAt = now;
+    session.latestCodecConfigFrame = null;
+    session.latestKeyframeFrame = null;
+    session.latestCodecConfigAndKeyframeSame = false;
     if (hadController) {
       this.emitControlChange(session, reason, now);
     }
@@ -845,8 +897,8 @@ export class WindowGlassManager {
       droppedFrames: 0,
       createdAt: now,
       updatedAt: now,
-      latestCodecConfigPacket: null,
-      latestKeyframePacket: null,
+      latestCodecConfigFrame: null,
+      latestKeyframeFrame: null,
       latestKeyframeFrameSeq: 0,
       latestCodecConfigAndKeyframeSame: false,
       viewers: new Map(),
@@ -968,48 +1020,74 @@ export class WindowGlassManager {
     session.updatedAt = now;
 
     const serverRelayUs = clampUint32(Number((process.hrtime.bigint() - startNs) / 1000n));
-    const packet = encodeGlassFramePacket(
-      {
-        flags: meta.flags,
-        isKeyframe,
-        isCodecConfig,
-        codec,
+    const shouldCacheFrame = isCodecConfig || isKeyframe;
+    if (!shouldCacheFrame && session.viewers.size === 0) {
+      return {
+        ok: true,
         frameSeq,
-        echoInputSeq: meta.echoInputSeq,
-        captureMs: meta.captureMs,
-        encodeUs: meta.encodeUs,
+        deliveredViewers: 0,
+        droppedFrames: 0,
+        totalDroppedFrames: session.droppedFrames,
         serverRelayUs,
-        widthPx,
-        heightPx,
-        controlEpoch: session.epoch,
-      },
-      payload,
-    );
-
-    if (isCodecConfig && isKeyframe) {
-      session.latestCodecConfigPacket = packet;
-      session.latestKeyframePacket = packet;
-      session.latestKeyframeFrameSeq = frameSeq;
-      session.latestCodecConfigAndKeyframeSame = true;
-    } else if (isCodecConfig) {
-      session.latestCodecConfigPacket = packet;
-      session.latestCodecConfigAndKeyframeSame = false;
-    } else if (isKeyframe) {
-      session.latestKeyframePacket = packet;
-      session.latestKeyframeFrameSeq = frameSeq;
-      session.latestCodecConfigAndKeyframeSame = false;
+      };
     }
 
+    const encodeInput: GlassFrameEncodeInput = {
+      flags: meta.flags,
+      isKeyframe,
+      isCodecConfig,
+      codec,
+      frameSeq,
+      echoInputSeq: meta.echoInputSeq,
+      captureMs: meta.captureMs,
+      encodeUs: meta.encodeUs,
+      serverRelayUs,
+      widthPx,
+      heightPx,
+      controlEpoch: session.epoch,
+    };
+
+    let header: Buffer | null = shouldCacheFrame ? encodeGlassFrameHeader(encodeInput, payload.byteLength) : null;
+    const storedFrame: StoredGlassFrame | null =
+      shouldCacheFrame && header !== null ? { header, payload, combined: null } : null;
+    if (storedFrame !== null) {
+      if (isCodecConfig && isKeyframe) {
+        session.latestCodecConfigFrame = storedFrame;
+        session.latestKeyframeFrame = storedFrame;
+        session.latestKeyframeFrameSeq = frameSeq;
+        session.latestCodecConfigAndKeyframeSame = true;
+      } else if (isCodecConfig) {
+        session.latestCodecConfigFrame = storedFrame;
+        session.latestCodecConfigAndKeyframeSame = false;
+      } else {
+        session.latestKeyframeFrame = storedFrame;
+        session.latestKeyframeFrameSeq = frameSeq;
+        session.latestCodecConfigAndKeyframeSame = false;
+      }
+    }
+
+    let combinedPacket: Buffer | null = null;
     let deliveredViewers = 0;
     let droppedNow = 0;
-    for (const [viewerId, viewer] of [...session.viewers.entries()]) {
+    for (const [viewerId, viewer] of session.viewers) {
       if (!isKeyframe && !isCodecConfig && viewer.getQueuedBytes() > GLASS_VIEWER_BACKPRESSURE_BYTES) {
         droppedNow += 1;
         session.droppedFrames += 1;
         continue;
       }
+      header ??= encodeGlassFrameHeader(encodeInput, payload.byteLength);
       try {
-        viewer.write(packet);
+        if (viewer.writeFrame !== undefined) {
+          viewer.writeFrame(header, payload);
+        } else {
+          if (combinedPacket === null) {
+            combinedPacket = concatGlassFrame(header, payload);
+            if (storedFrame !== null) {
+              storedFrame.combined = combinedPacket;
+            }
+          }
+          viewer.write(combinedPacket);
+        }
         deliveredViewers += 1;
       } catch {
         session.viewers.delete(viewerId);
@@ -1048,23 +1126,28 @@ export class WindowGlassManager {
     };
     session.viewers.set(viewerId, registered);
 
-    if (session.latestCodecConfigPacket !== null) {
+    const writeStoredFrame = (frame: StoredGlassFrame): void => {
       try {
-        registered.write(restampPacketControlEpoch(session.latestCodecConfigPacket, session.epoch));
+        if (registered.writeFrame !== undefined) {
+          registered.writeFrame(restampPacketControlEpoch(frame.header, session.epoch), frame.payload);
+        } else {
+          frame.combined ??= concatGlassFrame(frame.header, frame.payload);
+          registered.write(restampPacketControlEpoch(frame.combined, session.epoch));
+        }
       } catch {
         session.viewers.delete(viewerId);
       }
+    };
+
+    if (session.latestCodecConfigFrame !== null) {
+      writeStoredFrame(session.latestCodecConfigFrame);
     }
     if (
       session.viewers.has(viewerId) &&
-      session.latestKeyframePacket !== null &&
+      session.latestKeyframeFrame !== null &&
       !session.latestCodecConfigAndKeyframeSame
     ) {
-      try {
-        registered.write(restampPacketControlEpoch(session.latestKeyframePacket, session.epoch));
-      } catch {
-        session.viewers.delete(viewerId);
-      }
+      writeStoredFrame(session.latestKeyframeFrame);
     }
 
     if (session.viewers.has(viewerId) && session.frameSeq > session.latestKeyframeFrameSeq) {
@@ -1343,7 +1426,7 @@ export class WindowGlassManager {
   revokeGrant(grantId: string): readonly string[] {
     const affected = new Set<string>();
     for (const session of this.sessions.values()) {
-      for (const [viewerId, viewer] of [...session.viewers.entries()]) {
+      for (const [viewerId, viewer] of session.viewers) {
         if (viewer.grantId === grantId) {
           session.viewers.delete(viewerId);
           affected.add(session.sessionId);

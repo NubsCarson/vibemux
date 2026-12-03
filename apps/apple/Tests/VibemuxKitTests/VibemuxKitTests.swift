@@ -5886,4 +5886,98 @@ extension VibemuxKitTests {
         #expect(webController.blockedNavigationNotice != nil)
         try? await AccountIsolatedWebProfileManager.shared.clearProfileData(forAccountId: testReloadAccountId)
     }
+
+    @Test("GlassBinaryStreamParser read-cursor compaction, GlassNALFraming zero-copy helpers, and scope dedup stay byte-exact")
+    func windowGlassParserCompactionAndHotPathIntegrity() throws {
+        // 1. Stream > 150 KiB across odd chunk boundaries so compaction triggers multiple times WITH unread trailing bytes.
+        var expectedPackets: [GlassFramePacket] = []
+        var wireStream = Data()
+        for seq in UInt32(1) ... UInt32(40) {
+            let payloadSize = 4_096 + Int(seq % 17)
+            let payload = Data((0 ..< payloadSize).map { UInt8(($0 &+ Int(seq)) & 0xFF) })
+            let header = GlassFrameHeader(
+                flags: seq == 1 ? [.keyframe] : [],
+                codec: seq.isMultiple(of: 2) ? .hevc : .h264,
+                frameSeq: seq,
+                echoInputSeq: seq,
+                captureMs: 1_764_700_000_000 + UInt64(seq * 16),
+                encodeUs: 850 + seq,
+                serverRelayUs: 120 + seq,
+                widthPx: 960,
+                heightPx: 600,
+                payloadLen: UInt32(payload.count),
+                controlEpoch: 2
+            )
+            let packet = GlassFramePacket(header: header, payload: payload)
+            expectedPackets.append(packet)
+            wireStream.append(try GlassBinaryFrameCodec.encode(packet))
+        }
+
+        var parser = GlassBinaryStreamParser()
+        var decoded: [GlassFramePacket] = []
+        let chunkSizes = [17, 1_500, 4_000, 7_777, 13_333, 25_000]
+        var offset = 0
+        var chunkIdx = 0
+        while offset < wireStream.count {
+            let step = chunkSizes[chunkIdx % chunkSizes.count]
+            let end = min(offset + step, wireStream.count)
+            decoded.append(contentsOf: try parser.append(Data(wireStream[offset ..< end])))
+            offset = end
+            chunkIdx += 1
+        }
+        #expect(decoded.count == expectedPackets.count)
+        #expect(decoded == expectedPackets)
+        #expect(parser.bufferedUnreadBytes == 0)
+
+        // Feed partial header, verify bufferedUnreadBytes, then reset() clears read cursor & buffer cleanly.
+        let partial = Data(wireStream.prefix(20))
+        let partialOut = try parser.append(partial)
+        #expect(partialOut.isEmpty)
+        #expect(parser.bufferedUnreadBytes == 20)
+        parser.reset()
+        #expect(parser.bufferedUnreadBytes == 0)
+        let afterReset = try parser.append(try GlassBinaryFrameCodec.encode(expectedPackets[0]))
+        #expect(afterReset == [expectedPackets[0]])
+
+        // 2. GlassNALFraming Annex-B (3-byte + 4-byte start codes) <-> length-prefixed round-trip
+        let naluA = Data([0x67, 0x64, 0x00, 0x1F, 0xAC])
+        let naluB = Data([0x68, 0xEE, 0x3C, 0xB0])
+        let naluC = Data([0x65, 0x88, 0x84, 0x01, 0x02, 0x03])
+        var mixedAnnexB = Data([0x00, 0x00, 0x00, 0x01])
+        mixedAnnexB.append(naluA)
+        mixedAnnexB.append(contentsOf: [0x00, 0x00, 0x01])
+        mixedAnnexB.append(naluB)
+        mixedAnnexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        mixedAnnexB.append(naluC)
+
+        let split = GlassNALFraming.splitAnnexBNALUnits(mixedAnnexB)
+        #expect(split == [naluA, naluB, naluC])
+        let lengthPrefixed = GlassNALFraming.nalUnitsToLengthPrefixed(split)
+        let roundTrippedAnnexB = GlassNALFraming.lengthPrefixedToAnnexB(lengthPrefixed)
+        #expect(GlassNALFraming.splitAnnexBNALUnits(roundTrippedAnnexB) == [naluA, naluB, naluC])
+
+        // 3. DeviceGrantScope pure-Swift order-preserving dedup
+        #expect(
+            DeviceGrantScope.sanitizeRequestedScopes(["glass:watch", "admin", "read", "glass:watch", "chat"])
+                == ["glass:watch", "read", "chat"]
+        )
+        #expect(DeviceGrantScope.sanitizeRequestedScopes(["admin", "invalid"]) == DeviceGrantScope.defaultWatchOnlyScopes)
+
+        #if os(macOS)
+        // 4. SyntheticGlassRenderer renders 60 consecutive frames cleanly using cached CTFont & CGColorSpace
+        let pb = try WindowGlassPixelBufferFactory.makeIOSurfaceBGRA(width: 640, height: 400)
+        var synthState = SyntheticGlassWindowState()
+        for frame in UInt32(1) ... UInt32(60) {
+            synthState.frameSeq = frame
+            synthState.scrollOffset = Double(frame * 15)
+            SyntheticGlassRenderer.render(state: synthState, codec: .h264, statusLabel: "BENCH", into: pb)
+        }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let base = try #require(CVPixelBufferGetBaseAddress(pb))
+        let firstPixel = base.assumingMemoryBound(to: UInt8.self)
+        // BGRA obsidian backdrop (#0B0C0E -> B=14, G=12, R=11, A=255)
+        #expect(firstPixel[0] == 14 && firstPixel[1] == 12 && firstPixel[2] == 11 && firstPixel[3] == 255)
+        #endif
+    }
 }

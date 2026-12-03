@@ -13,6 +13,11 @@ import type { CommandResult } from "./runner.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_DAEMON_PORT = 4390;
+const LEADING_SLASHES_RE = /^[/\\]+/;
+const TRAILING_SLASHES_RE = /\/+$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+const CONTROL_NEWLINE_RE = /[\r\n\0]/;
+const SIGNED_INT_RE = /^-?\d+$/;
 
 export class DaemonHttpError extends Error {
   readonly status: number;
@@ -57,7 +62,7 @@ function resolveCanonicalOrAncestor(targetPath: string): string {
   while (!fs.existsSync(cursor)) {
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
-    missing.unshift(cursor.slice(parent.length).replace(/^[/\\]+/, ""));
+    missing.unshift(cursor.slice(parent.length).replace(LEADING_SLASHES_RE, ""));
     cursor = parent;
   }
   const base = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
@@ -108,7 +113,7 @@ export function parseHttpUrl(
   if (!options?.allowQuery && (parsed.search.length > 0 || parsed.hash.length > 0)) {
     return { ok: false, message: `${label} must not contain query parameters or URL fragments.` };
   }
-  const cleanPath = options?.allowPath === false ? "" : parsed.pathname.replace(/\/+$/, "");
+  const cleanPath = options?.allowPath === false ? "" : parsed.pathname.replace(TRAILING_SLASHES_RE, "");
   const queryPart = options?.allowQuery ? parsed.search : "";
   return { ok: true, url: `${parsed.origin}${cleanPath}${queryPart}` };
 }
@@ -128,7 +133,7 @@ export function resolveDaemonUrl(overrides?: {
   }
   const host = overrides?.host?.trim() || process.env.VIBEMUX_HOST?.trim() || "127.0.0.1";
   const rawPort = String(overrides?.port ?? process.env.VIBEMUX_PORT?.trim() ?? String(DEFAULT_DAEMON_PORT)).trim();
-  if (!/^\d+$/.test(rawPort)) {
+  if (!DIGITS_ONLY_RE.test(rawPort)) {
     throw new DaemonHttpError(0, "INVALID_DAEMON_URL", `Invalid daemon port "${rawPort}".`);
   }
   const portNum = Number.parseInt(rawPort, 10);
@@ -229,7 +234,7 @@ export function readLoopbackAdminToken(baseUrl: string, dataDir?: string): strin
   const raw = readRegularContainedText(path.join(resolvedDir, "admin.token"), resolvedDir, "admin token file");
   if (!raw) return undefined;
   const token = raw.trim();
-  if (token.length === 0 || /[\r\n\0]/.test(token)) return undefined;
+  if (token.length === 0 || CONTROL_NEWLINE_RE.test(token)) return undefined;
   return token;
 }
 
@@ -275,6 +280,66 @@ export function parseCsvList(raw: string | undefined): readonly string[] | undef
     .filter((item) => item.length > 0);
 }
 
+export function readRegularFileSafe(
+  filePath: string,
+  options: { readonly label: string; readonly maxBytes: number; readonly allowEmpty?: boolean },
+): Buffer {
+  const resolved = path.resolve(filePath);
+  const { label, maxBytes, allowEmpty = false } = options;
+  const stat = lstatIfPresent(resolved);
+  if (!stat) {
+    throw new Error(`${label} not found: ${resolved}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Refusing symlink or non-regular ${label.toLowerCase()}: ${resolved}`);
+  }
+  if (!allowEmpty && stat.size === 0) {
+    throw new Error(`${label} is empty: ${resolved}`);
+  }
+  if (stat.size > maxBytes) {
+    throw new Error(`${label} exceeds ${String(maxBytes)} bytes (${String(stat.size)} bytes).`);
+  }
+  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new Error(`Refusing non-regular ${label.toLowerCase()}: ${resolved}`);
+    }
+    if (!allowEmpty && fdStat.size === 0) {
+      throw new Error(`${label} is empty: ${resolved}`);
+    }
+    if (fdStat.size > maxBytes) {
+      throw new Error(`${label} exceeds ${String(maxBytes)} bytes (${String(fdStat.size)} bytes).`);
+    }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export async function parseDaemonJsonBody(response: Response): Promise<unknown> {
+  const rawText = await response.text().catch(() => "");
+  if (rawText.trim().length === 0) return undefined;
+  try {
+    return JSON.parse(rawText) as unknown;
+  } catch {
+    return { error: rawText.trim() };
+  }
+}
+
+export function buildDaemonHttpError(status: number, parsed: unknown, fallbackMessage: string): DaemonHttpError {
+  const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  const message =
+    typeof record.error === "string" && record.error.trim().length > 0 ? record.error.trim() : fallbackMessage;
+  const code = typeof record.code === "string" && record.code.trim().length > 0 ? record.code.trim() : `HTTP_${String(status)}`;
+  return new DaemonHttpError(status, code, message, parsed);
+}
+
+export async function parseDaemonHttpErrorResponse(response: Response, fallbackMessage: string): Promise<DaemonHttpError> {
+  const parsed = await parseDaemonJsonBody(response);
+  return buildDaemonHttpError(response.status, parsed, fallbackMessage);
+}
+
 export async function daemonRequest<T>(
   method: "GET" | "POST" | "PUT" | "DELETE",
   apiPath: string,
@@ -316,24 +381,13 @@ export async function daemonRequest<T>(
     );
   }
 
-  const rawText = await response.text();
-  let parsed: unknown = undefined;
-  if (rawText.trim().length > 0) {
-    try {
-      parsed = JSON.parse(rawText) as unknown;
-    } catch {
-      parsed = { error: rawText.trim() };
-    }
-  }
-
+  const parsed = await parseDaemonJsonBody(response);
   if (!response.ok) {
-    const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-    const message =
-      typeof record.error === "string" && record.error.trim().length > 0
-        ? record.error
-        : `Daemon request ${method} ${apiPath} failed with HTTP ${String(response.status)}`;
-    const code = typeof record.code === "string" && record.code.length > 0 ? record.code : `HTTP_${String(response.status)}`;
-    throw new DaemonHttpError(response.status, code, message, parsed);
+    throw buildDaemonHttpError(
+      response.status,
+      parsed,
+      `Daemon request ${method} ${apiPath} failed with HTTP ${String(response.status)}`,
+    );
   }
 
   return parsed as T;
@@ -365,7 +419,7 @@ export function parseIntegerFlag(
 ): { readonly ok: true; readonly value: number } | { readonly ok: false; readonly message: string } {
   if (raw === undefined) return { ok: true, value: fallback };
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || !/^-?\d+$/.test(trimmed)) {
+  if (trimmed.length === 0 || !SIGNED_INT_RE.test(trimmed)) {
     return { ok: false, message: `Flag --${flagName} expects an integer, got "${raw}".` };
   }
   const parsed = Number.parseInt(trimmed, 10);

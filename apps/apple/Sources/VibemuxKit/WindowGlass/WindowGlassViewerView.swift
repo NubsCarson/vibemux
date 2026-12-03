@@ -22,6 +22,7 @@ public final class WindowGlassViewerController {
     public let displayController = WindowGlassDisplayController()
 
     private var streamTask: Task<Void, Never>?
+    private var autoKeyframeTask: Task<Void, Never>?
     private var nextInputSeq: UInt32 = 0
     private var lastAutoKeyframeRequestNs: UInt64 = 0
     private weak var boundStore: VibemuxStore?
@@ -56,11 +57,16 @@ public final class WindowGlassViewerController {
         // Rate-limit automatic keyframe resync requests to at most once every 300ms (#252).
         guard nowNs &- lastAutoKeyframeRequestNs >= 300_000_000 else { return }
         lastAutoKeyframeRequestNs = nowNs
-        Task {
+        autoKeyframeTask?.cancel()
+        autoKeyframeTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             _ = try? await store.client.requestWindowGlassKeyframe(
                 sessionId: session.sessionId,
                 clientId: store.clientId
             )
+            if self?.activeSession?.sessionId != session.sessionId {
+                return
+            }
         }
     }
 
@@ -109,6 +115,8 @@ public final class WindowGlassViewerController {
     public func disconnectStream(clearSelection: Bool = true) {
         streamTask?.cancel()
         streamTask = nil
+        autoKeyframeTask?.cancel()
+        autoKeyframeTask = nil
         isStreaming = false
         isControlling = false
         activeControlEpoch = nil
@@ -123,6 +131,8 @@ public final class WindowGlassViewerController {
         guard let session = activeSession, let store = boundStore else { return }
         streamTask?.cancel()
         streamTask = nil
+        autoKeyframeTask?.cancel()
+        autoKeyframeTask = nil
         isControlling = false
         activeControlEpoch = nil
         displayController.flush(removeImage: false)
@@ -152,6 +162,7 @@ public final class WindowGlassViewerController {
                 expectedWindowInstanceId: session.window.windowInstanceId,
                 expectedOwnerPid: session.window.ownerPid
             )
+            guard activeSession?.sessionId == session.sessionId else { return }
             activeSession = resp.session
             activeControlEpoch = resp.controlEpoch
             isControlling = true
@@ -162,6 +173,7 @@ public final class WindowGlassViewerController {
             }
             PlatformHaptics.success()
         } catch {
+            guard activeSession?.sessionId == session.sessionId else { return }
             isControlling = false
             activeControlEpoch = nil
             if let clientErr = error as? DaemonClientError, clientErr.errorCode == "INSUFFICIENT_SCOPE" {
@@ -189,12 +201,14 @@ public final class WindowGlassViewerController {
                 clientId: store.clientId,
                 controlEpoch: epoch
             )
+            guard activeSession?.sessionId == session.sessionId else { return }
             activeSession = resp.session
             if !isStreaming || streamTask == nil {
                 startStream(sessionId: session.sessionId, role: "watch", isReconnect: false)
             }
             PlatformHaptics.lightImpact()
         } catch {
+            guard activeSession?.sessionId == session.sessionId else { return }
             statusError = error.localizedDescription
         }
     }
@@ -699,16 +713,19 @@ public struct WindowGlassViewerView: View {
         let p95Text = viewer.metrics.displayTransactionAckP95Ms.map { String(format: "%.1fms", $0) } ?? "—"
 
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Text("Encode (sub-stage): \(String(format: "%.1fms", viewer.metrics.encodeMs))")
                 Text("Transport (sub-stage): \(String(format: "%.1fms", viewer.metrics.transportMs))")
-                Spacer()
+                Spacer(minLength: 4)
                 Text("\(session.codec.displayName) · \(String(format: "%.0f", viewer.metrics.fps)) fps")
             }
-            HStack(spacing: 12) {
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+            HStack(spacing: 10) {
                 Text("Display Tx Ack: p50 \(p50Text) / p95 \(p95Text) (\(viewer.metrics.displayTransactionSampleCount) samples)")
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                Spacer()
+                Spacer(minLength: 4)
                 Text("Drop \(viewer.metrics.droppedFrames) · Disc \(viewer.metrics.discardedDependentFrames) · Resync \(viewer.metrics.resyncCount) · Reconn \(viewer.metrics.reconnectCount)")
                     .foregroundStyle(
                         (viewer.metrics.droppedFrames > 0 || viewer.metrics.discardedDependentFrames > 0)
@@ -716,6 +733,8 @@ public struct WindowGlassViewerView: View {
                             : VibemuxTheme.secondaryInk(for: colorScheme)
                     )
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
         }
         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
@@ -727,7 +746,8 @@ public struct WindowGlassViewerView: View {
     }
 
     private var floatingComposerPill: some View {
-        HStack(spacing: 8) {
+        let isComposerEmpty = viewer.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
             Button {
                 Task { await viewer.sendInput(.scroll(xNorm: 0.5, yNorm: 0.5, deltaX: 0, deltaY: -120)) }
             } label: {
@@ -763,14 +783,10 @@ public struct WindowGlassViewerView: View {
             } label: {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 20))
-                    .foregroundStyle(
-                        viewer.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? VibemuxTheme.slate
-                            : VibemuxTheme.emerald
-                    )
+                    .foregroundStyle(isComposerEmpty ? VibemuxTheme.slate : VibemuxTheme.emerald)
             }
             .buttonStyle(.plain)
-            .disabled(viewer.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isComposerEmpty)
             .accessibilityIdentifier("glass.composerSend")
         }
         .padding(.horizontal, 14)

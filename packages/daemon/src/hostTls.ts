@@ -20,6 +20,11 @@ const VIRTUAL_NON_TAILSCALE_IFACE_RE =
   /^(?:utun|tun|tap|ppp|docker|br-|bridge|virbr|veth|vmnet|vboxnet|zt|wg|anpi|ap\d|awdl|llw|ipsec)/i;
 const TAILSCALE_IFACE_RE = /^(?:tailscale|ts\d)/i;
 const VALID_DNS_SAN_RE = /^(?:localhost|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$/i;
+const FINGERPRINT_STRIP_RE = /[:\s-]/g;
+const FINGERPRINT_HEX_RE = /^[0-9A-F]{64}$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+const IPV6_BRACKETS_RE = /^\[|\]$/g;
+const IPV6_LOOPBACK_BYTES = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
 export interface HostTlsMaterial {
   readonly certPem: string;
@@ -76,8 +81,8 @@ export function parseTlsEnvFlag(raw: string | undefined): boolean {
 /** @throws {never} */
 export function normalizeTlsFingerprintSha256(raw: string | undefined): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const cleaned = raw.replace(/[:\s-]/g, "").toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(cleaned)) return undefined;
+  const cleaned = raw.replace(FINGERPRINT_STRIP_RE, "").toUpperCase();
+  if (!FINGERPRINT_HEX_RE.test(cleaned)) return undefined;
   return cleaned;
 }
 
@@ -89,7 +94,7 @@ export function computeCertDerSha256Fingerprint(certPemOrDer: string | Buffer): 
 function parseIpv4Octets(ip: string): readonly [number, number, number, number] | undefined {
   const parts = ip.split(".");
   if (parts.length !== 4) return undefined;
-  const nums = parts.map((part) => (/^\d+$/.test(part) ? Number(part) : -1));
+  const nums = parts.map((part) => (DIGITS_ONLY_RE.test(part) ? Number(part) : -1));
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
   return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
 }
@@ -143,7 +148,7 @@ function encodeIpv6Bytes(rawIp: string): Buffer | undefined {
 }
 
 function encodeIpAddressBytes(ip: string): Buffer | undefined {
-  const trimmed = ip.trim().replace(/^\[|\]$/g, "");
+  const trimmed = ip.trim().replace(IPV6_BRACKETS_RE, "");
   const version = isIP(trimmed);
   if (version === 4) return encodeIpv4Bytes(trimmed);
   if (version === 6) return encodeIpv6Bytes(trimmed);
@@ -156,13 +161,13 @@ function canonicalIpKey(ip: string): string | undefined {
 }
 
 function normalizeDisplayIp(ip: string): string | undefined {
-  const trimmed = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const trimmed = ip.trim().replace(IPV6_BRACKETS_RE, "").toLowerCase();
   const version = isIP(trimmed);
   if (version === 4) return trimmed;
   if (version === 6) {
     const bytes = encodeIpv6Bytes(trimmed);
     if (!bytes) return undefined;
-    if (bytes.equals(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))) {
+    if (bytes.equals(IPV6_LOOPBACK_BYTES)) {
       return "::1";
     }
     return trimmed;
@@ -409,8 +414,7 @@ function parseSubjectAltNames(rawSan: string | undefined): {
   };
 }
 
-export function inspectHostTlsCertificate(certPem: string): InspectedHostTlsCert {
-  const x509 = new X509Certificate(certPem);
+function inspectParsedX509(x509: X509Certificate): InspectedHostTlsCert {
   const { dnsSans, ipSans } = parseSubjectAltNames(x509.subjectAltName);
   const tlsFingerprintSha256 = createHash("sha256").update(x509.raw).digest("hex").toUpperCase();
   return {
@@ -422,6 +426,10 @@ export function inspectHostTlsCertificate(certPem: string): InspectedHostTlsCert
     validFromMs: Date.parse(x509.validFrom),
     validToMs: Date.parse(x509.validTo),
   };
+}
+
+export function inspectHostTlsCertificate(certPem: string): InspectedHostTlsCert {
+  return inspectParsedX509(new X509Certificate(certPem));
 }
 
 function setsEqual(left: readonly string[], right: readonly string[]): boolean {
@@ -503,7 +511,7 @@ function isPersistedCertReusable(
     if (privKey.asymmetricKeyType !== "ec" || x509.publicKey.asymmetricKeyType !== "ec") return undefined;
     if (!x509.checkPrivateKey(privKey)) return undefined;
     if (!x509.verify(x509.publicKey)) return undefined;
-    const inspected = inspectHostTlsCertificate(certPem);
+    const inspected = inspectParsedX509(x509);
     if (!Number.isFinite(inspected.validFromMs) || !Number.isFinite(inspected.validToMs)) return undefined;
     if (inspected.validFromMs > nowMs + CLOCK_SKEW_BUFFER_MS) return undefined;
     if (inspected.validToMs - nowMs < renewThresholdMs) return undefined;

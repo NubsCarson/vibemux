@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"
 import { Alert, Button, cn, focusRing } from "@repo/ui";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -9,8 +9,10 @@ import {
   resolveSessionTerminalOutput,
 } from "../controlPlaneStore.ts";
 import {
+  type AttachmentRecord,
   type CoordinatorBrainWire,
   type CoordinatorContextSummary,
+  type PreviewUrlEntry,
   type SafetyPosture,
   type TerminalViewMode,
   VIBE_COORDINATOR_SESSION_ID,
@@ -40,6 +42,8 @@ const BRAIN_OPTIONS: readonly { readonly id: CoordinatorBrainWire; readonly labe
   { id: "claude", label: "Claude" },
   { id: "codex", label: "Codex" },
 ];
+const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
+const EMPTY_PREVIEW_URLS: readonly PreviewUrlEntry[] = [];
 
 function formatPostureLabel(posture: SafetyPosture): string {
   switch (posture) {
@@ -285,11 +289,21 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
     };
   }, []);
 
-  if (!state.snapshot.connected) {
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const connectedSnapshot = state.snapshot.connected ? state.snapshot : null;
+  const routeGroups = useMemo(
+    () => (connectedSnapshot ? buildComposerRouteGroups(connectedSnapshot) : []),
+    [connectedSnapshot],
+  );
+
+  if (!connectedSnapshot) {
     return (
       <OfflinePanelState
-        reason={state.snapshot.reason}
-        authRequired={state.snapshot.authRequired}
+        reason={state.snapshot.connected ? "" : state.snapshot.reason}
+        authRequired={state.snapshot.connected ? false : state.snapshot.authRequired}
         refreshing={state.refreshing}
         onRetry={() => {
           void store.refresh();
@@ -298,7 +312,7 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
     );
   }
 
-  const snapshot = state.snapshot;
+  const snapshot = connectedSnapshot;
   const session = resolveCoordinatorSession(snapshot, state.coordinatorStatus);
   const coordSessionId =
     session?.id ?? snapshot.coordinator?.sessionId ?? VIBE_COORDINATOR_SESSION_ID;
@@ -312,7 +326,6 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
     state.coordinatorActiveHarness;
   const brainSwitching = state.busyAction?.startsWith("coordinator-brain:") === true;
   const summary = resolveContextSummary(state);
-  const routeGroups = buildComposerRouteGroups(snapshot);
   const terminalFontSize = state.configData?.config.terminal.fontSize ?? 13;
   const output = session
     ? resolveSessionTerminalOutput(state, session)
@@ -320,7 +333,7 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
   const lineCount = session?.lineCount ?? 0;
   const alive = session?.alive ?? false;
   const oscState = session ? normalizeOscState(session) : "idle";
-  const detectedPreviewUrls = state.previewUrlsBySession[coordSessionId] ?? [];
+  const detectedPreviewUrls = state.previewUrlsBySession[coordSessionId] ?? EMPTY_PREVIEW_URLS;
 
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -339,11 +352,9 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
         }}
         onChangeViewMode={setViewMode}
         onToggleSearch={() => {
-          setSearchOpen((prev) => {
-            const next = !prev;
-            if (next && viewMode === "terminal") setViewMode("clean");
-            return next;
-          });
+          const next = !searchOpen;
+          setSearchOpen(next);
+          if (next && viewMode === "terminal") setViewMode("clean");
         }}
         onTogglePreview={() => store.togglePreview(coordSessionId)}
         onStop={() => {
@@ -407,9 +418,9 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
               alive={alive}
               viewMode={viewMode}
               searchOpen={searchOpen}
-              sessionAttachments={state.sessionAttachmentsBySession[coordSessionId] ?? []}
+              sessionAttachments={state.sessionAttachmentsBySession[coordSessionId] ?? EMPTY_ATTACHMENTS}
               attachmentBlobUrlById={state.attachmentBlobUrlById}
-              onCloseSearch={() => setSearchOpen(false)}
+              onCloseSearch={handleCloseSearch}
               ariaLabel="Vibe Coordinator output"
               onChangeViewMode={setViewMode}
               onBrowseHistory={store.markBrowsingHistory}

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  DaemonStore,
   GLASS_FLAG_CODEC_CONFIG,
   GLASS_FLAG_KEYFRAME,
   GLASS_FRAME_HEADER_BYTES,
@@ -16,6 +17,9 @@ import {
   classifyTransportSecurityFromInfo,
   decodeGlassFramePacket,
   encodeGlassFramePacket,
+  generateDeviceGrantId,
+  generateDeviceGrantToken,
+  sha256TokenHash,
   startDaemonServer,
   verifyTailscalePeerFromStatusJson,
   type BootstrapEnableResponse,
@@ -1843,5 +1847,201 @@ describe('Centralized fail-closed authorization matrix & immediate SSE revocatio
     });
     expect(ownerInput.status).toBe(200);
     demoStream.close();
+  });
+
+  test("WindowGlassManager writeFrame relays shared header and payload without per-viewer copies and restamps epoch only when changed", () => {
+    const manager = new WindowGlassManager();
+    const { session, hostSecret } = manager.createSession({
+      windowId: "win-zero-copy",
+      ownerPid: 4242,
+      appBundleId: "com.vibemux.test",
+      title: "Zero-copy relay",
+      sourceKind: "synthetic_in_app",
+      widthPx: 1280,
+      heightPx: 720,
+      focused: true,
+      accessibilityGranted: true,
+    });
+
+    const viewerAFrames: { readonly header: Buffer; readonly payload: Buffer }[] = [];
+    const viewerBFrames: { readonly header: Buffer; readonly payload: Buffer }[] = [];
+    const viewerCCombined: Buffer[] = [];
+    const adminCaller = { kind: "admin" as const };
+
+    const a = manager.attachViewer(
+      session.sessionId,
+      {
+        clientId: "v-a",
+        role: "watch",
+        grantId: null,
+        getQueuedBytes: () => 0,
+        write: () => {
+          throw new Error("write should not be used when writeFrame is present");
+        },
+        writeFrame: (header, payload) => {
+          viewerAFrames.push({ header, payload });
+        },
+        close: () => undefined,
+      },
+      adminCaller,
+    );
+    const b = manager.attachViewer(
+      session.sessionId,
+      {
+        clientId: "v-b",
+        role: "watch",
+        grantId: null,
+        getQueuedBytes: () => 0,
+        write: () => {
+          throw new Error("write should not be used when writeFrame is present");
+        },
+        writeFrame: (header, payload) => {
+          viewerBFrames.push({ header, payload });
+        },
+        close: () => undefined,
+      },
+      adminCaller,
+    );
+    const c = manager.attachViewer(
+      session.sessionId,
+      {
+        clientId: "v-c",
+        role: "watch",
+        grantId: null,
+        getQueuedBytes: () => 0,
+        write: (packet) => {
+          viewerCCombined.push(packet);
+        },
+        close: () => undefined,
+      },
+      adminCaller,
+    );
+
+    const keyframePayload = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc]);
+    const res = manager.ingestFrame(
+      session.sessionId,
+      {
+        frameSeq: 1,
+        codec: "h264",
+        flags: GLASS_FLAG_CODEC_CONFIG | GLASS_FLAG_KEYFRAME,
+        captureMs: 1_760_000_000_000,
+        encodeUs: 400,
+        echoInputSeq: 0,
+      },
+      keyframePayload,
+      hostSecret,
+    );
+    expect(res.deliveredViewers).toBe(3);
+    expect(viewerAFrames).toHaveLength(1);
+    expect(viewerBFrames).toHaveLength(1);
+    expect(viewerCCombined).toHaveLength(1);
+    expect(viewerAFrames[0]?.payload).toBe(keyframePayload);
+    expect(viewerBFrames[0]?.payload).toBe(keyframePayload);
+    expect(viewerAFrames[0]?.header).toBe(viewerBFrames[0]?.header);
+    expect(viewerAFrames[0]?.header.byteLength).toBe(GLASS_FRAME_HEADER_BYTES);
+    const decodedLegacy = decodeGlassFramePacket(viewerCCombined[0]);
+    expect(decodedLegacy.header.controlEpoch).toBe(0);
+    expect(decodedLegacy.payload.equals(keyframePayload)).toBe(true);
+
+    const lateSameEpochFrames: { readonly header: Buffer; readonly payload: Buffer }[] = [];
+    const lateSame = manager.attachViewer(
+      session.sessionId,
+      {
+        clientId: "v-late-same",
+        role: "watch",
+        grantId: null,
+        getQueuedBytes: () => 0,
+        write: () => undefined,
+        writeFrame: (header, payload) => {
+          lateSameEpochFrames.push({ header, payload });
+        },
+        close: () => undefined,
+      },
+      adminCaller,
+    );
+    expect(lateSameEpochFrames).toHaveLength(1);
+    expect(lateSameEpochFrames[0]?.header).toBe(viewerAFrames[0]?.header);
+    expect(lateSameEpochFrames[0]?.payload).toBe(keyframePayload);
+
+    const takeover = manager.takeOverControl(
+      session.sessionId,
+      {
+        clientId: "v-a",
+        expectedWindowId: session.window.windowId,
+        expectedWindowInstanceId: session.window.windowInstanceId,
+        expectedOwnerPid: session.window.ownerPid,
+      },
+      adminCaller,
+    );
+    expect(takeover.controlEpoch).toBe(1);
+
+    const lateNewEpochFrames: { readonly header: Buffer; readonly payload: Buffer }[] = [];
+    const lateNew = manager.attachViewer(
+      session.sessionId,
+      {
+        clientId: "v-late-new",
+        role: "watch",
+        grantId: null,
+        getQueuedBytes: () => 0,
+        write: () => undefined,
+        writeFrame: (header, payload) => {
+          lateNewEpochFrames.push({ header, payload });
+        },
+        close: () => undefined,
+      },
+      adminCaller,
+    );
+    expect(lateNewEpochFrames).toHaveLength(1);
+    expect(lateNewEpochFrames[0]?.payload).toBe(keyframePayload);
+    expect(lateNewEpochFrames[0]?.header).not.toBe(viewerAFrames[0]?.header);
+    expect(viewerAFrames[0]?.header.readUInt32BE(44)).toBe(0);
+    const decodedRestamped = decodeGlassFramePacket(
+      Buffer.concat([lateNewEpochFrames[0].header, lateNewEpochFrames[0].payload]),
+    );
+    expect(decodedRestamped.header.controlEpoch).toBe(1);
+    expect(decodedRestamped.payload.equals(keyframePayload)).toBe(true);
+
+    a.detach();
+    b.detach();
+    c.detach();
+    lateSame.detach();
+    lateNew.detach();
+    manager.shutdown();
+  });
+
+  test("DaemonStore caches device_grants token-hash lookups and last_used_at updates and clears state on close", () => {
+    const dir = createTempDir("vibemux-store-cache-");
+    const store = new DaemonStore(dir);
+    const grantId = generateDeviceGrantId();
+    const token = generateDeviceGrantToken();
+    const tokenHash = sha256TokenHash(token);
+    const createdAt = Date.now();
+    store.createDeviceGrant({
+      grantId,
+      deviceId: "iphone-cache-test",
+      deviceLabel: "Cache Test iPhone",
+      tokenHash,
+      scopes: ["read", "glass:watch"],
+      source: "bootstrap",
+      createdAt,
+      lastUsedAt: null,
+      expiresAt: null,
+      revokedAt: null,
+    });
+
+    const firstLookup = store.getDeviceGrantByTokenHash(tokenHash);
+    expect(firstLookup?.grantId).toBe(grantId);
+    expect(firstLookup?.lastUsedAt).toBeNull();
+    expect(store.getDeviceGrantByTokenHash(sha256TokenHash("vbm_dev_00000000000000000000000000000000"))).toBeUndefined();
+
+    const usedAt = createdAt + 1234;
+    store.touchDeviceGrantLastUsed(grantId, usedAt);
+    const secondLookup = store.getDeviceGrantByTokenHash(tokenHash);
+    expect(secondLookup?.lastUsedAt).toBe(usedAt);
+
+    store.close();
+    expect(store.isClosed()).toBe(true);
+    expect(() => store.getDeviceGrantByTokenHash(tokenHash)).toThrow("DaemonStore is closed");
+    expect(() => store.getSession("missing")).toThrow("DaemonStore is closed");
   });
 });

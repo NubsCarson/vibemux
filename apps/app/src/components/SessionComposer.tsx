@@ -38,6 +38,8 @@ const VIEW_MODES: readonly { readonly id: TerminalViewMode; readonly label: stri
   { id: "raw", label: "Raw" },
   { id: "terminal", label: "Terminal" },
 ];
+const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
+const EMPTY_VAULT_CHIPS: readonly PendingVaultChip[] = [];
 
 export interface ViewModeToggleProps {
   readonly viewMode: TerminalViewMode;
@@ -722,7 +724,7 @@ function ComposerVaultSection({
       onPreviewItem={(item) => {
         void store.loadVaultItemDetail(item.id);
       }}
-      onClearPreview={() => store.clearVaultItemPreview()}
+      onClearPreview={store.clearVaultItemPreview}
       onSelectItem={(item: VaultItemRecord) =>
         onApplySelection(() => store.addPendingVaultItem(sessionId, item))
       }
@@ -789,8 +791,8 @@ export function SessionComposerArea({
   const isDictating = voicePhase === "VoiceDictating";
   const liveVoiceRunning = isLiveVoice(voicePhase);
   const showLiveVoicePanel = state.liveVoiceOpen || liveVoiceRunning;
-  const attachments = state.pendingAttachmentsBySession[sessionId] ?? [];
-  const vaultChips = state.pendingVaultChipsBySession[sessionId] ?? [];
+  const attachments = state.pendingAttachmentsBySession[sessionId] ?? EMPTY_ATTACHMENTS;
+  const vaultChips = state.pendingVaultChipsBySession[sessionId] ?? EMPTY_VAULT_CHIPS;
   const { itemIds: selectedVaultItemIds, secretIds: selectedVaultSecretIds } =
     collectSelectedVaultIds(vaultChips);
   const uploadingAttachment = state.attachmentUploadingBySession[sessionId] === true;

@@ -12,6 +12,8 @@ import {
   daemonErrorResult,
   daemonRequest,
   lstatIfPresent,
+  parseDaemonHttpErrorResponse,
+  readRegularFileSafe,
   resolveDaemonUrl,
 } from "../client.ts";
 import { defineCommand } from "../runner.ts";
@@ -52,36 +54,10 @@ function inferAudioMimeType(filePath: string): string {
 }
 
 function readRegularAudioFile(filePath: string): Buffer {
-  const stat = lstatIfPresent(filePath);
-  if (!stat) {
-    throw new Error(`Audio file not found: ${filePath}`);
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(`Refusing non-regular or symlink audio file: ${filePath}`);
-  }
-  if (stat.size === 0) {
-    throw new Error(`Audio file is empty: ${filePath}`);
-  }
-  if (stat.size > MAX_VOICE_AUDIO_BYTES) {
-    throw new Error(`Audio file exceeds ${String(MAX_VOICE_AUDIO_BYTES)} bytes (${String(stat.size)} bytes).`);
-  }
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  const fd = fs.openSync(filePath, flags);
-  try {
-    const fdStat = fs.fstatSync(fd);
-    if (!fdStat.isFile()) {
-      throw new Error(`Refusing non-regular audio file: ${filePath}`);
-    }
-    if (fdStat.size === 0) {
-      throw new Error(`Audio file is empty: ${filePath}`);
-    }
-    if (fdStat.size > MAX_VOICE_AUDIO_BYTES) {
-      throw new Error(`Audio file exceeds ${String(MAX_VOICE_AUDIO_BYTES)} bytes (${String(fdStat.size)} bytes).`);
-    }
-    return fs.readFileSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
+  return readRegularFileSafe(filePath, {
+    label: "Audio file",
+    maxBytes: MAX_VOICE_AUDIO_BYTES,
+  });
 }
 
 function assertWritableRegularOutputPath(outPath: string): void {
@@ -125,22 +101,7 @@ function parseOptionalSpeed(
 }
 
 async function parseErrorResponse(res: Response, method: string, apiPath: string): Promise<DaemonHttpError> {
-  const text = await res.text();
-  let parsed: unknown;
-  if (text.trim().length > 0) {
-    try {
-      parsed = JSON.parse(text) as unknown;
-    } catch {
-      parsed = { error: text.trim() };
-    }
-  }
-  const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-  const message =
-    typeof record.error === "string" && record.error.trim().length > 0
-      ? record.error
-      : `Daemon request ${method} ${apiPath} failed with HTTP ${String(res.status)}`;
-  const code = typeof record.code === "string" && record.code.length > 0 ? record.code : `HTTP_${String(res.status)}`;
-  return new DaemonHttpError(res.status, code, message, parsed);
+  return parseDaemonHttpErrorResponse(res, `Daemon request ${method} ${apiPath} failed with HTTP ${String(res.status)}`);
 }
 
 async function fetchBinarySpeak(options: {

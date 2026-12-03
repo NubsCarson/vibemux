@@ -206,7 +206,6 @@ export interface ControlPlaneState {
   readonly autoSpeakReplies: boolean;
   readonly discoveredChats: readonly DiscoveredChatSummary[];
   readonly discoveredChatCounts: DiscoveredChatCounts;
-  readonly discoveredChatsScannedAt: number;
   readonly discoveredChatsLoading: boolean;
   readonly discoveredChatsLoaded: boolean;
   readonly discoveredChatsError: string | null;
@@ -226,12 +225,10 @@ export interface ControlPlaneState {
   readonly bootstrapScriptLoading: boolean;
   readonly bootstrapScriptError: string | null;
   readonly coordinatorStatus: CoordinatorStatusResponse | null;
-  readonly coordinatorLoading: boolean;
   readonly coordinatorLoaded: boolean;
   readonly coordinatorError: string | null;
   readonly coordinatorBrain: CoordinatorBrainWire;
   readonly coordinatorActiveHarness: CoordinatorHarness;
-  readonly coordinatorAvailableHarnesses: readonly string[];
   readonly coordinatorActive: boolean;
   readonly previewOpen: boolean;
   readonly previewUrl: string;
@@ -242,8 +239,6 @@ export interface ControlPlaneState {
   readonly nodeScreenErrorById: Readonly<Record<string, string | null>>;
   readonly antigravityCreateError: string | null;
   readonly vaultStatus: VaultStatusResponse | null;
-  readonly vaultStatusLoading: boolean;
-  readonly vaultSearchQuery: string;
   readonly vaultSearchLoading: boolean;
   readonly vaultSearchResult: VaultSearchResponse | null;
   readonly vaultSearchError: string | null;
@@ -259,7 +254,6 @@ export interface VoiceStoreMethods {
   readonly startDictation: () => Promise<boolean>;
   readonly stopDictation: () => Promise<string | null>;
   readonly clearDictateError: () => void;
-  readonly openLiveVoiceMode: () => void;
   readonly closeLiveVoiceMode: () => void;
   readonly toggleLiveVoiceMode: () => void;
   readonly startLiveVoice: () => Promise<boolean>;
@@ -290,7 +284,6 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly loadConfig: () => Promise<ConfigResponse | null>;
   readonly saveConfig: (request: ConfigUpdateRequest) => Promise<ConfigUpdateOutcome>;
   readonly loadSessionAttachments: (sessionId: string) => Promise<readonly AttachmentRecord[]>;
-  readonly ensureAttachmentMediaUrl: (attachment: AttachmentRecord) => void;
   readonly uploadAttachment: (
     sessionId: string,
     request: AttachmentUploadRequest,
@@ -581,7 +574,6 @@ function createInitialState(paired: boolean): ControlPlaneState {
     autoSpeakReplies: true,
     discoveredChats: [],
     discoveredChatCounts: EMPTY_DISCOVERED_CHAT_COUNTS,
-    discoveredChatsScannedAt: 0,
     discoveredChatsLoading: false,
     discoveredChatsLoaded: false,
     discoveredChatsError: null,
@@ -601,12 +593,10 @@ function createInitialState(paired: boolean): ControlPlaneState {
     bootstrapScriptLoading: false,
     bootstrapScriptError: null,
     coordinatorStatus: null,
-    coordinatorLoading: false,
     coordinatorLoaded: false,
     coordinatorError: null,
     coordinatorBrain: "auto",
     coordinatorActiveHarness: "claude",
-    coordinatorAvailableHarnesses: [],
     coordinatorActive: false,
     previewOpen: false,
     previewUrl: "",
@@ -617,8 +607,6 @@ function createInitialState(paired: boolean): ControlPlaneState {
     nodeScreenErrorById: {},
     antigravityCreateError: null,
     vaultStatus: null,
-    vaultStatusLoading: false,
-    vaultSearchQuery: "",
     vaultSearchLoading: false,
     vaultSearchResult: null,
     vaultSearchError: null,
@@ -851,7 +839,6 @@ function applySnapshotToState(
     posture: snapshot.posture ?? state.posture,
     coordinatorBrain: coord?.brain ?? state.coordinatorBrain,
     coordinatorActiveHarness: coord?.activeHarness ?? state.coordinatorActiveHarness,
-    coordinatorAvailableHarnesses: coord?.availableHarnesses ?? state.coordinatorAvailableHarnesses,
     selectedSessionId: nextSessionId,
     splitSessionId: nextSplitSessionId,
     streamBuffers: pruneRecordByIds(state.streamBuffers, validIds),
@@ -1072,11 +1059,15 @@ function createVoiceRuntimeCore(host: VoiceSliceHost): VoiceRuntimeCore {
     },
     onLevels: (levels) => {
       if (!host.hasListeners()) return;
-      host.emit({ ...host.getState(), voiceLevels: levels });
+      const current = host.getState();
+      if (current.voiceLevels === levels) return;
+      host.emit({ ...current, voiceLevels: levels });
     },
     onEngineMeta: (engineMeta) => {
       if (!host.hasListeners()) return;
-      host.emit({ ...host.getState(), voiceEngineMeta: engineMeta });
+      const current = host.getState();
+      if (current.voiceEngineMeta === engineMeta) return;
+      host.emit({ ...current, voiceEngineMeta: engineMeta });
     },
     onPlaybackEnded: (playbackError) => {
       const token = playbackToken;
@@ -1260,7 +1251,6 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
     clearDictateError: () => {
       if (host.getState().dictateError !== null) host.emit({ ...host.getState(), dictateError: null });
     },
-    openLiveVoiceMode,
     closeLiveVoiceMode,
     toggleLiveVoiceMode: () => {
       if (host.getState().liveVoiceOpen) closeLiveVoiceMode();
@@ -1516,7 +1506,6 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreSlic
       ...host.getState(),
       discoveredChats: result.chats,
       discoveredChatCounts: result.counts,
-      discoveredChatsScannedAt: result.scannedAt,
       discoveredChatsLoading: false,
       discoveredChatsLoaded: true,
       discoveredChatsError: null,
@@ -1939,7 +1928,6 @@ function createPostureConfigSlice(host: DiscoverySliceHost): PostureConfigStoreM
 type AttachmentsTerminalStoreMethods = Pick<
   ControlPlaneStore,
   | "loadSessionAttachments"
-  | "ensureAttachmentMediaUrl"
   | "uploadAttachment"
   | "removePendingAttachment"
   | "clearPendingAttachments"
@@ -2046,16 +2034,19 @@ function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTe
         try {
           URL.revokeObjectURL(objectUrl);
         } catch {
-          return;
+          continue;
         }
       }
     }
     createdObjectUrls.clear();
+    const current = host.getState();
+    if (Object.keys(current.attachmentBlobUrlById).length > 0) {
+      host.emit({ ...current, attachmentBlobUrlById: {} });
+    }
   }
 
   const methods: AttachmentsTerminalStoreMethods = {
     loadSessionAttachments,
-    ensureAttachmentMediaUrl,
     uploadAttachment: async (sessionId, request) => {
       if (!sessionId) return { ok: false, error: "No active session selected" };
       if (!isAllowedAttachmentMimeType(request.mimeType)) {
@@ -2229,8 +2220,8 @@ function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStore
     const silent = options?.silent === true;
     const token = host.getGeneration();
     const seq = ++coordSeq;
-    if (!silent) {
-      host.emit({ ...host.getState(), coordinatorLoading: true, coordinatorError: null });
+    if (!silent && host.getState().coordinatorError !== null) {
+      host.emit({ ...host.getState(), coordinatorError: null });
     }
     const status = await host.transport.fetchCoordinator();
     if (host.getGeneration() !== token || seq !== coordSeq) return status;
@@ -2238,7 +2229,6 @@ function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStore
       if (!silent) {
         host.emit({
           ...host.getState(),
-          coordinatorLoading: false,
           coordinatorError: "Unable to load Vibe Coordinator status.",
         });
       }
@@ -2251,8 +2241,6 @@ function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStore
       coordinatorStatus: status,
       coordinatorBrain: status.brain,
       coordinatorActiveHarness: status.activeHarness,
-      coordinatorAvailableHarnesses: status.availableHarnesses,
-      coordinatorLoading: false,
       coordinatorLoaded: true,
       coordinatorError: null,
     });
@@ -2292,7 +2280,6 @@ function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStore
         coordinatorStatus: outcome.data,
         coordinatorBrain: outcome.data.brain,
         coordinatorActiveHarness: outcome.data.activeHarness,
-        coordinatorAvailableHarnesses: outcome.data.availableHarnesses,
         coordinatorLoaded: true,
         coordinatorError: null,
         snapshot: current.snapshot.connected
@@ -2884,10 +2871,12 @@ function createVaultStoreSlice(host: DiscoverySliceHost): VaultStoreMethods {
     loadVaultStatus: async () => {
       if (!host.transport.fetchVaultStatus) return null;
       const token = host.getGeneration();
-      host.emit({ ...host.getState(), vaultStatusLoading: true });
       const status = await host.transport.fetchVaultStatus();
       if (host.getGeneration() !== token) return status;
-      host.emit({ ...host.getState(), vaultStatus: status, vaultStatusLoading: false });
+      const current = host.getState();
+      if (current.vaultStatus !== status) {
+        host.emit({ ...current, vaultStatus: status });
+      }
       return status;
     },
     searchVault: async (query, options) => {
@@ -2895,7 +2884,6 @@ function createVaultStoreSlice(host: DiscoverySliceHost): VaultStoreMethods {
         const unavailable: VaultSearchResponse = { available: false, items: [], secrets: [] };
         host.emit({
           ...host.getState(),
-          vaultSearchQuery: query,
           vaultSearchLoading: false,
           vaultSearchResult: unavailable,
           vaultSearchError: null,
@@ -2906,7 +2894,6 @@ function createVaultStoreSlice(host: DiscoverySliceHost): VaultStoreMethods {
       const seq = ++vaultSearchSeq;
       host.emit({
         ...host.getState(),
-        vaultSearchQuery: query,
         vaultSearchLoading: true,
         vaultSearchError: null,
       });
@@ -3460,7 +3447,7 @@ export function createControlPlaneStore(
 const storesByTransport = new WeakMap<ControlPlaneTransport, ControlPlaneStore>();
 const storesByRuntime = new WeakMap<object, WeakMap<ControlPlaneTransport, ControlPlaneStore>>();
 
-export function getControlPlaneStore(
+function getControlPlaneStore(
   transport: ControlPlaneTransport = defaultHttpTransport,
   runtime?: AppMachineRuntime,
 ): ControlPlaneStore {

@@ -7,6 +7,9 @@ import { dirname, join } from "node:path";
 import { scrubSecrets } from "@vibemux/core";
 import { hostName } from "./platform.ts";
 
+const SIDECAR_METADATA_PATH_RE = /^\/metadata\/([^/]+)$/;
+const SIDECAR_STATUS_PATH_RE = /^\/status\/([^/]+)$/;
+
 export type AntigravityBridgeMode = "direct_env" | "sidecar_socket" | "unavailable";
 
 export interface AntigravityContinuationEligibility {
@@ -360,6 +363,7 @@ export async function queryAntigravityConversationStatusDirect(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       return { conversationId, turnActive: false };
     }
     const payload: unknown = await response.json();
@@ -385,6 +389,17 @@ function socketJsonRequest(
   timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
 ): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
   return new Promise((resolveDone, rejectDone) => {
+    let settled = false;
+    const finishResolve = (value: { readonly status: number; readonly json: Record<string, unknown> }): void => {
+      if (settled) return;
+      settled = true;
+      resolveDone(value);
+    };
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      rejectDone(err);
+    };
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const req = httpRequest(
       {
@@ -405,6 +420,7 @@ function socketJsonRequest(
       (res) => {
         const chunks: Buffer[] = [];
         let total = 0;
+        res.once("error", finishReject);
         res.on("data", (chunk: Buffer | string) => {
           const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
           total += buf.length;
@@ -423,13 +439,11 @@ function socketJsonRequest(
               parsed = { error: raw.slice(0, 300) };
             }
           }
-          resolveDone({ status: res.statusCode ?? 500, json: parsed });
+          finishResolve({ status: res.statusCode ?? 500, json: parsed });
         });
       },
     );
-    req.once("error", (err) => {
-      rejectDone(err);
-    });
+    req.once("error", finishReject);
     if (payload !== undefined) {
       req.write(payload);
     }
@@ -821,9 +835,15 @@ export async function startAntigravitySidecarBridgeServer(options?: {
           return;
         }
 
-        const metaMatch = /^\/metadata\/([^/]+)$/.exec(pathname);
+        const metaMatch = SIDECAR_METADATA_PATH_RE.exec(pathname);
         if (method === "GET" && metaMatch) {
-          const conversationId = decodeURIComponent(metaMatch[1] ?? "").trim();
+          let conversationId: string;
+          try {
+            conversationId = decodeURIComponent(metaMatch[1] ?? "").trim();
+          } catch {
+            writeSocketJson(res, 400, { error: "Invalid conversation ID", code: "INVALID_CHAT_ID" });
+            return;
+          }
           if (!isValidAntigravityConversationId(conversationId)) {
             writeSocketJson(res, 400, { error: "Invalid conversation ID", code: "INVALID_CHAT_ID" });
             return;
@@ -839,9 +859,15 @@ export async function startAntigravitySidecarBridgeServer(options?: {
           return;
         }
 
-        const statusMatch = /^\/status\/([^/]+)$/.exec(pathname);
+        const statusMatch = SIDECAR_STATUS_PATH_RE.exec(pathname);
         if (method === "GET" && statusMatch) {
-          const conversationId = decodeURIComponent(statusMatch[1] ?? "").trim();
+          let conversationId: string;
+          try {
+            conversationId = decodeURIComponent(statusMatch[1] ?? "").trim();
+          } catch {
+            writeSocketJson(res, 400, { error: "Invalid conversation ID", code: "INVALID_CHAT_ID" });
+            return;
+          }
           if (!isValidAntigravityConversationId(conversationId)) {
             writeSocketJson(res, 400, { error: "Invalid conversation ID", code: "INVALID_CHAT_ID" });
             return;

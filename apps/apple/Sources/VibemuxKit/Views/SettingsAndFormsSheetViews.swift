@@ -52,14 +52,17 @@ public struct SettingsSheetView: View {
             _notifyOnBlocked = State(initialValue: resp.config.notifications.onBlocked)
             _notifyOnApproval = State(initialValue: resp.config.notifications.onApproval)
             _notifyOnDone = State(initialValue: resp.config.notifications.onDone)
-            let initialMode: TerminalRenderMode = switch resp.config.terminal.defaultMode.lowercased() {
-            case "raw": .raw
-            case "terminal": .terminal
-            default: .clean
-            }
-            _defaultTerminalMode = State(initialValue: initialMode)
+            _defaultTerminalMode = State(initialValue: Self.terminalRenderMode(from: resp.config.terminal.defaultMode))
             _initLuaRaw = State(initialValue: resp.initLuaRaw ?? "")
             _didHydrateConfig = State(initialValue: true)
+        }
+    }
+
+    private static func terminalRenderMode(from raw: String) -> TerminalRenderMode {
+        switch raw.lowercased() {
+        case "raw": .raw
+        case "terminal": .terminal
+        default: .clean
         }
     }
 
@@ -120,50 +123,19 @@ public struct SettingsSheetView: View {
                             && HostTLSCertificatePinner.isValidSHA256Fingerprint(normalizedPin)
 
                         if isPinnedTLS, let shortFP = HostTLSCertificatePinner.shortFingerprint(normalizedPin) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "lock.shield.fill")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.emerald)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(VibemuxTheme.emerald)
-                                    Text("Host Leaf SHA-256: \(shortFP)…")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 6)
-                                Button("Clear Pin") {
-                                    tlsFingerprintSha256 = ""
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .accessibilityIdentifier("settings.tlsPinnedStatus")
+                            tlsPinnedBanner(
+                                detail: "Host Leaf SHA-256: \(shortFP)…",
+                                showClearButton: true,
+                                accessibilityId: "settings.tlsPinnedStatus"
+                            )
                         } else if let hostBootstrapFP = store.bootstrapStatus?.tlsFingerprintSha256,
                                   let shortFP = HostTLSCertificatePinner.shortFingerprint(hostBootstrapFP)
                         {
-                            HStack(spacing: 8) {
-                                Image(systemName: "lock.shield.fill")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.emerald)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(VibemuxTheme.emerald)
-                                    Text("Host Cert SHA-256: \(shortFP)…")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .accessibilityIdentifier("settings.hostTlsPinnedStatus")
+                            tlsPinnedBanner(
+                                detail: "Host Cert SHA-256: \(shortFP)…",
+                                showClearButton: false,
+                                accessibilityId: "settings.hostTlsPinnedStatus"
+                            )
                         }
 
                         Text("Pinned Host TLS SHA-256 Fingerprint (optional; set automatically via QR)")
@@ -252,7 +224,7 @@ public struct SettingsSheetView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 196)
+                        .frame(minWidth: 156, idealWidth: 188, maxWidth: 196)
                     }
 
                     Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
@@ -356,7 +328,9 @@ public struct SettingsSheetView: View {
                         HStack(spacing: 10) {
                             Text("Default Terminal Mode")
                                 .font(.system(size: 12, weight: .medium))
-                            Spacer()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 6)
                             Picker("Default Mode", selection: $defaultTerminalMode) {
                                 ForEach(TerminalRenderMode.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)
@@ -364,14 +338,14 @@ public struct SettingsSheetView: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
-                            .frame(width: 196)
+                            .frame(minWidth: 156, idealWidth: 188, maxWidth: 196)
                         }
 
                         // Wave D: Terminal Engine Status Badge & Preference (GhosttyKit Metal GPU / SwiftTerm VT100)
                         VStack(alignment: .leading, spacing: 8) {
                             let engineCaps = store.terminalEngineCapabilities
                             let isMetal = engineCaps.usesGhosttyMetal
-                            let badgeTint = isMetal ? VibemuxTheme.emerald : VibemuxTheme.cyan
+                            let badgeTint = isMetal ? VibemuxTheme.emerald : VibemuxTheme.slate
 
                             HStack(spacing: 8) {
                                 Text("Terminal Engine")
@@ -649,19 +623,27 @@ public struct SettingsSheetView: View {
                             HStack(spacing: 8) {
                                 Spacer()
                                 Button("Deny", role: .destructive) {
-                                    Task { _ = await store.denyPendingEnrollment(enrollmentId: pending.enrollmentId) }
+                                    let enrollmentId = pending.enrollmentId
+                                    Task {
+                                        if await store.denyPendingEnrollment(enrollmentId: enrollmentId) {
+                                            allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
+                                        }
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(store.decidingEnrollmentId == pending.enrollmentId)
 
                                 Button(allowControlBinding.wrappedValue ? "Approve (Watch + Control)" : "Approve (Watch-Only)") {
+                                    let enrollmentId = pending.enrollmentId
                                     let allow = allowControlBinding.wrappedValue
                                     Task {
-                                        _ = await store.approvePendingEnrollment(
-                                            enrollmentId: pending.enrollmentId,
+                                        if await store.approvePendingEnrollment(
+                                            enrollmentId: enrollmentId,
                                             allowGlassControl: allow
-                                        )
+                                        ) {
+                                            allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
+                                        }
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -852,6 +834,40 @@ public struct SettingsSheetView: View {
         )
     }
 
+    private func tlsPinnedBanner(
+        detail: String,
+        showClearButton: Bool,
+        accessibilityId: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(VibemuxTheme.emerald)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.emerald)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: showClearButton ? 6 : 0)
+            if showClearButton {
+                Button("Clear Pin") {
+                    tlsFingerprintSha256 = ""
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityIdentifier(accessibilityId)
+    }
+
     private func hydrateFromDaemonConfig() {
         guard !didHydrateConfig, let resp = store.daemonConfig else { return }
         didHydrateConfig = true
@@ -860,11 +876,7 @@ public struct SettingsSheetView: View {
         notifyOnBlocked = resp.config.notifications.onBlocked
         notifyOnApproval = resp.config.notifications.onApproval
         notifyOnDone = resp.config.notifications.onDone
-        switch resp.config.terminal.defaultMode.lowercased() {
-        case "raw": defaultTerminalMode = .raw
-        case "terminal": defaultTerminalMode = .terminal
-        default: defaultTerminalMode = .clean
-        }
+        defaultTerminalMode = Self.terminalRenderMode(from: resp.config.terminal.defaultMode)
         initLuaRaw = resp.initLuaRaw ?? ""
     }
 
@@ -1235,11 +1247,11 @@ public struct NewAntigravityChatSheetView: View {
                 HStack(spacing: 8) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(VibemuxTheme.violet.opacity(0.18))
+                            .fill(VibemuxTheme.subtleFill(for: colorScheme))
                             .frame(width: 28, height: 28)
                         Image(systemName: "sparkles")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.violet)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("New Antigravity Chat")
@@ -1355,7 +1367,6 @@ public struct NewAntigravityChatSheetView: View {
                             .lineLimit(1)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(VibemuxTheme.violet)
                         .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isCreatingAntigravityChat)
                     }
                     .padding(.top, 6)

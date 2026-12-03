@@ -19,6 +19,7 @@ public struct PairSheetView: View {
     @State private var redeemError: String?
     @State private var isRedeeming = false
     @State private var copiedLink = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
     #if os(iOS)
     @State private var showQRScanner: Bool
     #endif
@@ -60,7 +61,7 @@ public struct PairSheetView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
-            Divider().opacity(0.35)
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             #endif
 
             VStack(spacing: 14) {
@@ -121,6 +122,8 @@ public struct PairSheetView: View {
             }
         }
         .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
             if !store.isUnpairedMobileClient {
                 store.bonjour.stop()
             }
@@ -155,11 +158,11 @@ public struct PairSheetView: View {
                 let isLoopback = pairing.network.preferredKind == .loopback
                     || DaemonConnectionConfig.isLoopbackURL(pairing.network.baseUrl)
                 let badgeColor: Color = isLoopback ? VibemuxTheme.amber : VibemuxTheme.emerald
+                let isHTTPS = pairing.network.baseUrl.lowercased().hasPrefix("https://")
                 let pinnedFingerprint = pairing.effectiveTLSFingerprintSha256
                 let shortPinnedFingerprint = HostTLSCertificatePinner.shortFingerprint(pinnedFingerprint)
-                let isTLSPinned = pairing.network.baseUrl.lowercased().hasPrefix("https://")
-                    && HostTLSCertificatePinner.isValidSHA256Fingerprint(pinnedFingerprint)
-                let schemePrefix = pairing.network.baseUrl.lowercased().hasPrefix("https://") ? "https" : "http"
+                let isTLSPinned = isHTTPS && HostTLSCertificatePinner.isValidSHA256Fingerprint(pinnedFingerprint)
+                let schemePrefix = isHTTPS ? "https" : "http"
 
                 QRCodeImageView(payload: pairing.fragmentUrl, dimension: 196)
 
@@ -190,6 +193,8 @@ public struct PairSheetView: View {
                             Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.emerald)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         Text("SHA-256: \(shortPinnedFingerprint)…")
                             .font(.system(size: 10.5, design: .monospaced))
@@ -267,8 +272,10 @@ public struct PairSheetView: View {
                             PlatformClipboard.copy(pairing.fragmentUrl)
                             PlatformHaptics.lightImpact()
                             copiedLink = true
-                            Task {
-                                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            copyFeedbackTask?.cancel()
+                            copyFeedbackTask = Task {
+                                try? await Task.sleep(for: .milliseconds(1800))
+                                guard !Task.isCancelled else { return }
                                 copiedLink = false
                             }
                         } label: {
@@ -414,6 +421,7 @@ public struct PairSheetView: View {
                             Text("Key: \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
                         Text(pending.approvalCode)
@@ -513,7 +521,7 @@ public struct PairSheetView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: "laptopcomputer")
                                     .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                                    .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.slate)
                                     .frame(width: 22)
 
                                 VStack(alignment: .leading, spacing: 1) {
@@ -617,6 +625,8 @@ public struct PairSheetView: View {
                     Text("Code: \(parsed.code)")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -643,7 +653,7 @@ public struct PairSheetView: View {
                 }
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(VibemuxTheme.workingBlue.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if let redeemError {
                 Text(redeemError)
                     .font(.system(size: 12))

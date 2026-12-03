@@ -38,7 +38,7 @@ public struct QuotasSheetView: View {
                 .fixedSize()
             }
 
-            Divider().opacity(0.35)
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             #endif
 
             ScrollView {
@@ -107,6 +107,7 @@ public struct QuotasSheetView: View {
                     Text("Allow switching between Claude, Codex, and Antigravity when all same-provider accounts hit cooldown.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
                 Toggle(
@@ -288,11 +289,12 @@ public struct QuotasSheetView: View {
                     .minimumScaleFactor(0.85)
             }
             GeometryReader { geo in
+                let clamped = min(max(fraction, 0.0), 1.0)
                 ZStack(alignment: .leading) {
                     Capsule().fill(VibemuxTheme.subtleFill(for: colorScheme))
                     Capsule()
                         .fill(VibemuxTheme.quotaColor(for: fraction))
-                        .frame(width: max(fraction > 0 ? 4 : 0, geo.size.width * fraction))
+                        .frame(width: clamped > 0 ? max(4, geo.size.width * clamped) : 0)
                 }
             }
             .frame(height: 4)
@@ -353,8 +355,8 @@ public struct QuotasSheetView: View {
                             provider: provider,
                             label: label,
                             profileDir: profileDir,
-                            cap5h: Double(cap5hText),
-                            capWeekly: Double(capWeeklyText)
+                            cap5h: Double(cap5hText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                            capWeekly: Double(capWeeklyText.trimmingCharacters(in: .whitespacesAndNewlines))
                         )
                         isSubmitting = false
                         if ok {
@@ -425,6 +427,12 @@ public struct QuotasSheetView: View {
 
                         Picker("Pinned Account", selection: selectionBinding) {
                             Text("Auto (Quota Pool)").tag("")
+                            if let pinnedId = project.pinnedAccountId,
+                               !pinnedId.isEmpty,
+                               !store.accounts.contains(where: { $0.id == pinnedId })
+                            {
+                                Text("\(pinnedId) (missing)").tag(pinnedId)
+                            }
                             ForEach(store.accounts) { account in
                                 let display = account.label.isEmpty ? account.id : account.label
                                 Text("\(display) (\(account.provider.cliLabel))").tag(account.id)

@@ -65,14 +65,11 @@ function renderInlines(
   });
 }
 
-function copyToClipboard(text: string): Promise<boolean> {
+function copyToClipboard(text: string): Promise<void> {
   if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-    return Promise.resolve(false);
+    return Promise.resolve();
   }
-  return navigator.clipboard
-    .writeText(text)
-    .then(() => true)
-    .catch(() => false);
+  return navigator.clipboard.writeText(text).catch(() => undefined);
 }
 
 export const MarkdownMessage = memo(function MarkdownMessage({

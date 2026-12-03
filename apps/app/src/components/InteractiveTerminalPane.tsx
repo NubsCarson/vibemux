@@ -57,7 +57,8 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
 
   const terminalHostRef = useCallback(
     (node: HTMLDivElement | null) => {
-      if (!node || typeof window === "undefined") return;
+      if (!node || typeof window === "undefined" || !node.isConnected) return;
+      let disposed = false;
       const appearance = readDocumentTerminalAppearance();
       const terminal = new Terminal({
         cursorBlink: true,
@@ -75,12 +76,13 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       let lastRows = 0;
 
       const syncDimensions = () => {
-        if (node.clientWidth < 16 || node.clientHeight < 16) return;
+        if (disposed || !node.isConnected || node.clientWidth < 16 || node.clientHeight < 16) return;
         try {
           fitAddon.fit();
         } catch {
           return;
         }
+        if (disposed) return;
         const cols = terminal.cols;
         const rows = terminal.rows;
         if (cols > 0 && rows > 0 && (cols !== lastCols || rows !== lastRows)) {
@@ -103,6 +105,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       syncDimensions();
 
       const dataDisposable = terminal.onData((data) => {
+        if (disposed) return;
         if (onRawInput) {
           void onRawInput(data);
         } else {
@@ -111,6 +114,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       });
 
       const unsubscribeStore = store.subscribe(() => {
+        if (disposed) return;
         const next = readSessionOutputSnapshot(store.getSnapshot(), sessionId);
         if (next.bufferVersion > 0 && next.bufferVersion !== lastBufferVersion) {
           lastBufferVersion = next.bufferVersion;
@@ -143,6 +147,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       }
 
       const applyThemeUpdate = () => {
+        if (disposed) return;
         const updated = readDocumentTerminalAppearance();
         terminal.options.theme = updated.theme;
         if (updated.fontFamily) terminal.options.fontFamily = updated.fontFamily;
@@ -152,7 +157,9 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
         typeof window.matchMedia === "function"
           ? window.matchMedia("(prefers-color-scheme: dark)")
           : null;
-      darkMediaQuery?.addEventListener("change", applyThemeUpdate);
+      if (typeof darkMediaQuery?.addEventListener === "function") {
+        darkMediaQuery.addEventListener("change", applyThemeUpdate);
+      }
 
       let classObserver: MutationObserver | null = null;
       if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
@@ -164,13 +171,18 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       }
 
       return () => {
+        disposed = true;
         unsubscribeStore();
         resizeObserver?.disconnect();
         classObserver?.disconnect();
-        darkMediaQuery?.removeEventListener("change", applyThemeUpdate);
+        if (typeof darkMediaQuery?.removeEventListener === "function") {
+          darkMediaQuery.removeEventListener("change", applyThemeUpdate);
+        }
         dataDisposable.dispose();
-        fitAddon.dispose();
         terminal.dispose();
+        if (dimLabelRef.current) {
+          dimLabelRef.current.textContent = "VT100 interactive";
+        }
       };
     },
     [fontSize, onRawInput, sessionId, store],

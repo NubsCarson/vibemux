@@ -226,6 +226,8 @@ const BOOTSTRAP_SECRET_RE = /^vbm_boot_[0-9a-f]{32}$/i;
 const CLAIM_SECRET_RE = /^vbm_claim_[0-9a-f]{32}$/i;
 const GRANT_ID_RE = /^grant_[0-9a-f]{24}$/i;
 const ENROLLMENT_ID_RE = /^enr_[0-9a-f]{24}$/i;
+const TRAILING_SLASHES_RE = /\/+$/;
+const IPV6_BRACKETS_RE = /^\[|\]$/g;
 
 /** @throws {never} */
 export function sha256TokenHash(raw: string): string {
@@ -694,7 +696,7 @@ export function buildBootstrapEndpoints(
   const endpoints: string[] = [];
   const push = (candidate: string | undefined): void => {
     if (!candidate) return;
-    const trimmed = candidate.trim().replace(/\/+$/, "");
+    const trimmed = candidate.trim().replace(TRAILING_SLASHES_RE, "");
     if (trimmed.length === 0 || seen.has(trimmed)) return;
     seen.add(trimmed);
     endpoints.push(trimmed);
@@ -711,7 +713,7 @@ export function buildBootstrapEndpoints(
 }
 
 function normalizeRemoteAddress(rawIp: string): string {
-  const cleaned = rawIp.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const cleaned = rawIp.trim().replace(IPV6_BRACKETS_RE, "").toLowerCase();
   const zoneIdx = cleaned.indexOf("%");
   const withoutZone = zoneIdx >= 0 ? cleaned.slice(0, zoneIdx) : cleaned;
   if (!withoutZone.startsWith("::ffff:")) return withoutZone;
@@ -875,6 +877,7 @@ export interface DeviceGrantStorePort {
   listDeviceGrants(): DeviceGrantRecord[];
   listActiveDeviceGrants(): DeviceGrantRecord[];
   getDeviceGrant(grantId: string): DeviceGrantRecord | undefined;
+  getDeviceGrantByTokenHash?(tokenHash: string): DeviceGrantRecord | undefined;
   touchDeviceGrantLastUsed(grantId: string, now?: number): void;
   revokeDeviceGrant(grantId: string, now?: number): DeviceGrantRecord | undefined;
   countActiveDeviceGrants(now?: number): number;
@@ -903,14 +906,31 @@ export interface DeviceGrantServiceDeps {
   readonly onChange: (kind: string) => void;
 }
 
+interface PendingClaimTokenEntry {
+  readonly token: string;
+  readonly grantId: string;
+  readonly expiresAt: number;
+}
+
 export class DeviceGrantService {
   private readonly deps: DeviceGrantServiceDeps;
-  private readonly pendingClaimTokens = new Map<string, string>();
+  private readonly pendingClaimTokens = new Map<string, PendingClaimTokenEntry>();
   private readonly grantToEnrollmentId = new Map<string, string>();
   private readonly revokeHooks = new Set<(grantId: string) => number>();
 
   constructor(deps: DeviceGrantServiceDeps) {
     this.deps = deps;
+  }
+
+  private pruneExpiredPendingClaims(now: number): void {
+    for (const [enrollmentId, entry] of this.pendingClaimTokens) {
+      if (entry.expiresAt <= now) {
+        this.pendingClaimTokens.delete(enrollmentId);
+        if (this.grantToEnrollmentId.get(entry.grantId) === enrollmentId) {
+          this.grantToEnrollmentId.delete(entry.grantId);
+        }
+      }
+    }
   }
 
   /** @throws {never} */
@@ -924,14 +944,24 @@ export class DeviceGrantService {
   /** @throws {never} */
   authenticateDeviceGrantToken(rawToken: string): Extract<ApiCallerIdentity, { readonly kind: "device_grant" }> | undefined {
     const trimmed = rawToken.trim();
-    if (trimmed.length === 0) return undefined;
-    if (trimmed.startsWith(BOOTSTRAP_SECRET_PREFIX) || trimmed.startsWith(CLAIM_SECRET_PREFIX)) {
-      return undefined;
-    }
+    if (!isDeviceGrantTokenFormat(trimmed)) return undefined;
     try {
       const now = Date.now();
-      const activeGrants = this.deps.store.listActiveDeviceGrants();
-      const matched = findActiveGrantByTokenConstantTime(activeGrants, trimmed, now);
+      let matched: DeviceGrantRecord | undefined;
+      if (this.deps.store.getDeviceGrantByTokenHash) {
+        const candidateHash = sha256TokenHash(trimmed);
+        const candidate = this.deps.store.getDeviceGrantByTokenHash(candidateHash);
+        if (
+          candidate &&
+          constantTimeHashEquals(candidate.tokenHash, candidateHash) &&
+          isDeviceGrantActive(candidate, now)
+        ) {
+          matched = candidate;
+        }
+      } else {
+        const activeGrants = this.deps.store.listActiveDeviceGrants();
+        matched = findActiveGrantByTokenConstantTime(activeGrants, trimmed, now);
+      }
       if (!matched) return undefined;
       this.deps.store.touchDeviceGrantLastUsed(matched.grantId, now);
       return {
@@ -1085,6 +1115,7 @@ export class DeviceGrantService {
 
   approvePendingEnrollment(enrollmentId: string, scopes?: unknown): EnrollmentApproveResponse {
     const now = Date.now();
+    this.pruneExpiredPendingClaims(now);
     const existing = this.deps.store.getPendingEnrollment(enrollmentId);
     if (!existing) {
       throw new DeviceGrantError(404, "ENROLLMENT_NOT_FOUND", `Pending enrollment not found: ${enrollmentId}`);
@@ -1134,7 +1165,11 @@ export class DeviceGrantService {
       }
       return { updatedEnrollment: reloaded, grantRecord: grant };
     });
-    this.pendingClaimTokens.set(enrollmentId, deviceToken);
+    this.pendingClaimTokens.set(enrollmentId, {
+      token: deviceToken,
+      grantId,
+      expiresAt: updatedEnrollment.expiresAt,
+    });
     this.grantToEnrollmentId.set(grantId, enrollmentId);
     this.deps.onChange("pair.enrollment.approve");
     return {
@@ -1146,6 +1181,7 @@ export class DeviceGrantService {
 
   denyPendingEnrollment(enrollmentId: string): EnrollmentDenyResponse {
     const now = Date.now();
+    this.pruneExpiredPendingClaims(now);
     const existing = this.deps.store.getPendingEnrollment(enrollmentId);
     if (!existing) {
       throw new DeviceGrantError(404, "ENROLLMENT_NOT_FOUND", `Pending enrollment not found: ${enrollmentId}`);
@@ -1180,6 +1216,7 @@ export class DeviceGrantService {
     },
   ): { readonly status: 200 | 201; readonly body: EnrollmentClaimResponse } {
     const now = Date.now();
+    this.pruneExpiredPendingClaims(now);
     const existing = this.deps.store.getPendingEnrollment(enrollmentId);
     if (!existing) {
       throw new DeviceGrantError(404, "ENROLLMENT_NOT_FOUND", `Enrollment not found: ${enrollmentId}`);
@@ -1230,7 +1267,8 @@ export class DeviceGrantService {
       this.grantToEnrollmentId.delete(grantId);
       throw new DeviceGrantError(403, "ENROLLMENT_DENIED", "Approved grant was revoked before claim");
     }
-    const cachedToken = this.pendingClaimTokens.get(enrollmentId);
+    const cachedEntry = this.pendingClaimTokens.get(enrollmentId);
+    const cachedToken = cachedEntry?.token;
     this.pendingClaimTokens.delete(enrollmentId);
     this.grantToEnrollmentId.delete(grantId);
     const deviceToken = cachedToken ?? generateDeviceGrantToken();

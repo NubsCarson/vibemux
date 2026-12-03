@@ -36,10 +36,16 @@ public enum DeviceGrantScope: String, Codable, Sendable, Hashable, CaseIterable,
         DeviceGrantScope.glassControl.rawValue,
     ]
 
+    private static let allowedScopeRawValues: Set<String> = Set(allCases.map(\.rawValue))
+
     public static func sanitizeRequestedScopes(_ raw: [String]) -> [String] {
-        let allowed = Set(allCases.map(\.rawValue))
-        let filtered = raw.filter { allowed.contains($0) }
-        return filtered.isEmpty ? defaultWatchOnlyScopes : Array(NSOrderedSet(array: filtered)) as? [String] ?? filtered
+        var seen = Set<String>()
+        var deduped: [String] = []
+        deduped.reserveCapacity(raw.count)
+        for scope in raw where allowedScopeRawValues.contains(scope) && seen.insert(scope).inserted {
+            deduped.append(scope)
+        }
+        return deduped.isEmpty ? defaultWatchOnlyScopes : deduped
     }
 }
 
@@ -822,7 +828,7 @@ public struct CloudPairingSigningProbe: Sendable {
               let rawData = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let rawString = String(data: rawData, encoding: .isoLatin1),
               let startRange = rawString.range(of: "<?xml"),
-              let endRange = rawString.range(of: "</plist>")
+              let endRange = rawString.range(of: "</plist>", range: startRange.upperBound ..< rawString.endIndex)
         else {
             return nil
         }
@@ -1121,24 +1127,22 @@ public final class CloudBootstrapStore: @unchecked Sendable {
         }
     }
 
-    public static func isValidBootstrapSecretFormat(_ raw: String) -> Bool {
+    private static func isValidPrefixedToken(_ raw: String, prefix: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("vbm_boot_") else { return false }
-        let suffix = trimmed.dropFirst("vbm_boot_".count)
+        guard trimmed.hasPrefix(prefix) else { return false }
+        let suffix = trimmed.dropFirst(prefix.count)
         guard suffix.count >= 16 else { return false }
         return suffix.allSatisfy { ch in
             ch.isASCII && (ch.isNumber || ("a" ... "f").contains(ch) || ("A" ... "F").contains(ch) || ch == "_" || ch == "-")
         }
     }
 
+    public static func isValidBootstrapSecretFormat(_ raw: String) -> Bool {
+        isValidPrefixedToken(raw, prefix: "vbm_boot_")
+    }
+
     public static func isValidDeviceGrantTokenFormat(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("vbm_dev_") else { return false }
-        let suffix = trimmed.dropFirst("vbm_dev_".count)
-        guard suffix.count >= 16 else { return false }
-        return suffix.allSatisfy { ch in
-            ch.isASCII && (ch.isNumber || ("a" ... "f").contains(ch) || ("A" ... "F").contains(ch) || ch == "_" || ch == "-")
-        }
+        isValidPrefixedToken(raw, prefix: "vbm_dev_")
     }
 
     /// Publishes ONLY a validated `CloudBootstrapRecord` into synchronizable iCloud Keychain.

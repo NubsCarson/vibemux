@@ -461,6 +461,25 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
+    private static let transientNSURLErrorCodes: Set<Int> = [
+        NSURLErrorCannotConnectToHost,
+        NSURLErrorNotConnectedToInternet,
+        NSURLErrorNetworkConnectionLost,
+        NSURLErrorTimedOut,
+        NSURLErrorCannotFindHost,
+        NSURLErrorDNSLookupFailed,
+        NSURLErrorDataNotAllowed,
+        NSURLErrorInternationalRoamingOff,
+    ]
+
+    private static let transientPOSIXErrorCodes: Set<Int> = [
+        Int(EHOSTUNREACH),
+        Int(ECONNREFUSED),
+        Int(ENETUNREACH),
+        Int(EHOSTDOWN),
+        Int(ETIMEDOUT),
+    ]
+
     /// True when the error represents a transient LAN / Local Network permission failure that is safe to retry.
     public static func isTransientLANError(_ error: Error) -> Bool {
         if case .transientNetworkError = (error as? DaemonClientError) {
@@ -482,32 +501,11 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
             }
         }
         let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain {
-            let transientCodes: Set<Int> = [
-                NSURLErrorCannotConnectToHost,
-                NSURLErrorNotConnectedToInternet,
-                NSURLErrorNetworkConnectionLost,
-                NSURLErrorTimedOut,
-                NSURLErrorCannotFindHost,
-                NSURLErrorDNSLookupFailed,
-                NSURLErrorDataNotAllowed,
-                NSURLErrorInternationalRoamingOff,
-            ]
-            if transientCodes.contains(nsError.code) {
-                return true
-            }
+        if nsError.domain == NSURLErrorDomain, transientNSURLErrorCodes.contains(nsError.code) {
+            return true
         }
-        if nsError.domain == NSPOSIXErrorDomain {
-            let transientPosix: Set<Int> = [
-                Int(EHOSTUNREACH),
-                Int(ECONNREFUSED),
-                Int(ENETUNREACH),
-                Int(EHOSTDOWN),
-                Int(ETIMEDOUT),
-            ]
-            if transientPosix.contains(nsError.code) {
-                return true
-            }
+        if nsError.domain == NSPOSIXErrorDomain, transientPOSIXErrorCodes.contains(nsError.code) {
+            return true
         }
         if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
             return isTransientLANError(underlying)
@@ -618,6 +616,11 @@ public actor DaemonClient {
 
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+        sseSession.finishTasksAndInvalidate()
     }
 
     public func currentConfig() -> DaemonConnectionConfig {
@@ -3051,16 +3054,22 @@ public actor DaemonClient {
         return DaemonClientError.networkError(error.localizedDescription)
     }
 
-    private func encodePathSegment(_ raw: String) -> String {
+    private static let pathSegmentAllowedCharacters: CharacterSet = {
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#")
-        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+        return allowed
+    }()
+
+    private static let strictPathSegmentAllowedCharacters: CharacterSet =
+        CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+    private func encodePathSegment(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedCharacters) ?? raw
     }
 
     /// Strict RFC-3986 unreserved percent-encoding for path segments that may contain `/` or `:` (e.g. `//:nightly`, `//packages/app:nightly`).
     public static func encodeStrictPathSegment(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+        raw.addingPercentEncoding(withAllowedCharacters: strictPathSegmentAllowedCharacters) ?? raw
     }
 
     private func encodeStrictPathSegment(_ raw: String) -> String {
@@ -3153,6 +3162,7 @@ private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { session.finishTasksAndInvalidate() }
         lock.lock()
         let status = pendingErrorStatus
         let errData = errorBody
@@ -3196,6 +3206,8 @@ private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate,
             return
         }
         finished = true
+        parser.reset()
+        errorBody.removeAll(keepingCapacity: false)
         let cont = continuation
         continuation = nil
         lock.unlock()
@@ -3211,10 +3223,13 @@ private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate,
 /// Chunked SSE stream delegate for `/api/window-glass/sessions/:id/host-events` that preserves empty
 /// delimiter lines (`\n\n`) so SSE events fire immediately with sub-millisecond latency.
 private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let lineCompactionThreshold = 16_384
+
     private let lock = NSLock()
     private let tlsPinner: HostTLSCertificatePinner
     private let jsonDecoder: JSONDecoder
     private var lineBuffer = Data()
+    private var lineReadOffset = 0
     private var sseParser = SSEParser()
     private var continuation: AsyncThrowingStream<GlassHostSSEEvent, Error>.Continuation?
     private var pendingErrorStatus: Int?
@@ -3278,12 +3293,20 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
             lock.unlock()
             return
         }
+        if lineReadOffset >= lineBuffer.count {
+            lineBuffer.removeAll(keepingCapacity: true)
+            lineReadOffset = 0
+        }
         lineBuffer.append(data)
         var eventsToYield: [GlassHostSSEEvent] = []
         let newline: UInt8 = 0x0A
-        while let nlIndex = lineBuffer.firstIndex(of: newline) {
-            let lineData = lineBuffer[lineBuffer.startIndex ..< nlIndex]
-            lineBuffer.removeSubrange(lineBuffer.startIndex ... nlIndex)
+        while lineReadOffset < lineBuffer.count {
+            let searchStart = lineBuffer.startIndex + lineReadOffset
+            guard let nlIndex = lineBuffer[searchStart ..< lineBuffer.endIndex].firstIndex(of: newline) else {
+                break
+            }
+            let lineData = lineBuffer[searchStart ..< nlIndex]
+            lineReadOffset = (nlIndex - lineBuffer.startIndex) + 1
             let line = String(decoding: lineData, as: UTF8.self)
             if let frame = sseParser.feedLine(line),
                let payloadData = frame.data.data(using: .utf8),
@@ -3291,6 +3314,13 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
             {
                 eventsToYield.append(decoded)
             }
+        }
+        if lineReadOffset >= lineBuffer.count {
+            lineBuffer.removeAll(keepingCapacity: true)
+            lineReadOffset = 0
+        } else if lineReadOffset >= Self.lineCompactionThreshold {
+            lineBuffer.removeSubrange(lineBuffer.startIndex ..< (lineBuffer.startIndex + lineReadOffset))
+            lineReadOffset = 0
         }
         let cont = continuation
         lock.unlock()
@@ -3300,6 +3330,7 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { session.finishTasksAndInvalidate() }
         lock.lock()
         let status = pendingErrorStatus
         let errData = errorBody
@@ -3311,7 +3342,7 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
         }
 
         if let status {
-            let envelope = try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: errData)
+            let envelope = try? jsonDecoder.decode(DaemonErrorEnvelope.self, from: errData)
             let message = envelope?.error ?? HTTPURLResponse.localizedString(forStatusCode: status)
             if status == 401 {
                 finish(throwing: DaemonClientError.unauthorized(message))
@@ -3373,6 +3404,9 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
             return
         }
         finished = true
+        lineBuffer.removeAll(keepingCapacity: false)
+        lineReadOffset = 0
+        errorBody.removeAll(keepingCapacity: false)
         let cont = continuation
         continuation = nil
         lock.unlock()

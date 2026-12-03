@@ -4,6 +4,10 @@ import { renderSVG, renderUnicodeCompact } from "uqr";
 import { normalizeTlsFingerprintSha256 } from "./hostTls.ts";
 import type { PairingNetworkInfo } from "./types.vibe";
 
+const TAILSCALE_IFACE_RE = /^tailscale|^ts\d/i;
+const PAIRING_CODE_INVALID_CHARS_RE = /[\s\r\n\0]/;
+const TRAILING_SLASHES_RE = /\/+$/;
+
 function isTailscaleIpv4(address: string): boolean {
   const parts = address.split(".");
   if (parts.length !== 4) return false;
@@ -58,7 +62,7 @@ export function detectPairingNetwork(
   const interfaces = networkInterfaces();
   for (const [ifaceName, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
-    const isTsName = /^tailscale|^ts\d/i.test(ifaceName);
+    const isTsName = TAILSCALE_IFACE_RE.test(ifaceName);
     for (const entry of entries) {
       if (entry.internal) continue;
       if (entry.family === "IPv4") {
@@ -182,7 +186,7 @@ function decodePairPayload(encoded: string): {
 
 function validatePairingCodeValue(rawCode: string | undefined): string {
   const code = rawCode?.trim() ?? "";
-  if (code.length === 0 || code.length > 256 || /[\s\r\n\0]/.test(code)) {
+  if (code.length === 0 || code.length > 256 || PAIRING_CODE_INVALID_CHARS_RE.test(code)) {
     throw new InvalidPairingUrlError("Pairing URL is missing a valid pairing code");
   }
   return code;
@@ -254,7 +258,7 @@ export function parsePairingUrl(rawUrl: string): ParsedPairingUrl {
 
 /** @throws {never} */
 export function buildPairingFragmentUrl(baseUrl: string, code: string, tlsFingerprintSha256?: string): string {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const cleanBase = baseUrl.replace(TRAILING_SLASHES_RE, "");
   const normalizedFp = normalizeTlsFingerprintSha256(tlsFingerprintSha256);
   const rawPayload = normalizedFp
     ? { url: cleanBase, code, tlsFingerprintSha256: normalizedFp }

@@ -1,7 +1,7 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"
 import { Alert, Button, Dialog, DialogContent, DialogTitle, cn } from "@repo/ui";
 import { type ManagedRuntime } from "effect";
-import { type Dispatch, type SetStateAction, useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import { type AppState, type ConnectionPhase, type Machine, type PanelView } from "../gen/app.effect.vibe";
 import { useMachine } from "../gen/app.react.ts";
 import { AddProjectDialog } from "./components/AddProjectDialog.tsx";
@@ -345,8 +345,8 @@ function ActivePanelView({
 
 function useKeyboardShortcutRef(
   store: ControlPlaneStore,
-  setPaletteOpen: Dispatch<SetStateAction<boolean>>,
-  setShowDiff: Dispatch<SetStateAction<boolean>>,
+  onTogglePalette: () => void,
+  onToggleDiff: () => void,
 ) {
   return useCallback(
     (node: HTMLDivElement | null) => {
@@ -356,17 +356,7 @@ function useKeyboardShortcutRef(
         const key = event.key.toLowerCase();
         if (key === "k") {
           event.preventDefault();
-          setPaletteOpen((prev) => {
-            const next = !prev;
-            if (next) {
-              const snapState = store.getSnapshot();
-              if (snapState.snapshot.connected) {
-                if (!snapState.discoveredChatsLoaded) void store.loadDiscoveredChats();
-                if (!snapState.sshHostsLoaded) void store.loadSshHosts();
-              }
-            }
-            return next;
-          });
+          onTogglePalette();
         } else if (key === "0" && !event.shiftKey) {
           event.preventDefault();
           store.openCoordinatorPanel();
@@ -383,23 +373,7 @@ function useKeyboardShortcutRef(
           store.togglePreview(targetSessionId);
         } else if (key === "d" && !event.shiftKey) {
           event.preventDefault();
-          setShowDiff((prev) => {
-            const next = !prev;
-            if (next) {
-              const snapState = store.getSnapshot();
-              if (snapState.snapshot.connected) {
-                const target = resolveActiveSession(
-                  snapState.snapshot,
-                  snapState.selectedSessionId,
-                  "",
-                );
-                if (target) {
-                  void store.loadDiffAndCheckpoints(target.id);
-                }
-              }
-            }
-            return next;
-          });
+          onToggleDiff();
         }
       };
       window.addEventListener("keydown", handleKeyDown);
@@ -407,7 +381,7 @@ function useKeyboardShortcutRef(
         window.removeEventListener("keydown", handleKeyDown);
       };
     },
-    [setPaletteOpen, setShowDiff, store],
+    [onToggleDiff, onTogglePalette, store],
   );
 }
 
@@ -523,7 +497,46 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
-  const shortcutRef = useKeyboardShortcutRef(store, setPaletteOpen, setShowDiff);
+
+  const handleTogglePaletteShortcut = useCallback(() => {
+    const next = !paletteOpen;
+    setPaletteOpen(next);
+    if (next) {
+      const snapState = store.getSnapshot();
+      if (snapState.snapshot.connected) {
+        if (!snapState.discoveredChatsLoaded) void store.loadDiscoveredChats();
+        if (!snapState.sshHostsLoaded) void store.loadSshHosts();
+      }
+    }
+  }, [paletteOpen, store]);
+
+  const handleToggleDiffShortcut = useCallback(() => {
+    const next = !showDiff;
+    setShowDiff(next);
+    if (next) {
+      const snapState = store.getSnapshot();
+      if (snapState.snapshot.connected) {
+        const target = resolveActiveSession(
+          snapState.snapshot,
+          snapState.selectedSessionId,
+          "",
+        );
+        if (target) {
+          void store.loadDiffAndCheckpoints(target.id);
+        }
+      }
+    }
+  }, [showDiff, store]);
+
+  const handleCloseDiff = useCallback(() => {
+    setShowDiff(false);
+  }, []);
+
+  const shortcutRef = useKeyboardShortcutRef(
+    store,
+    handleTogglePaletteShortcut,
+    handleToggleDiffShortcut,
+  );
 
   if (cause) {
     return (
@@ -701,7 +714,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           store={store}
           showDiff={showDiff}
           onToggleDiff={handleToggleDiff}
-          onCloseDiff={() => setShowDiff(false)}
+          onCloseDiff={handleCloseDiff}
           onOpenAddProject={() => setAddProjectOpen(true)}
           onOpenSession={handleSelectProjectSession}
           onHandoffToCoordinator={handleHandoffToCoordinator}

@@ -1,41 +1,15 @@
-import fs from "node:fs";
-import path from "node:path";
 import { DEFAULT_INIT_LUA_TEMPLATE, type VibemuxConfigResponse } from "@vibemux/daemon";
 import {
   daemonErrorResult,
   daemonRequest,
-  lstatIfPresent,
   parseBooleanFlagValue,
   parseHttpUrl,
+  readRegularFileSafe,
   resolveDaemonUrl,
 } from "../client.ts";
 import { defineCommand } from "../runner.ts";
 
 const MAX_LUA_FILE_BYTES = 128 * 1024;
-
-function readRegularLuaFile(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  const stat = lstatIfPresent(resolved);
-  if (!stat) {
-    throw new Error(`Lua config file not found: ${resolved}`);
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(`Refusing symlink or non-regular Lua config file: ${resolved}`);
-  }
-  if (stat.size > MAX_LUA_FILE_BYTES) {
-    throw new Error(`Lua config file exceeds ${String(MAX_LUA_FILE_BYTES)} bytes.`);
-  }
-  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const fdStat = fs.fstatSync(fd);
-    if (!fdStat.isFile() || fdStat.size > MAX_LUA_FILE_BYTES) {
-      throw new Error(`Lua config file failed regular-file or size validation: ${resolved}`);
-    }
-    return fs.readFileSync(fd, "utf8");
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 function formatConfigLines(res: VibemuxConfigResponse): readonly string[] {
   const { config } = res;
@@ -138,7 +112,11 @@ export const configCommand = defineCommand({
 
       if (subcommand === "init-lua") {
         if (flags.file !== undefined) {
-          const luaText = readRegularLuaFile(flags.file);
+          const luaText = readRegularFileSafe(flags.file, {
+            label: "Lua config file",
+            maxBytes: MAX_LUA_FILE_BYTES,
+            allowEmpty: true,
+          }).toString("utf8");
           const res = await daemonRequest<VibemuxConfigResponse>("PUT", "/api/config", {
             baseUrl,
             token: flags.token,

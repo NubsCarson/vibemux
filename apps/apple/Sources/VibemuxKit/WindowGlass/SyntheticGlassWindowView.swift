@@ -145,6 +145,50 @@ public struct SyntheticGlassWindowState: Sendable, Equatable {
 // MARK: - CoreGraphics -> IOSurface CVPixelBuffer Renderer (Crisp 11pt Monospace + Buttons + Echo Seq)
 
 public enum SyntheticGlassRenderer {
+    private struct CachedCTFont: @unchecked Sendable {
+        let font: CTFont
+        let ascent: CGFloat
+
+        init(name: String, size: CGFloat) {
+            let ctFont = CTFontCreateWithName(name as CFString, size, nil)
+            self.font = ctFont
+            self.ascent = CTFontGetAscent(ctFont)
+        }
+    }
+
+    private enum FontSlot {
+        static let headerBold = CachedCTFont(name: "Menlo-Bold", size: 12.5)
+        static let targetTitle = CachedCTFont(name: "Menlo-Bold", size: 13.0)
+        static let targetSubtitle = CachedCTFont(name: "Menlo-Regular", size: 11.5)
+        static let codeLine = CachedCTFont(name: "Menlo-Regular", size: 11.0)
+        static let echoMeta = CachedCTFont(name: "Menlo-Bold", size: 10.5)
+        static let echoText = CachedCTFont(name: "Menlo-Regular", size: 13.0)
+    }
+
+    private static let deviceRGBColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    private enum Palette {
+        static let backdrop = makeColor(11.0 / 255.0, 12.0 / 255.0, 14.0 / 255.0, 1.0)
+        static let surface = makeColor(17.0 / 255.0, 18.0 / 255.0, 21.0 / 255.0, 1.0)
+        static let elevated = makeColor(23.0 / 255.0, 25.0 / 255.0, 29.0 / 255.0, 1.0)
+        static let codeSurface = makeColor(14.0 / 255.0, 15.0 / 255.0, 18.0 / 255.0, 1.0)
+        static let primaryInk = makeColor(0.96, 0.96, 0.97, 1.0)
+        static let codeInk = makeColor(0.95, 0.96, 0.97, 1.0)
+        static let secondaryInk = makeColor(0.56, 0.57, 0.61, 1.0)
+        static let emerald = makeColor(0.22, 0.78, 0.52, 1.0)
+        static let emeraldBorder = makeColor(0.22, 0.78, 0.52, 0.65)
+        static let emeraldCrosshair = makeColor(0.22, 0.78, 0.52, 0.85)
+        static let hairline14 = makeColor(1.0, 1.0, 1.0, 0.14)
+        static let hairline10 = makeColor(1.0, 1.0, 1.0, 0.10)
+        static let scrollTrack = makeColor(1.0, 1.0, 1.0, 0.08)
+        static let scrollThumb = makeColor(0.92, 0.93, 0.95, 0.72)
+
+        private static func makeColor(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> CGColor {
+            CGColor(colorSpace: deviceRGBColorSpace, components: [r, g, b, a])
+                ?? CGColor(red: r, green: g, blue: b, alpha: a)
+        }
+    }
+
     public static func render(
         state: SyntheticGlassWindowState,
         codec: GlassCodec,
@@ -161,7 +205,6 @@ public enum SyntheticGlassRenderer {
 
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
 
         guard let cg = CGContext(
@@ -170,7 +213,7 @@ public enum SyntheticGlassRenderer {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: bytesPerRow,
-            space: colorSpace,
+            space: deviceRGBColorSpace,
             bitmapInfo: bitmapInfo
         ) else {
             return
@@ -181,7 +224,7 @@ public enum SyntheticGlassRenderer {
         cg.scaleBy(x: 1.0, y: -1.0)
 
         // 1. Deep Obsidian backdrop (#0B0C0E)
-        cg.setFillColor(CGColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0, alpha: 1.0))
+        cg.setFillColor(Palette.backdrop)
         cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
         // 2. Top status header bar
@@ -190,17 +233,16 @@ public enum SyntheticGlassRenderer {
             cg,
             rect: headerRect,
             radius: 10,
-            fill: CGColor(red: 17.0 / 255.0, green: 18.0 / 255.0, blue: 21.0 / 255.0, alpha: 1.0),
-            stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+            fill: Palette.surface,
+            stroke: Palette.hairline14
         )
 
         drawText(
             cg,
             "WINDOW GLASS · \(statusLabel.uppercased()) · \(codec.displayName)",
             at: CGPoint(x: headerRect.minX + 14, y: headerRect.minY + 14),
-            size: 12.5,
-            bold: true,
-            color: CGColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+            font: FontSlot.headerBold,
+            color: Palette.primaryInk
         )
 
         let seqBadgeText = "FRAME #\(state.frameSeq)   ECHO INPUT #\(state.lastInputSeq)"
@@ -208,47 +250,44 @@ public enum SyntheticGlassRenderer {
             cg,
             seqBadgeText,
             at: CGPoint(x: headerRect.maxX - 270, y: headerRect.minY + 14),
-            size: 12.5,
-            bold: true,
-            color: CGColor(red: 0.22, green: 0.78, blue: 0.52, alpha: 1)
+            font: FontSlot.headerBold,
+            color: Palette.emerald
         )
 
         // 3. Interactive Target Buttons A, B, C
-        let counts = [state.buttonACount, state.buttonBCount, state.buttonCCount]
         for (idx, target) in SyntheticGlassWindowState.targetButtons.enumerated() {
+            let count: Int = switch idx {
+            case 0: state.buttonACount
+            case 1: state.buttonBCount
+            default: state.buttonCCount
+            }
             let rect = CGRect(
                 x: target.x * w,
                 y: target.y * h,
                 width: target.width * w,
                 height: target.height * h
             )
-            let isHit = counts[idx] > 0
+            let isHit = count > 0
             fillRoundedRect(
                 cg,
                 rect: rect,
                 radius: 11,
-                fill: CGColor(red: 23.0 / 255.0, green: 25.0 / 255.0, blue: 29.0 / 255.0, alpha: 1.0),
-                stroke: isHit
-                    ? CGColor(red: 0.22, green: 0.78, blue: 0.52, alpha: 0.65)
-                    : CGColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+                fill: Palette.elevated,
+                stroke: isHit ? Palette.emeraldBorder : Palette.hairline14
             )
             drawText(
                 cg,
                 "TARGET \(target.id)",
                 at: CGPoint(x: rect.minX + 16, y: rect.minY + 12),
-                size: 13,
-                bold: true,
-                color: CGColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+                font: FontSlot.targetTitle,
+                color: Palette.primaryInk
             )
             drawText(
                 cg,
-                "Clicks: \(counts[idx])",
+                "Clicks: \(count)",
                 at: CGPoint(x: rect.minX + 16, y: rect.minY + 34),
-                size: 11.5,
-                bold: false,
-                color: isHit
-                    ? CGColor(red: 0.22, green: 0.78, blue: 0.52, alpha: 1)
-                    : CGColor(red: 0.56, green: 0.57, blue: 0.61, alpha: 1)
+                font: FontSlot.targetSubtitle,
+                color: isHit ? Palette.emerald : Palette.secondaryInk
             )
         }
 
@@ -258,8 +297,8 @@ public enum SyntheticGlassRenderer {
             cg,
             rect: codeRect,
             radius: 11,
-            fill: CGColor(red: 14.0 / 255.0, green: 15.0 / 255.0, blue: 18.0 / 255.0, alpha: 1.0),
-            stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.10)
+            fill: Palette.codeSurface,
+            stroke: Palette.hairline10
         )
 
         let lineHeight: CGFloat = 17.5
@@ -279,11 +318,8 @@ public enum SyntheticGlassRenderer {
                 cg,
                 line,
                 at: CGPoint(x: codeRect.minX + 14, y: codeRect.minY + 12 + CGFloat(row) * lineHeight),
-                size: 11.0,
-                bold: false,
-                color: isComment
-                    ? CGColor(red: 0.56, green: 0.57, blue: 0.61, alpha: 1)
-                    : CGColor(red: 0.95, green: 0.96, blue: 0.97, alpha: 1)
+                font: FontSlot.codeLine,
+                color: isComment ? Palette.secondaryInk : Palette.codeInk
             )
         }
         cg.restoreGState()
@@ -294,7 +330,7 @@ public enum SyntheticGlassRenderer {
             cg,
             rect: trackRect,
             radius: 2.5,
-            fill: CGColor(red: 1, green: 1, blue: 1, alpha: 0.08),
+            fill: Palette.scrollTrack,
             stroke: nil
         )
         let thumbHeight = max(24, trackRect.height * 0.28)
@@ -303,7 +339,7 @@ public enum SyntheticGlassRenderer {
             cg,
             rect: CGRect(x: trackRect.minX, y: thumbY, width: trackRect.width, height: thumbHeight),
             radius: 2.5,
-            fill: CGColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 0.72),
+            fill: Palette.scrollThumb,
             stroke: nil
         )
 
@@ -313,31 +349,29 @@ public enum SyntheticGlassRenderer {
             cg,
             rect: echoRect,
             radius: 11,
-            fill: CGColor(red: 17.0 / 255.0, green: 18.0 / 255.0, blue: 21.0 / 255.0, alpha: 1.0),
-            stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+            fill: Palette.surface,
+            stroke: Palette.hairline14
         )
         drawText(
             cg,
             "TEXT ECHO (\(state.textEventCount))   ·   SCROLL \(Int(state.scrollOffset))/1000   ·   \(state.lastActionSummary)",
             at: CGPoint(x: echoRect.minX + 14, y: echoRect.minY + 12),
-            size: 10.5,
-            bold: true,
-            color: CGColor(red: 0.56, green: 0.57, blue: 0.61, alpha: 1)
+            font: FontSlot.echoMeta,
+            color: Palette.secondaryInk
         )
         drawText(
             cg,
             "> \(state.echoedText)_",
             at: CGPoint(x: echoRect.minX + 14, y: echoRect.minY + 36),
-            size: 13.0,
-            bold: false,
-            color: CGColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+            font: FontSlot.echoText,
+            color: Palette.primaryInk
         )
 
         // 6. Subtle tap crosshair when a click landed
         if let click = state.lastClickNorm {
             let cx = click.x * w
             let cy = click.y * h
-            cg.setStrokeColor(CGColor(red: 0.22, green: 0.78, blue: 0.52, alpha: 0.85))
+            cg.setStrokeColor(Palette.emeraldCrosshair)
             cg.setLineWidth(1.5)
             cg.strokeEllipse(in: CGRect(x: cx - 7, y: cy - 7, width: 14, height: 14))
         }
@@ -366,14 +400,11 @@ public enum SyntheticGlassRenderer {
         _ cg: CGContext,
         _ text: String,
         at point: CGPoint,
-        size: CGFloat,
-        bold: Bool,
+        font: CachedCTFont,
         color: CGColor
     ) {
-        let fontName: CFString = (bold ? "Menlo-Bold" : "Menlo-Regular") as CFString
-        let ctFont = CTFontCreateWithName(fontName, size, nil)
         let attrs: [CFString: Any] = [
-            kCTFontAttributeName: ctFont,
+            kCTFontAttributeName: font.font,
             kCTForegroundColorAttributeName: color,
         ]
         guard let attrString = CFAttributedStringCreate(
@@ -386,7 +417,7 @@ public enum SyntheticGlassRenderer {
         let line = CTLineCreateWithAttributedString(attrString)
         cg.saveGState()
         cg.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
-        cg.textPosition = CGPoint(x: point.x, y: point.y + CTFontGetAscent(ctFont))
+        cg.textPosition = CGPoint(x: point.x, y: point.y + font.ascent)
         CTLineDraw(line, cg)
         cg.restoreGState()
     }
@@ -486,6 +517,7 @@ public final class SyntheticGlassHostController {
     private var frameLoopTask: Task<Void, Never>?
     private var pacing = GlassFramePacingState()
     private var wakeContinuation: CheckedContinuation<Void, Never>?
+    private var wakeToken: UInt64 = 0
     private var recentActiveFrameTimesNs: [UInt64] = []
     private weak var boundStore: VibemuxStore?
 
@@ -518,13 +550,20 @@ public final class SyntheticGlassHostController {
         }
     }
 
-    private func signalPublisherDirty(forceKeyframe: Bool = false) {
-        pacing.markDirty(echoInputSeq: state.lastInputSeq, forceKeyframe: forceKeyframe)
-        coalescedFrames = pacing.coalescedFrames
+    private func resumeWakeContinuation(matchingToken expectedToken: UInt64? = nil) {
+        if let expectedToken, expectedToken != wakeToken {
+            return
+        }
         if let wake = wakeContinuation {
             wakeContinuation = nil
             wake.resume()
         }
+    }
+
+    private func signalPublisherDirty(forceKeyframe: Bool = false) {
+        pacing.markDirty(echoInputSeq: state.lastInputSeq, forceKeyframe: forceKeyframe)
+        coalescedFrames = pacing.coalescedFrames
+        resumeWakeContinuation()
     }
 
     public func startSharing(store: VibemuxStore) async {
@@ -534,6 +573,7 @@ public final class SyntheticGlassHostController {
         boundStore = store
         defer { isStarting = false }
 
+        var createdEncoder: WindowGlassHardwareEncoder?
         do {
             let width = SyntheticGlassWindowState.defaultWidthPx
             let height = SyntheticGlassWindowState.defaultHeightPx
@@ -544,6 +584,7 @@ public final class SyntheticGlassHostController {
                 height: height,
                 targetFps: 60
             )
+            createdEncoder = enc
             let req = GlassCreateSessionRequest(
                 windowId: windowId,
                 windowInstanceId: windowInstanceId,
@@ -586,6 +627,7 @@ public final class SyntheticGlassHostController {
             startHostEventsLoop(store: store, sessionId: created.session.sessionId, hostSecret: created.hostSecret)
             startSerializedPublisherLoop()
         } catch {
+            createdEncoder?.invalidate()
             statusMessage = error.localizedDescription
             store.showBanner(.error, "Window Glass start failed: \(error.localizedDescription)")
         }
@@ -597,10 +639,7 @@ public final class SyntheticGlassHostController {
         let store = boundStore
 
         isSharing = false
-        if let wake = wakeContinuation {
-            wakeContinuation = nil
-            wake.resume()
-        }
+        resumeWakeContinuation()
         frameLoopTask?.cancel()
         frameLoopTask = nil
         hostEventsTask?.cancel()
@@ -641,6 +680,13 @@ public final class SyntheticGlassHostController {
 
     public func handleLocalInteraction(_ event: GlassInputEvent) {
         state.apply(input: event, inputSeq: state.lastInputSeq)
+        signalPublisherDirty(forceKeyframe: false)
+    }
+
+    public func setLocalScrollOffset(_ offset: Double) {
+        let clamped = min(max(offset, 0.0), 1000.0)
+        guard clamped != state.scrollOffset else { return }
+        state.scrollOffset = clamped
         signalPublisherDirty(forceKeyframe: false)
     }
 
@@ -814,21 +860,31 @@ public final class SyntheticGlassHostController {
     }
 
     private func waitUntilWakeOr(deadline: ContinuousClock.Instant, clock: ContinuousClock) async {
-        guard !pacing.dirty, !pacing.pendingKeyframe, isSharing else { return }
+        guard !pacing.dirty, !pacing.pendingKeyframe, isSharing, !Task.isCancelled else { return }
+        wakeToken &+= 1
+        let token = wakeToken
         let timerTask = Task { [weak self] in
-            try? await clock.sleep(until: deadline)
+            do {
+                try await clock.sleep(until: deadline)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                if let wake = self?.wakeContinuation {
-                    self?.wakeContinuation = nil
-                    wake.resume()
-                }
+                self?.resumeWakeContinuation(matchingToken: token)
             }
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if pacing.dirty || pacing.pendingKeyframe || !isSharing || Task.isCancelled {
-                continuation.resume()
-            } else {
-                wakeContinuation = continuation
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if pacing.dirty || pacing.pendingKeyframe || !isSharing || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    wakeContinuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeWakeContinuation(matchingToken: token)
             }
         }
         timerTask.cancel()
@@ -908,6 +964,28 @@ public enum WindowGlassHostMode: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+private final class WeakNSWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct HostWindowAccessor: NSViewRepresentable {
+    let box: WeakNSWindowBox
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { [weak view] in
+            box.window = view?.window
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window, box.window !== window {
+            box.window = window
+        }
+    }
+}
+
 public struct SyntheticGlassWindowView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
@@ -915,6 +993,7 @@ public struct SyntheticGlassWindowView: View {
     @State private var host = SyntheticGlassHostController()
     @State private var externalHost = ExternalWindowGlassHostController()
     @State private var localInputDraft = ""
+    @State private var hostWindowBox = WeakNSWindowBox()
 
     public init(store: VibemuxStore) {
         self.store = store
@@ -936,15 +1015,34 @@ public struct SyntheticGlassWindowView: View {
             }
         }
         .background(VibemuxTheme.obsidianCanvas)
+        .background(HostWindowAccessor(box: hostWindowBox).frame(width: 0, height: 0))
         .frame(minWidth: 780, minHeight: 560)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if let ownWindow = hostWindowBox.window,
+               let activeWindow = note.object as? NSWindow,
+               activeWindow !== ownWindow
+            {
+                return
+            }
             host.windowFocused = true
-            Task { await host.pushSafetyState() }
-            externalHost.refreshPermissions()
+            if host.isSharing {
+                Task { await host.pushSafetyState() }
+            }
+            if hostMode == .externalWindow {
+                externalHost.refreshPermissions()
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if let ownWindow = hostWindowBox.window,
+               let resignedWindow = note.object as? NSWindow,
+               resignedWindow !== ownWindow
+            {
+                return
+            }
             host.windowFocused = false
-            Task { await host.pushSafetyState() }
+            if host.isSharing {
+                Task { await host.pushSafetyState() }
+            }
         }
         .onChange(of: hostMode) { _, next in
             if next == .externalWindow {
@@ -1358,7 +1456,8 @@ public struct SyntheticGlassWindowView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    let startIndex = Int(((host.state.scrollOffset / 1000.0) * 10.0).rounded())
+                    let maxStart = max(0, SyntheticGlassWindowState.sampleCodeLines.count - 12)
+                    let startIndex = Int(((host.state.scrollOffset / 1000.0) * Double(maxStart)).rounded())
                     let slice = SyntheticGlassWindowState.sampleCodeLines.dropFirst(startIndex).prefix(12)
                     ForEach(Array(slice.enumerated()), id: \.offset) { _, line in
                         Text(line)
@@ -1379,7 +1478,13 @@ public struct SyntheticGlassWindowView: View {
                     Text("Scroll Offset: \(Int(host.state.scrollOffset))/1000")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Slider(value: $host.state.scrollOffset, in: 0 ... 1000)
+                    Slider(
+                        value: Binding(
+                            get: { host.state.scrollOffset },
+                            set: { host.setLocalScrollOffset($0) }
+                        ),
+                        in: 0 ... 1000
+                    )
                 }
             }
             .padding(12)

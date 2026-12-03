@@ -638,75 +638,91 @@ public enum GlassBinaryFrameCodec {
         }
 
         var data = Data(capacity: GlassFrameHeader.headerByteCount + payloadCount)
-        data.append(contentsOf: GlassFrameHeader.magicBytes) // 0..3
-        data.append(packet.header.version)                    // 4
-        data.append(packet.header.flags.rawValue)             // 5
-        data.append(packet.header.codec.wireId)               // 6
-        data.append(0)                                        // 7 (reserved)
-        appendUInt32BE(&data, packet.header.frameSeq)         // 8..11
-        appendUInt32BE(&data, packet.header.echoInputSeq)     // 12..15
-        appendUInt64BE(&data, packet.header.captureMs)        // 16..23
-        appendUInt32BE(&data, packet.header.encodeUs)         // 24..27
-        appendUInt32BE(&data, packet.header.serverRelayUs)    // 28..31
-        appendUInt32BE(&data, packet.header.widthPx)          // 32..35
-        appendUInt32BE(&data, packet.header.heightPx)         // 36..39
-        appendUInt32BE(&data, payloadLen)                     // 40..43
-        appendUInt32BE(&data, packet.header.controlEpoch)     // 44..47
-        data.append(packet.payload)                           // 48..
+        var headerBytes = [UInt8](repeating: 0, count: GlassFrameHeader.headerByteCount)
+        headerBytes[0] = GlassFrameHeader.magicBytes[0]
+        headerBytes[1] = GlassFrameHeader.magicBytes[1]
+        headerBytes[2] = GlassFrameHeader.magicBytes[2]
+        headerBytes[3] = GlassFrameHeader.magicBytes[3]
+        headerBytes[4] = packet.header.version
+        headerBytes[5] = packet.header.flags.rawValue
+        headerBytes[6] = packet.header.codec.wireId
+        headerBytes[7] = 0
+        writeUInt32BE(&headerBytes, offset: 8, packet.header.frameSeq)
+        writeUInt32BE(&headerBytes, offset: 12, packet.header.echoInputSeq)
+        writeUInt64BE(&headerBytes, offset: 16, packet.header.captureMs)
+        writeUInt32BE(&headerBytes, offset: 24, packet.header.encodeUs)
+        writeUInt32BE(&headerBytes, offset: 28, packet.header.serverRelayUs)
+        writeUInt32BE(&headerBytes, offset: 32, packet.header.widthPx)
+        writeUInt32BE(&headerBytes, offset: 36, packet.header.heightPx)
+        writeUInt32BE(&headerBytes, offset: 40, payloadLen)
+        writeUInt32BE(&headerBytes, offset: 44, packet.header.controlEpoch)
+        data.append(contentsOf: headerBytes)
+        data.append(packet.payload)
         return data
     }
 
     public static func decodeHeader(_ data: Data) throws -> GlassFrameHeader {
-        guard data.count >= GlassFrameHeader.headerByteCount else {
-            throw GlassBinaryCodecError.truncatedHeader(actualBytes: data.count)
-        }
-        let base = data.startIndex
-        guard data[base] == GlassFrameHeader.magicBytes[0],
-              data[base + 1] == GlassFrameHeader.magicBytes[1],
-              data[base + 2] == GlassFrameHeader.magicBytes[2],
-              data[base + 3] == GlassFrameHeader.magicBytes[3]
-        else {
-            throw GlassBinaryCodecError.invalidMagic
+        try decodeHeader(data, at: 0)
+    }
+
+    public static func decodeHeader(_ data: Data, at relativeOffset: Int) throws -> GlassFrameHeader {
+        let available = max(0, data.count - relativeOffset)
+        guard relativeOffset >= 0, available >= GlassFrameHeader.headerByteCount else {
+            throw GlassBinaryCodecError.truncatedHeader(actualBytes: available)
         }
 
-        let version = data[base + 4]
-        guard version == GlassFrameHeader.currentVersion else {
-            throw GlassBinaryCodecError.unsupportedVersion(version)
-        }
-        let flags = GlassFrameFlags(rawValue: data[base + 5])
-        let codecRaw = data[base + 6]
-        guard let codec = GlassCodec(wireId: codecRaw) else {
-            throw GlassBinaryCodecError.unknownCodec(codecRaw)
-        }
+        return try data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                throw GlassBinaryCodecError.truncatedHeader(actualBytes: 0)
+            }
+            let ptr = base.advanced(by: relativeOffset)
+            guard ptr[0] == GlassFrameHeader.magicBytes[0],
+                  ptr[1] == GlassFrameHeader.magicBytes[1],
+                  ptr[2] == GlassFrameHeader.magicBytes[2],
+                  ptr[3] == GlassFrameHeader.magicBytes[3]
+            else {
+                throw GlassBinaryCodecError.invalidMagic
+            }
 
-        let frameSeq = readUInt32BE(data, offset: 8)
-        let echoInputSeq = readUInt32BE(data, offset: 12)
-        let captureMs = readUInt64BE(data, offset: 16)
-        let encodeUs = readUInt32BE(data, offset: 24)
-        let serverRelayUs = readUInt32BE(data, offset: 28)
-        let widthPx = readUInt32BE(data, offset: 32)
-        let heightPx = readUInt32BE(data, offset: 36)
-        let payloadLen = readUInt32BE(data, offset: 40)
-        let controlEpoch = readUInt32BE(data, offset: 44)
+            let version = ptr[4]
+            guard version == GlassFrameHeader.currentVersion else {
+                throw GlassBinaryCodecError.unsupportedVersion(version)
+            }
+            let flags = GlassFrameFlags(rawValue: ptr[5])
+            let codecRaw = ptr[6]
+            guard let codec = GlassCodec(wireId: codecRaw) else {
+                throw GlassBinaryCodecError.unknownCodec(codecRaw)
+            }
 
-        guard payloadLen <= GlassFrameHeader.maxPayloadBytes else {
-            throw GlassBinaryCodecError.payloadTooLarge(payloadLen)
+            let frameSeq = readUInt32BE(ptr, offset: 8)
+            let echoInputSeq = readUInt32BE(ptr, offset: 12)
+            let captureMs = readUInt64BE(ptr, offset: 16)
+            let encodeUs = readUInt32BE(ptr, offset: 24)
+            let serverRelayUs = readUInt32BE(ptr, offset: 28)
+            let widthPx = readUInt32BE(ptr, offset: 32)
+            let heightPx = readUInt32BE(ptr, offset: 36)
+            let payloadLen = readUInt32BE(ptr, offset: 40)
+            let controlEpoch = readUInt32BE(ptr, offset: 44)
+
+            guard payloadLen <= GlassFrameHeader.maxPayloadBytes else {
+                throw GlassBinaryCodecError.payloadTooLarge(payloadLen)
+            }
+
+            return GlassFrameHeader(
+                version: version,
+                flags: flags,
+                codec: codec,
+                frameSeq: frameSeq,
+                echoInputSeq: echoInputSeq,
+                captureMs: captureMs,
+                encodeUs: encodeUs,
+                serverRelayUs: serverRelayUs,
+                widthPx: widthPx,
+                heightPx: heightPx,
+                payloadLen: payloadLen,
+                controlEpoch: controlEpoch
+            )
         }
-
-        return GlassFrameHeader(
-            version: version,
-            flags: flags,
-            codec: codec,
-            frameSeq: frameSeq,
-            echoInputSeq: echoInputSeq,
-            captureMs: captureMs,
-            encodeUs: encodeUs,
-            serverRelayUs: serverRelayUs,
-            widthPx: widthPx,
-            heightPx: heightPx,
-            payloadLen: payloadLen,
-            controlEpoch: controlEpoch
-        )
     }
 
     public static func decode(_ data: Data) throws -> GlassFramePacket {
@@ -723,59 +739,88 @@ public enum GlassBinaryFrameCodec {
         return GlassFramePacket(header: header, payload: Data(data[payloadStart ..< payloadEnd]))
     }
 
-    private static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
-        var big = value.bigEndian
-        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    private static func writeUInt32BE(_ bytes: inout [UInt8], offset: Int, _ value: UInt32) {
+        bytes[offset] = UInt8((value >> 24) & 0xFF)
+        bytes[offset + 1] = UInt8((value >> 16) & 0xFF)
+        bytes[offset + 2] = UInt8((value >> 8) & 0xFF)
+        bytes[offset + 3] = UInt8(value & 0xFF)
     }
 
-    private static func appendUInt64BE(_ data: inout Data, _ value: UInt64) {
-        var big = value.bigEndian
-        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    private static func writeUInt64BE(_ bytes: inout [UInt8], offset: Int, _ value: UInt64) {
+        writeUInt32BE(&bytes, offset: offset, UInt32(truncatingIfNeeded: value >> 32))
+        writeUInt32BE(&bytes, offset: offset + 4, UInt32(truncatingIfNeeded: value))
     }
 
-    private static func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {
-        let idx = data.startIndex + offset
-        let b0 = UInt32(data[idx]) << 24
-        let b1 = UInt32(data[idx + 1]) << 16
-        let b2 = UInt32(data[idx + 2]) << 8
-        let b3 = UInt32(data[idx + 3])
+    private static func readUInt32BE(_ ptr: UnsafePointer<UInt8>, offset: Int) -> UInt32 {
+        let b0 = UInt32(ptr[offset]) << 24
+        let b1 = UInt32(ptr[offset + 1]) << 16
+        let b2 = UInt32(ptr[offset + 2]) << 8
+        let b3 = UInt32(ptr[offset + 3])
         return b0 | b1 | b2 | b3
     }
 
-    private static func readUInt64BE(_ data: Data, offset: Int) -> UInt64 {
-        let hi = UInt64(readUInt32BE(data, offset: offset))
-        let lo = UInt64(readUInt32BE(data, offset: offset + 4))
+    private static func readUInt64BE(_ ptr: UnsafePointer<UInt8>, offset: Int) -> UInt64 {
+        let hi = UInt64(readUInt32BE(ptr, offset: offset))
+        let lo = UInt64(readUInt32BE(ptr, offset: offset + 4))
         return (hi << 32) | lo
     }
 }
 
 /// Incremental streaming parser for continuous `application/vnd.vibemux.window-glass+vgls` byte streams.
+/// Uses an amortized O(1) read cursor (`readOffset`) that compacts only when
+/// `readOffset >= 65536 || readOffset >= buffer.count` to avoid O(N²) front-shifts at 60fps.
 public struct GlassBinaryStreamParser: Sendable {
+    public static let compactionThreshold = 65_536
+
     private var buffer = Data()
+    private var readOffset = 0
 
     public init() {}
 
-    public mutating func append(_ chunk: Data) throws -> [GlassFramePacket] {
-        buffer.append(chunk)
-        var packets: [GlassFramePacket] = []
+    public var bufferedUnreadBytes: Int {
+        max(0, buffer.count - readOffset)
+    }
 
-        while buffer.count >= GlassFrameHeader.headerByteCount {
-            let header = try GlassBinaryFrameCodec.decodeHeader(buffer)
+    public mutating func append(_ chunk: Data) throws -> [GlassFramePacket] {
+        if !chunk.isEmpty {
+            if readOffset >= buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                readOffset = 0
+            }
+            buffer.append(chunk)
+        }
+
+        var packets: [GlassFramePacket] = []
+        defer { compactIfNeeded() }
+
+        while buffer.count - readOffset >= GlassFrameHeader.headerByteCount {
+            let header = try GlassBinaryFrameCodec.decodeHeader(buffer, at: readOffset)
             let totalLen = GlassFrameHeader.headerByteCount + Int(header.payloadLen)
-            guard buffer.count >= totalLen else {
+            guard buffer.count - readOffset >= totalLen else {
                 break
             }
-            let payloadStart = buffer.startIndex + GlassFrameHeader.headerByteCount
-            let payloadEnd = buffer.startIndex + totalLen
+            let payloadStart = buffer.startIndex + readOffset + GlassFrameHeader.headerByteCount
+            let payloadEnd = payloadStart + Int(header.payloadLen)
             let payload = Data(buffer[payloadStart ..< payloadEnd])
             packets.append(GlassFramePacket(header: header, payload: payload))
-            buffer.removeSubrange(buffer.startIndex ..< payloadEnd)
+            readOffset += totalLen
         }
         return packets
     }
 
     public mutating func reset() {
         buffer.removeAll(keepingCapacity: true)
+        readOffset = 0
+    }
+
+    private mutating func compactIfNeeded() {
+        if readOffset >= buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+        } else if readOffset >= Self.compactionThreshold {
+            buffer.removeSubrange(buffer.startIndex ..< (buffer.startIndex + readOffset))
+            readOffset = 0
+        }
     }
 }
 

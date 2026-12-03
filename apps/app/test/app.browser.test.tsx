@@ -487,6 +487,8 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
     createPairing: (baseUrl) => {
       pairingBaseUrlCalls.push(baseUrl);
       const resolvedBaseUrl = baseUrl ?? "http://100.64.0.9:4390";
+      const isTlsOverride = resolvedBaseUrl.startsWith("https://");
+      const tlsFp = "A1B2C3D4E5F60123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123";
       return Promise.resolve({
         ok: true,
         pairing: {
@@ -496,11 +498,27 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
           expiresAt: 1700000300000,
           qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>',
           qrAscii: "##",
+          ...(isTlsOverride ? { tlsFingerprintSha256: tlsFp } : {}),
           network: {
-            preferredKind: "tailscale",
+            preferredKind: isTlsOverride ? "lan" : "tailscale",
             baseUrl: resolvedBaseUrl,
-            tailscaleIp: "100.64.0.9",
-            loopbackUrl: "http://127.0.0.1:4390",
+            ...(isTlsOverride ? { lanIp: "192.168.1.42" } : { tailscaleIp: "100.64.0.9" }),
+            loopbackUrl: isTlsOverride ? "https://127.0.0.1:4390" : "http://127.0.0.1:4390",
+            ...(isTlsOverride
+              ? {
+                  tls: true,
+                  tlsFingerprintSha256: tlsFp,
+                  lanPosture: {
+                    lanIp: "192.168.1.42",
+                    vpnTunnelInterfaces: ["utun5"],
+                    vpnActive: true,
+                    directLanReachableHint: true,
+                    tlsEnabled: true,
+                    mode: "tls_lan_with_vpn" as const,
+                    summary: "TLS Cert-Pinned (Mullvad-Friendly LAN)",
+                  },
+                }
+              : {}),
           },
         },
       });
@@ -623,6 +641,7 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
     expect.stringContaining("data:image/svg+xml;charset=utf-8,"),
   );
   await expect.element(page.getByText("tailscale")).toBeVisible();
+  await expect.element(page.getByText("TLS Cert-Pinned")).not.toBeInTheDocument();
   const baseUrlInput = page.getByLabelText("Base URL override (optional)");
   await expect.element(baseUrlInput).toHaveAttribute("placeholder", "Auto-detect Tailscale / LAN URL");
   await expect.element(baseUrlInput).toHaveValue("");
@@ -633,10 +652,28 @@ it("renders live Workspace ANSI stream, diff/checkpoints, prompt queue, Quotas, 
   await userEvent.click(page.getByRole("button", { name: "Generate QR" }));
   expect(pairingBaseUrlCalls).toEqual([undefined, undefined, "http://100.64.0.88:4390"]);
   await expect.element(page.getByText("http://100.64.0.88:4390").first()).toBeVisible();
+  await userEvent.clear(baseUrlInput);
+  await userEvent.type(baseUrlInput, "https://192.168.1.42:4390");
+  await userEvent.click(page.getByRole("button", { name: "Generate QR" }));
+  expect(pairingBaseUrlCalls).toEqual([
+    undefined,
+    undefined,
+    "http://100.64.0.88:4390",
+    "https://192.168.1.42:4390",
+  ]);
+  await expect.element(page.getByText("TLS Cert-Pinned")).toBeVisible();
+  await expect.element(page.getByText("Mullvad-Friendly LAN")).toBeVisible();
+  await expect.element(page.getByText("SHA-256 A1B2:C3D4:E5F6:0123…")).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "Done" }));
   await userEvent.click(page.getByRole("button", { name: "Pair Mobile" }));
   await expect.element(page.getByRole("img", { name: "Mobile pairing QR code" })).toBeVisible();
-  expect(pairingBaseUrlCalls).toEqual([undefined, undefined, "http://100.64.0.88:4390", undefined]);
+  expect(pairingBaseUrlCalls).toEqual([
+    undefined,
+    undefined,
+    "http://100.64.0.88:4390",
+    "https://192.168.1.42:4390",
+    undefined,
+  ]);
   await userEvent.click(page.getByRole("button", { name: "Done" }));
 
   await userEvent.click(page.getByRole("button", { name: "Quotas" }));
@@ -1300,6 +1337,14 @@ it("switches Clean | Raw | Terminal with real xterm.js VT100 input/resize, colla
 
   await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
   await expect.element(page.getByRole("log", { name: "Session terminal output" })).toBeVisible();
+  await expect.poll(() => document.querySelector(".xterm") === null).toBe(true);
+
+  await userEvent.click(page.getByRole("button", { name: "Terminal", exact: true }));
+  await expect.element(page.getByRole("region", { name: "Interactive VT100 terminal" })).toBeVisible();
+  await expect.poll(() => document.querySelector(".xterm") !== null).toBe(true);
+  await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
+  await expect.element(page.getByRole("log", { name: "Session terminal output" })).toBeVisible();
+  await expect.poll(() => document.querySelector(".xterm") === null).toBe(true);
 
   await userEvent.click(page.getByRole("button", { name: "Split", exact: true }));
   await expect.element(page.getByRole("region", { name: "Primary workspace pane" })).toBeVisible();

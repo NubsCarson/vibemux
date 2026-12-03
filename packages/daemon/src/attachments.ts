@@ -440,7 +440,13 @@ function openVerifiedAttachmentFd(dataDir: string, record: AttachmentRecord): { 
       message: `Attachment "${record.id}" could not be opened`,
     });
   }
-  const fdStat = fstatSync(fd);
+  let fdStat: ReturnType<typeof fstatSync>;
+  try {
+    fdStat = fstatSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
   const maxBytes = getMaxAttachmentBytes(record.mimeType);
   if (!fdStat.isFile() || fdStat.size > maxBytes) {
     closeSync(fd);

@@ -269,6 +269,7 @@ public struct AccountReauthSheetView: View {
     @State private var showClearConfirmation = false
     @State private var copiedDeviceCode = false
     @State private var copiedOfficialURL = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var didAutoVerifyRunId: String?
 
     public init(store: VibemuxStore, accountId: String) {
@@ -337,7 +338,7 @@ public struct AccountReauthSheetView: View {
         VStack(spacing: 0) {
             #if os(macOS)
             macHeader
-            Divider().opacity(0.32)
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             #endif
 
             VStack(spacing: 12) {
@@ -416,6 +417,10 @@ public struct AccountReauthSheetView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Removes local cookies, SSO sessions, and storage for \(profile.label) (\(shortUUID)) only. Other accounts are untouched.")
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
 
@@ -599,23 +604,35 @@ public struct AccountReauthSheetView: View {
                         openURL(target)
                     }
                 } label: {
+                    #if os(iOS)
+                    Image(systemName: "safari")
+                        .font(.system(size: 12, weight: .medium))
+                    #else
                     Label("Browser", systemImage: "safari")
                         .font(.system(size: 11.5, weight: .medium))
+                    #endif
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(currentValidatedURL == nil)
+                .accessibilityLabel("Open in System Browser")
                 .help("Open in System Browser")
 
                 Button(role: .destructive) {
                     showClearConfirmation = true
                 } label: {
+                    #if os(iOS)
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .medium))
+                    #else
                     Label("Clear Profile", systemImage: "trash")
                         .font(.system(size: 11.5, weight: .medium))
+                    #endif
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isClearingProfile)
+                .accessibilityLabel("Clear Profile")
                 .accessibilityIdentifier("account.reauth.clearProfile")
             }
 
@@ -723,11 +740,7 @@ public struct AccountReauthSheetView: View {
                         Button(copiedOfficialURL ? "Copied" : "Copy") {
                             if let url = profile.validatedOfficialLoginURL {
                                 PlatformClipboard.copy(url.absoluteString)
-                                copiedOfficialURL = true
-                                Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    copiedOfficialURL = false
-                                }
+                                scheduleCopyFeedback(isDeviceCode: false)
                             }
                         }
                         .buttonStyle(.bordered)
@@ -736,60 +749,67 @@ public struct AccountReauthSheetView: View {
                     .padding(10)
                     .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    HStack(spacing: 6) {
-                        Text("Allowed hosts:")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
-                            Text(host)
-                                .font(.system(size: 10.5, design: .monospaced))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("Allowed hosts:")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                .fixedSize()
+                            ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
+                                Text(host)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                    .fixedSize()
+                            }
                         }
                     }
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        if let url = activeRun?.validatedDetectedAuthURL(allowedHosts: allowedHosts) ?? profile.validatedOfficialLoginURL {
-                            openURL(url)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        Button {
+                            if let url = activeRun?.validatedDetectedAuthURL(allowedHosts: allowedHosts) ?? profile.validatedOfficialLoginURL {
+                                openURL(url)
+                            }
+                        } label: {
+                            Label("Open Official Login", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
                         }
-                    } label: {
-                        Label("Open Official Login", systemImage: "arrow.up.right.square")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .vibemuxGlassButtonStyle(prominent: true)
-                    .disabled(profile.validatedOfficialLoginURL == nil)
-                    .accessibilityIdentifier("account.reauth.openSystemBrowser")
+                        .vibemuxGlassButtonStyle(prominent: true)
+                        .disabled(profile.validatedOfficialLoginURL == nil)
+                        .accessibilityIdentifier("account.reauth.openSystemBrowser")
 
-                    Button {
-                        Task {
-                            if let res = await store.startAccountReauth(accountId: accountId, method: .systemBrowser) {
-                                activeRunOverride = res.run ?? res.profile.activeReauth
-                                if let detected = res.run?.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
-                                    openURL(detected)
+                        Button {
+                            Task {
+                                if let res = await store.startAccountReauth(accountId: accountId, method: .systemBrowser) {
+                                    activeRunOverride = res.run ?? res.profile.activeReauth
+                                    if let detected = res.run?.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
+                                        openURL(detected)
+                                    }
                                 }
                             }
+                        } label: {
+                            Label("Start Mac CLI Callback", systemImage: "terminal")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
                         }
-                    } label: {
-                        Label("Start Mac CLI Callback", systemImage: "terminal")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isBusy || isPollingActiveRun)
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy || isPollingActiveRun)
 
-                    Spacer()
-
-                    Button {
-                        Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-                    } label: {
-                        Label("Verify Status", systemImage: "checkmark.shield")
-                            .font(.system(size: 12, weight: .medium))
+                        Button {
+                            Task { _ = await store.verifyAccountAuth(accountId: accountId) }
+                        } label: {
+                            Label("Verify Status", systemImage: "checkmark.shield")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isBusy)
                 }
 
                 if let run = activeRun {
@@ -840,50 +860,53 @@ public struct AccountReauthSheetView: View {
                     .padding(10)
                     .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    HStack(spacing: 8) {
-                        Button {
-                            Task {
-                                if let res = await store.startAccountReauth(accountId: accountId, method: .cliLogin) {
-                                    activeRunOverride = res.run ?? res.profile.activeReauth
-                                }
-                            }
-                        } label: {
-                            Label(
-                                isPollingActiveRun ? "CLI Login Running…" : "Start Official CLI Login",
-                                systemImage: "play.fill"
-                            )
-                            .font(.system(size: 12, weight: .medium))
-                        }
-                        .vibemuxGlassButtonStyle(prominent: true)
-                        .disabled(isBusy || isPollingActiveRun)
-                        .accessibilityIdentifier("account.reauth.startCLI")
-
-                        if isPollingActiveRun {
-                            Button(role: .destructive) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button {
                                 Task {
-                                    if let res = await store.cancelAccountReauth(accountId: accountId) {
+                                    if let res = await store.startAccountReauth(accountId: accountId, method: .cliLogin) {
                                         activeRunOverride = res.run ?? res.profile.activeReauth
                                     }
                                 }
                             } label: {
-                                Label("Cancel", systemImage: "stop.fill")
+                                Label(
+                                    isPollingActiveRun ? "CLI Login Running…" : "Start Official CLI Login",
+                                    systemImage: "play.fill"
+                                )
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            }
+                            .vibemuxGlassButtonStyle(prominent: true)
+                            .disabled(isBusy || isPollingActiveRun)
+                            .accessibilityIdentifier("account.reauth.startCLI")
+
+                            if isPollingActiveRun {
+                                Button(role: .destructive) {
+                                    Task {
+                                        if let res = await store.cancelAccountReauth(accountId: accountId) {
+                                            activeRunOverride = res.run ?? res.profile.activeReauth
+                                        }
+                                    }
+                                } label: {
+                                    Label("Cancel", systemImage: "stop.fill")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(isBusy)
+                                .accessibilityIdentifier("account.reauth.cancelCLI")
+                            }
+
+                            Button {
+                                Task { _ = await store.verifyAccountAuth(accountId: accountId) }
+                            } label: {
+                                Label("Verify Status", systemImage: "checkmark.shield")
                                     .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
                             }
                             .buttonStyle(.bordered)
                             .disabled(isBusy)
-                            .accessibilityIdentifier("account.reauth.cancelCLI")
                         }
-
-                        Spacer()
-
-                        Button {
-                            Task { _ = await store.verifyAccountAuth(accountId: accountId) }
-                        } label: {
-                            Label("Verify Status", systemImage: "checkmark.shield")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
                     }
                 }
                 .padding(14)
@@ -973,11 +996,7 @@ public struct AccountReauthSheetView: View {
                     Button {
                         PlatformClipboard.copy(code)
                         PlatformHaptics.success()
-                        copiedDeviceCode = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedDeviceCode = false
-                        }
+                        scheduleCopyFeedback(isDeviceCode: true)
                     } label: {
                         Label(copiedDeviceCode ? "Copied" : "Copy Device Code", systemImage: copiedDeviceCode ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 11.5, weight: .medium))
@@ -1055,6 +1074,18 @@ public struct AccountReauthSheetView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
+        }
+    }
+
+    private func scheduleCopyFeedback(isDeviceCode: Bool) {
+        copiedDeviceCode = isDeviceCode
+        copiedOfficialURL = !isDeviceCode
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedDeviceCode = false
+            copiedOfficialURL = false
         }
     }
 

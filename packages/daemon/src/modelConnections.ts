@@ -18,6 +18,12 @@ import { Readable, Transform } from "node:stream";
 import { TLSSocket } from "node:tls";
 import { pipeline } from "node:stream/promises";
 
+const MODEL_CONNECTION_ID_RE = /^mc-[a-f0-9]{32}$/;
+const MODEL_CONNECTION_FILE_RE = /^mc-[a-f0-9]{32}\.json$/;
+const MODEL_CONNECTIONS_PATH_RE = /^\/api\/model-connections(?:\/([^/]+)(\/test)?)?$/;
+const MODEL_INFERENCE_PATH_RE = /^\/api\/model-inference\/(mc-[a-f0-9]{32})\/([^/]+)\/chat\/completions$/;
+const MODEL_BEARER_TOKEN_RE = /^Bearer [a-f0-9]{64}$/;
+
 export interface ModelConnection {
   readonly id: string;
   readonly name: string;
@@ -72,7 +78,7 @@ function storageDir(dir: string): string {
   return base;
 }
 function recordPath(dir: string, id: string) {
-  if (!/^mc-[a-f0-9]{32}$/.test(id))
+  if (!MODEL_CONNECTION_ID_RE.test(id))
     throw new ModelConnectionError(
       404,
       "MODEL_CONNECTION_NOT_FOUND",
@@ -479,13 +485,13 @@ export async function routeModelConnections(
   dir: string,
   http: HttpHelpers,
 ): Promise<boolean> {
-  const match = /^\/api\/model-connections(?:\/([^/]+)(\/test)?)?$/.exec(path);
+  const match = MODEL_CONNECTIONS_PATH_RE.exec(path);
   if (!match) return false;
   const id = match[1];
   try {
     if (req.method === "GET" && !id) {
       const connections = readdirSync(storageDir(dir))
-        .filter((f) => /^mc-[a-f0-9]{32}\.json$/.test(f))
+        .filter((f) => MODEL_CONNECTION_FILE_RE.test(f))
         .map((f) => getModelConnection(dir, f.slice(0, -5)))
         .sort((a, b) => a.name.localeCompare(b.name));
       http.send(res, 200, { connections });
@@ -535,15 +541,17 @@ export async function routeModelInference(
   dir: string,
   http: HttpHelpers,
 ): Promise<boolean> {
-  const match =
-    /^\/api\/model-inference\/(mc-[a-f0-9]{32})\/([^/]+)\/chat\/completions$/.exec(
-      path,
-    );
+  const match = MODEL_INFERENCE_PATH_RE.exec(path);
   if (!match) return false;
   const id = match[1] ?? "";
-  const grant = runtimes
-    .get(dir)
-    ?.tokens.get(decodeURIComponent(match[2] ?? ""));
+  let sessionId: string;
+  try {
+    sessionId = decodeURIComponent(match[2] ?? "");
+  } catch {
+    http.send(res, 403, { error: "Model session authorization required." });
+    return true;
+  }
+  const grant = runtimes.get(dir)?.tokens.get(sessionId);
   const expected = grant?.connectionId === id ? grant.token : undefined;
   const token = req.headers.authorization;
   if (
@@ -553,7 +561,7 @@ export async function routeModelInference(
     !expected ||
     typeof token !== "string" ||
     token.length !== 7 + expected.length ||
-    !/^Bearer [a-f0-9]{64}$/.test(token) ||
+    !MODEL_BEARER_TOKEN_RE.test(token) ||
     !timingSafeEqual(Buffer.from(token.slice(7)), Buffer.from(expected))
   ) {
     http.send(res, 403, { error: "Model session authorization required." });

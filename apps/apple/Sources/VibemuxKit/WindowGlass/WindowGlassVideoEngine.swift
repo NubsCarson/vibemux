@@ -146,13 +146,13 @@ public enum WindowGlassPixelBufferFactory {
 public enum GlassNALFraming {
     public static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-    /// Splits an Annex-B bitstream (`00 00 00 01` or `00 00 01` start codes) into raw NAL units.
-    public static func splitAnnexBNALUnits(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
+    /// Finds raw NAL unit byte ranges inside an Annex-B byte buffer without copying the input.
+    static func annexBNALURanges(in bytes: UnsafeBufferPointer<UInt8>) -> [Range<Int>] {
         let count = bytes.count
         guard count >= 4 else { return [] }
 
         var starts: [(startCodeOffset: Int, nalStart: Int)] = []
+        starts.reserveCapacity(4)
         var i = 0
         while i + 2 < count {
             if bytes[i] == 0x00 && bytes[i + 1] == 0x00 {
@@ -173,22 +173,42 @@ public enum GlassNALFraming {
             return []
         }
 
-        var nalUnits: [Data] = []
-        nalUnits.reserveCapacity(starts.count)
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(starts.count)
         for idx in 0 ..< starts.count {
             let nalStart = starts[idx].nalStart
             let nalEnd = (idx + 1 < starts.count) ? starts[idx + 1].startCodeOffset : count
             if nalEnd > nalStart {
-                nalUnits.append(Data(bytes[nalStart ..< nalEnd]))
+                ranges.append(nalStart ..< nalEnd)
             }
         }
-        return nalUnits
+        return ranges
     }
 
-    /// Converts 4-byte big-endian length-prefixed AVCC/HVCC NAL units into an Annex-B byte stream.
-    public static func lengthPrefixedToAnnexB(_ data: Data, nalLengthSize: Int = 4) -> Data {
-        let bytes = [UInt8](data)
+    /// Splits an Annex-B bitstream (`00 00 00 01` or `00 00 01` start codes) into raw NAL units.
+    public static func splitAnnexBNALUnits(_ data: Data) -> [Data] {
+        guard data.count >= 4 else { return [] }
+        return data.withUnsafeBytes { raw -> [Data] in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return [] }
+            let ranges = annexBNALURanges(in: bytes)
+            guard !ranges.isEmpty else { return [] }
+            var nalUnits: [Data] = []
+            nalUnits.reserveCapacity(ranges.count)
+            for range in ranges {
+                nalUnits.append(Data(bytes: base.advanced(by: range.lowerBound), count: range.count))
+            }
+            return nalUnits
+        }
+    }
+
+    /// Converts length-prefixed AVCC/HVCC NAL units directly from an unsafe byte buffer into Annex-B
+    /// with zero intermediate `[UInt8]` or `Data` copies.
+    static func lengthPrefixedToAnnexB(bytes: UnsafeBufferPointer<UInt8>, nalLengthSize: Int = 4) -> Data {
         let count = bytes.count
+        guard count > nalLengthSize, nalLengthSize > 0, let base = bytes.baseAddress else {
+            return Data()
+        }
         var output = Data(capacity: count + 16)
         var offset = 0
         while offset + nalLengthSize <= count {
@@ -199,10 +219,17 @@ public enum GlassNALFraming {
             offset += nalLengthSize
             guard length > 0, offset + length <= count else { break }
             output.append(contentsOf: annexBStartCode)
-            output.append(contentsOf: bytes[offset ..< (offset + length)])
+            output.append(base.advanced(by: offset), count: length)
             offset += length
         }
         return output
+    }
+
+    /// Converts 4-byte big-endian length-prefixed AVCC/HVCC NAL units into an Annex-B byte stream.
+    public static func lengthPrefixedToAnnexB(_ data: Data, nalLengthSize: Int = 4) -> Data {
+        data.withUnsafeBytes { raw in
+            lengthPrefixedToAnnexB(bytes: raw.bindMemory(to: UInt8.self), nalLengthSize: nalLengthSize)
+        }
     }
 
     /// Converts raw NAL unit slices into a 4-byte big-endian length-prefixed AVCC/HVCC payload.
@@ -228,16 +255,20 @@ public enum GlassNALFraming {
         return out
     }
 
-    public static func isParameterSetNALU(_ nalu: Data, codec: GlassCodec) -> Bool {
-        guard let first = nalu.first else { return false }
+    static func isParameterSetNALU(firstByte: UInt8, codec: GlassCodec) -> Bool {
         switch codec {
         case .h264:
-            let nalType = first & 0x1F
+            let nalType = firstByte & 0x1F
             return nalType == 7 || nalType == 8
         case .hevc:
-            let nalType = (first >> 1) & 0x3F
+            let nalType = (firstByte >> 1) & 0x3F
             return nalType == 32 || nalType == 33 || nalType == 34
         }
+    }
+
+    public static func isParameterSetNALU(_ nalu: Data, codec: GlassCodec) -> Bool {
+        guard let first = nalu.first else { return false }
+        return isParameterSetNALU(firstByte: first, codec: codec)
     }
 
     public static func extractParameterSets(from formatDesc: CMFormatDescription, codec: GlassCodec) -> [Data] {
@@ -371,6 +402,7 @@ public final class WindowGlassHardwareEncoder: @unchecked Sendable {
     public private(set) var usingHardwareEncoder: Bool = false
 
     private let lock = NSLock()
+    private let forceKeyFrameProperties: CFDictionary = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
     private var compressionSession: VTCompressionSession?
     private var frameCounter: UInt32 = 0
     private var lastCodecConfigPayload: Data?
@@ -506,9 +538,7 @@ public final class WindowGlassHardwareEncoder: @unchecked Sendable {
         let pts = CMTime(value: CMTimeValue(assignedSeq), timescale: CMTimeScale(max(1, targetFps)))
         let duration = CMTime(value: 1, timescale: CMTimeScale(max(1, targetFps)))
         let shouldForceKey = forceKeyframe || assignedSeq == 1
-        let frameProps: CFDictionary? = shouldForceKey
-            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary)
-            : nil
+        let frameProps: CFDictionary? = shouldForceKey ? forceKeyFrameProperties : nil
 
         let encodeStartNs = DispatchTime.now().uptimeNanoseconds
 
@@ -570,22 +600,40 @@ public final class WindowGlassHardwareEncoder: @unchecked Sendable {
                 box.error = WindowGlassVideoError.encoderMissingData
                 return
             }
+            var lengthAtOffset: Int = 0
             var totalLength: Int = 0
             var dataPointer: UnsafeMutablePointer<CChar>?
             let blockStatus = CMBlockBufferGetDataPointer(
                 blockBuffer,
                 atOffset: 0,
-                lengthAtOffsetOut: nil,
+                lengthAtOffsetOut: &lengthAtOffset,
                 totalLengthOut: &totalLength,
                 dataPointerOut: &dataPointer
             )
-            guard blockStatus == kCMBlockBufferNoErr, let dataPointer, totalLength > 0 else {
+            guard blockStatus == kCMBlockBufferNoErr, totalLength > 0 else {
                 box.error = WindowGlassVideoError.encoderMissingData
                 return
             }
 
-            let avccData = Data(bytes: dataPointer, count: totalLength)
-            let annexBPayload = GlassNALFraming.lengthPrefixedToAnnexB(avccData)
+            let annexBPayload: Data
+            if let dataPointer, lengthAtOffset >= totalLength {
+                let rawBytes = UnsafeBufferPointer<UInt8>(
+                    start: UnsafeRawPointer(dataPointer).assumingMemoryBound(to: UInt8.self),
+                    count: totalLength
+                )
+                annexBPayload = GlassNALFraming.lengthPrefixedToAnnexB(bytes: rawBytes)
+            } else {
+                var contiguous = Data(count: totalLength)
+                let copyStatus = contiguous.withUnsafeMutableBytes { dst in
+                    guard let base = dst.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                    return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
+                }
+                guard copyStatus == kCMBlockBufferNoErr else {
+                    box.error = WindowGlassVideoError.encoderMissingData
+                    return
+                }
+                annexBPayload = GlassNALFraming.lengthPrefixedToAnnexB(contiguous)
+            }
             guard !annexBPayload.isEmpty else {
                 box.error = WindowGlassVideoError.encoderMissingData
                 return
@@ -729,24 +777,52 @@ public final class WindowGlassHardwareDecoder: @unchecked Sendable {
         defer { lock.unlock() }
 
         let codec = packet.header.codec
-        let nalUnits = GlassNALFraming.splitAnnexBNALUnits(packet.payload)
+        let isCodecConfig = packet.header.flags.contains(.codecConfig)
+        let isKeyframe = packet.header.flags.contains(.keyframe)
 
-        if packet.header.flags.contains(.codecConfig) {
-            let paramSets = nalUnits.filter { GlassNALFraming.isParameterSetNALU($0, codec: codec) }
-            let effectiveSets = paramSets.isEmpty ? nalUnits : paramSets
-            let desc = try GlassNALFraming.makeFormatDescription(codec: codec, parameterSets: effectiveSets)
+        // Scan Annex-B NAL unit ranges directly inside `packet.payload` with zero intermediate copies.
+        var allRanges: [Range<Int>] = []
+        var paramRanges: [Range<Int>] = []
+        var vclRanges: [Range<Int>] = []
+        packet.payload.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            allRanges = GlassNALFraming.annexBNALURanges(in: bytes)
+            paramRanges.reserveCapacity(3)
+            vclRanges.reserveCapacity(allRanges.count)
+            for range in allRanges {
+                if GlassNALFraming.isParameterSetNALU(firstByte: bytes[range.lowerBound], codec: codec) {
+                    paramRanges.append(range)
+                } else {
+                    vclRanges.append(range)
+                }
+            }
+        }
+
+        func materializeRanges(_ ranges: [Range<Int>]) -> [Data] {
+            packet.payload.withUnsafeBytes { raw -> [Data] in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+                return ranges.map { Data(bytes: base.advanced(by: $0.lowerBound), count: $0.count) }
+            }
+        }
+
+        if isCodecConfig {
+            let effectiveRanges = paramRanges.isEmpty ? allRanges : paramRanges
+            let desc = try GlassNALFraming.makeFormatDescription(
+                codec: codec,
+                parameterSets: materializeRanges(effectiveRanges)
+            )
             setFormatDescriptionLocked(desc, codec: codec)
             return .codecConfigLoaded
         }
 
         // Also gracefully accept inline parameter sets if present in a keyframe.
-        let inlineParamSets = nalUnits.filter { GlassNALFraming.isParameterSetNALU($0, codec: codec) }
-        if !inlineParamSets.isEmpty && (formatDescription == nil || activeCodec != codec) {
-            let desc = try GlassNALFraming.makeFormatDescription(codec: codec, parameterSets: inlineParamSets)
+        if !paramRanges.isEmpty && (formatDescription == nil || activeCodec != codec) {
+            let desc = try GlassNALFraming.makeFormatDescription(
+                codec: codec,
+                parameterSets: materializeRanges(paramRanges)
+            )
             setFormatDescriptionLocked(desc, codec: codec)
         }
-
-        let isKeyframe = packet.header.flags.contains(.keyframe)
 
         // Require codec config before decoding any access unit.
         guard let formatDesc = formatDescription else {
@@ -787,8 +863,7 @@ public final class WindowGlassHardwareDecoder: @unchecked Sendable {
 
         let sampleBuffer = try buildSampleBufferLocked(
             packet: packet,
-            nalUnits: nalUnits,
-            codec: codec,
+            vclRanges: vclRanges,
             formatDesc: formatDesc
         )
         _lastAcceptedFrameSeq = seq
@@ -807,21 +882,18 @@ public final class WindowGlassHardwareDecoder: @unchecked Sendable {
 
     private func buildSampleBufferLocked(
         packet: GlassFramePacket,
-        nalUnits: [Data],
-        codec: GlassCodec,
+        vclRanges: [Range<Int>],
         formatDesc: CMVideoFormatDescription
     ) throws -> CMSampleBuffer {
-        let vclUnits = nalUnits.filter { !GlassNALFraming.isParameterSetNALU($0, codec: codec) }
-        let lengthPrefixed: Data
-        if !vclUnits.isEmpty {
-            lengthPrefixed = GlassNALFraming.nalUnitsToLengthPrefixed(vclUnits)
+        let blockCount: Int
+        if !vclRanges.isEmpty {
+            blockCount = vclRanges.reduce(0) { $0 + 4 + $1.count }
         } else if !packet.payload.isEmpty {
-            lengthPrefixed = packet.payload
+            blockCount = packet.payload.count
         } else {
             throw WindowGlassVideoError.encoderMissingData
         }
 
-        let blockCount = lengthPrefixed.count
         var blockBufferOut: CMBlockBuffer?
         let allocStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
@@ -838,14 +910,67 @@ public final class WindowGlassHardwareDecoder: @unchecked Sendable {
             throw WindowGlassVideoError.blockBufferCreationFailed(allocStatus)
         }
 
-        let copyStatus: OSStatus = lengthPrefixed.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: blockCount
+        let copyStatus: OSStatus = packet.payload.withUnsafeBytes { rawBuf in
+            guard let srcBase = rawBuf.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+            if vclRanges.isEmpty {
+                return CMBlockBufferReplaceDataBytes(
+                    with: srcBase,
+                    blockBuffer: blockBuffer,
+                    offsetIntoDestination: 0,
+                    dataLength: blockCount
+                )
+            }
+
+            // Write 4-byte BE length prefixes + VCL NAL units directly into the CMBlockBuffer (1 copy total).
+            var dstLengthAtOffset = 0
+            var dstPointer: UnsafeMutablePointer<CChar>?
+            let ptrStatus = CMBlockBufferGetDataPointer(
+                blockBuffer,
+                atOffset: 0,
+                lengthAtOffsetOut: &dstLengthAtOffset,
+                totalLengthOut: nil,
+                dataPointerOut: &dstPointer
             )
+            if ptrStatus == kCMBlockBufferNoErr, let dstPointer, dstLengthAtOffset >= blockCount {
+                let dstBytes = UnsafeMutableRawPointer(dstPointer).assumingMemoryBound(to: UInt8.self)
+                var writeOffset = 0
+                for range in vclRanges {
+                    let len = UInt32(range.count)
+                    dstBytes[writeOffset] = UInt8((len >> 24) & 0xFF)
+                    dstBytes[writeOffset + 1] = UInt8((len >> 16) & 0xFF)
+                    dstBytes[writeOffset + 2] = UInt8((len >> 8) & 0xFF)
+                    dstBytes[writeOffset + 3] = UInt8(len & 0xFF)
+                    writeOffset += 4
+                    memcpy(dstBytes.advanced(by: writeOffset), srcBase.advanced(by: range.lowerBound), range.count)
+                    writeOffset += range.count
+                }
+                return kCMBlockBufferNoErr
+            }
+
+            var writeOffset = 0
+            for range in vclRanges {
+                var bigLen = UInt32(range.count).bigEndian
+                let lenStatus = withUnsafeBytes(of: &bigLen) { lenBuf -> OSStatus in
+                    guard let lenBase = lenBuf.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                    return CMBlockBufferReplaceDataBytes(
+                        with: lenBase,
+                        blockBuffer: blockBuffer,
+                        offsetIntoDestination: writeOffset,
+                        dataLength: 4
+                    )
+                }
+                guard lenStatus == kCMBlockBufferNoErr else { return lenStatus }
+                writeOffset += 4
+                let dataStatus = CMBlockBufferReplaceDataBytes(
+                    with: srcBase.advanced(by: range.lowerBound),
+                    blockBuffer: blockBuffer,
+                    offsetIntoDestination: writeOffset,
+                    dataLength: range.count
+                )
+                guard dataStatus == kCMBlockBufferNoErr else { return dataStatus }
+                writeOffset += range.count
+            }
+            return kCMBlockBufferNoErr
         }
         guard copyStatus == kCMBlockBufferNoErr else {
             throw WindowGlassVideoError.blockBufferCreationFailed(copyStatus)
@@ -1029,12 +1154,15 @@ public final class WindowGlassDisplayController {
     public var onDependentFrameDiscarded: (() -> Void)?
     public var onKeyframeResyncCompleted: (() -> Void)?
 
+    private let obsidianBackgroundColor = CGColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0, alpha: 1.0)
+
     public init() {}
 
     public func attach(layer: AVSampleBufferDisplayLayer) {
+        guard displayLayer !== layer else { return }
         self.displayLayer = layer
         layer.videoGravity = .resizeAspect
-        layer.backgroundColor = CGColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0, alpha: 1.0)
+        layer.backgroundColor = obsidianBackgroundColor
     }
 
     /// Feeds a `VGLS` packet straight into `AVSampleBufferDisplayLayer` (Metal compositor).
