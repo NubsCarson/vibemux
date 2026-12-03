@@ -14,6 +14,7 @@ public struct QuotasSheetView: View {
     @State private var cap5hText = "1000"
     @State private var capWeeklyText = "5000"
     @State private var isSubmitting = false
+    @State private var pinningProjectId: String?
     @State private var reauthTargetAccount: AccountRecord?
 
     public init(store: VibemuxStore, isPopover: Bool = false) {
@@ -58,6 +59,10 @@ public struct QuotasSheetView: View {
                                 accountRow(account)
                             }
                         }
+                    }
+
+                    if !store.projects.isEmpty {
+                        projectAccountPinningSection
                     }
                 }
                 .padding(14)
@@ -368,6 +373,80 @@ public struct QuotasSheetView: View {
         }
         .padding(12)
         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var projectAccountPinningSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("PER-PROJECT ACCOUNT PINNING")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
+                Text("Optionally pin a project to a specific CLI profile. Falls back to the quota pool if disabled or in cooldown.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 6) {
+                ForEach(store.projects) { project in
+                    let selectionBinding = Binding<String>(
+                        get: { project.pinnedAccountId ?? "" },
+                        set: { next in
+                            let current = project.pinnedAccountId ?? ""
+                            guard next != current else { return }
+                            Task {
+                                pinningProjectId = project.id
+                                _ = await store.setProjectPinnedAccount(
+                                    projectId: project.id,
+                                    accountId: next.isEmpty ? nil : next
+                                )
+                                pinningProjectId = nil
+                            }
+                        }
+                    )
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(project.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                            Text(project.defaultBranch)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if pinningProjectId == project.id {
+                            ProgressView().controlSize(.mini)
+                        }
+
+                        Picker("Pinned Account", selection: selectionBinding) {
+                            Text("Auto (Quota Pool)").tag("")
+                            ForEach(store.accounts) { account in
+                                let display = account.label.isEmpty ? account.id : account.label
+                                Text("\(display) (\(account.provider.cliLabel))").tag(account.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .disabled(pinningProjectId == project.id || store.accounts.isEmpty)
+                        .accessibilityIdentifier("project.accountPin.\(project.id)")
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(VibemuxTheme.elevatedSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                    )
+                }
+            }
+        }
+        .padding(.top, 4)
     }
 
     private var emptyState: some View {

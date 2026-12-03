@@ -2,6 +2,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { Duration, Effect, Fiber, Schedule } from "effect";
@@ -27,10 +28,11 @@ import {
   type TailnetPeerVerifier,
   type TransportSecurityResult,
 } from "./deviceGrants.ts";
+import { ensurePersistentHostTlsMaterial, parseTlsEnvFlag, type HostTlsMaterial } from "./hostTls.ts";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { registerModelInferencePort, routeModelConnections, routeModelInference, unregisterModelInferencePort } from "./modelConnections.ts";
 import { IpRateLimiter } from "./pairing.ts";
-import { resolveSmartPairingNetwork, startBonjourAdvertiser } from "./platform.ts";
+import { resolveSmartPairingNetwork, startBonjourAdvertiser, type PairingInterfaceMap } from "./platform.ts";
 import {
   PreviewSessionRegistry,
   buildPreviewSetCookieHeader,
@@ -1281,12 +1283,15 @@ async function routeApiRequest(
   }
 
   if (method === "GET" && path === "/api/health") {
+    const tlsFingerprintSha256 = daemon.getTlsFingerprintSha256();
     sendJson(res, 200, {
       ok: true,
       service: "vibemux-daemon",
       version: VIBEMUX_VERSION,
       pid: caller.kind === "device_grant" ? 0 : process.pid,
       uptimeMs: Date.now() - daemon.startedAt,
+      tls: daemon.isTlsEnabled(),
+      ...(tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256 } : {}),
     });
     return true;
   }
@@ -1413,6 +1418,21 @@ async function routeApiRequest(
 
   if (method === "POST" && path === "/api/projects") {
     const body = await readJsonBody(req);
+    const hasPinned = Object.hasOwn(body, "pinnedAccountId");
+    let pinnedAccountId: string | null | undefined;
+    if (hasPinned) {
+      if (body.pinnedAccountId === null) {
+        pinnedAccountId = null;
+      } else if (typeof body.pinnedAccountId === "string") {
+        pinnedAccountId = body.pinnedAccountId;
+      } else {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_ACCOUNT",
+          message: "pinnedAccountId must be a string or null",
+        });
+      }
+    }
     const result = await daemon.registerProject({
       id: asOptionalString(body, "id", "projectId"),
       name: asOptionalString(body, "name", "projectId") ?? "",
@@ -1421,6 +1441,7 @@ async function routeApiRequest(
       modelConnectionId: readModelConnectionId(body),
       defaultBranch: asOptionalString(body, "defaultBranch"),
       autoMerge: asOptionalBoolean(body, "autoMerge"),
+      ...(hasPinned ? { pinnedAccountId } : {}),
     });
     sendJson(res, 201, result);
     return true;
@@ -1718,6 +1739,22 @@ async function routeControlSubsystems(
   method: string,
   path: string,
 ): Promise<boolean> {
+  const projectAccountMatch = /^\/api\/projects\/([^/]+)\/account$/.exec(path);
+  if (method === "PATCH" && projectAccountMatch) {
+    const projectId = safeDecodeParam(projectAccountMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    if (body.accountId !== null && typeof body.accountId !== "string") {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_ACCOUNT",
+        message: "accountId must be a string or null",
+      });
+    }
+    const result = await daemon.setProjectPinnedAccount(projectId, body.accountId);
+    sendJson(res, 200, result);
+    return true;
+  }
+
   if (method === "POST" && path === "/api/accounts") {
     const body = await readJsonBody(req);
     const account = await daemon.registerAccount({
@@ -2235,6 +2272,9 @@ async function routeWindowGlassSessionAction(
       sessionId,
       {
         focused: asOptionalBoolean(body, "focused"),
+        windowMinimized: asOptionalBoolean(body, "windowMinimized"),
+        windowClosed: asOptionalBoolean(body, "windowClosed"),
+        accessibilityGranted: asOptionalBoolean(body, "accessibilityGranted"),
         secureInputActive: asOptionalBoolean(body, "secureInputActive"),
         screenLocked: asOptionalBoolean(body, "screenLocked"),
         widthPx: asOptionalNumber(body, "widthPx"),
@@ -2404,11 +2444,16 @@ async function routeWindowGlassRequest(
         heightPx: asOptionalNumber(body, "heightPx") ?? -1,
         scaleFactor: asOptionalNumber(body, "scaleFactor"),
         focused: asOptionalBoolean(body, "focused"),
+        windowMinimized: asOptionalBoolean(body, "windowMinimized"),
         secureInputActive: asOptionalBoolean(body, "secureInputActive"),
         screenLocked: asOptionalBoolean(body, "screenLocked"),
         codec: asOptionalString(body, "codec"),
         fps: asOptionalNumber(body, "fps"),
         allowLegacySyntheticDemo: asOptionalBoolean(body, "allowLegacySyntheticDemo"),
+        externalWindowOptIn: asOptionalBoolean(body, "externalWindowOptIn"),
+        pickerConsentVerified: asOptionalBoolean(body, "pickerConsentVerified"),
+        screenRecordingGranted: asOptionalBoolean(body, "screenRecordingGranted"),
+        accessibilityGranted: asOptionalBoolean(body, "accessibilityGranted"),
       });
       sendJson(res, 201, created);
       return true;
@@ -2431,6 +2476,9 @@ export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly host?: string;
   readonly port?: number;
   readonly token?: string;
+  readonly tls?: boolean;
+  readonly tlsInterfaces?: PairingInterfaceMap;
+  readonly tlsExtraIpSans?: readonly string[];
   readonly staticDir?: string;
   readonly skillFilePath?: string;
   readonly blueboxUrl?: string;
@@ -2441,10 +2489,14 @@ export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
 
 export interface RunningDaemonServer {
   readonly daemon: VibemuxDaemon;
-  readonly server: Server;
+  readonly server: Server | HttpsServer;
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  readonly tls: boolean;
+  readonly tlsFingerprintSha256?: string;
+  readonly tlsCertPath?: string;
+  readonly tlsKeyPath?: string;
   readonly close: () => Promise<void>;
 }
 
@@ -2609,6 +2661,59 @@ async function handlePreviewProxyRequest(
   res.end(method === "HEAD" ? undefined : bodyBuf);
 }
 
+function createHttpOrHttpsServer(
+  tlsMaterial: HostTlsMaterial | undefined,
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Server | HttpsServer {
+  if (tlsMaterial !== undefined) {
+    return createHttpsServer({ key: tlsMaterial.keyPem, cert: tlsMaterial.certPem }, handler);
+  }
+  return createServer(handler);
+}
+
+async function handlePairCreateRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  authToken: string,
+  loopbackOnly: boolean,
+  boundPort: number,
+  tlsEnabled: boolean,
+  tlsFingerprintSha256: string | undefined,
+  tlsInterfaces: PairingInterfaceMap | undefined,
+): Promise<void> {
+  if (loopbackOnly) {
+    if (req.headers.authorization && !verifyAdminBearerToken(req, authToken)) {
+      sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes" });
+      return;
+    }
+  } else if (!verifyAdminBearerToken(req, authToken)) {
+    sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes on non-loopback listener" });
+    return;
+  }
+  const body = await readJsonBody(req);
+  const explicitBaseUrl = asOptionalString(body, "baseUrl", "url");
+  let smartNetwork: PairingNetworkInfo;
+  try {
+    smartNetwork = resolveSmartPairingNetwork({
+      port: boundPort,
+      tls: tlsEnabled,
+      ...(tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256 } : {}),
+      ...(tlsInterfaces !== undefined ? { interfaces: tlsInterfaces } : {}),
+      ...(explicitBaseUrl !== undefined ? { overrideBaseUrl: explicitBaseUrl } : {}),
+    });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new DaemonError({ status: 400, code: "INVALID_PAIR_URL", message });
+  }
+  const created = await daemon.createPairingGrant(smartNetwork.baseUrl, tlsFingerprintSha256);
+  sendJson(res, 201, {
+    ...created,
+    network: smartNetwork,
+    ...(tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256 } : {}),
+  });
+}
+
 export async function startDaemonServer(options: StartDaemonServerOptions): Promise<RunningDaemonServer> {
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 4390;
@@ -2625,6 +2730,17 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
 
   const ownsDaemon = options.daemon === undefined;
   const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
+  const tlsEnabled = options.tls ?? parseTlsEnvFlag(process.env.VIBEMUX_TLS);
+  const tlsMaterial = tlsEnabled
+    ? ensurePersistentHostTlsMaterial({
+        dataDir: daemon.store.dataDir,
+        ...(options.tlsInterfaces !== undefined ? { interfaces: options.tlsInterfaces } : {}),
+        ...(options.tlsExtraIpSans !== undefined ? { extraIpSans: options.tlsExtraIpSans } : {}),
+      })
+    : undefined;
+  const tlsFingerprintSha256 = tlsMaterial?.tlsFingerprintSha256;
+  daemon.setTlsConfig(tlsEnabled, tlsFingerprintSha256, options.tlsInterfaces);
+
   const pairRateLimiter = new IpRateLimiter(10, 60_000, 4096);
   const previewSessions = new PreviewSessionRegistry();
   const sseTracker = createSseTracker();
@@ -2635,8 +2751,9 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const transportCheck =
     options.transportClassifier ??
     ((incoming: IncomingMessage) => classifyTransportSecurity(incoming, options.tailnetVerifier));
+  const requestScheme = tlsEnabled ? "https" : "http";
 
-  const server = createServer((req, res) => {
+  const server = createHttpOrHttpsServer(tlsMaterial, (req, res) => {
     void (async () => {
       try {
         if (loopbackOnly) {
@@ -2649,7 +2766,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
 
         let url: URL;
         try {
-          url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+          url = new URL(req.url ?? "/", `${requestScheme}://${req.headers.host ?? "127.0.0.1"}`);
         } catch {
           sendJson(res, 400, { error: "Malformed request URL or Host header", code: "INVALID_REQUEST" });
           return;
@@ -2707,29 +2824,17 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
         }
 
         if (isPairCreate) {
-          if (loopbackOnly) {
-            if (req.headers.authorization && !verifyAdminBearerToken(req, authToken)) {
-              sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes" });
-              return;
-            }
-          } else if (!verifyAdminBearerToken(req, authToken)) {
-            sendJson(res, 401, { error: "Admin VIBEMUX_TOKEN required to create pairing codes on non-loopback listener" });
-            return;
-          }
-          const body = await readJsonBody(req);
-          const explicitBaseUrl = asOptionalString(body, "baseUrl", "url");
-          let smartNetwork: PairingNetworkInfo;
-          try {
-            smartNetwork = resolveSmartPairingNetwork({
-              port: boundPort,
-              ...(explicitBaseUrl !== undefined ? { overrideBaseUrl: explicitBaseUrl } : {}),
-            });
-          } catch (error: unknown) {
-            const message = error instanceof Error ? error.message : String(error);
-            throw new DaemonError({ status: 400, code: "INVALID_PAIR_URL", message });
-          }
-          const created = await daemon.createPairingGrant(smartNetwork.baseUrl);
-          sendJson(res, 201, { ...created, network: smartNetwork });
+          await handlePairCreateRequest(
+            daemon,
+            req,
+            res,
+            authToken,
+            loopbackOnly,
+            boundPort,
+            tlsEnabled,
+            tlsFingerprintSha256,
+            options.tlsInterfaces,
+          );
           return;
         }
 
@@ -2825,7 +2930,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
     unregisterModelInferencePort(daemon.store.dataDir, actualPort);
   });
   const bonjour = !loopbackOnly ? startBonjourAdvertiser({ port: actualPort, host }) : undefined;
-  const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
+  const url = `${requestScheme}://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
 
   return {
     daemon,
@@ -2833,6 +2938,14 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
     host,
     port: actualPort,
     url,
+    tls: tlsEnabled,
+    ...(tlsMaterial !== undefined
+      ? {
+          tlsFingerprintSha256: tlsMaterial.tlsFingerprintSha256,
+          tlsCertPath: tlsMaterial.certPath,
+          tlsKeyPath: tlsMaterial.keyPath,
+        }
+      : {}),
     close: async () => {
       bonjour?.stop();
       await new Promise<void>((resolveClose) => {

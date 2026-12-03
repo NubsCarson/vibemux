@@ -8,6 +8,7 @@ import Carbon.HIToolbox
 
 public enum WindowGlassDenialReason: String, Sendable, Equatable, LocalizedError {
     case windowGlassStopped = "WINDOW_GLASS_STOPPED"
+    case accessibilityRequired = "ACCESSIBILITY_REQUIRED"
     case screenLocked = "SCREEN_LOCKED"
     case secureInputActive = "SECURE_INPUT_ACTIVE"
     case windowNotFocused = "WINDOW_NOT_FOCUSED"
@@ -19,12 +20,14 @@ public enum WindowGlassDenialReason: String, Sendable, Equatable, LocalizedError
         switch self {
         case .windowGlassStopped:
             "Window Glass session is stopped."
+        case .accessibilityRequired:
+            "Watch-Only · Grant Accessibility in System Settings on Mac for interactive control."
         case .screenLocked:
             "Mac screen is locked — remote input halted."
         case .secureInputActive:
             "macOS Secure Event Input is active (password / keychain field) — remote input halted."
         case .windowNotFocused:
-            "Shared window is not focused — remote input blocked."
+            "Shared window is not focused or is minimized — remote input blocked."
         case .windowIdentityMismatch:
             "Window identity mismatch (windowId, windowInstanceId, and ownerPid must all match; PID alone is never trusted)."
         case .controlRequired:
@@ -95,13 +98,16 @@ public struct WindowGlassAccessGuard: Sendable {
         if session.status == .stopped || session.stopReason != nil {
             return .denied(.windowGlassStopped)
         }
+        if session.window.sourceKind == .externalWindow && !session.accessibilityGranted {
+            return .denied(.accessibilityRequired)
+        }
         if session.window.screenLocked || systemScreenLocked {
             return .denied(.screenLocked)
         }
         if session.window.secureInputActive || systemSecureInputActive {
             return .denied(.secureInputActive)
         }
-        if !session.window.focused {
+        if !session.window.focused || session.window.windowMinimized {
             return .denied(.windowNotFocused)
         }
         if !matchesWindowIdentity(
@@ -125,13 +131,16 @@ public struct WindowGlassAccessGuard: Sendable {
         if session.status == .stopped || session.stopReason != nil {
             return .denied(.windowGlassStopped)
         }
+        if session.window.sourceKind == .externalWindow && !session.accessibilityGranted {
+            return .denied(.accessibilityRequired)
+        }
         if session.window.screenLocked || systemScreenLocked {
             return .denied(.screenLocked)
         }
         if session.window.secureInputActive || systemSecureInputActive {
             return .denied(.secureInputActive)
         }
-        if !session.window.focused {
+        if !session.window.focused || session.window.windowMinimized {
             return .denied(.windowNotFocused)
         }
         if !matchesWindowIdentity(

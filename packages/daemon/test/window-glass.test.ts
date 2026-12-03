@@ -835,7 +835,7 @@ describe("Pillar B: Window Glass VGLS framing, fail-closed guards, slow-viewer r
     expect(() => decodeGlassFramePacket(Buffer.from("BAD!"))).toThrow();
   });
 
-  test("external_window deferred 501, windowToken redaction, cached config/keyframe replay on reconnect, and all 7 fail-closed guards", async () => {
+  test("unconsented external_window rejected 403, windowToken redaction, cached config/keyframe replay on reconnect, and all 7 fail-closed guards", async () => {
     const { srv, adminToken } = await startTestDaemon();
     const enabled = await jsonRequest<BootstrapEnableResponse>(srv.url, "POST", "/api/pair/bootstrap/enable", {
       token: adminToken,
@@ -849,7 +849,7 @@ describe("Pillar B: Window Glass VGLS framing, fail-closed guards, slow-viewer r
       approvedScopes: ["read", "glass:watch", "glass:control"],
     });
 
-    const deferred = await jsonRequest(srv.url, "POST", "/api/window-glass/sessions", {
+    const unconsented = await jsonRequest(srv.url, "POST", "/api/window-glass/sessions", {
       token: adminToken,
       body: {
         windowId: "ext-1",
@@ -861,8 +861,8 @@ describe("Pillar B: Window Glass VGLS framing, fail-closed guards, slow-viewer r
         heightPx: 800,
       },
     });
-    expect(deferred.status).toBe(501);
-    expect(deferred.data.code).toBe("EXTERNAL_WINDOW_CAPTURE_DEFERRED");
+    expect(unconsented.status).toBe(403);
+    expect(unconsented.data.code).toBe("EXTERNAL_WINDOW_CONSENT_REQUIRED");
 
     const { session, hostSecret } = await createSyntheticGlassSession(srv.url, adminToken);
     const listed = await jsonRequest<{ readonly ok: true; readonly sessions: GlassSessionState[] }>(

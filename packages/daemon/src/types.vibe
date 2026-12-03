@@ -119,6 +119,23 @@ export interface SessionDiffResult {
   readonly truncated: boolean
 }
 
+export type PairingLanPostureMode =
+  | "tls_lan_direct"
+  | "tls_lan_with_vpn"
+  | "tailscale"
+  | "http_lan"
+  | "loopback_only"
+
+export interface PairingLanPosture {
+  readonly lanIp: string | null
+  readonly vpnTunnelInterfaces: readonly string[]
+  readonly vpnActive: boolean
+  readonly directLanReachableHint: boolean
+  readonly tlsEnabled: boolean
+  readonly mode: PairingLanPostureMode
+  readonly summary: string
+}
+
 export interface PairingNetworkInfo {
   readonly preferredKind: "tailscale" | "lan" | "loopback"
   readonly baseUrl: string
@@ -126,6 +143,9 @@ export interface PairingNetworkInfo {
   readonly tailscaleIpv6?: string
   readonly lanIp?: string
   readonly loopbackUrl: string
+  readonly tls?: boolean
+  readonly tlsFingerprintSha256?: string
+  readonly lanPosture?: PairingLanPosture
 }
 
 export interface PairingCreateResult {
@@ -136,6 +156,7 @@ export interface PairingCreateResult {
   readonly qrSvg: string
   readonly qrAscii: string
   readonly network: PairingNetworkInfo
+  readonly tlsFingerprintSha256?: string
 }
 
 export interface PairingRedeemResult {
@@ -158,6 +179,7 @@ export interface ProjectRecord {
   readonly rootSessionId: string
   readonly defaultBranch: string
   readonly autoMerge: boolean
+  readonly pinnedAccountId?: string | null
   readonly createdAt: number
   readonly activeSessions: number
 }

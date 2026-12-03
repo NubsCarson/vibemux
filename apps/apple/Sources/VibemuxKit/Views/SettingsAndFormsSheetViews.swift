@@ -12,6 +12,7 @@ public struct SettingsSheetView: View {
 
     @State private var baseURL: String
     @State private var bearerToken: String
+    @State private var tlsFingerprintSha256: String
     @State private var isTesting = false
     @State private var testStatus: String?
 
@@ -44,6 +45,7 @@ public struct SettingsSheetView: View {
         self.store = store
         _baseURL = State(initialValue: store.config.baseURL)
         _bearerToken = State(initialValue: store.config.bearerToken)
+        _tlsFingerprintSha256 = State(initialValue: store.config.tlsFingerprintSha256 ?? "")
         if let resp = store.daemonConfig {
             _webhookUrl = State(initialValue: resp.config.notifications.webhookUrl ?? "")
             _webhookBearer = State(initialValue: resp.config.notifications.webhookBearer ?? "")
@@ -113,10 +115,75 @@ public struct SettingsSheetView: View {
                             .autocorrectionDisabled()
                             #endif
 
+                        let normalizedPin = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
+                        let isPinnedTLS = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("https://")
+                            && HostTLSCertificatePinner.isValidSHA256Fingerprint(normalizedPin)
+
+                        if isPinnedTLS, let shortFP = HostTLSCertificatePinner.shortFingerprint(normalizedPin) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                    Text("Host Leaf SHA-256: \(shortFP)…")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 6)
+                                Button("Clear Pin") {
+                                    tlsFingerprintSha256 = ""
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityIdentifier("settings.tlsPinnedStatus")
+                        } else if let hostBootstrapFP = store.bootstrapStatus?.tlsFingerprintSha256,
+                                  let shortFP = HostTLSCertificatePinner.shortFingerprint(hostBootstrapFP)
+                        {
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                    Text("Host Cert SHA-256: \(shortFP)…")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityIdentifier("settings.hostTlsPinnedStatus")
+                        }
+
+                        Text("Pinned Host TLS SHA-256 Fingerprint (optional; set automatically via QR)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                        TextField("Optional 64-hex SHA-256 leaf cert fingerprint", text: $tlsFingerprintSha256)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+
                         HStack(spacing: 8) {
                             Button("Reset Localhost") {
                                 baseURL = DaemonConnectionConfig.defaultLoopbackURL
                                 bearerToken = ""
+                                tlsFingerprintSha256 = ""
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -128,7 +195,11 @@ public struct SettingsSheetView: View {
                                 Task {
                                     isTesting = true
                                     testStatus = nil
-                                    let ok = await store.applyConnection(baseURL: baseURL, bearerToken: bearerToken)
+                                    let ok = await store.applyConnection(
+                                        baseURL: baseURL,
+                                        bearerToken: bearerToken,
+                                        tlsFingerprintSha256: tlsFingerprintSha256
+                                    )
                                     isTesting = false
                                     if ok {
                                         dismiss()

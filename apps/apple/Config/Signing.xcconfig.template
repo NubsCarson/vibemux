@@ -1,0 +1,21 @@
+// Vibemux Unified Apple Signing Template (macOS + iOS)
+//
+// Copy this file locally (e.g. to `Signing.local.xcconfig`, NEVER commit personal IDs!)
+// or pass these variables via environment to `apps/apple/scripts/build-app.sh` and `xcodebuild`:
+//
+//   export VIBEMUX_DEVELOPMENT_TEAM="YOUR_10_CHAR_TEAM_ID"
+//   export VIBEMUX_KEYCHAIN_ACCESS_GROUP="dev.vibemux.shared"
+//   export VIBEMUX_BUNDLE_ID="dev.vibemux.mac"
+//   export VIBEMUX_IOS_BUNDLE_ID="dev.vibemux.ios"
+//
+// Both macOS (`VibemuxMac`) and iOS (`VibemuxIOS`) MUST share the same `DEVELOPMENT_TEAM`
+// and `keychain-access-groups` entry (`$(AppIdentifierPrefix)$(VIBEMUX_KEYCHAIN_ACCESS_GROUP)`)
+// for cross-device same-owner iCloud Keychain bootstrap sync (`CloudPairingCapability.ready`).
+// When left unset, local builds fall back cleanly to ad-hoc signing (QR pairing remains available).
+
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM =
+VIBEMUX_KEYCHAIN_ACCESS_GROUP = dev.vibemux.shared
+VIBEMUX_BUNDLE_ID = dev.vibemux.mac
+VIBEMUX_IOS_BUNDLE_ID = dev.vibemux.ios
+CODE_SIGN_ENTITLEMENTS = Config/VibemuxSharedKeychain.entitlements.template

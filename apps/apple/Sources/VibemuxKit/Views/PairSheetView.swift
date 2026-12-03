@@ -155,6 +155,11 @@ public struct PairSheetView: View {
                 let isLoopback = pairing.network.preferredKind == .loopback
                     || DaemonConnectionConfig.isLoopbackURL(pairing.network.baseUrl)
                 let badgeColor: Color = isLoopback ? VibemuxTheme.amber : VibemuxTheme.emerald
+                let pinnedFingerprint = pairing.effectiveTLSFingerprintSha256
+                let shortPinnedFingerprint = HostTLSCertificatePinner.shortFingerprint(pinnedFingerprint)
+                let isTLSPinned = pairing.network.baseUrl.lowercased().hasPrefix("https://")
+                    && HostTLSCertificatePinner.isValidSHA256Fingerprint(pinnedFingerprint)
+                let schemePrefix = pairing.network.baseUrl.lowercased().hasPrefix("https://") ? "https" : "http"
 
                 QRCodeImageView(payload: pairing.fragmentUrl, dimension: 196)
 
@@ -175,6 +180,34 @@ public struct PairSheetView: View {
                         .textSelection(.enabled)
                 }
                 .padding(.horizontal, 8)
+
+                if isTLSPinned, let shortPinnedFingerprint {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.emerald)
+                            Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.emerald)
+                        }
+                        Text("SHA-256: \(shortPinnedFingerprint)…")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        if let postureSummary = pairing.network.lanPosture?.summary, !postureSummary.isEmpty {
+                            Text(postureSummary)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VibemuxTheme.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 8)
+                    .accessibilityIdentifier("pair.tlsPinnedStatus")
+                }
 
                 if isLoopback {
                     HStack(alignment: .top, spacing: 7) {
@@ -198,8 +231,8 @@ public struct PairSheetView: View {
                    let tsIp = pairing.network.tailscaleIp,
                    let lanIp = pairing.network.lanIp
                 {
-                    let tsURL = "http://\(tsIp):\(port)"
-                    let lanURL = "http://\(lanIp):\(port)"
+                    let tsURL = "\(schemePrefix)://\(tsIp):\(port)"
+                    let lanURL = "\(schemePrefix)://\(lanIp):\(port)"
                     HStack(spacing: 6) {
                         Button("Tailscale") {
                             overrideBaseURL = tsURL
@@ -404,6 +437,12 @@ public struct PairSheetView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if synced.isTLSCertPinned, let shortFP = synced.shortTLSFingerprint {
+                                Label("TLS Cert-Pinned (Mullvad-Friendly LAN) · \(shortFP)…", systemImage: "lock.shield.fill")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer()
                     }
@@ -562,14 +601,19 @@ public struct PairSheetView: View {
             if let parsed {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: parsed.isTLSCertPinned ? "lock.shield.fill" : "checkmark.circle.fill")
                             .foregroundStyle(VibemuxTheme.emerald)
-                        Text("Ready to pair")
+                        Text(parsed.isTLSCertPinned ? "TLS Cert-Pinned (Mullvad-Friendly LAN)" : "Ready to pair")
                             .font(.system(size: 12, weight: .medium))
                     }
                     Text("Daemon: \(parsed.url)")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)
+                    if let shortFP = parsed.shortTLSFingerprint {
+                        Text("Cert SHA-256: \(shortFP)…")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.emerald)
+                    }
                     Text("Code: \(parsed.code)")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)

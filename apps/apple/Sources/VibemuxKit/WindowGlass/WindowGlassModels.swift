@@ -88,6 +88,7 @@ public struct GlassWindowIdentity: Codable, Sendable, Hashable {
     public let heightPx: Int
     public let scaleFactor: Double
     public let focused: Bool
+    public let windowMinimized: Bool
     public let secureInputActive: Bool
     public let screenLocked: Bool
 
@@ -102,6 +103,7 @@ public struct GlassWindowIdentity: Codable, Sendable, Hashable {
         heightPx: Int,
         scaleFactor: Double = 2.0,
         focused: Bool = true,
+        windowMinimized: Bool = false,
         secureInputActive: Bool = false,
         screenLocked: Bool = false
     ) {
@@ -115,8 +117,31 @@ public struct GlassWindowIdentity: Codable, Sendable, Hashable {
         self.heightPx = heightPx
         self.scaleFactor = scaleFactor
         self.focused = focused
+        self.windowMinimized = windowMinimized
         self.secureInputActive = secureInputActive
         self.screenLocked = screenLocked
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowId, windowInstanceId, ownerPid, appBundleId, title, sourceKind
+        case widthPx, heightPx, scaleFactor, focused, windowMinimized, secureInputActive, screenLocked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windowId = try c.decode(String.self, forKey: .windowId)
+        windowInstanceId = try c.decode(String.self, forKey: .windowInstanceId)
+        ownerPid = try c.decode(Int.self, forKey: .ownerPid)
+        appBundleId = try c.decode(String.self, forKey: .appBundleId)
+        title = try c.decode(String.self, forKey: .title)
+        sourceKind = try c.decode(GlassSourceKind.self, forKey: .sourceKind)
+        widthPx = try c.decode(Int.self, forKey: .widthPx)
+        heightPx = try c.decode(Int.self, forKey: .heightPx)
+        scaleFactor = try c.decodeIfPresent(Double.self, forKey: .scaleFactor) ?? 2.0
+        focused = try c.decodeIfPresent(Bool.self, forKey: .focused) ?? true
+        windowMinimized = try c.decodeIfPresent(Bool.self, forKey: .windowMinimized) ?? false
+        secureInputActive = try c.decodeIfPresent(Bool.self, forKey: .secureInputActive) ?? false
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
     }
 }
 
@@ -129,6 +154,7 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
     public let controllerClientId: String?
     public let controllerGrantId: String?
     public let controllerLabel: String?
+    public let accessibilityGranted: Bool
     public let codec: GlassCodec
     public let fps: Int
     public let frameSeq: Int
@@ -141,6 +167,10 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
 
     public var id: String { sessionId }
 
+    public var isWatchOnlyDueToAccessibility: Bool {
+        window.sourceKind == .externalWindow && !accessibilityGranted
+    }
+
     public init(
         sessionId: String,
         window: GlassWindowIdentity,
@@ -150,6 +180,7 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
         controllerClientId: String? = nil,
         controllerGrantId: String? = nil,
         controllerLabel: String? = nil,
+        accessibilityGranted: Bool = true,
         codec: GlassCodec = .h264,
         fps: Int = 60,
         frameSeq: Int = 0,
@@ -168,6 +199,7 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
         self.controllerClientId = controllerClientId
         self.controllerGrantId = controllerGrantId
         self.controllerLabel = controllerLabel
+        self.accessibilityGranted = accessibilityGranted
         self.codec = codec
         self.fps = fps
         self.frameSeq = frameSeq
@@ -182,6 +214,7 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case sessionId, window, status, stopReason, epoch
         case controllerClientId, controllerGrantId, controllerLabel
+        case accessibilityGranted
         case codec, fps, frameSeq, keyframeRequestedSeq, lastInputSeq
         case droppedFrames, viewerCount, createdAt, updatedAt
     }
@@ -189,13 +222,16 @@ public struct GlassSessionState: Codable, Sendable, Hashable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionId = try c.decode(String.self, forKey: .sessionId)
-        window = try c.decode(GlassWindowIdentity.self, forKey: .window)
+        let decodedWindow = try c.decode(GlassWindowIdentity.self, forKey: .window)
+        window = decodedWindow
         status = try c.decode(GlassSessionStatus.self, forKey: .status)
         stopReason = try c.decodeIfPresent(GlassStopReason.self, forKey: .stopReason)
         epoch = try c.decode(Int.self, forKey: .epoch)
         controllerClientId = try c.decodeIfPresent(String.self, forKey: .controllerClientId)
         controllerGrantId = try c.decodeIfPresent(String.self, forKey: .controllerGrantId)
         controllerLabel = try c.decodeIfPresent(String.self, forKey: .controllerLabel)
+        accessibilityGranted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityGranted)
+            ?? (decodedWindow.sourceKind != .externalWindow)
         codec = try c.decodeIfPresent(GlassCodec.self, forKey: .codec) ?? .h264
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         frameSeq = try c.decodeIfPresent(Int.self, forKey: .frameSeq) ?? 0
@@ -315,10 +351,15 @@ public struct GlassCreateSessionRequest: Codable, Sendable, Hashable {
     public let heightPx: Int
     public let scaleFactor: Double?
     public let focused: Bool?
+    public let windowMinimized: Bool?
     public let secureInputActive: Bool?
     public let screenLocked: Bool?
     public let codec: GlassCodec?
     public let fps: Int?
+    public let externalWindowOptIn: Bool?
+    public let pickerConsentVerified: Bool?
+    public let screenRecordingGranted: Bool?
+    public let accessibilityGranted: Bool?
 
     public init(
         windowId: String,
@@ -332,10 +373,15 @@ public struct GlassCreateSessionRequest: Codable, Sendable, Hashable {
         heightPx: Int,
         scaleFactor: Double? = 2.0,
         focused: Bool? = true,
+        windowMinimized: Bool? = nil,
         secureInputActive: Bool? = false,
         screenLocked: Bool? = false,
         codec: GlassCodec? = .h264,
-        fps: Int? = 60
+        fps: Int? = 60,
+        externalWindowOptIn: Bool? = nil,
+        pickerConsentVerified: Bool? = nil,
+        screenRecordingGranted: Bool? = nil,
+        accessibilityGranted: Bool? = nil
     ) {
         self.windowId = windowId
         self.windowInstanceId = windowInstanceId
@@ -348,10 +394,15 @@ public struct GlassCreateSessionRequest: Codable, Sendable, Hashable {
         self.heightPx = heightPx
         self.scaleFactor = scaleFactor
         self.focused = focused
+        self.windowMinimized = windowMinimized
         self.secureInputActive = secureInputActive
         self.screenLocked = screenLocked
         self.codec = codec
         self.fps = fps
+        self.externalWindowOptIn = externalWindowOptIn
+        self.pickerConsentVerified = pickerConsentVerified
+        self.screenRecordingGranted = screenRecordingGranted
+        self.accessibilityGranted = accessibilityGranted
     }
 }
 
@@ -363,8 +414,11 @@ public struct GlassCreateSessionResponse: Codable, Sendable, Hashable {
 
 public struct GlassStateUpdateRequest: Codable, Sendable, Hashable {
     public let focused: Bool?
+    public let windowMinimized: Bool?
+    public let windowClosed: Bool?
     public let secureInputActive: Bool?
     public let screenLocked: Bool?
+    public let accessibilityGranted: Bool?
     public let widthPx: Int?
     public let heightPx: Int?
     public let scaleFactor: Double?
@@ -373,8 +427,11 @@ public struct GlassStateUpdateRequest: Codable, Sendable, Hashable {
 
     public init(
         focused: Bool? = nil,
+        windowMinimized: Bool? = nil,
+        windowClosed: Bool? = nil,
         secureInputActive: Bool? = nil,
         screenLocked: Bool? = nil,
+        accessibilityGranted: Bool? = nil,
         widthPx: Int? = nil,
         heightPx: Int? = nil,
         scaleFactor: Double? = nil,
@@ -382,8 +439,11 @@ public struct GlassStateUpdateRequest: Codable, Sendable, Hashable {
         fps: Int? = nil
     ) {
         self.focused = focused
+        self.windowMinimized = windowMinimized
+        self.windowClosed = windowClosed
         self.secureInputActive = secureInputActive
         self.screenLocked = screenLocked
+        self.accessibilityGranted = accessibilityGranted
         self.widthPx = widthPx
         self.heightPx = heightPx
         self.scaleFactor = scaleFactor

@@ -7,7 +7,7 @@ import { isIP } from "node:net";
 import { homedir, hostname, networkInterfaces, platform } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { validatePairingBaseUrl } from "./pairing.ts";
-import type { PairingNetworkInfo } from "./types.vibe";
+import type { PairingLanPosture, PairingLanPostureMode, PairingNetworkInfo } from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
 
 /** @throws {never} */
@@ -220,11 +220,14 @@ export interface ResolvePairingNetworkOptions {
   readonly overrideBaseUrl?: string;
   readonly interfaces?: PairingInterfaceMap;
   readonly tailscaleDnsName?: string;
+  readonly tls?: boolean;
+  readonly tlsFingerprintSha256?: string;
 }
 
 const PRIMARY_LAN_INTERFACE_RE = /^(?:en0|eth0|wlan0|wi-fi|ethernet)$/i;
 const VIRTUAL_INTERFACE_RE =
   /^(?:utun|tun|tap|ppp|docker|br-|bridge|virbr|veth|vmnet|vboxnet|tailscale|ts\d|zt|wg|anpi|ap\d|awdl|llw|ipsec)/i;
+const VPN_TUNNEL_INTERFACE_RE = /^(?:utun\d*|tun\d*|wg\d*|ppp\d*|ipsec\d*)$/i;
 const TAILSCALE_INTERFACE_RE = /^(?:tailscale|ts\d)/i;
 const VALID_DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -283,16 +286,64 @@ function probeTailscaleMagicDnsName(): string | undefined {
   return undefined;
 }
 
+function isNonLinkLocalRoutableIpv6(rawAddress: string): boolean {
+  const lower = rawAddress.trim().toLowerCase().split("%")[0] ?? "";
+  if (lower.length === 0 || lower === "::1" || lower === "::" || lower.startsWith("fe80:")) return false;
+  return !lower.startsWith("fd7a:115c:a1e0:");
+}
+
+function buildPairingLanPosture(input: {
+  readonly directLanIp?: string;
+  readonly lanIp?: string;
+  readonly tailscaleHost?: string;
+  readonly vpnTunnelInterfaces: readonly string[];
+  readonly tlsEnabled: boolean;
+}): PairingLanPosture {
+  const vpnActive = input.vpnTunnelInterfaces.length > 0;
+  const resolvedLanIp = input.directLanIp ?? input.lanIp ?? null;
+  const directLanReachableHint = input.directLanIp !== undefined;
+  let mode: PairingLanPostureMode;
+  let summary: string;
+  if (input.tailscaleHost) {
+    mode = "tailscale";
+    summary = input.tlsEnabled ? "TLS Cert-Pinned (Tailscale)" : "Tailscale Tailnet";
+  } else if (input.tlsEnabled && resolvedLanIp !== null) {
+    mode = vpnActive ? "tls_lan_with_vpn" : "tls_lan_direct";
+    summary = vpnActive ? "TLS Cert-Pinned (Mullvad-Friendly LAN)" : "TLS Cert-Pinned (Direct LAN)";
+  } else if (resolvedLanIp !== null) {
+    mode = "http_lan";
+    summary = vpnActive ? "Direct LAN over HTTP (VPN active; enable TLS for encrypted LAN)" : "Direct LAN (HTTP)";
+  } else {
+    mode = "loopback_only";
+    summary = input.tlsEnabled ? "TLS Cert-Pinned (Loopback)" : "Loopback Only";
+  }
+  return {
+    lanIp: resolvedLanIp,
+    vpnTunnelInterfaces: [...input.vpnTunnelInterfaces],
+    vpnActive,
+    directLanReachableHint,
+    tlsEnabled: input.tlsEnabled,
+    mode,
+    summary,
+  };
+}
+
 export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions): PairingNetworkInfo {
-  const loopbackUrl = `http://127.0.0.1:${String(options.port)}`;
+  const tlsEnabled = options.tls === true;
+  const scheme = tlsEnabled ? "https" : "http";
+  const loopbackUrl = `${scheme}://127.0.0.1:${String(options.port)}`;
   let tailscaleIp: string | undefined;
   let tailscaleIpv6: string | undefined;
-  const lanCandidates: { readonly address: string; readonly priority: number }[] = [];
+  const lanCandidates: { readonly address: string; readonly priority: number; readonly directLan: boolean }[] = [];
+  const vpnTunnelSet = new Set<string>();
 
   const ifaceMap: PairingInterfaceMap = options.interfaces ?? networkInterfaces();
   for (const [ifaceName, entries] of Object.entries(ifaceMap)) {
     if (!entries) continue;
     const isTsName = TAILSCALE_INTERFACE_RE.test(ifaceName);
+    const isVpnName = !isTsName && VPN_TUNNEL_INTERFACE_RE.test(ifaceName);
+    let ifaceHasTailscaleAddr = isTsName;
+    let ifaceHasNonTsRoutableAddr = false;
     for (const entry of entries) {
       if (entry.internal) continue;
       const isV4 = entry.family === "IPv4" || entry.family === 4;
@@ -302,23 +353,46 @@ export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions
         if (!octets || isUnroutableOrLinkLocalOctets(octets)) continue;
         if (isTailscaleCgnatOctets(octets) || (isTsName && !tailscaleIp)) {
           tailscaleIp = tailscaleIp ?? entry.address;
+          ifaceHasTailscaleAddr = true;
         } else if (isPrivateRfc1918Octets(octets)) {
-          const priority = PRIMARY_LAN_INTERFACE_RE.test(ifaceName) ? 0 : VIRTUAL_INTERFACE_RE.test(ifaceName) ? 2 : 1;
-          lanCandidates.push({ address: entry.address, priority });
+          const isVirtual = VIRTUAL_INTERFACE_RE.test(ifaceName);
+          const priority = PRIMARY_LAN_INTERFACE_RE.test(ifaceName) ? 0 : isVirtual ? 2 : 1;
+          lanCandidates.push({ address: entry.address, priority, directLan: !isVirtual });
+          ifaceHasNonTsRoutableAddr = true;
         } else {
-          lanCandidates.push({ address: entry.address, priority: 3 });
+          lanCandidates.push({ address: entry.address, priority: 3, directLan: false });
+          ifaceHasNonTsRoutableAddr = true;
         }
       } else if (isV6 && entry.address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
         tailscaleIpv6 = tailscaleIpv6 ?? entry.address;
+        ifaceHasTailscaleAddr = true;
+      } else if (isV6 && isNonLinkLocalRoutableIpv6(entry.address)) {
+        ifaceHasNonTsRoutableAddr = true;
       }
+    }
+    if (isVpnName && !ifaceHasTailscaleAddr && ifaceHasNonTsRoutableAddr) {
+      vpnTunnelSet.add(ifaceName);
     }
   }
 
   lanCandidates.sort((a, b) => a.priority - b.priority);
   const lanIp = lanCandidates[0]?.address;
+  const directLanIp = lanCandidates.find((candidate) => candidate.directLan)?.address;
   const explicitDns = sanitizeMagicDnsName(options.tailscaleDnsName);
   const magicDns = explicitDns ?? (tailscaleIp && options.interfaces === undefined ? probeTailscaleMagicDnsName() : undefined);
   const tailscaleHost = magicDns ?? tailscaleIp;
+  const lanPosture = buildPairingLanPosture({
+    directLanIp,
+    lanIp,
+    tailscaleHost,
+    vpnTunnelInterfaces: [...vpnTunnelSet].sort(),
+    tlsEnabled,
+  });
+  const tlsMeta = {
+    ...(tlsEnabled ? { tls: true } : {}),
+    ...(options.tlsFingerprintSha256 ? { tlsFingerprintSha256: options.tlsFingerprintSha256 } : {}),
+    lanPosture,
+  };
 
   if (options.overrideBaseUrl && options.overrideBaseUrl.trim().length > 0) {
     const cleanOverride = validatePairingBaseUrl(options.overrideBaseUrl);
@@ -329,27 +403,30 @@ export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       ...(lanIp ? { lanIp } : {}),
       loopbackUrl,
+      ...tlsMeta,
     };
   }
 
   if (tailscaleHost) {
     return {
       preferredKind: "tailscale",
-      baseUrl: `http://${tailscaleHost}:${String(options.port)}`,
+      baseUrl: `${scheme}://${tailscaleHost}:${String(options.port)}`,
       ...(tailscaleIp ? { tailscaleIp } : {}),
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       ...(lanIp ? { lanIp } : {}),
       loopbackUrl,
+      ...tlsMeta,
     };
   }
 
   if (lanIp) {
     return {
       preferredKind: "lan",
-      baseUrl: `http://${lanIp}:${String(options.port)}`,
+      baseUrl: `${scheme}://${lanIp}:${String(options.port)}`,
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       lanIp,
       loopbackUrl,
+      ...tlsMeta,
     };
   }
 
@@ -358,6 +435,7 @@ export function resolveSmartPairingNetwork(options: ResolvePairingNetworkOptions
     baseUrl: loopbackUrl,
     ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
     loopbackUrl,
+    ...tlsMeta,
   };
 }
 

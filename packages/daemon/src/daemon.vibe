@@ -102,6 +102,7 @@ import {
   resolveAbsolutePath,
   resolveSmartPairingNetwork,
   writeSecureJsonFile,
+  type PairingInterfaceMap,
 } from "./platform.ts"
 import { WindowGlassManager } from "./windowGlass.ts"
 import {
@@ -835,6 +836,9 @@ export class VibemuxDaemon {
   readonly windowGlass = new WindowGlassManager()
   readonly deviceGrants: DeviceGrantService
   private port: number
+  private tlsEnabled = false
+  private tlsFingerprintSha256: string | undefined = undefined
+  private tlsInterfaces: PairingInterfaceMap | undefined = undefined
   private readonly quotaMachine: Quota.Machine.Shape
   private readonly sessionMachine: Session.Machine.Shape
   private readonly worktreeMachine: Worktree.Machine.Shape
@@ -946,7 +950,16 @@ export class VibemuxDaemon {
     this.deviceGrants = new DeviceGrantService({
       store: this.store,
       getHostName: () => hostName(),
-      resolveEndpoints: () => buildBootstrapEndpoints(resolveSmartPairingNetwork({ port: this.port }), this.port),
+      resolveEndpoints: () => {
+        const network = resolveSmartPairingNetwork({
+          port: this.port,
+          tls: this.tlsEnabled,
+          ...(this.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: this.tlsFingerprintSha256 } : {}),
+          ...(this.tlsInterfaces !== undefined ? { interfaces: this.tlsInterfaces } : {}),
+        })
+        return buildBootstrapEndpoints(network, this.port, { tls: this.tlsEnabled })
+      },
+      getTlsFingerprintSha256: () => this.tlsFingerprintSha256,
       onRevokeGrant: (grantId) => this.windowGlass.revokeGrant(grantId),
       onChange: (kind) => this.emitChange(kind),
     })
@@ -997,6 +1010,20 @@ export class VibemuxDaemon {
 
   getPort(): number {
     return this.port
+  }
+
+  setTlsConfig(enabled: boolean, fingerprintSha256?: string, interfaces?: PairingInterfaceMap): void {
+    this.tlsEnabled = enabled
+    this.tlsFingerprintSha256 = enabled ? fingerprintSha256 : undefined
+    this.tlsInterfaces = interfaces
+  }
+
+  isTlsEnabled(): boolean {
+    return this.tlsEnabled
+  }
+
+  getTlsFingerprintSha256(): string | undefined {
+    return this.tlsFingerprintSha256
   }
 
   async refreshHarnesses(): Promise<HarnessInfo[]> {
@@ -1880,11 +1907,31 @@ export class VibemuxDaemon {
     return accounts.find((acc) => acc.id === id)
   }
 
-  private effect pickAccountForHarnessEffect(harness: HarnessId): (AccountRecord | undefined)!DaemonError {
+  private effect pickAccountForHarnessEffect(
+    harness: HarnessId,
+    projectId?: string,
+    explicitPinnedAccountId?: string | null,
+  ): (AccountRecord | undefined)!DaemonError {
     const providerId = harnessIdToProviderId(harness)
     if (providerId === undefined) return undefined
     const quotaState = try this.syncQuotaClockEffect()
     const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    let pinnedAccountId = explicitPinnedAccountId?.trim() || ""
+    if (pinnedAccountId.length === 0 && projectId !== undefined && projectId.trim().length > 0) {
+      const project = try runSyncStep(() => this.store.getProject(projectId))
+      pinnedAccountId = project?.pinnedAccountId?.trim() || ""
+    }
+    if (pinnedAccountId.length > 0) {
+      const pinned = accounts.find((acc) => acc.id === pinnedAccountId)
+      if (
+        pinned &&
+        !pinned.disabled &&
+        pinned.cooldownUntil === null &&
+        (pinned.provider === providerId || quotaState.allowCrossProviderFailover)
+      ) {
+        return pinned
+      }
+    }
     const sameProvider = accounts.find((acc) => acc.provider === providerId && !acc.disabled && acc.cooldownUntil === null)
     if (sameProvider) return sameProvider
     if (quotaState.allowCrossProviderFailover) {
@@ -1910,6 +1957,7 @@ export class VibemuxDaemon {
     readonly modelConnectionId?: string
     readonly defaultBranch?: string
     readonly autoMerge?: boolean
+    readonly pinnedAccountId?: string | null
   }): { readonly project: ProjectRecord; readonly rootSession: SessionRecord }!DaemonError {
     const name = input.name.trim()
     const rawRoot = input.rootPath.trim()
@@ -1936,9 +1984,23 @@ export class VibemuxDaemon {
     if (harness === undefined) {
       throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
     }
+    const normalizedPinnedAccountId =
+      typeof input.pinnedAccountId === "string" && input.pinnedAccountId.trim().length > 0
+        ? input.pinnedAccountId.trim()
+        : null
+    if (normalizedPinnedAccountId !== null) {
+      const pinnedExists = try runSyncStep(() => this.store.getAccount(normalizedPinnedAccountId))
+      if (!pinnedExists) {
+        throw new DaemonError({
+          status: 404,
+          code: "ACCOUNT_NOT_FOUND",
+          message: `Account "${normalizedPinnedAccountId}" not found`,
+        })
+      }
+    }
 
     const modelConnectionId = try this.validateModelConnectionEffect(harness, input.modelConnectionId)
-    const pickedAccount = try this.pickAccountForHarnessEffect(harness)
+    const pickedAccount = try this.pickAccountForHarnessEffect(harness, undefined, normalizedPinnedAccountId)
 
     try sendMachine(
       this.sessionMachine.send({
@@ -1961,6 +2023,7 @@ export class VibemuxDaemon {
           rootSessionId: projectId,
           defaultBranch,
           autoMerge,
+          pinnedAccountId: normalizedPinnedAccountId,
           createdAt: now,
         })
         this.store.upsertSession({
@@ -2004,8 +2067,66 @@ export class VibemuxDaemon {
     readonly modelConnectionId?: string
     readonly defaultBranch?: string
     readonly autoMerge?: boolean
+    readonly pinnedAccountId?: string | null
   }): Promise<{ readonly project: ProjectRecord; readonly rootSession: SessionRecord }> {
     return runDaemonPromise(this.registerProjectEffect(input))
+  }
+
+  effect setProjectPinnedAccountEffect(
+    projectId: string,
+    accountId: string | null,
+  ): { readonly ok: true; readonly project: ProjectRecord }!DaemonError {
+    const cleanProjectId = projectId.trim()
+    if (cleanProjectId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PROJECT", message: "Project ID is required" })
+    }
+    if (cleanProjectId === VIBE_COORDINATOR_ID) {
+      throw new DaemonError({
+        status: 409,
+        code: "RESERVED_PROJECT_ID",
+        message: `Project ID "${VIBE_COORDINATOR_ID}" is reserved for the built-in Vibe Coordinator`,
+      })
+    }
+    const existing = try runSyncStep(() => this.store.getProject(cleanProjectId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${cleanProjectId}" not found` })
+    }
+    const normalizedAccountId =
+      typeof accountId === "string" && accountId.trim().length > 0 ? accountId.trim() : null
+    if (normalizedAccountId !== null) {
+      const account = try runSyncStep(() => this.store.getAccount(normalizedAccountId))
+      if (!account) {
+        throw new DaemonError({
+          status: 404,
+          code: "ACCOUNT_NOT_FOUND",
+          message: `Account "${normalizedAccountId}" not found`,
+        })
+      }
+    }
+    const updated = try runSyncStep(() =>
+      this.store.runInTransaction(() => {
+        const next = this.store.setProjectPinnedAccount(cleanProjectId, normalizedAccountId)
+        this.store.appendAudit(
+          "project.account.pin",
+          normalizedAccountId !== null
+            ? `Pinned project ${cleanProjectId} to account ${normalizedAccountId}`
+            : `Cleared pinned account on project ${cleanProjectId}`,
+        )
+        return next
+      }),
+    )
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${cleanProjectId}" not found` })
+    }
+    this.emitChange("project.account.pin", cleanProjectId)
+    return { ok: true, project: updated }
+  }
+
+  async setProjectPinnedAccount(
+    projectId: string,
+    accountId: string | null,
+  ): Promise<{ readonly ok: true; readonly project: ProjectRecord }> {
+    return runDaemonPromise(this.setProjectPinnedAccountEffect(projectId, accountId))
   }
 
   effect spawnSessionEffect(input: {
@@ -2086,7 +2207,7 @@ export class VibemuxDaemon {
     }
     const account = input.accountId?.trim()
       ? try this.getAccountByIdEffect(input.accountId.trim())
-      : try this.pickAccountForHarnessEffect(harness)
+      : try this.pickAccountForHarnessEffect(harness, project.id)
 
     try sendMachine(
       this.sessionMachine.send({
@@ -2412,7 +2533,7 @@ export class VibemuxDaemon {
     if (!handle || !handle.isAlive()) {
       const account = session.accountId
         ? try this.getAccountByIdEffect(session.accountId)
-        : try this.pickAccountForHarnessEffect(session.harness)
+        : try this.pickAccountForHarnessEffect(session.harness, session.projectId)
       const fallbackSpec: SessionSpawnSpec =
         session.id === VIBE_COORDINATOR_ID &&
         (session.harness === "claude" || session.harness === "codex" || session.harness === "shell")
@@ -6216,8 +6337,20 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.attachMcpServerEffect(input))
   }
 
-  effect createPairingGrantEffect(overrideBaseUrl?: string): PairingCreateResult!DaemonError {
-    const network = try runSyncStep(() => detectPairingNetwork(this.port, overrideBaseUrl), 400, "INVALID_PAIR_URL")
+  effect createPairingGrantEffect(
+    overrideBaseUrl?: string,
+    tlsFingerprintSha256?: string,
+  ): PairingCreateResult!DaemonError {
+    const effectiveFingerprint = tlsFingerprintSha256 ?? this.tlsFingerprintSha256
+    const network = try runSyncStep(
+      () =>
+        detectPairingNetwork(this.port, overrideBaseUrl, {
+          tls: this.tlsEnabled,
+          ...(effectiveFingerprint !== undefined ? { tlsFingerprintSha256: effectiveFingerprint } : {}),
+        }),
+      400,
+      "INVALID_PAIR_URL",
+    )
     const code = randomBase64Url(24)
     const expiresAt = Date.now() + PAIRING_TTL_MS
     try runSyncStep(() => {
@@ -6226,7 +6359,7 @@ export class VibemuxDaemon {
         this.store.appendAudit("pair.create", `Issued single-use pairing code (${network.preferredKind}: ${network.baseUrl})`)
       })
     })
-    const fragmentUrl = buildPairingFragmentUrl(network.baseUrl, code)
+    const fragmentUrl = buildPairingFragmentUrl(network.baseUrl, code, effectiveFingerprint)
     const { qrSvg, qrAscii } = renderPairingQr(fragmentUrl)
     this.emitChange("pair.create")
     return {
@@ -6237,11 +6370,12 @@ export class VibemuxDaemon {
       qrSvg,
       qrAscii,
       network,
+      ...(effectiveFingerprint !== undefined ? { tlsFingerprintSha256: effectiveFingerprint } : {}),
     }
   }
 
-  async createPairingGrant(overrideBaseUrl?: string): Promise<PairingCreateResult> {
-    return runDaemonPromise(this.createPairingGrantEffect(overrideBaseUrl))
+  async createPairingGrant(overrideBaseUrl?: string, tlsFingerprintSha256?: string): Promise<PairingCreateResult> {
+    return runDaemonPromise(this.createPairingGrantEffect(overrideBaseUrl, tlsFingerprintSha256))
   }
 
   effect redeemPairingGrantEffect(code: string, label = "mobile-pwa"): PairingRedeemResult!DaemonError {

@@ -76,6 +76,7 @@ public struct ActivePendingBootstrapEnrollment: Sendable, Equatable {
     public let hostName: String?
     public let expiresAt: Double
     public let transportSecurity: String?
+    public let tlsFingerprintSha256: String?
 
     public init(
         baseURL: String,
@@ -87,7 +88,8 @@ public struct ActivePendingBootstrapEnrollment: Sendable, Equatable {
         deviceKeyFingerprint: String,
         hostName: String?,
         expiresAt: Double,
-        transportSecurity: String?
+        transportSecurity: String?,
+        tlsFingerprintSha256: String? = nil
     ) {
         self.baseURL = baseURL
         self.enrollmentId = enrollmentId
@@ -99,6 +101,7 @@ public struct ActivePendingBootstrapEnrollment: Sendable, Equatable {
         self.hostName = hostName
         self.expiresAt = expiresAt
         self.transportSecurity = transportSecurity
+        self.tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
     }
 }
 
@@ -477,8 +480,17 @@ public final class VibemuxStore {
         }
     }
 
-    public func applyConnection(baseURL: String, bearerToken: String, persist: Bool = true) async -> Bool {
-        let newConfig = DaemonConnectionConfig(baseURL: baseURL, bearerToken: bearerToken)
+    public func applyConnection(
+        baseURL: String,
+        bearerToken: String,
+        tlsFingerprintSha256: String? = nil,
+        persist: Bool = true
+    ) async -> Bool {
+        let newConfig = DaemonConnectionConfig(
+            baseURL: baseURL,
+            bearerToken: bearerToken,
+            tlsFingerprintSha256: tlsFingerprintSha256
+        )
         self.config = newConfig
         await client.updateConfig(newConfig, persist: persist)
         sessionBuffers.removeAll()
@@ -1989,6 +2001,29 @@ public final class VibemuxStore {
         }
     }
 
+    public func setProjectPinnedAccount(projectId: String, accountId: String?) async -> Bool {
+        let normalizedAccount = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAccount = (normalizedAccount?.isEmpty == false) ? normalizedAccount : nil
+        do {
+            let updated = try await client.setProjectPinnedAccount(
+                projectId: projectId,
+                accountId: effectiveAccount
+            )
+            await refreshSnapshot()
+            if let pinned = updated.pinnedAccountId, !pinned.isEmpty {
+                let accountLabel = accounts.first(where: { $0.id == pinned })?.label
+                let display = (accountLabel?.isEmpty == false) ? accountLabel! : pinned
+                showBanner(.success, "Pinned \(updated.name) to \(display)")
+            } else {
+                showBanner(.info, "Cleared account pin for \(updated.name) (auto pool)")
+            }
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
     public func spawnSubAgent(
         projectId: String,
         harness: HarnessId,
@@ -2493,13 +2528,24 @@ public final class VibemuxStore {
                     let redeemed = try await self.client.redeemPairing(
                         targetBaseURL: payload.url,
                         code: payload.code,
-                        label: deviceLabel
+                        label: deviceLabel,
+                        tlsFingerprintSha256: payload.tlsFingerprintSha256
                     )
                     self.pairingStatusMessage = "Connected! Syncing workspace…"
-                    _ = await self.applyConnection(baseURL: payload.url, bearerToken: redeemed.token, persist: true)
+                    _ = await self.applyConnection(
+                        baseURL: payload.url,
+                        bearerToken: redeemed.token,
+                        tlsFingerprintSha256: payload.tlsFingerprintSha256,
+                        persist: true
+                    )
                     self.prefilledPairBaseURL = nil
                     self.prefilledPairMacName = nil
-                    self.showBanner(.success, "Paired with \(payload.url)")
+                    self.showBanner(
+                        .success,
+                        payload.isTLSCertPinned
+                            ? "Paired with \(payload.url) (TLS Cert-Pinned)"
+                            : "Paired with \(payload.url)"
+                    )
                     return .success(redeemed)
                 } catch {
                     lastError = error
@@ -2619,6 +2665,7 @@ public final class VibemuxStore {
         deviceId: String? = nil,
         deviceLabel: String? = nil,
         requestedScopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes,
+        tlsFingerprintSha256: String? = nil,
         startPolling: Bool = true
     ) async -> Result<BootstrapRedeemPendingResponse, Error> {
         refreshCloudPairingCapability()
@@ -2628,6 +2675,7 @@ public final class VibemuxStore {
 
         let resolvedBaseURL: String
         let resolvedSecret: String
+        let resolvedFingerprint: String?
 
         if let explicitURL = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !explicitURL.isEmpty,
@@ -2636,6 +2684,7 @@ public final class VibemuxStore {
         {
             resolvedBaseURL = DaemonConnectionConfig.normalizeBaseURL(explicitURL)
             resolvedSecret = explicitSecret
+            resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
         } else {
             guard cloudPairingCapability.isReady else {
                 let reason = cloudPairingCapability.unavailableReason ?? CloudPairingCapability.adHocOrMismatchedReason
@@ -2654,6 +2703,9 @@ public final class VibemuxStore {
             }
             resolvedBaseURL = DaemonConnectionConfig.normalizeBaseURL(endpoint)
             resolvedSecret = record.bootstrapSecret
+            resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(
+                tlsFingerprintSha256 ?? record.tlsFingerprintSha256
+            )
         }
 
         // Device-local (non-iCloud-synced!) P-256 identity key binds this enrollment to this physical device.
@@ -2672,7 +2724,8 @@ public final class VibemuxStore {
                 deviceId: resolvedDeviceId,
                 deviceLabel: resolvedDeviceLabel,
                 devicePublicKey: localIdentity.publicKeyBase64,
-                requestedScopes: requestedScopes
+                requestedScopes: requestedScopes,
+                tlsFingerprintSha256: resolvedFingerprint
             )
             let tracked = ActivePendingBootstrapEnrollment(
                 baseURL: resolvedBaseURL,
@@ -2684,7 +2737,8 @@ public final class VibemuxStore {
                 deviceKeyFingerprint: pending.deviceKeyFingerprint ?? localIdentity.keyFingerprint,
                 hostName: pending.hostName,
                 expiresAt: pending.expiresAt,
-                transportSecurity: pending.transportSecurity
+                transportSecurity: pending.transportSecurity,
+                tlsFingerprintSha256: resolvedFingerprint
             )
             activePendingBootstrapEnrollment = tracked
             showBanner(.info, "Verify code \(pending.approvalCode) on your Mac to approve pairing")
@@ -2718,7 +2772,8 @@ public final class VibemuxStore {
                 enrollmentId: pending.enrollmentId,
                 claimSecret: pending.claimSecret,
                 deviceId: pending.deviceId,
-                devicePublicKey: pending.devicePublicKey
+                devicePublicKey: pending.devicePublicKey,
+                tlsFingerprintSha256: pending.tlsFingerprintSha256
             )
             if claimed.isApproved, let token = claimed.deviceToken {
                 cancelPendingBootstrapEnrollment()
@@ -2726,6 +2781,7 @@ public final class VibemuxStore {
                 _ = await applyConnection(
                     baseURL: pending.baseURL,
                     bearerToken: token,
+                    tlsFingerprintSha256: pending.tlsFingerprintSha256,
                     persist: persistLocalToken
                 )
                 let host = claimed.hostName ?? pending.hostName ?? pending.baseURL

@@ -1,17 +1,243 @@
+import CryptoKit
 import Foundation
 import Security
+
+// MARK: - Strict QR-Pinned Host TLS Certificate Pinning
+
+public enum HostTLSPinEvaluationResult: Equatable, Sendable {
+    case performDefaultHandling
+    case trustPinned
+    case reject(reason: String)
+
+    public var isTrusted: Bool {
+        if case .trustPinned = self { return true }
+        return false
+    }
+
+    public var isRejected: Bool {
+        if case .reject = self { return true }
+        return false
+    }
+}
+
+/// Validates a host's leaf TLS certificate DER SHA-256 hex fingerprint in constant time
+/// against the QR/bootstrap-pinned `tlsFingerprintSha256`. Rejects ANY mismatched or missing
+/// certificate via `.cancelAuthenticationChallenge`.
+public final class HostTLSCertificatePinner: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _pinnedFingerprintSha256: String?
+    private var _lastRejectionReason: String?
+
+    public init(pinnedFingerprintSha256: String? = nil) {
+        self._pinnedFingerprintSha256 = Self.normalizeFingerprint(pinnedFingerprintSha256)
+        super.init()
+    }
+
+    public var pinnedFingerprintSha256: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pinnedFingerprintSha256
+    }
+
+    public func updatePinnedFingerprint(_ raw: String?) {
+        let normalized = Self.normalizeFingerprint(raw)
+        lock.lock()
+        _pinnedFingerprintSha256 = normalized
+        _lastRejectionReason = nil
+        lock.unlock()
+    }
+
+    public func consumeLastRejectionReason() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let reason = _lastRejectionReason
+        _lastRejectionReason = nil
+        return reason
+    }
+
+    /// Normalizes a SHA-256 fingerprint by stripping whitespace, `:`, and `-` and uppercasing.
+    /// Returns `nil` only when input is `nil` or empty after trimming.
+    public static func normalizeFingerprint(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped = trimmed
+            .replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .uppercased()
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    public static func isValidSHA256Fingerprint(_ raw: String?) -> Bool {
+        guard let normalized = normalizeFingerprint(raw), normalized.count == 64 else {
+            return false
+        }
+        return normalized.allSatisfy { ch in
+            ch.isASCII && (ch.isNumber || ("A" ... "F").contains(ch))
+        }
+    }
+
+    /// Compact grouped display prefix (first 16 hex chars, e.g. `A1B2:C3D4:E5F6:0718`) — safe for UI, never a secret.
+    public static func shortFingerprint(_ raw: String?) -> String? {
+        guard let normalized = normalizeFingerprint(raw), !normalized.isEmpty else {
+            return nil
+        }
+        let prefix16 = String(normalized.prefix(16))
+        var groups: [String] = []
+        var idx = prefix16.startIndex
+        while idx < prefix16.endIndex {
+            let next = prefix16.index(idx, offsetBy: 4, limitedBy: prefix16.endIndex) ?? prefix16.endIndex
+            groups.append(String(prefix16[idx ..< next]))
+            idx = next
+        }
+        return groups.joined(separator: ":")
+    }
+
+    public static func sha256Hex(of certificateDER: Data) -> String {
+        let digest = SHA256.hash(data: certificateDER)
+        return digest.map { String(format: "%02X", $0) }.joined()
+    }
+
+    /// Constant-time comparison across UTF-8 bytes so timing never leaks matched prefix length.
+    public static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = [UInt8](lhs.utf8)
+        let b = [UInt8](rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0 ..< a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    public static func leafCertificateDER(from serverTrust: SecTrust) -> Data? {
+        guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+              let leaf = chain.first
+        else {
+            return nil
+        }
+        return SecCertificateCopyData(leaf) as Data
+    }
+
+    public static func evaluate(
+        certificateDER: Data?,
+        expectedFingerprintSha256: String?
+    ) -> HostTLSPinEvaluationResult {
+        guard let expected = normalizeFingerprint(expectedFingerprintSha256) else {
+            return .performDefaultHandling
+        }
+        guard isValidSHA256Fingerprint(expected) else {
+            return .reject(reason: "Pinned TLS SHA-256 fingerprint is malformed (expected 64 hex characters).")
+        }
+        guard let certificateDER, !certificateDER.isEmpty else {
+            return .reject(reason: "Host did not present a leaf TLS certificate for pinned verification.")
+        }
+        let actual = sha256Hex(of: certificateDER)
+        if constantTimeEqual(actual, expected) {
+            return .trustPinned
+        }
+        let expectedShort = shortFingerprint(expected) ?? expected
+        let actualShort = shortFingerprint(actual) ?? actual
+        return .reject(
+            reason: "TLS certificate SHA-256 mismatch (expected \(expectedShort), received \(actualShort)). Connection rejected."
+        )
+    }
+
+    public func evaluate(certificateDER: Data?) -> HostTLSPinEvaluationResult {
+        Self.evaluate(certificateDER: certificateDER, expectedFingerprintSha256: pinnedFingerprintSha256)
+    }
+
+    public func handleServerTrustChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        let expected = pinnedFingerprintSha256
+        guard expected != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        guard let serverTrust = challenge.protectionSpace.serverTrust else {
+            recordRejection("Host did not present a TLS server trust for pinned verification.")
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+
+        let leafDER = Self.leafCertificateDER(from: serverTrust)
+        switch Self.evaluate(certificateDER: leafDER, expectedFingerprintSha256: expected) {
+        case .performDefaultHandling:
+            completionHandler(.performDefaultHandling, nil)
+        case .trustPinned:
+            clearRejection()
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        case .reject(let reason):
+            recordRejection(reason)
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleServerTrustChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleServerTrustChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func recordRejection(_ reason: String) {
+        lock.lock()
+        _lastRejectionReason = reason
+        lock.unlock()
+    }
+
+    private func clearRejection() {
+        lock.lock()
+        _lastRejectionReason = nil
+        lock.unlock()
+    }
+}
 
 // MARK: - Connection Configuration & Persistence
 
 public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
     public var baseURL: String
     public var bearerToken: String
+    public var tlsFingerprintSha256: String?
 
     public static let defaultLoopbackURL = "http://127.0.0.1:4390"
 
-    public init(baseURL: String = DaemonConnectionConfig.defaultLoopbackURL, bearerToken: String = "") {
+    public init(
+        baseURL: String = DaemonConnectionConfig.defaultLoopbackURL,
+        bearerToken: String = "",
+        tlsFingerprintSha256: String? = nil
+    ) {
         self.baseURL = Self.normalizeBaseURL(baseURL)
         self.bearerToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
+    }
+
+    public var isTLSCertPinned: Bool {
+        baseURL.lowercased().hasPrefix("https://")
+            && HostTLSCertificatePinner.isValidSHA256Fingerprint(tlsFingerprintSha256)
+    }
+
+    public var shortTLSFingerprint: String? {
+        HostTLSCertificatePinner.shortFingerprint(tlsFingerprintSha256)
     }
 
     public static func normalizeBaseURL(_ raw: String) -> String {
@@ -53,16 +279,23 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
         let envPort = environment["VIBEMUX_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasEnvToken = environment["VIBEMUX_TOKEN"] != nil
         let envToken = environment["VIBEMUX_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasEnvFingerprint = environment["VIBEMUX_TLS_FINGERPRINT_SHA256"] != nil
+        let envFingerprint = environment["VIBEMUX_TLS_FINGERPRINT_SHA256"]
 
         let resolvedURL: String
+        let usedEnvURL: Bool
         if let envURL, !envURL.isEmpty {
             resolvedURL = envURL
+            usedEnvURL = true
         } else if let envPort, !envPort.isEmpty {
             resolvedURL = "http://127.0.0.1:\(envPort)"
+            usedEnvURL = true
         } else if let saved = defaults.string(forKey: Self.urlDefaultsKey), !saved.isEmpty {
             resolvedURL = saved
+            usedEnvURL = false
         } else {
             resolvedURL = defaultLoopbackURL
+            usedEnvURL = false
         }
 
         let resolvedToken: String
@@ -76,11 +309,31 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
             resolvedToken = ""
         }
 
-        return DaemonConnectionConfig(baseURL: resolvedURL, bearerToken: resolvedToken)
+        let resolvedFingerprint: String?
+        if hasEnvFingerprint {
+            resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(envFingerprint)
+        } else if usedEnvURL && !resolvedURL.lowercased().hasPrefix("https://") {
+            resolvedFingerprint = nil
+        } else {
+            resolvedFingerprint = HostTLSCertificatePinner.normalizeFingerprint(
+                defaults.string(forKey: Self.tlsFingerprintDefaultsKey)
+            )
+        }
+
+        return DaemonConnectionConfig(
+            baseURL: resolvedURL,
+            bearerToken: resolvedToken,
+            tlsFingerprintSha256: resolvedFingerprint
+        )
     }
 
     public func persist(defaults: UserDefaults = .standard) {
         defaults.set(Self.normalizeBaseURL(baseURL), forKey: Self.urlDefaultsKey)
+        if let normalized = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256) {
+            defaults.set(normalized, forKey: Self.tlsFingerprintDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: Self.tlsFingerprintDefaultsKey)
+        }
         if bearerToken.isEmpty {
             KeychainTokenStore.deleteToken()
         } else {
@@ -89,6 +342,7 @@ public struct DaemonConnectionConfig: Codable, Sendable, Equatable {
     }
 
     private static let urlDefaultsKey = "dev.vibemux.apple.daemonBaseURL"
+    private static let tlsFingerprintDefaultsKey = "dev.vibemux.apple.daemonTLSFingerprintSha256"
 }
 
 enum KeychainTokenStore {
@@ -294,6 +548,8 @@ public struct SSEParser: Sendable {
 
 public actor DaemonClient {
     private var config: DaemonConnectionConfig
+    private let tlsPinner: HostTLSCertificatePinner
+    private let httpSessionConfiguration: URLSessionConfiguration
     private let session: URLSession
     private let sseSession: URLSession
     private let decoder: JSONDecoder
@@ -304,6 +560,8 @@ public actor DaemonClient {
         sessionConfiguration: URLSessionConfiguration? = nil
     ) {
         self.config = config
+        let pinner = HostTLSCertificatePinner(pinnedFingerprintSha256: config.tlsFingerprintSha256)
+        self.tlsPinner = pinner
 
         let httpConfig: URLSessionConfiguration
         if let custom = sessionConfiguration {
@@ -315,7 +573,8 @@ public actor DaemonClient {
             cfg.waitsForConnectivity = false
             httpConfig = cfg
         }
-        self.session = URLSession(configuration: httpConfig)
+        self.httpSessionConfiguration = httpConfig
+        self.session = URLSession(configuration: httpConfig, delegate: pinner, delegateQueue: nil)
 
         let streamConfig: URLSessionConfiguration
         if let custom = sessionConfiguration {
@@ -327,7 +586,7 @@ public actor DaemonClient {
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             streamConfig = cfg
         }
-        self.sseSession = URLSession(configuration: streamConfig)
+        self.sseSession = URLSession(configuration: streamConfig, delegate: pinner, delegateQueue: nil)
 
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
@@ -338,10 +597,17 @@ public actor DaemonClient {
     }
 
     public func updateConfig(_ newConfig: DaemonConnectionConfig, persist: Bool = true) {
+        let oldPin = self.config.tlsFingerprintSha256
         self.config = DaemonConnectionConfig(
             baseURL: newConfig.baseURL,
-            bearerToken: newConfig.bearerToken
+            bearerToken: newConfig.bearerToken,
+            tlsFingerprintSha256: newConfig.tlsFingerprintSha256
         )
+        self.tlsPinner.updatePinnedFingerprint(self.config.tlsFingerprintSha256)
+        if oldPin != self.config.tlsFingerprintSha256 {
+            self.session.reset {}
+            self.sseSession.reset {}
+        }
         if persist {
             self.config.persist()
         }
@@ -374,7 +640,8 @@ public actor DaemonClient {
         harness: HarnessId? = nil,
         defaultBranch: String? = nil,
         autoMerge: Bool? = nil,
-        modelConnectionId: String? = nil
+        modelConnectionId: String? = nil,
+        pinnedAccountId: String? = nil
     ) async throws -> RegisterProjectResponse {
         struct Body: Encodable {
             let name: String
@@ -383,6 +650,7 @@ public actor DaemonClient {
             let modelConnectionId: String?
             let defaultBranch: String?
             let autoMerge: Bool?
+            let pinnedAccountId: String?
         }
         let body = Body(
             name: name,
@@ -390,9 +658,40 @@ public actor DaemonClient {
             harness: harness?.rawValue,
             modelConnectionId: harness == .opencode ? modelConnectionId?.nilIfEmpty : nil,
             defaultBranch: defaultBranch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-            autoMerge: autoMerge
+            autoMerge: autoMerge,
+            pinnedAccountId: pinnedAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         )
         return try await send(method: "POST", path: "/api/projects", body: body)
+    }
+
+    public func setProjectPinnedAccount(
+        projectId: String,
+        accountId: String?
+    ) async throws -> ProjectRecord {
+        struct Body: Encodable {
+            let accountId: String?
+
+            enum CodingKeys: String, CodingKey {
+                case accountId
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                if let accountId {
+                    try container.encode(accountId, forKey: .accountId)
+                } else {
+                    try container.encodeNil(forKey: .accountId)
+                }
+            }
+        }
+        let encodedId = encodePathSegment(projectId)
+        let cleaned = accountId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let response: ProjectAccountResponse = try await send(
+            method: "PATCH",
+            path: "/api/projects/\(encodedId)/account",
+            body: Body(accountId: cleaned)
+        )
+        return response.project
     }
 
     public func spawnSession(
@@ -1186,7 +1485,8 @@ public actor DaemonClient {
     public func redeemPairing(
         targetBaseURL: String? = nil,
         code: String,
-        label: String
+        label: String,
+        tlsFingerprintSha256: String? = nil
     ) async throws -> PairingRedeemResult {
         struct Body: Encodable {
             let code: String
@@ -1197,6 +1497,7 @@ public actor DaemonClient {
             path: "/api/pair/redeem",
             body: Body(code: code, label: label),
             overrideBaseURL: targetBaseURL,
+            overrideTLSFingerprintSha256: tlsFingerprintSha256,
             includeAuthHeader: false
         )
     }
@@ -1242,7 +1543,8 @@ public actor DaemonClient {
         deviceId: String,
         deviceLabel: String,
         devicePublicKey: String,
-        requestedScopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes
+        requestedScopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes,
+        tlsFingerprintSha256: String? = nil
     ) async throws -> BootstrapRedeemPendingResponse {
         struct Body: Encodable {
             let bootstrapSecret: String
@@ -1267,6 +1569,7 @@ public actor DaemonClient {
                 requestedScopes: cleanScopes
             ),
             overrideBaseURL: baseURL,
+            overrideTLSFingerprintSha256: tlsFingerprintSha256,
             includeAuthHeader: false,
             timeoutInterval: 15
         )
@@ -1313,7 +1616,8 @@ public actor DaemonClient {
         enrollmentId: String,
         claimSecret: String,
         deviceId: String,
-        devicePublicKey: String
+        devicePublicKey: String,
+        tlsFingerprintSha256: String? = nil
     ) async throws -> EnrollmentClaimResponse {
         struct Body: Encodable {
             let claimSecret: String
@@ -1330,6 +1634,7 @@ public actor DaemonClient {
                 devicePublicKey: devicePublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
             ),
             overrideBaseURL: baseURL,
+            overrideTLSFingerprintSha256: tlsFingerprintSha256,
             includeAuthHeader: false,
             timeoutInterval: 15
         )
@@ -1589,6 +1894,7 @@ public actor DaemonClient {
     ) -> AsyncThrowingStream<GlassFramePacket, Error> {
         let current = self.config
         let baseConfig = self.sseSession.configuration
+        let streamPinner = HostTLSCertificatePinner(pinnedFingerprintSha256: current.tlsFingerprintSha256)
         let encodedId = encodeStrictPathSegment(sessionId)
         let queryItems = [
             URLQueryItem(name: "clientId", value: clientId),
@@ -1605,7 +1911,10 @@ public actor DaemonClient {
                     accept: "application/vnd.vibemux.window-glass+vgls",
                     includeAuthHeader: true
                 )
-                let delegate = GlassBinaryStreamDelegate(continuation: continuation)
+                let delegate = GlassBinaryStreamDelegate(
+                    tlsPinner: streamPinner,
+                    continuation: continuation
+                )
                 let streamSession = URLSession(configuration: baseConfig, delegate: delegate, delegateQueue: nil)
                 let task = streamSession.dataTask(with: request)
                 continuation.onTermination = { _ in
@@ -1628,6 +1937,7 @@ public actor DaemonClient {
     ) -> AsyncThrowingStream<GlassHostSSEEvent, Error> {
         let current = self.config
         let baseConfig = self.sseSession.configuration
+        let streamPinner = HostTLSCertificatePinner(pinnedFingerprintSha256: current.tlsFingerprintSha256)
         let jsonDecoder = self.decoder
         let encodedId = encodeStrictPathSegment(sessionId)
 
@@ -1645,6 +1955,7 @@ public actor DaemonClient {
                     request.setValue(hostSecret, forHTTPHeaderField: "X-Glass-Host-Secret")
                 }
                 let delegate = GlassHostSSEStreamDelegate(
+                    tlsPinner: streamPinner,
                     decoder: jsonDecoder,
                     continuation: continuation
                 )
@@ -2318,6 +2629,7 @@ public actor DaemonClient {
     public func eventsStream() -> AsyncThrowingStream<DaemonSSEEvent, Error> {
         let current = self.config
         let streamSession = self.sseSession
+        let streamPinner = self.tlsPinner
         let jsonDecoder = self.decoder
 
         return AsyncThrowingStream { continuation in
@@ -2346,7 +2658,11 @@ public actor DaemonClient {
                 } catch is CancellationError {
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: Self.mapError(error))
+                    if let rejection = streamPinner.consumeLastRejectionReason() {
+                        continuation.finish(throwing: DaemonClientError.networkError(rejection))
+                    } else {
+                        continuation.finish(throwing: Self.mapError(error))
+                    }
                 }
             }
             continuation.onTermination = { _ in
@@ -2390,6 +2706,7 @@ public actor DaemonClient {
     ) -> AsyncThrowingStream<SessionStreamEnvelope, Error> {
         let current = self.config
         let streamSession = self.sseSession
+        let streamPinner = self.tlsPinner
         let jsonDecoder = self.decoder
         let encodedId = encodePathSegment(sessionId)
 
@@ -2444,7 +2761,11 @@ public actor DaemonClient {
                 } catch is CancellationError {
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: Self.mapError(error))
+                    if let rejection = streamPinner.consumeLastRejectionReason() {
+                        continuation.finish(throwing: DaemonClientError.networkError(rejection))
+                    } else {
+                        continuation.finish(throwing: Self.mapError(error))
+                    }
                 }
             }
             continuation.onTermination = { _ in
@@ -2462,12 +2783,17 @@ public actor DaemonClient {
         path: String,
         queryItems: [URLQueryItem] = [],
         overrideBaseURL: String? = nil,
+        overrideTLSFingerprintSha256: String? = nil,
         includeAuthHeader: Bool = true,
         timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
         let activeConfig: DaemonConnectionConfig
         if let overrideBaseURL {
-            activeConfig = DaemonConnectionConfig(baseURL: overrideBaseURL, bearerToken: config.bearerToken)
+            activeConfig = DaemonConnectionConfig(
+                baseURL: overrideBaseURL,
+                bearerToken: config.bearerToken,
+                tlsFingerprintSha256: overrideTLSFingerprintSha256
+            )
         } else {
             activeConfig = config
         }
@@ -2480,7 +2806,10 @@ public actor DaemonClient {
             includeAuthHeader: includeAuthHeader,
             timeoutInterval: timeoutInterval
         )
-        return try await execute(request)
+        return try await execute(
+            request,
+            overrideTLSFingerprintSha256: overrideBaseURL != nil ? overrideTLSFingerprintSha256 : nil
+        )
     }
 
     private func send<Body: Encodable, Response: Decodable>(
@@ -2489,12 +2818,17 @@ public actor DaemonClient {
         queryItems: [URLQueryItem] = [],
         body: Body,
         overrideBaseURL: String? = nil,
+        overrideTLSFingerprintSha256: String? = nil,
         includeAuthHeader: Bool = true,
         timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
         let activeConfig: DaemonConnectionConfig
         if let overrideBaseURL {
-            activeConfig = DaemonConnectionConfig(baseURL: overrideBaseURL, bearerToken: config.bearerToken)
+            activeConfig = DaemonConnectionConfig(
+                baseURL: overrideBaseURL,
+                bearerToken: config.bearerToken,
+                tlsFingerprintSha256: overrideTLSFingerprintSha256
+            )
         } else {
             activeConfig = config
         }
@@ -2509,15 +2843,42 @@ public actor DaemonClient {
         )
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = try encoder.encode(body)
-        return try await execute(request)
+        return try await execute(
+            request,
+            overrideTLSFingerprintSha256: overrideBaseURL != nil ? overrideTLSFingerprintSha256 : nil
+        )
     }
 
-    private func execute<Response: Decodable>(_ request: URLRequest) async throws -> Response {
+    private func execute<Response: Decodable>(
+        _ request: URLRequest,
+        overrideTLSFingerprintSha256: String? = nil
+    ) async throws -> Response {
+        let normalizedOverride = HostTLSCertificatePinner.normalizeFingerprint(overrideTLSFingerprintSha256)
+        let useDedicatedSession = normalizedOverride != nil && normalizedOverride != tlsPinner.pinnedFingerprintSha256
+
+        let activePinner: HostTLSCertificatePinner
+        let activeSession: URLSession
+        if useDedicatedSession {
+            activePinner = HostTLSCertificatePinner(pinnedFingerprintSha256: normalizedOverride)
+            activeSession = URLSession(configuration: httpSessionConfiguration, delegate: activePinner, delegateQueue: nil)
+        } else {
+            activePinner = tlsPinner
+            activeSession = session
+        }
+        defer {
+            if useDedicatedSession {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession.data(for: request)
         } catch {
+            if let rejection = activePinner.consumeLastRejectionReason() {
+                throw DaemonClientError.networkError(rejection)
+            }
             throw Self.mapError(error)
         }
 
@@ -2610,14 +2971,36 @@ private extension String {
 
 private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let tlsPinner: HostTLSCertificatePinner
     private var parser = GlassBinaryStreamParser()
     private var continuation: AsyncThrowingStream<GlassFramePacket, Error>.Continuation?
     private var finished = false
     private var pendingErrorStatus: Int?
     private var errorBody = Data()
 
-    init(continuation: AsyncThrowingStream<GlassFramePacket, Error>.Continuation) {
+    init(
+        tlsPinner: HostTLSCertificatePinner,
+        continuation: AsyncThrowingStream<GlassFramePacket, Error>.Continuation
+    ) {
+        self.tlsPinner = tlsPinner
         self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        tlsPinner.handleServerTrustChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        tlsPinner.handleServerTrustChallenge(challenge, completionHandler: completionHandler)
     }
 
     func urlSession(
@@ -2670,6 +3053,11 @@ private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate,
         let errData = errorBody
         lock.unlock()
 
+        if let rejection = tlsPinner.consumeLastRejectionReason() {
+            finish(throwing: DaemonClientError.networkError(rejection))
+            return
+        }
+
         if let status {
             let envelope = try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: errData)
             let message = envelope?.error ?? HTTPURLResponse.localizedString(forStatusCode: status)
@@ -2719,6 +3107,7 @@ private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate,
 /// delimiter lines (`\n\n`) so SSE events fire immediately with sub-millisecond latency.
 private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let tlsPinner: HostTLSCertificatePinner
     private let jsonDecoder: JSONDecoder
     private var lineBuffer = Data()
     private var sseParser = SSEParser()
@@ -2728,11 +3117,30 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
     private var finished = false
 
     init(
+        tlsPinner: HostTLSCertificatePinner,
         decoder: JSONDecoder,
         continuation: AsyncThrowingStream<GlassHostSSEEvent, Error>.Continuation
     ) {
+        self.tlsPinner = tlsPinner
         self.jsonDecoder = decoder
         self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        tlsPinner.handleServerTrustChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        tlsPinner.handleServerTrustChallenge(challenge, completionHandler: completionHandler)
     }
 
     func urlSession(
@@ -2791,6 +3199,11 @@ private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate
         let status = pendingErrorStatus
         let errData = errorBody
         lock.unlock()
+
+        if let rejection = tlsPinner.consumeLastRejectionReason() {
+            finish(throwing: DaemonClientError.networkError(rejection))
+            return
+        }
 
         if let status {
             let envelope = try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: errData)

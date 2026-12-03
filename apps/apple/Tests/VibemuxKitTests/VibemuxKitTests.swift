@@ -4903,4 +4903,487 @@ extension VibemuxKitTests {
         )
         #expect(maliciousRun.validatedDetectedAuthURL == nil)
     }
+
+    // MARK: - Unified Milestone 2 Tests: Host TLS Cert Pinning, ExternalWindowInputFence & Project Account Pinning
+
+    @Test("HostTLSCertificatePinner validates SHA-256 leaf DER in constant time, rejects mismatches, and round-trips tlsFingerprintSha256")
+    func hostTLSCertificatePinningAndPayloadRoundTrips() throws {
+        let leafDER = Data("synthetic-ecdsa-p256-leaf-certificate-der-bytes-v1".utf8)
+        let exactFingerprint = HostTLSCertificatePinner.sha256Hex(of: leafDER)
+        #expect(exactFingerprint.count == 64)
+        #expect(HostTLSCertificatePinner.isValidSHA256Fingerprint(exactFingerprint) == true)
+
+        // Exact match + normalized lowercase/colon formatting -> trusted
+        let colonLowercase = stride(from: 0, to: exactFingerprint.count, by: 2).map { offset -> String in
+            let start = exactFingerprint.index(exactFingerprint.startIndex, offsetBy: offset)
+            let end = exactFingerprint.index(start, offsetBy: 2)
+            return String(exactFingerprint[start ..< end]).lowercased()
+        }.joined(separator: ":")
+
+        #expect(HostTLSCertificatePinner.normalizeFingerprint(colonLowercase) == exactFingerprint)
+        #expect(
+            HostTLSCertificatePinner.evaluate(
+                certificateDER: leafDER,
+                expectedFingerprintSha256: exactFingerprint
+            ) == .trustPinned
+        )
+        #expect(
+            HostTLSCertificatePinner.evaluate(
+                certificateDER: leafDER,
+                expectedFingerprintSha256: colonLowercase
+            ) == .trustPinned
+        )
+
+        // Mismatched certificate DER (1 byte flipped) -> strictly rejected
+        var alteredDER = leafDER
+        alteredDER[0] ^= 0x01
+        let mismatchDecision = HostTLSCertificatePinner.evaluate(
+            certificateDER: alteredDER,
+            expectedFingerprintSha256: exactFingerprint
+        )
+        #expect(mismatchDecision.isRejected == true)
+        #expect(mismatchDecision.isTrusted == false)
+
+        // Missing certificate DER or malformed fingerprint -> fail closed
+        #expect(
+            HostTLSCertificatePinner.evaluate(
+                certificateDER: nil,
+                expectedFingerprintSha256: exactFingerprint
+            ).isRejected == true
+        )
+        #expect(
+            HostTLSCertificatePinner.evaluate(
+                certificateDER: leafDER,
+                expectedFingerprintSha256: "not-a-valid-sha256-hex"
+            ).isRejected == true
+        )
+
+        // Nil fingerprint -> standard system trust handling
+        #expect(
+            HostTLSCertificatePinner.evaluate(
+                certificateDER: leafDER,
+                expectedFingerprintSha256: nil
+            ) == .performDefaultHandling
+        )
+
+        // Stateful pinner update & constant-time compare
+        let pinner = HostTLSCertificatePinner(pinnedFingerprintSha256: exactFingerprint)
+        #expect(pinner.evaluate(certificateDER: leafDER) == .trustPinned)
+        #expect(pinner.evaluate(certificateDER: alteredDER).isRejected == true)
+        #expect(HostTLSCertificatePinner.constantTimeEqual(exactFingerprint, exactFingerprint) == true)
+        #expect(HostTLSCertificatePinner.constantTimeEqual(exactFingerprint, String(exactFingerprint.reversed())) == false)
+        #expect(HostTLSCertificatePinner.constantTimeEqual("ABCD", "ABC") == false)
+        pinner.updatePinnedFingerprint(nil)
+        #expect(pinner.evaluate(certificateDER: alteredDER) == .performDefaultHandling)
+
+        // PairingPayload (#pair=<base64url> AND vibemux://pair) round-trips tlsFingerprintSha256
+        let payloadJSON = """
+        {"url":"https://192.168.1.42:4390","code":"VBM-TLS-1234","tlsFingerprintSha256":"\(colonLowercase)"}
+        """
+        let base64url = Data(payloadJSON.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let decodedFragment = try PairingPayload.decode(from: "https://192.168.1.42:4390/#pair=\(base64url)")
+        #expect(decodedFragment.url == "https://192.168.1.42:4390")
+        #expect(decodedFragment.code == "VBM-TLS-1234")
+        #expect(decodedFragment.tlsFingerprintSha256 == exactFingerprint)
+        #expect(decodedFragment.isTLSCertPinned == true)
+        #expect(decodedFragment.shortTLSFingerprint?.count == 19) // XXXX:XXXX:XXXX:XXXX
+
+        let deepLink = "vibemux://pair?url=https://192.168.1.42:4390&code=VBM-TLS-9999&tlsFingerprintSha256=\(exactFingerprint)"
+        let decodedDeepLink = try PairingPayload.decode(from: deepLink)
+        #expect(decodedDeepLink.tlsFingerprintSha256 == exactFingerprint)
+        #expect(decodedDeepLink.isTLSCertPinned == true)
+
+        // Reject malformed fingerprint in pairing link
+        let badDeepLink = "vibemux://pair?url=https://192.168.1.42:4390&code=VBM-TLS-9999&tlsFingerprintSha256=deadbeef"
+        #expect(throws: PairingFragmentError.self) {
+            _ = try PairingPayload.decode(from: badDeepLink)
+        }
+
+        // CloudBootstrapRecord & BootstrapStatusResponse round-trip tlsFingerprintSha256
+        let bootRecord = CloudBootstrapRecord(
+            hostId: "host-m2-1",
+            hostName: "Studio Mac",
+            endpoints: ["https://192.168.1.42:4390"],
+            bootstrapSecret: "vbm_boot_1234567890abcdef1234567890abcdef",
+            rotatedAt: 1_764_700_000_000,
+            expiresAt: 1_764_800_000_000,
+            tlsFingerprintSha256: colonLowercase
+        )
+        let encodedBoot = try JSONEncoder().encode(bootRecord)
+        let decodedBoot = try JSONDecoder().decode(CloudBootstrapRecord.self, from: encodedBoot)
+        #expect(decodedBoot.tlsFingerprintSha256 == exactFingerprint)
+        #expect(decodedBoot.isTLSCertPinned == true)
+
+        let statusJSON = """
+        {
+          "ok": true,
+          "enabled": true,
+          "hostId": "host-m2-1",
+          "hostName": "Studio Mac",
+          "endpoints": ["https://192.168.1.42:4390"],
+          "rotatedAt": 1764700000000,
+          "expiresAt": 1764800000000,
+          "redemptionsCount": 1,
+          "activeGrantCount": 1,
+          "pendingEnrollmentCount": 0,
+          "tlsFingerprintSha256": "\(exactFingerprint)"
+        }
+        """
+        let decodedStatus = try JSONDecoder().decode(BootstrapStatusResponse.self, from: Data(statusJSON.utf8))
+        #expect(decodedStatus.tlsFingerprintSha256 == exactFingerprint)
+
+        // DaemonConnectionConfig persists and reloads tlsFingerprintSha256 cleanly
+        let suite = UserDefaults(suiteName: "dev.vibemux.test.tls.\(UUID().uuidString)")!
+        let cfg = DaemonConnectionConfig(
+            baseURL: "https://192.168.1.42:4390",
+            bearerToken: "",
+            tlsFingerprintSha256: exactFingerprint
+        )
+        #expect(cfg.isTLSCertPinned == true)
+        cfg.persist(defaults: suite)
+        let reloaded = DaemonConnectionConfig.loadDefault(environment: [:], defaults: suite, readKeychain: false)
+        #expect(reloaded.baseURL == "https://192.168.1.42:4390")
+        #expect(reloaded.tlsFingerprintSha256 == exactFingerprint)
+        #expect(reloaded.isTLSCertPinned == true)
+
+        // PairingCreateResult with lanPosture + HealthResponse TLS fields decode cleanly
+        let healthJSON = """
+        {"ok":true,"service":"vibemux","version":"0.2.0","pid":1234,"uptimeMs":9000,"tls":true,"tlsFingerprintSha256":"\(exactFingerprint)"}
+        """
+        let health = try JSONDecoder().decode(HealthResponse.self, from: Data(healthJSON.utf8))
+        #expect(health.tls == true)
+        #expect(health.tlsFingerprintSha256 == exactFingerprint)
+    }
+
+    @Test("ExternalWindowInputFence fails closed on every invariant and strictly clamps coordinates inside the live window frame")
+    func externalWindowInputFenceFailClosedInvariants() throws {
+        let frame = CGRect(x: 100, y: 200, width: 800, height: 600)
+        let target = ExternalWindowTarget(
+            windowId: 4242,
+            windowInstanceId: "inst-qa-1",
+            ownerPid: 7777,
+            appBundleId: "dev.vibemux.qa",
+            title: "Window Glass QA",
+            frame: frame,
+            scaleFactor: 2.0
+        )
+
+        func makeSnapshot(
+            accessibilityGranted: Bool = true,
+            frontmostPid: Int? = 7777,
+            frontmostWindowId: UInt32? = 4242,
+            windowVisible: Bool = true,
+            windowMinimized: Bool = false,
+            windowClosed: Bool = false,
+            secureInputActive: Bool = false,
+            screenLocked: Bool = false,
+            selectedWindowFrame: CGRect = frame
+        ) -> ExternalWindowLiveSnapshot {
+            ExternalWindowLiveSnapshot(
+                accessibilityGranted: accessibilityGranted,
+                frontmostPid: frontmostPid,
+                frontmostWindowId: frontmostWindowId,
+                windowVisible: windowVisible,
+                windowMinimized: windowMinimized,
+                windowClosed: windowClosed,
+                secureInputActive: secureInputActive,
+                screenLocked: screenLocked,
+                selectedWindowFrame: selectedWindowFrame
+            )
+        }
+
+        // 1. Missing Accessibility -> Watch-Only (ACCESSIBILITY_REQUIRED)
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(accessibilityGranted: false)
+            ) == .denied(.accessibilityRequired)
+        )
+
+        // 2. Frontmost PID mismatch -> strictly forbidden background input
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(frontmostPid: 9999)
+            ) == .denied(.frontmostPidMismatch)
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(frontmostPid: nil)
+            ) == .denied(.frontmostPidMismatch)
+        )
+
+        // 3. Frontmost Window ID mismatch (even with matching PID!) -> strictly forbidden
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(frontmostPid: 7777, frontmostWindowId: 9999)
+            ) == .denied(.frontmostWindowMismatch)
+        )
+
+        // 4. Window minimized, closed, or invisible -> fail closed
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(windowMinimized: true)
+            ) == .denied(.windowMinimized)
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(windowClosed: true)
+            ) == .denied(.windowClosed)
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(windowVisible: false)
+            ) == .denied(.windowNotVisible)
+        )
+
+        // 5. Secure Input active & Screen Locked -> fail closed
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(secureInputActive: true)
+            ) == .denied(.secureInputActive)
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(screenLocked: true)
+            ) == .denied(.screenLocked)
+        )
+
+        // 6. Invalid window frame & non-finite coordinates -> fail closed
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(selectedWindowFrame: .zero)
+            ) == .denied(.invalidWindowFrame)
+        )
+        #expect(
+            ExternalWindowInputFence.evaluate(
+                selectedWindow: target,
+                snapshot: makeSnapshot(),
+                xNorm: .nan,
+                yNorm: 0.5
+            ) == .denied(.invalidCoordinate)
+        )
+
+        // 7. All invariants pass + strict coordinate clamping strictly inside window rect
+        let centerDecision = ExternalWindowInputFence.evaluate(
+            selectedWindow: target,
+            snapshot: makeSnapshot(),
+            xNorm: 0.5,
+            yNorm: 0.5
+        )
+        let centerPt = try #require(centerDecision.screenPoint)
+        #expect(centerPt == CGPoint(x: 500, y: 500))
+        #expect(frame.contains(centerPt))
+
+        let underflowDecision = ExternalWindowInputFence.evaluate(
+            selectedWindow: target,
+            snapshot: makeSnapshot(),
+            xNorm: -5.0,
+            yNorm: -1.5
+        )
+        if case .allowed(let pt, let cx, let cy) = underflowDecision {
+            #expect(cx == 0.0)
+            #expect(cy == 0.0)
+            #expect(pt == CGPoint(x: 100, y: 200))
+            #expect(frame.contains(pt))
+        } else {
+            Issue.record("Expected clamped underflow point to be allowed inside frame")
+        }
+
+        let overflowDecision = ExternalWindowInputFence.evaluate(
+            selectedWindow: target,
+            snapshot: makeSnapshot(),
+            xNorm: 42.0,
+            yNorm: 1.0
+        )
+        if case .allowed(let pt, let cx, let cy) = overflowDecision {
+            #expect(cx == 1.0)
+            #expect(cy == 1.0)
+            #expect(pt.x == frame.maxX - 1.0)
+            #expect(pt.y == frame.maxY - 1.0)
+            #expect(frame.contains(pt))
+        } else {
+            Issue.record("Expected clamped overflow point to stay strictly inside frame")
+        }
+
+        // 8. WindowGlassAccessGuard enforces ACCESSIBILITY_REQUIRED & windowMinimized on external_window
+        let guardChecker = WindowGlassAccessGuard()
+        let externalWatchOnlyWindow = GlassWindowIdentity(
+            windowId: "4242",
+            windowInstanceId: "inst-qa-1",
+            ownerPid: 7777,
+            appBundleId: "dev.vibemux.qa",
+            title: "Window Glass QA",
+            sourceKind: .externalWindow,
+            widthPx: 1600,
+            heightPx: 1200,
+            focused: true,
+            windowMinimized: false
+        )
+        let watchOnlySession = GlassSessionState(
+            sessionId: "glass-ext-1",
+            window: externalWatchOnlyWindow,
+            status: .watching,
+            epoch: 1,
+            accessibilityGranted: false
+        )
+        #expect(watchOnlySession.isWatchOnlyDueToAccessibility == true)
+        #expect(
+            guardChecker.validateTakeOver(
+                session: watchOnlySession,
+                expectedWindowId: "4242",
+                expectedWindowInstanceId: "inst-qa-1",
+                expectedOwnerPid: 7777
+            ) == .denied(.accessibilityRequired)
+        )
+
+        let minimizedWindow = GlassWindowIdentity(
+            windowId: "4242",
+            windowInstanceId: "inst-qa-1",
+            ownerPid: 7777,
+            appBundleId: "dev.vibemux.qa",
+            title: "Window Glass QA",
+            sourceKind: .externalWindow,
+            widthPx: 1600,
+            heightPx: 1200,
+            focused: true,
+            windowMinimized: true
+        )
+        let minimizedSession = GlassSessionState(
+            sessionId: "glass-ext-2",
+            window: minimizedWindow,
+            status: .watching,
+            epoch: 1,
+            accessibilityGranted: true
+        )
+        #expect(
+            guardChecker.validateTakeOver(
+                session: minimizedSession,
+                expectedWindowId: "4242",
+                expectedWindowInstanceId: "inst-qa-1",
+                expectedOwnerPid: 7777
+            ) == .denied(.windowNotFocused)
+        )
+    }
+
+    @MainActor
+    @Test("ProjectRecord.pinnedAccountId and PATCH /api/projects/:id/account round-trip pinning and clearing cleanly")
+    func projectAccountPinningRoundTrip() async throws {
+        let projectPinnedJSON = """
+        {
+          "id": "proj-1",
+          "name": "vibemux",
+          "rootPath": "/tmp/vibemux",
+          "rootSessionId": "sess-root-1",
+          "defaultBranch": "main",
+          "autoMerge": true,
+          "createdAt": 1764700000000,
+          "activeSessions": 1,
+          "pinnedAccountId": "claude-work"
+        }
+        """
+        let decodedPinned = try JSONDecoder().decode(ProjectRecord.self, from: Data(projectPinnedJSON.utf8))
+        #expect(decodedPinned.pinnedAccountId == "claude-work")
+
+        let projectLegacyJSON = """
+        {
+          "id": "proj-2",
+          "name": "legacy",
+          "rootPath": "/tmp/legacy",
+          "rootSessionId": "sess-root-2",
+          "defaultBranch": "main",
+          "autoMerge": false,
+          "createdAt": 1764700000000,
+          "activeSessions": 0
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(ProjectRecord.self, from: Data(projectLegacyJSON.utf8))
+        #expect(decodedLegacy.pinnedAccountId == nil)
+
+        let recorder = AccountAuthRequestRecorder()
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            sessionConfiguration: network
+        )
+
+        let snapshotJSON = sampleSnapshotJSON
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            let rawBody = readRequestBody(request)
+            let jsonBody = (rawBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+            recorder.record(method: method, path: url.path, body: jsonBody)
+
+            let makeResp: (Int, String) -> (HTTPURLResponse, Data) = { status, text in
+                (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    Data(text.utf8)
+                )
+            }
+
+            switch (method, url.path) {
+            case ("GET", "/api/snapshot"):
+                return makeResp(200, snapshotJSON)
+            case ("PATCH", "/api/projects/proj-1/account"):
+                if let acc = jsonBody["accountId"] as? String {
+                    let body = """
+                    {"ok":true,"project":{"id":"proj-1","name":"vibemux","rootPath":"/tmp/vibemux","rootSessionId":"sess-root-1","defaultBranch":"main","autoMerge":true,"createdAt":1764700000000,"activeSessions":1,"pinnedAccountId":"\(acc)"}}
+                    """
+                    return makeResp(200, body)
+                } else {
+                    #expect(jsonBody["accountId"] is NSNull)
+                    let body = """
+                    {"ok":true,"project":{"id":"proj-1","name":"vibemux","rootPath":"/tmp/vibemux","rootSessionId":"sess-root-1","defaultBranch":"main","autoMerge":true,"createdAt":1764700000000,"activeSessions":1,"pinnedAccountId":null}}
+                    """
+                    return makeResp(200, body)
+                }
+            default:
+                throw URLError(.badURL)
+            }
+        }
+
+        // Direct DaemonClient set & clear
+        let pinned = try await client.setProjectPinnedAccount(projectId: "proj-1", accountId: "claude-work")
+        #expect(pinned.pinnedAccountId == "claude-work")
+
+        let cleared = try await client.setProjectPinnedAccount(projectId: "proj-1", accountId: nil)
+        #expect(cleared.pinnedAccountId == nil)
+
+        // VibemuxStore wrapper round-trip
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_test"),
+            client: client
+        )
+        defer { store.stop() }
+        let okPin = await store.setProjectPinnedAccount(projectId: "proj-1", accountId: "claude-personal")
+        #expect(okPin == true)
+        let okClear = await store.setProjectPinnedAccount(projectId: "proj-1", accountId: nil)
+        #expect(okClear == true)
+
+        let patchCalls = recorder.snapshot().filter { $0.method == "PATCH" && $0.path == "/api/projects/proj-1/account" }
+        #expect(patchCalls.count == 4)
+        #expect(patchCalls[0].body["accountId"] as? String == "claude-work")
+        #expect(patchCalls[1].body["accountId"] is NSNull)
+        #expect(patchCalls[2].body["accountId"] as? String == "claude-personal")
+        #expect(patchCalls[3].body["accountId"] is NSNull)
+    }
 }

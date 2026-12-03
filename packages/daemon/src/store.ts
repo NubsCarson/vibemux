@@ -90,6 +90,12 @@ function asNullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function asNullableString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function asBool(value: unknown): boolean {
   return value === 1 || value === true;
 }
@@ -161,6 +167,7 @@ function mapProjectRow(row: SqlRow): ProjectRecord {
     rootSessionId: asString(row.root_session_id),
     defaultBranch: asString(row.default_branch, "develop"),
     autoMerge: asBool(row.auto_merge),
+    pinnedAccountId: asNullableString(row.pinned_account_id),
     createdAt: asNumber(row.created_at),
     activeSessions: asNumber(row.active_sessions),
   };
@@ -339,6 +346,7 @@ CREATE TABLE IF NOT EXISTS projects (
   root_session_id TEXT NOT NULL,
   default_branch TEXT NOT NULL,
   auto_merge INTEGER NOT NULL DEFAULT 0,
+  pinned_account_id TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -691,6 +699,7 @@ export class DaemonStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(SCHEMA_SQL);
+    this.ensureColumn("projects", "pinned_account_id", "TEXT");
     this.ensureColumn("sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'supervised'");
     this.ensureColumn("sessions", "model_connection_id", "TEXT");
     this.ensureColumn("nodes", "allowed_capabilities_json", "TEXT");
@@ -709,7 +718,7 @@ export class DaemonStore {
        ON CONFLICT(name) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
     );
     this.stmtGetProject = this.db.prepare(
-      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.created_at,
+      `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
               (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
        FROM projects p WHERE p.id = ?`,
     );
@@ -847,14 +856,15 @@ export class DaemonStore {
   upsertProject(project: Omit<ProjectRecord, "activeSessions">): void {
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, root_path, root_session_id, default_branch, auto_merge, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO projects (id, name, root_path, root_session_id, default_branch, auto_merge, pinned_account_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            root_path = excluded.root_path,
            root_session_id = excluded.root_session_id,
            default_branch = excluded.default_branch,
-           auto_merge = excluded.auto_merge`,
+           auto_merge = excluded.auto_merge,
+           pinned_account_id = excluded.pinned_account_id`,
       )
       .run(
         project.id,
@@ -863,14 +873,23 @@ export class DaemonStore {
         project.rootSessionId,
         project.defaultBranch,
         project.autoMerge ? 1 : 0,
+        project.pinnedAccountId ?? null,
         project.createdAt,
       );
+  }
+
+  setProjectPinnedAccount(projectId: string, accountId: string | null): ProjectRecord | undefined {
+    const res = this.db
+      .prepare("UPDATE projects SET pinned_account_id = ? WHERE id = ?")
+      .run(accountId, projectId);
+    if (res.changes === 0) return undefined;
+    return this.getProject(projectId);
   }
 
   listProjects(): ProjectRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.created_at,
+        `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.pinned_account_id, p.created_at,
                 (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
          FROM projects p WHERE p.id != ? ORDER BY p.created_at ASC`,
       )

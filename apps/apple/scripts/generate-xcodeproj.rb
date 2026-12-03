@@ -159,11 +159,17 @@ def attach_package_product(project, target, pkg_ref, product_name)
   target.frameworks_build_phase.files << build_file
 end
 
+dev_team = ENV.fetch('VIBEMUX_DEVELOPMENT_TEAM', '').strip
+keychain_access_group = ENV.fetch('VIBEMUX_KEYCHAIN_ACCESS_GROUP', '').strip
+mac_bundle_id = ENV.fetch('VIBEMUX_BUNDLE_ID', 'dev.vibemux.mac').strip
+ios_bundle_id = ENV.fetch('VIBEMUX_IOS_BUNDLE_ID', 'dev.vibemux.ios').strip
+use_shared_keychain = !dev_team.empty? && !keychain_access_group.empty?
+
 common_settings = {
   'SWIFT_VERSION' => '6.0',
   'MARKETING_VERSION' => '0.1.0',
   'CURRENT_PROJECT_VERSION' => '1',
-  'DEVELOPMENT_TEAM' => ENV.fetch('VIBEMUX_DEVELOPMENT_TEAM', ''),
+  'DEVELOPMENT_TEAM' => dev_team,
   'CODE_SIGN_STYLE' => 'Automatic',
   'GENERATE_INFOPLIST_FILE' => 'YES',
   'INFOPLIST_KEY_CFBundleDisplayName' => 'Vibemux',
@@ -171,8 +177,9 @@ common_settings = {
   'ENABLE_PREVIEWS' => 'YES',
   'SWIFT_STRICT_CONCURRENCY' => 'complete',
 }
-
-ios_bundle_id = ENV.fetch('VIBEMUX_IOS_BUNDLE_ID', 'dev.vibemux.ios')
+if use_shared_keychain
+  common_settings['VIBEMUX_KEYCHAIN_ACCESS_GROUP'] = keychain_access_group
+end
 
 ghostty_xcframework_path = File.join(APPLE_DIR, 'Frameworks', 'GhosttyKit.xcframework')
 has_ghosttykit = File.exist?(ghostty_xcframework_path)
@@ -218,9 +225,9 @@ mac_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'Vibemux',
-    'PRODUCT_BUNDLE_IDENTIFIER' => 'dev.vibemux.mac',
+    'PRODUCT_BUNDLE_IDENTIFIER' => mac_bundle_id,
     'INFOPLIST_FILE' => 'Config/VibemuxMac-Info.plist',
-    'CODE_SIGN_ENTITLEMENTS' => 'Config/VibemuxMac.entitlements',
+    'CODE_SIGN_ENTITLEMENTS' => use_shared_keychain ? 'Config/VibemuxSharedKeychain.entitlements.template' : 'Config/VibemuxMac.entitlements',
     'MACOSX_DEPLOYMENT_TARGET' => '26.0',
     'SUPPORTED_PLATFORMS' => 'macosx',
     'COMBINE_HIDPI_IMAGES' => 'YES',
@@ -280,6 +287,9 @@ ios_target.build_configurations.each do |cfg|
     'SUPPORTS_MACCATALYST' => 'NO',
     'ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES' => 'YES'
   )
+  if use_shared_keychain
+    cfg.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'Config/VibemuxSharedKeychain.entitlements.template'
+  end
 end
 attach_optional_ghosttykit(ios_target, ghostty_ref, ghostty_xcframework_path)
 

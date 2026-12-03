@@ -1,6 +1,7 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { networkInterfaces } from "node:os";
 import { renderSVG, renderUnicodeCompact } from "uqr";
+import { normalizeTlsFingerprintSha256 } from "./hostTls.ts";
 import type { PairingNetworkInfo } from "./types.vibe";
 
 function isTailscaleIpv4(address: string): boolean {
@@ -41,8 +42,14 @@ export function validatePairingBaseUrl(rawUrl: string): string {
   return parsed.origin;
 }
 
-export function detectPairingNetwork(port: number, overrideBaseUrl?: string): PairingNetworkInfo {
-  const loopbackUrl = `http://127.0.0.1:${String(port)}`;
+export function detectPairingNetwork(
+  port: number,
+  overrideBaseUrl?: string,
+  options?: { readonly tls?: boolean; readonly tlsFingerprintSha256?: string },
+): PairingNetworkInfo {
+  const tlsEnabled = options?.tls === true;
+  const scheme = tlsEnabled ? "https" : "http";
+  const loopbackUrl = `${scheme}://127.0.0.1:${String(port)}`;
   let tailscaleIp: string | undefined;
   let tailscaleIpv6: string | undefined;
   let lanIp: string | undefined;
@@ -68,6 +75,11 @@ export function detectPairingNetwork(port: number, overrideBaseUrl?: string): Pa
     }
   }
 
+  const tlsMeta = {
+    ...(tlsEnabled ? { tls: true } : {}),
+    ...(options?.tlsFingerprintSha256 ? { tlsFingerprintSha256: options.tlsFingerprintSha256 } : {}),
+  };
+
   const resolvedLan = lanIp ?? fallbackLanIp;
   if (overrideBaseUrl && overrideBaseUrl.trim().length > 0) {
     const cleanOverride = validatePairingBaseUrl(overrideBaseUrl);
@@ -78,26 +90,29 @@ export function detectPairingNetwork(port: number, overrideBaseUrl?: string): Pa
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       ...(resolvedLan ? { lanIp: resolvedLan } : {}),
       loopbackUrl,
+      ...tlsMeta,
     };
   }
 
   if (tailscaleIp) {
     return {
       preferredKind: "tailscale",
-      baseUrl: `http://${tailscaleIp}:${String(port)}`,
+      baseUrl: `${scheme}://${tailscaleIp}:${String(port)}`,
       tailscaleIp,
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       ...(resolvedLan ? { lanIp: resolvedLan } : {}),
       loopbackUrl,
+      ...tlsMeta,
     };
   }
   if (resolvedLan) {
     return {
       preferredKind: "lan",
-      baseUrl: `http://${resolvedLan}:${String(port)}`,
+      baseUrl: `${scheme}://${resolvedLan}:${String(port)}`,
       ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
       lanIp: resolvedLan,
       loopbackUrl,
+      ...tlsMeta,
     };
   }
   return {
@@ -105,6 +120,7 @@ export function detectPairingNetwork(port: number, overrideBaseUrl?: string): Pa
     baseUrl: loopbackUrl,
     ...(tailscaleIpv6 ? { tailscaleIpv6 } : {}),
     loopbackUrl,
+    ...tlsMeta,
   };
 }
 
@@ -118,9 +134,14 @@ export class InvalidPairingUrlError extends Error {
 export interface ParsedPairingUrl {
   readonly baseUrl: string;
   readonly code: string;
+  readonly tlsFingerprintSha256?: string;
 }
 
-function decodePairPayload(encoded: string): { readonly url?: string; readonly code?: string } {
+function decodePairPayload(encoded: string): {
+  readonly url?: string;
+  readonly code?: string;
+  readonly tlsFingerprintSha256?: string;
+} {
   const trimmed = encoded.trim();
   if (trimmed.length === 0 || trimmed.length > 4096) {
     throw new InvalidPairingUrlError("Pairing payload is empty or too large");
@@ -141,9 +162,21 @@ function decodePairPayload(encoded: string): { readonly url?: string; readonly c
     throw new InvalidPairingUrlError("Pairing payload must decode to a JSON object");
   }
   const record = parsed as Record<string, unknown>;
+  let tlsFingerprintSha256: string | undefined;
+  if (record.tlsFingerprintSha256 !== undefined && record.tlsFingerprintSha256 !== null) {
+    if (typeof record.tlsFingerprintSha256 !== "string") {
+      throw new InvalidPairingUrlError("Invalid tlsFingerprintSha256 in pairing payload");
+    }
+    const normalized = normalizeTlsFingerprintSha256(record.tlsFingerprintSha256);
+    if (!normalized) {
+      throw new InvalidPairingUrlError("tlsFingerprintSha256 must be a 64-character hex SHA-256 digest");
+    }
+    tlsFingerprintSha256 = normalized;
+  }
   return {
     ...(typeof record.url === "string" ? { url: record.url } : {}),
     ...(typeof record.code === "string" ? { code: record.code } : {}),
+    ...(tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256 } : {}),
   };
 }
 
@@ -181,14 +214,24 @@ export function parsePairingUrl(rawUrl: string): ParsedPairingUrl {
 
   let candidateUrl: string | undefined;
   let candidateCode: string | undefined;
+  let candidateFingerprint: string | undefined;
 
   if (encodedPair !== null && encodedPair.trim().length > 0) {
     const payload = decodePairPayload(encodedPair);
     candidateUrl = payload.url ?? (isHttp ? parsed.origin : undefined);
     candidateCode = payload.code;
+    candidateFingerprint = payload.tlsFingerprintSha256;
   } else {
     candidateUrl = parsed.searchParams.get("url") ?? (isHttp ? parsed.origin : undefined);
     candidateCode = parsed.searchParams.get("code") ?? undefined;
+    const rawQueryFp = parsed.searchParams.get("tlsFingerprintSha256") ?? parsed.searchParams.get("fp");
+    if (rawQueryFp !== null && rawQueryFp.trim().length > 0) {
+      const normalized = normalizeTlsFingerprintSha256(rawQueryFp);
+      if (!normalized) {
+        throw new InvalidPairingUrlError("tlsFingerprintSha256 query parameter must be a 64-character hex SHA-256 digest");
+      }
+      candidateFingerprint = normalized;
+    }
   }
 
   if (!candidateUrl || candidateUrl.trim().length === 0) {
@@ -202,13 +245,21 @@ export function parsePairingUrl(rawUrl: string): ParsedPairingUrl {
     throw new InvalidPairingUrlError(detail);
   }
   const code = validatePairingCodeValue(candidateCode);
-  return { baseUrl, code };
+  return {
+    baseUrl,
+    code,
+    ...(candidateFingerprint !== undefined ? { tlsFingerprintSha256: candidateFingerprint } : {}),
+  };
 }
 
 /** @throws {never} */
-export function buildPairingFragmentUrl(baseUrl: string, code: string): string {
+export function buildPairingFragmentUrl(baseUrl: string, code: string, tlsFingerprintSha256?: string): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const payload = Buffer.from(JSON.stringify({ url: cleanBase, code }), "utf8").toString("base64url");
+  const normalizedFp = normalizeTlsFingerprintSha256(tlsFingerprintSha256);
+  const rawPayload = normalizedFp
+    ? { url: cleanBase, code, tlsFingerprintSha256: normalizedFp }
+    : { url: cleanBase, code };
+  const payload = Buffer.from(JSON.stringify(rawPayload), "utf8").toString("base64url");
   return `${cleanBase}/#pair=${payload}`;
 }
 

@@ -388,6 +388,7 @@ public struct ProjectRecord: Codable, Sendable, Hashable, Identifiable {
     public let autoMerge: Bool
     public let createdAt: Double
     public let activeSessions: Int
+    public let pinnedAccountId: String?
 
     public init(
         id: String,
@@ -397,7 +398,8 @@ public struct ProjectRecord: Codable, Sendable, Hashable, Identifiable {
         defaultBranch: String,
         autoMerge: Bool,
         createdAt: Double,
-        activeSessions: Int
+        activeSessions: Int,
+        pinnedAccountId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -407,6 +409,7 @@ public struct ProjectRecord: Codable, Sendable, Hashable, Identifiable {
         self.autoMerge = autoMerge
         self.createdAt = createdAt
         self.activeSessions = activeSessions
+        self.pinnedAccountId = pinnedAccountId
     }
 }
 
@@ -1029,6 +1032,34 @@ public struct SearchHit: Codable, Sendable, Hashable, Identifiable {
 
 // MARK: - Pairing DTOs & Base64URL Fragment Decoder
 
+public struct PairingLanPosture: Codable, Sendable, Hashable {
+    public let lanIp: String?
+    public let vpnTunnelInterfaces: [String]
+    public let vpnActive: Bool
+    public let directLanReachableHint: Bool
+    public let tlsEnabled: Bool
+    public let mode: String
+    public let summary: String
+
+    public init(
+        lanIp: String? = nil,
+        vpnTunnelInterfaces: [String] = [],
+        vpnActive: Bool = false,
+        directLanReachableHint: Bool = false,
+        tlsEnabled: Bool = false,
+        mode: String = "loopback_only",
+        summary: String = ""
+    ) {
+        self.lanIp = lanIp
+        self.vpnTunnelInterfaces = vpnTunnelInterfaces
+        self.vpnActive = vpnActive
+        self.directLanReachableHint = directLanReachableHint
+        self.tlsEnabled = tlsEnabled
+        self.mode = mode
+        self.summary = summary
+    }
+}
+
 public struct PairingNetworkInfo: Codable, Sendable, Hashable {
     public let preferredKind: PairingNetworkKind
     public let baseUrl: String
@@ -1036,6 +1067,9 @@ public struct PairingNetworkInfo: Codable, Sendable, Hashable {
     public let tailscaleIpv6: String?
     public let lanIp: String?
     public let loopbackUrl: String
+    public let tls: Bool?
+    public let tlsFingerprintSha256: String?
+    public let lanPosture: PairingLanPosture?
 
     public init(
         preferredKind: PairingNetworkKind,
@@ -1043,7 +1077,10 @@ public struct PairingNetworkInfo: Codable, Sendable, Hashable {
         tailscaleIp: String? = nil,
         tailscaleIpv6: String? = nil,
         lanIp: String? = nil,
-        loopbackUrl: String
+        loopbackUrl: String,
+        tls: Bool? = nil,
+        tlsFingerprintSha256: String? = nil,
+        lanPosture: PairingLanPosture? = nil
     ) {
         self.preferredKind = preferredKind
         self.baseUrl = baseUrl
@@ -1051,6 +1088,9 @@ public struct PairingNetworkInfo: Codable, Sendable, Hashable {
         self.tailscaleIpv6 = tailscaleIpv6
         self.lanIp = lanIp
         self.loopbackUrl = loopbackUrl
+        self.tls = tls
+        self.tlsFingerprintSha256 = tlsFingerprintSha256
+        self.lanPosture = lanPosture
     }
 }
 
@@ -1062,6 +1102,11 @@ public struct PairingCreateResult: Codable, Sendable, Hashable {
     public let qrSvg: String
     public let qrAscii: String
     public let network: PairingNetworkInfo
+    public let tlsFingerprintSha256: String?
+
+    public var effectiveTLSFingerprintSha256: String? {
+        HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256 ?? network.tlsFingerprintSha256)
+    }
 
     public init(
         url: String,
@@ -1070,7 +1115,8 @@ public struct PairingCreateResult: Codable, Sendable, Hashable {
         expiresAt: Double,
         qrSvg: String,
         qrAscii: String,
-        network: PairingNetworkInfo
+        network: PairingNetworkInfo,
+        tlsFingerprintSha256: String? = nil
     ) {
         self.url = url
         self.fragmentUrl = fragmentUrl
@@ -1079,6 +1125,7 @@ public struct PairingCreateResult: Codable, Sendable, Hashable {
         self.qrSvg = qrSvg
         self.qrAscii = qrAscii
         self.network = network
+        self.tlsFingerprintSha256 = tlsFingerprintSha256
     }
 }
 
@@ -1100,6 +1147,7 @@ public enum PairingFragmentError: Error, LocalizedError, Equatable, Sendable {
     case invalidPayloadJSON
     case invalidDaemonURL(String)
     case emptyCode
+    case invalidTLSFingerprint(String)
 
     public var errorDescription: String? {
         switch self {
@@ -1113,17 +1161,32 @@ public enum PairingFragmentError: Error, LocalizedError, Equatable, Sendable {
             "Invalid daemon URL in pairing link: \(url)"
         case .emptyCode:
             "Pairing code cannot be empty."
+        case .invalidTLSFingerprint(let value):
+            "Invalid pinned TLS SHA-256 fingerprint in pairing link: \(value)"
         }
     }
 }
 
+public typealias PairingPayload = PairingFragmentPayload
+
 public struct PairingFragmentPayload: Codable, Sendable, Equatable {
     public let url: String
     public let code: String
+    public let tlsFingerprintSha256: String?
 
-    public init(url: String, code: String) {
+    public init(url: String, code: String, tlsFingerprintSha256: String? = nil) {
         self.url = url
         self.code = code
+        self.tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
+    }
+
+    public var isTLSCertPinned: Bool {
+        url.lowercased().hasPrefix("https://")
+            && HostTLSCertificatePinner.isValidSHA256Fingerprint(tlsFingerprintSha256)
+    }
+
+    public var shortTLSFingerprint: String? {
+        HostTLSCertificatePinner.shortFingerprint(tlsFingerprintSha256)
     }
 
     /// Decodes a `#pair=<base64url>` link, `vibemux://pair?...` deep link, fragment, or raw base64url token.
@@ -1134,7 +1197,7 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
         }
 
         // Support native custom scheme deep links:
-        //   vibemux://pair?url=http://10.20.30.40:4390&code=VBM-...
+        //   vibemux://pair?url=https://10.20.30.40:4390&code=VBM-...&tlsFingerprintSha256=<64-HEX>
         //   vibemux://pair?payload=<base64url>
         //   vibemux://pair?pair=<base64url>
         //   vibemux://pair#pair=<base64url>
@@ -1145,7 +1208,14 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
             if let directURL = items.first(where: { $0.name == "url" })?.value,
                let directCode = items.first(where: { $0.name == "code" })?.value
             {
-                return try validate(url: directURL, code: directCode)
+                let directFingerprint = items.first(where: {
+                    $0.name == "tlsFingerprintSha256" || $0.name == "fp"
+                })?.value
+                return try validate(
+                    url: directURL,
+                    code: directCode,
+                    tlsFingerprintSha256: directFingerprint
+                )
             }
             if let b64Query = items.first(where: { $0.name == "pair" || $0.name == "payload" })?.value,
                !b64Query.isEmpty
@@ -1198,10 +1268,18 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
             throw PairingFragmentError.invalidPayloadJSON
         }
 
-        return try validate(url: decoded.url, code: decoded.code)
+        return try validate(
+            url: decoded.url,
+            code: decoded.code,
+            tlsFingerprintSha256: decoded.tlsFingerprintSha256
+        )
     }
 
-    private static func validate(url rawURL: String, code rawCode: String) throws -> PairingFragmentPayload {
+    private static func validate(
+        url rawURL: String,
+        code rawCode: String,
+        tlsFingerprintSha256 rawFingerprint: String? = nil
+    ) throws -> PairingFragmentPayload {
         let cleanURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = URL(string: cleanURL),
               let scheme = parsed.scheme?.lowercased(),
@@ -1216,8 +1294,24 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
             throw PairingFragmentError.emptyCode
         }
 
+        let normalizedFingerprint: String?
+        if let rawFingerprint, !rawFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let normalized = HostTLSCertificatePinner.normalizeFingerprint(rawFingerprint),
+                  HostTLSCertificatePinner.isValidSHA256Fingerprint(normalized)
+            else {
+                throw PairingFragmentError.invalidTLSFingerprint(rawFingerprint)
+            }
+            normalizedFingerprint = normalized
+        } else {
+            normalizedFingerprint = nil
+        }
+
         let normalizedURL = cleanURL.hasSuffix("/") ? String(cleanURL.dropLast()) : cleanURL
-        return PairingFragmentPayload(url: normalizedURL, code: cleanCode)
+        return PairingFragmentPayload(
+            url: normalizedURL,
+            code: cleanCode,
+            tlsFingerprintSha256: normalizedFingerprint
+        )
     }
 }
 
@@ -1229,6 +1323,26 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     public let version: String
     public let pid: Int
     public let uptimeMs: Double
+    public let tls: Bool?
+    public let tlsFingerprintSha256: String?
+
+    public init(
+        ok: Bool,
+        service: String,
+        version: String,
+        pid: Int,
+        uptimeMs: Double,
+        tls: Bool? = nil,
+        tlsFingerprintSha256: String? = nil
+    ) {
+        self.ok = ok
+        self.service = service
+        self.version = version
+        self.pid = pid
+        self.uptimeMs = uptimeMs
+        self.tls = tls
+        self.tlsFingerprintSha256 = tlsFingerprintSha256
+    }
 }
 
 public struct SearchResponse: Codable, Sendable {
@@ -1243,6 +1357,11 @@ public struct CheckpointsResponse: Codable, Sendable {
 public struct RegisterProjectResponse: Codable, Sendable {
     public let project: ProjectRecord
     public let rootSession: SessionRecord
+}
+
+public struct ProjectAccountResponse: Codable, Sendable {
+    public let ok: Bool?
+    public let project: ProjectRecord
 }
 
 public struct SessionWrapperResponse: Codable, Sendable {

@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import https from "node:https";
 import path from "node:path";
 import { VIBEMUX_VERSION } from "@vibemux/core";
-import { startDaemonServer, type ControlPlaneSnapshot } from "@vibemux/daemon";
+import { HOST_TLS_CERT_FILE, HOST_TLS_DIR_NAME, parseTlsEnvFlag, startDaemonServer, type ControlPlaneSnapshot } from "@vibemux/daemon";
 import {
   DEFAULT_DAEMON_PORT,
   assertContainedPath,
+  buildAuthHeaders,
   daemonErrorResult,
   daemonRequest,
   defaultDataDir,
@@ -24,6 +26,8 @@ interface DaemonHealthResponse {
   readonly version: string;
   readonly pid: number;
   readonly uptimeMs: number;
+  readonly tls?: boolean;
+  readonly tlsFingerprintSha256?: string;
 }
 
 interface DaemonPidRecord {
@@ -31,6 +35,7 @@ interface DaemonPidRecord {
   readonly host: string;
   readonly port: number;
   readonly startedAt: number;
+  readonly tls?: boolean;
 }
 
 function assertNonSymlinkPidFile(pidFile: string, dataDir: string): void {
@@ -73,7 +78,8 @@ function readPidRecord(pidFile: string, dataDir: string): DaemonPidRecord | unde
       typeof startedAt === "number" &&
       Number.isFinite(startedAt)
     ) {
-      return { pid, host, port, startedAt };
+      const tls = rec.tls === true ? true : undefined;
+      return { pid, host, port, startedAt, ...(tls !== undefined ? { tls } : {}) };
     }
   } catch {
     return undefined;
@@ -121,10 +127,74 @@ function probeHostForRecord(host: string): string {
   return host;
 }
 
+function probeLocalHttpsHealth(
+  host: string,
+  port: number,
+  dataDir: string | undefined,
+  token: string | undefined,
+): Promise<DaemonHealthResponse | undefined> {
+  if (!dataDir) return Promise.resolve(undefined);
+  const certPath = path.join(dataDir, HOST_TLS_DIR_NAME, HOST_TLS_CERT_FILE);
+  let caPem: string;
+  try {
+    const stat = lstatIfPresent(certPath);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return Promise.resolve(undefined);
+    const safePath = assertContainedPath(certPath, dataDir, "daemon TLS cert");
+    caPem = fs.readFileSync(safePath, "utf8");
+  } catch {
+    return Promise.resolve(undefined);
+  }
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const baseUrl = `https://${formattedHost}:${String(port)}`;
+  const headers = {
+    accept: "application/json",
+    ...buildAuthHeaders(token, { baseUrl, dataDir }),
+  };
+  return new Promise((resolveProbe) => {
+    const req = https.request(
+      {
+        host,
+        port,
+        path: "/api/health",
+        method: "GET",
+        ca: caPem,
+        headers,
+        timeout: 3000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            resolveProbe(undefined);
+            return;
+          }
+          try {
+            resolveProbe(JSON.parse(Buffer.concat(chunks).toString("utf8")) as DaemonHealthResponse);
+          } catch {
+            resolveProbe(undefined);
+          }
+        });
+      },
+    );
+    req.once("error", () => resolveProbe(undefined));
+    req.once("timeout", () => {
+      req.destroy();
+      resolveProbe(undefined);
+    });
+    req.end();
+  });
+}
+
 async function verifyLiveDaemonRecord(record: DaemonPidRecord, token?: string, dataDir?: string): Promise<boolean> {
   if (!isProcessAlive(record.pid)) return false;
   try {
-    const baseUrl = resolveDaemonUrl({ host: probeHostForRecord(record.host), port: record.port });
+    const probeHost = probeHostForRecord(record.host);
+    if (record.tls === true) {
+      const health = await probeLocalHttpsHealth(probeHost, record.port, dataDir, token);
+      return health !== undefined && health.ok && health.service === "vibemux-daemon" && health.pid === record.pid;
+    }
+    const baseUrl = resolveDaemonUrl({ host: probeHost, port: record.port });
     const health = await daemonRequest<DaemonHealthResponse>("GET", "/api/health", {
       baseUrl,
       token,
@@ -144,6 +214,7 @@ async function runDaemonStart(
     readonly "data-dir": string | undefined;
     readonly "ui-dir": string | undefined;
     readonly token: string | undefined;
+    readonly tls: boolean;
   },
   rootDir: string,
   cwd: string,
@@ -184,12 +255,14 @@ async function runDaemonStart(
     ? path.resolve(cwd, flags["ui-dir"])
     : path.join(rootDir, "apps", "app", "dist");
   const staticDir = fs.existsSync(path.join(candidateUiDir, "index.html")) ? candidateUiDir : undefined;
+  const tlsEnabled = flags.tls || parseTlsEnvFlag(process.env.VIBEMUX_TLS);
 
   const running = await startDaemonServer({
     dataDir,
     host,
     port: parsedPort.value,
     token: flags.token ?? process.env.VIBEMUX_TOKEN,
+    tls: tlsEnabled,
     staticDir,
   });
 
@@ -198,6 +271,7 @@ async function runDaemonStart(
     host: running.host,
     port: running.port,
     startedAt: Date.now(),
+    ...(running.tls ? { tls: true } : {}),
   };
   try {
     writePidRecordAtomically(pidFile, dataDir, record);
@@ -225,6 +299,8 @@ async function runDaemonStart(
     port: running.port,
     url: running.url,
     mcpUrl: `${running.url}/mcp`,
+    tls: running.tls,
+    tlsFingerprintSha256: running.tlsFingerprintSha256 ?? null,
     dataDir,
     pidFile,
     uiDir: staticDir ?? null,
@@ -234,6 +310,7 @@ async function runDaemonStart(
     `vibemux daemon v${VIBEMUX_VERSION} listening on ${running.url} (pid ${String(process.pid)})`,
     `  data: ${dataDir}`,
     `  mcp:  ${running.url}/mcp`,
+    ...(running.tlsFingerprintSha256 ? [`  tls:  sha256:${running.tlsFingerprintSha256}`] : []),
     `  ui:   ${staticDir ?? "not built (run pnpm build)"}`,
   ];
   return { ok: true, data, lines };
@@ -379,10 +456,11 @@ async function runDaemonStatus(
 export const daemonCommand = defineCommand({
   name: "daemon",
   summary: "Start, stop, or inspect the persistent vibemux control plane daemon",
-  usage: "pnpm cli daemon <start|stop|status|health> [--port 4390] [--host 127.0.0.1] [--data-dir ~/.vibemux] [--ui-dir apps/app/dist] [--json]",
+  usage: "pnpm cli daemon <start|stop|status|health> [--port 4390] [--host 127.0.0.1] [--tls] [--data-dir ~/.vibemux] [--ui-dir apps/app/dist] [--json]",
   flags: {
     port: { kind: "string", short: "p", description: "Daemon TCP port (default VIBEMUX_PORT or 4390)" },
     host: { kind: "string", description: "Bind or target host (default 127.0.0.1)" },
+    tls: { kind: "boolean", description: "Enable persistent ECDSA P-256 host TLS (or set VIBEMUX_TLS=1)" },
     "data-dir": { kind: "string", description: "Data directory for SQLite, attic, and daemon.pid (default ~/.vibemux)" },
     "ui-dir": { kind: "string", description: "Built PWA static directory to serve alongside /api and /mcp" },
     token: { kind: "string", description: "Bearer token for non-loopback listeners (defaults to VIBEMUX_TOKEN)" },

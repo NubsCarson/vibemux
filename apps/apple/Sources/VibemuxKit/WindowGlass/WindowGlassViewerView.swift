@@ -166,6 +166,8 @@ public final class WindowGlassViewerController {
             activeControlEpoch = nil
             if let clientErr = error as? DaemonClientError, clientErr.errorCode == "INSUFFICIENT_SCOPE" {
                 statusError = "This device grant is Watch-only (glass:watch). Approve glass:control on Mac to enable Take Over."
+            } else if let clientErr = error as? DaemonClientError, clientErr.errorCode == "ACCESSIBILITY_REQUIRED" {
+                statusError = "Watch-Only (ACCESSIBILITY_REQUIRED) · Grant Accessibility in System Settings on Mac for Interactive Control."
             } else {
                 statusError = error.localizedDescription
             }
@@ -384,7 +386,7 @@ public struct WindowGlassViewerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(viewer.activeSession?.window.title ?? "Window Glass")
                     .font(.system(size: 14, weight: .semibold))
-                Text("Explicit single-window stream · Watch-first · Zero OS permissions in Milestone 1")
+                Text("Explicit single-window stream · Watch-first · Fenced control")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -446,7 +448,7 @@ public struct WindowGlassViewerView: View {
                             .foregroundStyle(.secondary)
                         Text("No Active Window Glass Sessions")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("Open Control Plane → Window Glass Demo on your Mac and click Start Sharing to stream the synthetic in-app window (zero Screen Recording or Accessibility permissions required).")
+                        Text("Open Control Plane → Window Glass on your Mac and start either the Synthetic Demo (zero permissions) or pick a single Real Mac Window via Apple's system picker.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -477,7 +479,7 @@ public struct WindowGlassViewerView: View {
                                             .font(.system(size: 13.5, weight: .semibold))
                                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                             .lineLimit(1)
-                                        Text("\(session.window.widthPx)×\(session.window.heightPx) · \(session.codec.displayName) · \(session.status.displayName) · F#\(session.frameSeq)")
+                                        Text("\(session.window.sourceKind.displayName) · \(session.window.widthPx)×\(session.window.heightPx) · \(session.codec.displayName) · \(session.isWatchOnlyDueToAccessibility ? "Watch-Only" : session.status.displayName) · F#\(session.frameSeq)")
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -546,6 +548,27 @@ public struct WindowGlassViewerView: View {
             // Top Floating Watch / Control Chrome + Telemetry HUD
             VStack(spacing: 8) {
                 topStatusAndControlBar(session: session)
+
+                if session.isWatchOnlyDueToAccessibility {
+                    HStack(spacing: 7) {
+                        Image(systemName: "eye.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.amber)
+                        Text("Watch-Only (ACCESSIBILITY_REQUIRED) · Grant Accessibility in System Settings on Mac for Interactive Control")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VibemuxTheme.amber.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VibemuxTheme.amber.opacity(0.35), lineWidth: 1)
+                    )
+                    .accessibilityIdentifier("glass.accessibilityWatchOnlyBanner")
+                }
 
                 if viewer.showTelemetryHUD {
                     telemetryHudCard(session: session)

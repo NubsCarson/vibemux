@@ -899,12 +899,21 @@ public final class SyntheticGlassHostController {
     }
 }
 
-// MARK: - Synthetic In-App Window Glass Demo View (macOS)
+// MARK: - Window Glass Host Studio View (macOS: Synthetic Demo + M2 Real Single-Window Picker)
+
+public enum WindowGlassHostMode: String, CaseIterable, Identifiable, Sendable {
+    case syntheticDemo = "Synthetic Demo (Zero Permissions)"
+    case externalWindow = "Real Mac Window (System Picker)"
+
+    public var id: String { rawValue }
+}
 
 public struct SyntheticGlassWindowView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hostMode: WindowGlassHostMode = .syntheticDemo
     @State private var host = SyntheticGlassHostController()
+    @State private var externalHost = ExternalWindowGlassHostController()
     @State private var localInputDraft = ""
 
     public init(store: VibemuxStore) {
@@ -913,23 +922,306 @@ public struct SyntheticGlassWindowView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            controlStrip
+            modePickerBar
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-            syntheticCanvas
+            switch hostMode {
+            case .syntheticDemo:
+                controlStrip
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                syntheticCanvas
+            case .externalWindow:
+                externalControlStrip
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                externalWindowCanvas
+            }
         }
         .background(VibemuxTheme.obsidianCanvas)
-        .frame(minWidth: 780, minHeight: 540)
+        .frame(minWidth: 780, minHeight: 560)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             host.windowFocused = true
             Task { await host.pushSafetyState() }
+            externalHost.refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             host.windowFocused = false
             Task { await host.pushSafetyState() }
         }
-        .onDisappear {
-            Task { await host.stopSharing(reason: .windowClosed) }
+        .onChange(of: hostMode) { _, next in
+            if next == .externalWindow {
+                externalHost.refreshPermissions()
+                if host.isSharing {
+                    Task { await host.stopSharing(reason: .hostStopped) }
+                }
+            } else if externalHost.isSharing {
+                Task { await externalHost.stopSharing(reason: .hostStopped) }
+            }
         }
+        .onDisappear {
+            Task {
+                await host.stopSharing(reason: .windowClosed)
+                await externalHost.stopSharing(reason: .hostStopped)
+            }
+        }
+    }
+
+    private var modePickerBar: some View {
+        HStack(spacing: 12) {
+            Picker("Window Glass Mode", selection: $hostMode) {
+                ForEach(WindowGlassHostMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityIdentifier("glass.hostModePicker")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(VibemuxTheme.obsidianSurface)
+    }
+
+    private var externalControlStrip: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(externalStatusDotColor)
+                    .frame(width: 8, height: 8)
+                Text(externalHost.controlStripHeadline)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme)
+
+            if externalHost.isSharing {
+                HStack(spacing: 10) {
+                    Text(String(format: "%.0f active fps", externalHost.measuredActiveFps))
+                    Text(externalHost.usingHardwareEncoder ? "HW Enc" : "SW Enc")
+                    Text("F#\(externalHost.frameSeq)")
+                    Text("Echo#\(externalHost.lastInputSeq)")
+                    Text(String(format: "Enc %.1fms", externalHost.lastEncodeMs))
+                    if externalHost.totalDroppedFrames > 0 || externalHost.coalescedFrames > 0 {
+                        Text("Drop \(externalHost.totalDroppedFrames) · Coal \(externalHost.coalescedFrames)")
+                            .foregroundStyle(VibemuxTheme.amber)
+                    }
+                }
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .lineLimit(1)
+            } else {
+                Picker("Codec", selection: $externalHost.selectedCodec) {
+                    ForEach(GlassCodec.allCases) { codec in
+                        Text(codec.displayName).tag(codec)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 120)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                externalHost.refreshPermissions()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Refresh read-only Screen Recording & Accessibility permission status")
+
+            if externalHost.isSharing {
+                Button(role: .destructive) {
+                    Task { await externalHost.stopSharing(reason: .hostStopped) }
+                } label: {
+                    Label("Stop Sharing", systemImage: "stop.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VibemuxTheme.rose)
+                .controlSize(.small)
+                .accessibilityIdentifier("glass.stopButton")
+            } else {
+                Button {
+                    externalHost.presentSingleWindowPicker(store: store)
+                } label: {
+                    Label(
+                        externalHost.isStarting ? "Starting…" : "Pick Mac Window",
+                        systemImage: "macwindow.badge.plus"
+                    )
+                    .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VibemuxTheme.emerald)
+                .controlSize(.small)
+                .disabled(externalHost.isStarting || !store.connectionState.isOnline)
+                .accessibilityIdentifier("glass.pickExternalWindowButton")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(VibemuxTheme.obsidianSurface)
+    }
+
+    private var externalWindowCanvas: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Read-only macOS Permission Posture (NEVER alters TCC automatically)
+            HStack(spacing: 10) {
+                permissionPill(
+                    title: "Screen Recording",
+                    granted: externalHost.screenRecordingGranted,
+                    detail: externalHost.screenRecordingGranted ? "Granted (Single-Window Picker)" : "Required in System Settings"
+                )
+                permissionPill(
+                    title: "Accessibility",
+                    granted: externalHost.accessibilityGranted,
+                    detail: externalHost.accessibilityGranted ? "Granted (Fenced Control Ready)" : "Not Granted (Watch-Only)"
+                )
+            }
+
+            if !externalHost.screenRecordingGranted {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(VibemuxTheme.amber)
+                    Text(ExternalWindowPermissionProbe.screenRecordingGuidance)
+                        .font(.system(size: 12))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(12)
+                .background(VibemuxTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let watchOnlyText = externalHost.watchOnlyBannerText {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "eye.fill")
+                        .foregroundStyle(VibemuxTheme.amber)
+                    Text(watchOnlyText)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(12)
+                .background(VibemuxTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("glass.hostWatchOnlyAccessibilityBanner")
+            }
+
+            if let message = externalHost.statusMessage, message != externalHost.watchOnlyBannerText {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(VibemuxTheme.amber)
+                    Text(message)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let target = externalHost.selectedTarget, externalHost.isSharing {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("ACTIVE SINGLE-WINDOW CAPTURE (SCREENCAPTUREKIT)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Spacer()
+                        Text(externalHost.windowFocused ? "FOCUSED" : (externalHost.windowMinimized ? "MINIMIZED" : "UNFOCUSED"))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(externalHost.windowFocused ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                (externalHost.windowFocused ? VibemuxTheme.emerald : VibemuxTheme.amber).opacity(0.14),
+                                in: Capsule()
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(target.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        Text("Bundle: \(target.appBundleId) · PID \(target.ownerPid) · Window #\(target.windowId)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        Text(String(format: "Live Frame: %.0f×%.0f @ (%.0f, %.0f) · Scale %.1fx", target.frame.width, target.frame.height, target.frame.minX, target.frame.minY, target.scaleFactor))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VibemuxTheme.obsidianCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                    )
+
+                    Text("Strict input fence active: remote input is allowed ONLY when Accessibility is granted, this exact window & PID are frontmost, visible, not minimized, Secure Input is off, screen is unlocked, and coordinates clamp inside the window rect.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("Single-Window Capture via Apple System Picker")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Click Pick Mac Window to open macOS's official SCContentSharingPicker locked strictly to a single window (never full display). Streams cleanly in Watch-Only mode if Accessibility is not granted.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 520)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 44)
+                .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+    }
+
+    private func permissionPill(title: String, granted: Bool, detail: String) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(granted ? VibemuxTheme.emerald : VibemuxTheme.amber)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VibemuxTheme.obsidianSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+        )
+    }
+
+    private var externalStatusDotColor: Color {
+        if !externalHost.isSharing { return VibemuxTheme.slate }
+        if externalHost.systemScreenLocked || externalHost.systemSecureInputActive { return VibemuxTheme.rose }
+        if !externalHost.accessibilityGranted || !externalHost.windowFocused || externalHost.windowMinimized { return VibemuxTheme.amber }
+        if externalHost.session?.status == .controlled { return VibemuxTheme.emerald }
+        return VibemuxTheme.slate
     }
 
     private var controlStrip: some View {

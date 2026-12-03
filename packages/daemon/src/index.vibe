@@ -173,9 +173,31 @@ export {
   type FusionUniqueInsightItem,
 } from "./fusions.ts"
 export {
+  HOST_TLS_CERT_FILE,
+  HOST_TLS_DIR_NAME,
+  HOST_TLS_KEY_FILE,
+  HOST_TLS_RENEW_THRESHOLD_DAYS,
+  HOST_TLS_VALIDITY_DAYS,
+  collectHostTlsLanIpv4s,
+  computeCertDerSha256Fingerprint,
+  ensurePersistentHostTlsMaterial,
+  generateSelfSignedHostTlsCert,
+  inspectHostTlsCertificate,
+  normalizeTlsFingerprintSha256,
+  parseTlsEnvFlag,
+  type EnsureHostTlsOptions,
+  type GeneratedHostTlsCert,
+  type HostTlsMaterial,
+  type InspectedHostTlsCert,
+} from "./hostTls.ts"
+export {
+  resolveSmartPairingNetwork,
   startBonjourAdvertiser,
   type BonjourAdvertiserHandle,
   type BonjourAdvertiserOptions,
+  type PairingInterfaceEntry,
+  type PairingInterfaceMap,
+  type ResolvePairingNetworkOptions,
 } from "./platform.ts"
 export {
   InvalidRemoteEndpointError,
@@ -320,6 +342,8 @@ export {
   type NodeScreenResponse,
   type PairPeerResponse,
   type PairingCreateResult,
+  type PairingLanPosture,
+  type PairingLanPostureMode,
   type PairingNetworkInfo,
   type PairingRedeemResult,
   type PermissionMode,

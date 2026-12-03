@@ -195,6 +195,7 @@ public struct CloudBootstrapRecord: Codable, Sendable, Hashable {
     public let bootstrapSecret: String
     public let rotatedAt: Double
     public let expiresAt: Double?
+    public let tlsFingerprintSha256: String?
 
     public init(
         hostId: String,
@@ -202,7 +203,8 @@ public struct CloudBootstrapRecord: Codable, Sendable, Hashable {
         endpoints: [String],
         bootstrapSecret: String,
         rotatedAt: Double,
-        expiresAt: Double?
+        expiresAt: Double?,
+        tlsFingerprintSha256: String? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -210,6 +212,7 @@ public struct CloudBootstrapRecord: Codable, Sendable, Hashable {
         self.bootstrapSecret = bootstrapSecret
         self.rotatedAt = rotatedAt
         self.expiresAt = expiresAt
+        self.tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
     }
 
     public func isExpired(nowMs: Double = Date().timeIntervalSince1970 * 1000.0) -> Bool {
@@ -219,6 +222,32 @@ public struct CloudBootstrapRecord: Codable, Sendable, Hashable {
 
     public var primaryEndpoint: String? {
         endpoints.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    }
+
+    public var isTLSCertPinned: Bool {
+        HostTLSCertificatePinner.isValidSHA256Fingerprint(tlsFingerprintSha256)
+            && endpoints.contains(where: { $0.lowercased().hasPrefix("https://") })
+    }
+
+    public var shortTLSFingerprint: String? {
+        HostTLSCertificatePinner.shortFingerprint(tlsFingerprintSha256)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hostId, hostName, endpoints, bootstrapSecret, rotatedAt, expiresAt, tlsFingerprintSha256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostId = try c.decode(String.self, forKey: .hostId)
+        hostName = try c.decode(String.self, forKey: .hostName)
+        endpoints = try c.decode([String].self, forKey: .endpoints)
+        bootstrapSecret = try c.decode(String.self, forKey: .bootstrapSecret)
+        rotatedAt = try c.decode(Double.self, forKey: .rotatedAt)
+        expiresAt = try c.decodeIfPresent(Double.self, forKey: .expiresAt)
+        tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(
+            try c.decodeIfPresent(String.self, forKey: .tlsFingerprintSha256)
+        )
     }
 }
 
@@ -233,6 +262,7 @@ public struct BootstrapStatusResponse: Codable, Sendable, Hashable {
     public let redemptionsCount: Int
     public let activeGrantCount: Int
     public let pendingEnrollmentCount: Int
+    public let tlsFingerprintSha256: String?
 
     public init(
         ok: Bool = true,
@@ -244,7 +274,8 @@ public struct BootstrapStatusResponse: Codable, Sendable, Hashable {
         expiresAt: Double?,
         redemptionsCount: Int,
         activeGrantCount: Int,
-        pendingEnrollmentCount: Int = 0
+        pendingEnrollmentCount: Int = 0,
+        tlsFingerprintSha256: String? = nil
     ) {
         self.ok = ok
         self.enabled = enabled
@@ -256,11 +287,13 @@ public struct BootstrapStatusResponse: Codable, Sendable, Hashable {
         self.redemptionsCount = redemptionsCount
         self.activeGrantCount = activeGrantCount
         self.pendingEnrollmentCount = pendingEnrollmentCount
+        self.tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
     }
 
     private enum CodingKeys: String, CodingKey {
         case ok, enabled, hostId, hostName, endpoints, rotatedAt, expiresAt
         case redemptionsCount, activeGrantCount, pendingEnrollmentCount
+        case tlsFingerprintSha256
     }
 
     public init(from decoder: Decoder) throws {
@@ -275,6 +308,9 @@ public struct BootstrapStatusResponse: Codable, Sendable, Hashable {
         redemptionsCount = try c.decodeIfPresent(Int.self, forKey: .redemptionsCount) ?? 0
         activeGrantCount = try c.decodeIfPresent(Int.self, forKey: .activeGrantCount) ?? 0
         pendingEnrollmentCount = try c.decodeIfPresent(Int.self, forKey: .pendingEnrollmentCount) ?? 0
+        tlsFingerprintSha256 = HostTLSCertificatePinner.normalizeFingerprint(
+            try c.decodeIfPresent(String.self, forKey: .tlsFingerprintSha256)
+        )
     }
 }
 

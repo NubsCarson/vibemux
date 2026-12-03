@@ -114,6 +114,7 @@ export interface BootstrapRecord {
   readonly hostName: string;
   readonly endpoints: readonly string[];
   readonly bootstrapSecret: string;
+  readonly tlsFingerprintSha256?: string;
   readonly rotatedAt: number;
   readonly expiresAt: number | null;
 }
@@ -124,6 +125,7 @@ export interface BootstrapStatusResponse {
   readonly hostId: string;
   readonly hostName: string;
   readonly endpoints: readonly string[];
+  readonly tlsFingerprintSha256?: string;
   readonly rotatedAt: number | null;
   readonly expiresAt: number | null;
   readonly redemptionsCount: number;
@@ -403,6 +405,8 @@ const SCOPED_DEVICE_GRANT_ALLOWLIST: readonly ScopedRouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/capture$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/accounts\/auth-profiles$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/accounts\/[^/]+\/auth-status$/, requiredScopesAny: ["read"] },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/send$/, requiredScopesAny: ["chat"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions$/, requiredScopesAny: ["glass:watch", "glass:control"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+$/, requiredScopesAny: ["glass:watch", "glass:control"] },
@@ -660,7 +664,12 @@ export function resolveBootstrapExpiry(ttlHours: unknown, now = Date.now()): num
 }
 
 /** @throws {never} */
-export function buildBootstrapEndpoints(network: PairingNetworkInfo, port: number): readonly string[] {
+export function buildBootstrapEndpoints(
+  network: PairingNetworkInfo,
+  port: number,
+  options?: { readonly tls?: boolean },
+): readonly string[] {
+  const scheme = (options?.tls ?? network.tls) ? "https" : "http";
   const seen = new Set<string>();
   const endpoints: string[] = [];
   const push = (candidate: string | undefined): void => {
@@ -671,10 +680,10 @@ export function buildBootstrapEndpoints(network: PairingNetworkInfo, port: numbe
     endpoints.push(trimmed);
   };
   if (network.tailscaleIp) {
-    push(`http://${network.tailscaleIp}:${String(port)}`);
+    push(`${scheme}://${network.tailscaleIp}:${String(port)}`);
   }
   if (network.lanIp) {
-    push(`http://${network.lanIp}:${String(port)}`);
+    push(`${scheme}://${network.lanIp}:${String(port)}`);
   }
   push(network.baseUrl);
   push(network.loopbackUrl);
@@ -869,6 +878,7 @@ export interface DeviceGrantServiceDeps {
   readonly store: DeviceGrantStorePort;
   readonly getHostName: () => string;
   readonly resolveEndpoints: () => readonly string[];
+  readonly getTlsFingerprintSha256?: () => string | undefined;
   readonly onRevokeGrant: (grantId: string) => readonly string[];
   readonly onChange: (kind: string) => void;
 }
@@ -924,12 +934,14 @@ export class DeviceGrantService {
       enrollment.revokedAt === null &&
       enrollment.secretHash.length > 0 &&
       (enrollment.expiresAt === null || enrollment.expiresAt > now);
+    const tlsFingerprintSha256 = this.deps.getTlsFingerprintSha256?.();
     return {
       ok: true,
       enabled,
       hostId: enrollment.hostId,
       hostName: this.deps.getHostName(),
       endpoints: this.deps.resolveEndpoints(),
+      ...(tlsFingerprintSha256 ? { tlsFingerprintSha256 } : {}),
       rotatedAt: enrollment.rotatedAt > 0 ? enrollment.rotatedAt : null,
       expiresAt: enrollment.expiresAt,
       redemptionsCount: enrollment.redemptionsCount,
@@ -949,6 +961,7 @@ export class DeviceGrantService {
       return row;
     });
     this.deps.onChange("pair.bootstrap.enable");
+    const tlsFingerprintSha256 = this.deps.getTlsFingerprintSha256?.();
     return {
       ok: true,
       bootstrapRecord: {
@@ -956,6 +969,7 @@ export class DeviceGrantService {
         hostName: this.deps.getHostName(),
         endpoints: this.deps.resolveEndpoints(),
         bootstrapSecret,
+        ...(tlsFingerprintSha256 ? { tlsFingerprintSha256 } : {}),
         rotatedAt: updated.rotatedAt,
         expiresAt: updated.expiresAt,
       },

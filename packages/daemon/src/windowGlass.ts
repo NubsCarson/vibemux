@@ -42,6 +42,7 @@ export interface GlassWindowIdentity {
   readonly heightPx: number;
   readonly scaleFactor: number;
   readonly focused: boolean;
+  readonly windowMinimized: boolean;
   readonly secureInputActive: boolean;
   readonly screenLocked: boolean;
 }
@@ -63,6 +64,7 @@ export interface GlassSessionState {
   readonly droppedFrames: number;
   readonly viewerCount: number;
   readonly legacySyntheticDemoAllowed: boolean;
+  readonly accessibilityGranted: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -130,15 +132,23 @@ export interface CreateGlassSessionInput {
   readonly heightPx: number;
   readonly scaleFactor?: number;
   readonly focused?: boolean;
+  readonly windowMinimized?: boolean;
   readonly secureInputActive?: boolean;
   readonly screenLocked?: boolean;
   readonly codec?: string;
   readonly fps?: number;
   readonly allowLegacySyntheticDemo?: boolean;
+  readonly externalWindowOptIn?: boolean;
+  readonly pickerConsentVerified?: boolean;
+  readonly screenRecordingGranted?: boolean;
+  readonly accessibilityGranted?: boolean;
 }
 
 export interface UpdateGlassSessionStateInput {
   readonly focused?: boolean;
+  readonly windowMinimized?: boolean;
+  readonly windowClosed?: boolean;
+  readonly accessibilityGranted?: boolean;
   readonly secureInputActive?: boolean;
   readonly screenLocked?: boolean;
   readonly widthPx?: number;
@@ -497,6 +507,7 @@ interface MutableGlassWindowIdentity {
   heightPx: number;
   scaleFactor: number;
   focused: boolean;
+  windowMinimized: boolean;
   secureInputActive: boolean;
   screenLocked: boolean;
 }
@@ -510,6 +521,7 @@ interface GlassSessionInternal {
   readonly hostSecret: string;
   readonly windowToken: string | null;
   readonly legacySyntheticDemoAllowed: boolean;
+  accessibilityGranted: boolean;
   readonly window: MutableGlassWindowIdentity;
   status: GlassSessionStatus;
   stopReason: GlassStopReason;
@@ -549,6 +561,7 @@ function toPublicSessionState(session: GlassSessionInternal): GlassSessionState 
       heightPx: session.window.heightPx,
       scaleFactor: session.window.scaleFactor,
       focused: session.window.focused,
+      windowMinimized: session.window.windowMinimized,
       secureInputActive: session.window.secureInputActive,
       screenLocked: session.window.screenLocked,
     },
@@ -566,6 +579,7 @@ function toPublicSessionState(session: GlassSessionInternal): GlassSessionState 
     droppedFrames: session.droppedFrames,
     viewerCount: session.viewers.size,
     legacySyntheticDemoAllowed: session.legacySyntheticDemoAllowed,
+    accessibilityGranted: session.accessibilityGranted,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
   };
@@ -740,18 +754,27 @@ export class WindowGlassManager {
     readonly hostSecret: string;
   } {
     const rawSource = typeof input.sourceKind === "string" ? input.sourceKind.trim() : "";
-    if (rawSource === "external_window") {
-      throw new WindowGlassError(
-        501,
-        "EXTERNAL_WINDOW_CAPTURE_DEFERRED",
-        "External window capture is deferred until Milestone 2 human permission approval",
-      );
-    }
-    if (rawSource !== "synthetic_in_app") {
+    let sourceKind: GlassSourceKind;
+    if (rawSource === "synthetic_in_app") {
+      sourceKind = "synthetic_in_app";
+    } else if (rawSource === "external_window") {
+      if (
+        input.externalWindowOptIn !== true ||
+        input.pickerConsentVerified !== true ||
+        input.screenRecordingGranted !== true
+      ) {
+        throw new WindowGlassError(
+          403,
+          "EXTERNAL_WINDOW_CONSENT_REQUIRED",
+          "External window capture requires explicit externalWindowOptIn, pickerConsentVerified, and screenRecordingGranted consent",
+        );
+      }
+      sourceKind = "external_window";
+    } else {
       throw new WindowGlassError(
         400,
         "INVALID_SOURCE_KIND",
-        `Unsupported Window Glass sourceKind ${JSON.stringify(rawSource)}; expected synthetic_in_app`,
+        `Unsupported Window Glass sourceKind ${JSON.stringify(rawSource)}; expected synthetic_in_app or external_window`,
       );
     }
     const windowId = requireNonEmptyString(input.windowId, "INVALID_WINDOW_ID", "windowId");
@@ -777,6 +800,11 @@ export class WindowGlassManager {
     const fps =
       typeof input.fps === "number" && Number.isInteger(input.fps) && input.fps >= 1 && input.fps <= 120 ? input.fps : 60;
     const screenLocked = input.screenLocked === true;
+    const windowMinimized = input.windowMinimized === true;
+    const accessibilityGranted =
+      sourceKind === "external_window" ? input.accessibilityGranted === true : input.accessibilityGranted ?? true;
+    const legacySyntheticDemoAllowed =
+      sourceKind === "synthetic_in_app" && input.allowLegacySyntheticDemo === true;
     const now = Date.now();
     const sessionId = `wg_${randomBytes(12).toString("hex")}`;
     const hostSecret = `vbm_wgh_${randomBytes(24).toString("hex")}`;
@@ -784,18 +812,20 @@ export class WindowGlassManager {
       sessionId,
       hostSecret,
       windowToken,
-      legacySyntheticDemoAllowed: input.allowLegacySyntheticDemo === true,
+      legacySyntheticDemoAllowed,
+      accessibilityGranted,
       window: {
         windowId,
         windowInstanceId,
         ownerPid,
         appBundleId,
         title,
-        sourceKind: "synthetic_in_app",
+        sourceKind,
         widthPx,
         heightPx,
         scaleFactor,
-        focused: input.focused ?? true,
+        focused: input.focused ?? !windowMinimized,
+        windowMinimized,
         secureInputActive: input.secureInputActive ?? false,
         screenLocked,
       },
@@ -835,6 +865,8 @@ export class WindowGlassManager {
     this.assertOptionalHostSecret(session, hostSecret);
     const now = Date.now();
     if (typeof patch.focused === "boolean") session.window.focused = patch.focused;
+    if (typeof patch.windowMinimized === "boolean") session.window.windowMinimized = patch.windowMinimized;
+    if (typeof patch.accessibilityGranted === "boolean") session.accessibilityGranted = patch.accessibilityGranted;
     if (typeof patch.secureInputActive === "boolean") session.window.secureInputActive = patch.secureInputActive;
     if (typeof patch.screenLocked === "boolean") session.window.screenLocked = patch.screenLocked;
     if (typeof patch.widthPx === "number" && Number.isInteger(patch.widthPx) && patch.widthPx > 0 && patch.widthPx <= 16384) {
@@ -854,10 +886,24 @@ export class WindowGlassManager {
     }
     session.updatedAt = now;
 
-    if (session.window.screenLocked) {
+    if (patch.windowClosed === true) {
+      this.stopSessionInternal(session, "window_closed", now);
+    } else if (session.window.screenLocked) {
       this.stopSessionInternal(session, "screen_locked", now);
-    } else if (session.status === "controlled" && (!session.window.focused || session.window.secureInputActive)) {
-      const reason = session.window.secureInputActive ? "secure_input_active" : "focus_lost";
+    } else if (
+      session.status === "controlled" &&
+      (!session.window.focused ||
+        session.window.windowMinimized ||
+        session.window.secureInputActive ||
+        (session.window.sourceKind === "external_window" && !session.accessibilityGranted))
+    ) {
+      const reason = session.window.secureInputActive
+        ? "secure_input_active"
+        : session.window.sourceKind === "external_window" && !session.accessibilityGranted
+          ? "accessibility_revoked"
+          : session.window.windowMinimized
+            ? "window_minimized"
+            : "focus_lost";
       this.releaseActiveControl(session, reason, now);
     }
     return { ok: true, session: toPublicSessionState(session) };
@@ -1129,11 +1175,22 @@ export class WindowGlassManager {
     if (session.status === "stopped") {
       throw new WindowGlassError(409, "WINDOW_GLASS_STOPPED", "Cannot take over control of a stopped session");
     }
+    if (session.window.sourceKind === "external_window" && !session.accessibilityGranted) {
+      throw new WindowGlassError(
+        409,
+        "ACCESSIBILITY_REQUIRED",
+        "External window interactive control requires macOS Accessibility permission on the host; Watch-Only remains available",
+      );
+    }
     if (session.window.secureInputActive) {
       throw new WindowGlassError(409, "SECURE_INPUT_ACTIVE", "Cannot take over control while secure input is active");
     }
-    if (!session.window.focused) {
-      throw new WindowGlassError(409, "WINDOW_NOT_FOCUSED", "Cannot take over control while target window is not focused");
+    if (!session.window.focused || session.window.windowMinimized) {
+      throw new WindowGlassError(
+        409,
+        "WINDOW_NOT_FOCUSED",
+        "Cannot take over control while target window is not focused or is minimized",
+      );
     }
     if (
       input.expectedWindowId !== session.window.windowId ||
@@ -1218,11 +1275,18 @@ export class WindowGlassManager {
     if (session.status === "stopped") {
       throw new WindowGlassError(409, "WINDOW_GLASS_STOPPED", "Input blocked because Window Glass session is stopped");
     }
+    if (session.window.sourceKind === "external_window" && !session.accessibilityGranted) {
+      throw new WindowGlassError(
+        409,
+        "ACCESSIBILITY_REQUIRED",
+        "Input blocked because external window control requires macOS Accessibility permission on the host",
+      );
+    }
     if (session.window.secureInputActive) {
       throw new WindowGlassError(409, "SECURE_INPUT_ACTIVE", "Input blocked while macOS secure input is active");
     }
-    if (!session.window.focused) {
-      throw new WindowGlassError(409, "WINDOW_NOT_FOCUSED", "Input blocked because target window is not focused");
+    if (!session.window.focused || session.window.windowMinimized) {
+      throw new WindowGlassError(409, "WINDOW_NOT_FOCUSED", "Input blocked because target window is not focused or is minimized");
     }
     if (
       request.expectedWindowId !== session.window.windowId ||
