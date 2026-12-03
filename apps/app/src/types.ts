@@ -14,6 +14,84 @@ export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
 export type TerminalViewMode = "clean" | "raw" | "terminal";
 export type SafetyPosture = "paranoid" | "supervised" | "autonomous";
 export type ConfigHookEvent = "osc.blocked" | "bridge.pending" | "session.done";
+export type CoordinatorBrainWire = "auto" | "claude" | "codex";
+export type CoordinatorHarness = "claude" | "codex" | "shell";
+export type CoordinatorSendMode = "steer" | "queue" | "raw";
+export type ControlPlaneSseEvent = "change" | "chats.update" | "coordinator.update";
+
+export const VIBE_COORDINATOR_SESSION_ID = "vibe-coordinator";
+export const LIVE_CHAT_RECENCY_MS = 2 * 60 * 1000;
+
+export interface SnapshotCoordinatorInfo {
+  readonly sessionId: string;
+  readonly brain: CoordinatorBrainWire;
+  readonly activeHarness: CoordinatorHarness;
+  readonly availableHarnesses: readonly string[];
+}
+
+export interface CoordinatorContextSummary {
+  readonly projects: number;
+  readonly activeSessions: number;
+  readonly onlineNodes: number;
+  readonly sshHosts: number;
+  readonly discoveredChats: number;
+  readonly posture: SafetyPosture;
+}
+
+export interface CoordinatorStatusResponse {
+  readonly session: SessionRecord;
+  readonly brain: CoordinatorBrainWire;
+  readonly activeHarness: CoordinatorHarness;
+  readonly availableHarnesses: readonly string[];
+  readonly contextSummary: CoordinatorContextSummary;
+}
+
+export type CoordinatorBrainUpdateOutcome =
+  | { readonly ok: true; readonly data: CoordinatorStatusResponse }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface CoordinatorSendRequest {
+  readonly text: string;
+  readonly mode?: CoordinatorSendMode;
+  readonly submit?: boolean;
+  readonly paste?: boolean;
+}
+
+export type CoordinatorSendOutcome =
+  | {
+      readonly ok: true;
+      readonly sent: boolean;
+      readonly session?: SessionRecord;
+      readonly routedToSessionId?: string;
+      readonly queued?: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type DiscoveredChatHandoffOutcome =
+  | {
+      readonly ok: true;
+      readonly session: SessionRecord;
+      readonly summary: DiscoveredChatSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
 
 export interface AttachmentRecord {
   readonly id: string;
@@ -68,10 +146,15 @@ export interface ConfigHook {
   readonly messageTemplate?: string;
 }
 
+export interface CoordinatorConfig {
+  readonly brain: CoordinatorBrainWire;
+}
+
 export interface VibemuxConfig {
   readonly voice: VoiceConfig;
   readonly notifications: NotificationsConfig;
   readonly terminal: TerminalConfig;
+  readonly coordinator?: CoordinatorConfig;
   readonly keybindings: Readonly<Record<string, string>>;
   readonly hooks: readonly ConfigHook[];
 }
@@ -89,6 +172,7 @@ export interface ConfigUpdateRequest {
     readonly voice?: VoiceConfig;
     readonly notifications?: Partial<NotificationsConfig>;
     readonly terminal?: Partial<TerminalConfig>;
+    readonly coordinator?: Partial<CoordinatorConfig>;
     readonly keybindings?: Readonly<Record<string, string>>;
     readonly hooks?: readonly ConfigHook[];
   };
@@ -324,6 +408,7 @@ export interface ConnectedSnapshot {
   readonly connected: true;
   readonly version: string;
   readonly posture?: SafetyPosture;
+  readonly coordinator?: SnapshotCoordinatorInfo;
   readonly daemon: DaemonInfo;
   readonly projects: readonly ProjectRecord[];
   readonly sessions: readonly SessionRecord[];
@@ -560,6 +645,16 @@ export interface ControlPlaneTransport {
     id: string,
     options?: { readonly cwd?: string; readonly permissionMode?: PermissionMode },
   ) => Promise<DiscoveredChatResumeOutcome>;
+  readonly handoffDiscoveredChat?: (
+    source: DiscoveredChatSource,
+    id: string,
+    prompt?: string,
+  ) => Promise<DiscoveredChatHandoffOutcome>;
+  readonly fetchCoordinator?: () => Promise<CoordinatorStatusResponse | null>;
+  readonly updateCoordinatorBrain?: (
+    brain: CoordinatorBrainWire,
+  ) => Promise<CoordinatorBrainUpdateOutcome>;
+  readonly sendCoordinator?: (request: CoordinatorSendRequest) => Promise<CoordinatorSendOutcome>;
   readonly fetchSshHosts?: () => Promise<readonly SshHostRecord[]>;
   readonly openSshSession?: (request: {
     readonly host: string;
@@ -582,7 +677,10 @@ export interface ControlPlaneTransport {
   ) => Promise<SessionResizeOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
-  readonly subscribeEvents: (onEvent: () => void, onError?: (status?: number) => void) => () => void;
+  readonly subscribeEvents: (
+    onEvent: (event?: ControlPlaneSseEvent) => void,
+    onError?: (status?: number) => void,
+  ) => () => void;
   readonly subscribeSessionStream: (
     sessionId: string,
     onChunk: (chunk: StreamChunkEvent) => void,
@@ -888,10 +986,12 @@ export function parseSnapshot(input: unknown): ControlPlaneSnapshot {
     const authRequired = isRecord(input) ? readBoolean(input, "authRequired") : false;
     return { connected: false, reason, ...(authRequired ? { authRequired: true } : {}) };
   }
+  const coordinator = parseSnapshotCoordinator(input.coordinator);
   return {
     connected: true,
     version: readString(input, "version", "0.1.0"),
     posture: parseSafetyPosture(input.posture),
+    ...(coordinator ? { coordinator } : {}),
     daemon: parseDaemon(input.daemon),
     projects: parseArray(input.projects, parseProject),
     sessions: parseArray(input.sessions, parseSession),
@@ -1561,6 +1661,12 @@ export function formatRelativeTime(ts: number, now = Date.now()): string {
   return `${diffMonths}mo ago`;
 }
 
+export function isCoordinatorSessionRecord(
+  session: Pick<SessionRecord, "id" | "projectId">,
+): boolean {
+  return session.id === VIBE_COORDINATOR_SESSION_ID || session.projectId === VIBE_COORDINATOR_SESSION_ID;
+}
+
 export function resolveActiveSession(
   snapshot: ConnectedSnapshot,
   selectedSessionId: string,
@@ -1577,7 +1683,24 @@ export function resolveActiveSession(
     const inProject = snapshot.sessions.find((s) => s.projectId === selectedProjectId && !s.archived);
     if (inProject) return inProject;
   }
-  return snapshot.sessions.find((s) => !s.archived && s.parentId === null) ?? snapshot.sessions[0];
+  return (
+    snapshot.sessions.find((s) => !s.archived && s.parentId === null && !isCoordinatorSessionRecord(s)) ??
+    snapshot.sessions.find((s) => !s.archived && !isCoordinatorSessionRecord(s)) ??
+    snapshot.sessions.find((s) => !s.archived && s.parentId === null) ??
+    snapshot.sessions[0]
+  );
+}
+
+export function resolveCoordinatorSession(
+  snapshot: ConnectedSnapshot,
+  coordinatorStatus: CoordinatorStatusResponse | null,
+): SessionRecord | undefined {
+  const targetId = snapshot.coordinator?.sessionId || VIBE_COORDINATOR_SESSION_ID;
+  return (
+    snapshot.sessions.find((s) => s.id === targetId) ??
+    snapshot.sessions.find((s) => isCoordinatorSessionRecord(s)) ??
+    coordinatorStatus?.session
+  );
 }
 
 export function parsePostureResponse(input: unknown): SafetyPosture | null {
@@ -1740,6 +1863,11 @@ export function parseVibemuxConfig(raw: unknown): VibemuxConfig {
     }
   }
 
+  const coordObj = isRecord(obj.coordinator) ? obj.coordinator : null;
+  const coordinatorConfig = coordObj
+    ? { brain: parseCoordinatorBrainWire(coordObj.brain) }
+    : undefined;
+
   return {
     voice: {
       ...(defaultVoiceId ? { defaultVoiceId } : {}),
@@ -1758,6 +1886,7 @@ export function parseVibemuxConfig(raw: unknown): VibemuxConfig {
       defaultMode: parseTerminalViewMode(termObj.defaultMode),
       ...(fontSize !== null && fontSize > 0 ? { fontSize } : {}),
     },
+    ...(coordinatorConfig ? { coordinator: coordinatorConfig } : {}),
     keybindings: parseStringRecord(obj.keybindings),
     hooks,
   };
@@ -1833,5 +1962,185 @@ export function parseSessionResize(
     ok: true,
     cols: readNumber(input, "cols", 120),
     rows: readNumber(input, "rows", 30),
+  };
+}
+
+export function parseCoordinatorBrainWire(raw: unknown): CoordinatorBrainWire {
+  if (raw === "auto" || raw === "claude" || raw === "codex") return raw;
+  return "auto";
+}
+
+export function parseCoordinatorHarness(raw: unknown): CoordinatorHarness {
+  if (raw === "claude" || raw === "codex" || raw === "shell") return raw;
+  return "shell";
+}
+
+export function formatCoordinatorBrainLabel(brain: CoordinatorBrainWire): string {
+  switch (brain) {
+    case "auto":
+      return "Auto";
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    default: {
+      const exhaustive: never = brain;
+      return exhaustive;
+    }
+  }
+}
+
+export function isDiscoveredChatLive(
+  chat: Pick<DiscoveredChatSummary, "updatedAt" | "runState">,
+  now = Date.now(),
+): boolean {
+  if (
+    typeof chat.runState === "string" &&
+    (chat.runState.toLowerCase().includes("run") || chat.runState.toLowerCase().includes("active"))
+  ) {
+    return true;
+  }
+  return Number.isFinite(chat.updatedAt) && chat.updatedAt > 0 && now - chat.updatedAt <= LIVE_CHAT_RECENCY_MS;
+}
+
+export function parseSnapshotCoordinator(raw: unknown): SnapshotCoordinatorInfo | undefined {
+  if (!isRecord(raw)) return undefined;
+  const sessionId = readString(raw, "sessionId", VIBE_COORDINATOR_SESSION_ID);
+  return {
+    sessionId,
+    brain: parseCoordinatorBrainWire(raw.brain),
+    activeHarness: parseCoordinatorHarness(raw.activeHarness),
+    availableHarnesses: readStringArray(raw, "availableHarnesses"),
+  };
+}
+
+export function parseCoordinatorStatus(input: unknown): CoordinatorStatusResponse | null {
+  if (!isRecord(input) || readBoolean(input, "offline") || input.ok === false) return null;
+  if (!isRecord(input.session)) return null;
+  const ctx = isRecord(input.contextSummary) ? input.contextSummary : {};
+  return {
+    session: parseSession(input.session),
+    brain: parseCoordinatorBrainWire(input.brain),
+    activeHarness: parseCoordinatorHarness(input.activeHarness),
+    availableHarnesses: readStringArray(input, "availableHarnesses"),
+    contextSummary: {
+      projects: readNumber(ctx, "projects"),
+      activeSessions: readNumber(ctx, "activeSessions"),
+      onlineNodes: readNumber(ctx, "onlineNodes"),
+      sshHosts: readNumber(ctx, "sshHosts"),
+      discoveredChats: readNumber(ctx, "discoveredChats"),
+      posture: parseSafetyPosture(ctx.posture),
+    },
+  };
+}
+
+export function parseCoordinatorBrainUpdate(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): CoordinatorBrainUpdateOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected coordinator brain response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to update coordinator brain",
+    };
+  }
+  const data = parseCoordinatorStatus(input);
+  if (!data) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Coordinator brain response missing session metadata",
+    };
+  }
+  return { ok: true, data };
+}
+
+export function parseCoordinatorSend(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): CoordinatorSendOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected coordinator send response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Coordinator send rejected",
+    };
+  }
+  const session = isRecord(input.session) ? parseSession(input.session) : undefined;
+  const routedToSessionId = readString(input, "routedToSessionId");
+  const queued = typeof input.queued === "boolean" ? input.queued : undefined;
+  return {
+    ok: true,
+    sent: readBoolean(input, "sent", true),
+    ...(session ? { session } : {}),
+    ...(routedToSessionId ? { routedToSessionId } : {}),
+    ...(queued !== undefined ? { queued } : {}),
+  };
+}
+
+export function parseDiscoveredChatHandoff(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): DiscoveredChatHandoffOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected chat handoff response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to hand off chat to Vibe Coordinator",
+    };
+  }
+  if (!isRecord(input.session) || !isRecord(input.summary)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Chat handoff response missing session or summary",
+    };
+  }
+  const summary = parseDiscoveredChatSummary(input.summary);
+  if (!summary) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Chat handoff response contains invalid summary",
+    };
+  }
+  return {
+    ok: true,
+    session: parseSession(input.session),
+    summary,
   };
 }

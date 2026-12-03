@@ -56,6 +56,52 @@ public struct MacMenuBarHUDView: View {
 
             Divider().opacity(0.35)
 
+            // Prominent Pinned Vibe Coordinator Action
+            Button {
+                store.selectCoordinator()
+                onOpenMainWindow()
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [VibemuxTheme.cyan.opacity(0.30), VibemuxTheme.violet.opacity(0.24)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.cyan)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("Open Vibe Coordinator")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.94) : Color.primary)
+                        Text(store.coordinatorBrainBadge)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.cyan)
+                    }
+
+                    Spacer()
+
+                    Text("⌘0")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.66) : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .vibemuxSmokedGlassSurface(cornerRadius: 11, colorScheme: colorScheme, interactive: true)
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
             // Safety Posture 3-Segment Switcher
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -220,6 +266,9 @@ public struct MacMenuBarHUDView: View {
             // 1-Click Start Live Voice Mode + Refresh
             HStack(spacing: 8) {
                 Button {
+                    if store.selectedSession == nil {
+                        store.selectCoordinator()
+                    }
                     onOpenMainWindow()
                     if !store.voice.isLiveVoiceActive {
                         store.voice.toggleLiveVoice()
@@ -235,7 +284,7 @@ public struct MacMenuBarHUDView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : VibemuxTheme.cyan)
                 .controlSize(.regular)
-                .disabled(store.selectedSession == nil)
+                .disabled(store.selectedSession == nil && store.coordinatorSession == nil)
 
                 Button {
                     Task { await store.refreshSnapshot() }

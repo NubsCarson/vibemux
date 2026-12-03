@@ -1,10 +1,11 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"
 import { Alert, Button, Dialog, DialogContent, DialogTitle, cn } from "@repo/ui";
 import { type ManagedRuntime } from "effect";
-import { Suspense, lazy, useCallback, useState, useSyncExternalStore } from "react";
+import { type Dispatch, type SetStateAction, Suspense, lazy, useCallback, useState, useSyncExternalStore } from "react";
 import { type AppState, type ConnectionPhase, type Machine, type PanelView } from "../gen/app.effect.vibe";
 import { useMachine } from "../gen/app.react.ts";
 import { AddProjectDialog } from "./components/AddProjectDialog.tsx";
+import { PanelCoordinator } from "./components/PanelCoordinator.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
 import { PanelLoadingFallback, StatusDot } from "./components/StatusPrimitives.tsx";
 import { ProjectTreeList, StudioSidebar } from "./components/StudioSidebar.tsx";
@@ -12,6 +13,7 @@ import { type ControlPlaneState, type ControlPlaneStore, defaultHttpTransport, u
 import {
   type ConnectedSnapshot,
   type ControlPlaneTransport,
+  type DiscoveredChatSource,
   type ProjectRecord,
   formatProjectLabel,
   isTaskPendingApproval,
@@ -67,12 +69,17 @@ function useIsDesktop(): boolean {
   return useSyncExternalStore(subscribeDesktopMedia, getIsDesktopSnapshot, () => true);
 }
 
-const MOBILE_PANELS: readonly { readonly id: PanelView; readonly label: string }[] = [
-  { id: "PanelChats", label: "Chats" },
-  { id: "PanelWorkspace", label: "Workspace" },
-  { id: "PanelQuotas", label: "Quotas" },
-  { id: "PanelWorktrees", label: "Worktrees" },
-  { id: "PanelMesh", label: "Mesh" },
+const MOBILE_PANELS: readonly {
+  readonly id: PanelView;
+  readonly label: string;
+  readonly ariaLabel: string;
+}[] = [
+  { id: "PanelCoordinator", label: "Vibe", ariaLabel: "Vibe Coordinator" },
+  { id: "PanelChats", label: "Chats", ariaLabel: "Chats" },
+  { id: "PanelWorkspace", label: "Work", ariaLabel: "Workspace" },
+  { id: "PanelQuotas", label: "Quota", ariaLabel: "Quotas" },
+  { id: "PanelWorktrees", label: "Trees", ariaLabel: "Worktrees" },
+  { id: "PanelMesh", label: "Mesh", ariaLabel: "Mesh" },
 ];
 
 interface MobileTopBarProps {
@@ -189,7 +196,7 @@ function MobileBottomNav({
   return (
     <nav
       aria-label="Control Plane panels"
-      className="grid shrink-0 grid-cols-5 gap-1 border-t border-foreground/8 bg-card/75 px-1.5 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-xl"
+      className="grid shrink-0 grid-cols-6 gap-0.5 border-t border-foreground/8 bg-card/75 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-xl"
     >
       {MOBILE_PANELS.map((panel) => {
         const active = activePanel === panel.id;
@@ -199,20 +206,20 @@ function MobileBottomNav({
           <button
             key={panel.id}
             type="button"
-            aria-label={panel.label}
+            aria-label={panel.ariaLabel}
             disabled={!canSelectPanel(panel.id)}
             onClick={() => onSelectPanel(panel.id)}
             className={cn(
-              "flex min-h-11 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium transition-colors",
+              "flex min-h-11 min-w-0 items-center justify-center gap-0.5 whitespace-nowrap rounded-lg px-0.5 text-xs font-medium transition-colors",
               active
                 ? "bg-foreground/8 text-foreground"
                 : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
             )}
           >
-            <span aria-hidden>{panel.label}</span>
-            {showDirtyDot ? <span aria-hidden className="size-1.5 rounded-full bg-warn" /> : null}
+            <span aria-hidden className="truncate">{panel.label}</span>
+            {showDirtyDot ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warn" /> : null}
             {showApprovalCount ? (
-              <span aria-hidden className="rounded-full bg-warn/15 px-1.5 font-mono text-xs text-warn">
+              <span aria-hidden className="shrink-0 rounded-full bg-warn/15 px-1 font-mono text-xs text-warn">
                 {pendingApprovals}
               </span>
             ) : null}
@@ -295,6 +302,7 @@ interface ActivePanelViewProps {
   readonly onCloseDiff: () => void;
   readonly onOpenAddProject: () => void;
   readonly onOpenSession: (projectId: string, sessionId: string) => void;
+  readonly onHandoffToCoordinator: () => void;
 }
 
 function ActivePanelView({
@@ -306,13 +314,21 @@ function ActivePanelView({
   onCloseDiff,
   onOpenAddProject,
   onOpenSession,
+  onHandoffToCoordinator,
 }: ActivePanelViewProps) {
   const panel = appState.activePanel;
   switch (panel) {
+    case "PanelCoordinator":
+      return <PanelCoordinator appState={appState} state={state} store={store} />;
     case "PanelChats":
       return (
         <Suspense fallback={<PanelLoadingFallback label="Loading local chats" />}>
-          <LazyPanelChats state={state} store={store} onResumedSession={onOpenSession} />
+          <LazyPanelChats
+            state={state}
+            store={store}
+            onResumedSession={onOpenSession}
+            onHandoffToCoordinator={onHandoffToCoordinator}
+          />
         </Suspense>
       );
     case "PanelWorkspace":
@@ -353,17 +369,12 @@ function ActivePanelView({
   }
 }
 
-export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
-  const { state, cause, can, send } = useMachine(runtime);
-  const { state: cpState, store } = useControlPlane(transport, runtime);
-  const isDesktop = useIsDesktop();
-  const [pairOpen, setPairOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [addProjectOpen, setAddProjectOpen] = useState(false);
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [showDiff, setShowDiff] = useState(false);
-
-  const shortcutRef = useCallback(
+function useKeyboardShortcutRef(
+  store: ControlPlaneStore,
+  setPaletteOpen: Dispatch<SetStateAction<boolean>>,
+  setShowDiff: Dispatch<SetStateAction<boolean>>,
+) {
+  return useCallback(
     (node: HTMLDivElement | null) => {
       if (!node || typeof window === "undefined") return;
       const handleKeyDown = (event: KeyboardEvent) => {
@@ -371,7 +382,20 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         const key = event.key.toLowerCase();
         if (key === "k") {
           event.preventDefault();
-          setPaletteOpen((prev) => !prev);
+          setPaletteOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              const snapState = store.getSnapshot();
+              if (snapState.snapshot.connected) {
+                if (!snapState.discoveredChatsLoaded) void store.loadDiscoveredChats();
+                if (!snapState.sshHostsLoaded) void store.loadSshHosts();
+              }
+            }
+            return next;
+          });
+        } else if (key === "0" && !event.shiftKey) {
+          event.preventDefault();
+          store.openCoordinatorPanel();
         } else if (key === "d" && !event.shiftKey) {
           event.preventDefault();
           setShowDiff((prev) => {
@@ -398,8 +422,126 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         window.removeEventListener("keydown", handleKeyDown);
       };
     },
-    [store],
+    [setPaletteOpen, setShowDiff, store],
   );
+}
+
+interface AppOverlaysProps {
+  readonly state: AppState;
+  readonly cpState: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly connectedSnapshot: ConnectedSnapshot | null;
+  readonly activeSessionId: string;
+  readonly mobileDrawerOpen: boolean;
+  readonly addProjectOpen: boolean;
+  readonly paletteOpen: boolean;
+  readonly pairOpen: boolean;
+  readonly canSelectProject: (projectId: string) => boolean;
+  readonly onMobileDrawerOpenChange: (open: boolean) => void;
+  readonly onAddProjectOpenChange: (open: boolean) => void;
+  readonly onPaletteOpenChange: (open: boolean) => void;
+  readonly onPairOpenChange: (open: boolean) => void;
+  readonly onSelectPanel: (panel: PanelView) => void;
+  readonly onSelectProjectSession: (projectId: string, sessionId: string) => void;
+  readonly onSelectDiscoveredChat: (source: DiscoveredChatSource, id: string) => void;
+  readonly onOpenSshHost: (alias: string) => void;
+  readonly onOpenPairMobile: () => void;
+}
+
+function AppOverlays({
+  state,
+  cpState,
+  store,
+  connectedSnapshot,
+  activeSessionId,
+  mobileDrawerOpen,
+  addProjectOpen,
+  paletteOpen,
+  pairOpen,
+  canSelectProject,
+  onMobileDrawerOpenChange,
+  onAddProjectOpenChange,
+  onPaletteOpenChange,
+  onPairOpenChange,
+  onSelectPanel,
+  onSelectProjectSession,
+  onSelectDiscoveredChat,
+  onOpenSshHost,
+  onOpenPairMobile,
+}: AppOverlaysProps) {
+  return (
+    <>
+      {mobileDrawerOpen && connectedSnapshot ? (
+        <MobileProjectsDrawer
+          open={mobileDrawerOpen}
+          onOpenChange={onMobileDrawerOpenChange}
+          snapshot={connectedSnapshot}
+          activePanel={state.activePanel}
+          activeSessionId={activeSessionId}
+          selectedProjectId={state.selectedProjectId}
+          canSelectProject={canSelectProject}
+          onSelectProjectSession={onSelectProjectSession}
+          onOpenAddProject={() => onAddProjectOpenChange(true)}
+        />
+      ) : null}
+
+      <AddProjectDialog
+        open={addProjectOpen}
+        onOpenChange={onAddProjectOpenChange}
+        busy={cpState.busyAction === "add-project"}
+        onSubmit={async (name, rootPath, harness) => {
+          const res = await store.runAction(
+            "add-project",
+            "/api/projects",
+            { name, rootPath, harness },
+            `Added project ${name}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <LazyCommandPaletteDialog
+            open={paletteOpen}
+            onOpenChange={onPaletteOpenChange}
+            state={cpState}
+            store={store}
+            activePanel={state.activePanel}
+            onNavigatePanel={onSelectPanel}
+            onSelectProjectSession={onSelectProjectSession}
+            onSelectDiscoveredChat={onSelectDiscoveredChat}
+            onOpenSshHost={onOpenSshHost}
+            onOpenAddProject={() => onAddProjectOpenChange(true)}
+            onOpenPairMobile={onOpenPairMobile}
+          />
+        </Suspense>
+      ) : null}
+
+      {pairOpen ? (
+        <Suspense fallback={<PanelLoadingFallback label="Loading pairing dialog" />}>
+          <LazyPairMobileDialog
+            open={pairOpen}
+            onOpenChange={onPairOpenChange}
+            state={cpState}
+            store={store}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  );
+}
+
+export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
+  const { state, cause, can, send } = useMachine(runtime);
+  const { state: cpState, store } = useControlPlane(transport, runtime);
+  const isDesktop = useIsDesktop();
+  const [pairOpen, setPairOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+  const shortcutRef = useKeyboardShortcutRef(store, setPaletteOpen, setShowDiff);
 
   if (cause) {
     return (
@@ -431,10 +573,13 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     : 0;
 
   function handleSelectPanel(panel: PanelView) {
+    store.setCoordinatorActive(panel === "PanelCoordinator");
     if (can({ type: "selectPanel", panel })) {
       void send({ type: "selectPanel", panel });
     }
-    if (panel === "PanelChats" && cpState.snapshot.connected) {
+    if (panel === "PanelCoordinator" && cpState.snapshot.connected) {
+      void store.loadCoordinator();
+    } else if (panel === "PanelChats" && cpState.snapshot.connected) {
       void store.loadDiscoveredChats();
     } else if (panel === "PanelMesh" && cpState.snapshot.connected) {
       void store.loadSshHosts();
@@ -444,6 +589,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   }
 
   function handleSelectProjectSession(projectId: string, sessionId: string) {
+    store.setCoordinatorActive(false);
     if (projectId && can({ type: "selectProject", projectId })) {
       void send({ type: "selectProject", projectId });
     }
@@ -456,6 +602,32 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         void store.loadDiffAndCheckpoints(sessionId);
       }
     }
+  }
+
+  function handleOpenPalette() {
+    setPaletteOpen(true);
+    if (cpState.snapshot.connected) {
+      if (!cpState.discoveredChatsLoaded) void store.loadDiscoveredChats();
+      if (!cpState.sshHostsLoaded) void store.loadSshHosts();
+    }
+  }
+
+  function handleSelectDiscoveredChatFromPalette(source: DiscoveredChatSource, id: string) {
+    handleSelectPanel("PanelChats");
+    void store.selectDiscoveredChat(source, id);
+  }
+
+  function handleOpenSshHostFromPalette(alias: string) {
+    void (async () => {
+      const outcome = await store.openSshSession(alias);
+      if (outcome.ok) {
+        handleSelectProjectSession(outcome.project.id, outcome.session.id);
+      }
+    })();
+  }
+
+  function handleHandoffToCoordinator() {
+    handleSelectPanel("PanelCoordinator");
   }
 
   function handleOpenPairMobile() {
@@ -481,10 +653,13 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       )}
     >
       <div className="sr-only">
-        <output aria-label="Active panel">{state.activePanel}</output>
-        <output aria-label="Selected project">{state.selectedProjectId || "none"}</output>
-        <output aria-label="Connection phase">{state.connection}</output>
-        <output aria-label="Voice phase">{state.voice}</output>
+        <div><output aria-label="Active panel">{state.activePanel}</output></div>
+        <div><output aria-label="Selected project">{state.selectedProjectId || "none"}</output></div>
+        <div><output aria-label="Connection phase">{state.connection}</output></div>
+        <div><output aria-label="Voice phase">{state.voice}</output></div>
+        <div><output aria-label="Coordinator brain">{state.coordinatorBrain}</output></div>
+        <div><output aria-label="Scroll mode">{state.scrollMode}</output></div>
+        <div><output aria-label="Pane count">{state.paneCount}</output></div>
       </div>
 
       {isDesktop ? (
@@ -492,13 +667,14 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           state={cpState}
           connection={state.connection}
           activePanel={state.activePanel}
+          coordinatorBrain={state.coordinatorBrain}
           activeSessionId={activeSession?.id ?? ""}
           selectedProjectId={state.selectedProjectId}
           canSelectPanel={(panel) => can({ type: "selectPanel", panel })}
           canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
           onSelectPanel={handleSelectPanel}
           onSelectProjectSession={handleSelectProjectSession}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPalette={handleOpenPalette}
           onOpenAddProject={() => setAddProjectOpen(true)}
           onOpenPairMobile={handleOpenPairMobile}
           onRefresh={() => {
@@ -513,7 +689,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           paired={cpState.paired}
           activeProject={activeProject}
           onOpenProjects={() => setMobileDrawerOpen(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPalette={handleOpenPalette}
           onOpenPairMobile={handleOpenPairMobile}
         />
       )}
@@ -545,6 +721,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           onCloseDiff={() => setShowDiff(false)}
           onOpenAddProject={() => setAddProjectOpen(true)}
           onOpenSession={handleSelectProjectSession}
+          onHandoffToCoordinator={handleHandoffToCoordinator}
         />
       </main>
 
@@ -558,56 +735,27 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         />
       ) : null}
 
-      {mobileDrawerOpen && connectedSnapshot ? (
-        <MobileProjectsDrawer
-          open={mobileDrawerOpen}
-          onOpenChange={setMobileDrawerOpen}
-          snapshot={connectedSnapshot}
-          activePanel={state.activePanel}
-          activeSessionId={activeSession?.id ?? ""}
-          selectedProjectId={state.selectedProjectId}
-          canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
-          onSelectProjectSession={handleSelectProjectSession}
-          onOpenAddProject={() => setAddProjectOpen(true)}
-        />
-      ) : null}
-
-      <AddProjectDialog
-        open={addProjectOpen}
-        onOpenChange={setAddProjectOpen}
-        busy={cpState.busyAction === "add-project"}
-        onSubmit={async (name, rootPath, harness) => {
-          const res = await store.runAction(
-            "add-project",
-            "/api/projects",
-            { name, rootPath, harness },
-            `Added project ${name}`,
-          );
-          return res.ok;
-        }}
+      <AppOverlays
+        state={state}
+        cpState={cpState}
+        store={store}
+        connectedSnapshot={connectedSnapshot}
+        activeSessionId={activeSession?.id ?? ""}
+        mobileDrawerOpen={mobileDrawerOpen}
+        addProjectOpen={addProjectOpen}
+        paletteOpen={paletteOpen}
+        pairOpen={pairOpen}
+        canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
+        onMobileDrawerOpenChange={setMobileDrawerOpen}
+        onAddProjectOpenChange={setAddProjectOpen}
+        onPaletteOpenChange={setPaletteOpen}
+        onPairOpenChange={setPairOpen}
+        onSelectPanel={handleSelectPanel}
+        onSelectProjectSession={handleSelectProjectSession}
+        onSelectDiscoveredChat={handleSelectDiscoveredChatFromPalette}
+        onOpenSshHost={handleOpenSshHostFromPalette}
+        onOpenPairMobile={handleOpenPairMobile}
       />
-
-      {paletteOpen ? (
-        <Suspense fallback={null}>
-          <LazyCommandPaletteDialog
-            open={paletteOpen}
-            onOpenChange={setPaletteOpen}
-            state={cpState}
-            store={store}
-            activePanel={state.activePanel}
-            onNavigatePanel={handleSelectPanel}
-            onSelectProjectSession={handleSelectProjectSession}
-            onOpenAddProject={() => setAddProjectOpen(true)}
-            onOpenPairMobile={handleOpenPairMobile}
-          />
-        </Suspense>
-      ) : null}
-
-      {pairOpen ? (
-        <Suspense fallback={<PanelLoadingFallback label="Loading pairing dialog" />}>
-          <LazyPairMobileDialog open={pairOpen} onOpenChange={setPairOpen} state={cpState} store={store} />
-        </Suspense>
-      ) : null}
     </div>
   );
 }

@@ -5,7 +5,13 @@ import type {
   ProjectRecord,
   SessionRecord,
 } from "@vibemux/daemon";
-import { daemonErrorResult, daemonRequest, parseIntegerFlag, resolveDaemonUrl } from "../client.ts";
+import {
+  daemonErrorResult,
+  daemonRequest,
+  handoffDiscoveredChatToCoordinator,
+  parseIntegerFlag,
+  resolveDaemonUrl,
+} from "../client.ts";
 import { defineCommand } from "../runner.ts";
 
 interface DiscoveredChatsResponse extends DiscoverLocalChatsResult {
@@ -56,13 +62,14 @@ export const chatsCommand = defineCommand({
   name: "chats",
   summary: "Discover, read, and resume real local Antigravity, Claude Code, and Codex chats",
   usage:
-    "pnpm cli chats <ls [--source all|antigravity|claude|codex] [--limit 30] | read <source> <id> [--max-messages 120] | resume <source> <id> [--cwd <path>] [--permission-mode <mode>]> [--json]",
+    "pnpm cli chats <ls [--source all|antigravity|claude|codex] [--limit 30] | read <source> <id> [--max-messages 120] | resume <source> <id> [--cwd <path>] [--permission-mode <mode>] | handoff <source> <id> [--prompt <text>]> [--json]",
   flags: {
     source: { kind: "string", short: "s", description: "Filter chat source (all|antigravity|claude|codex)" },
     limit: { kind: "string", short: "n", description: "Maximum number of chats to return (1-100, default 30)" },
     "max-messages": { kind: "string", description: "Maximum number of messages to return in read (1-120)" },
     cwd: { kind: "string", description: "Override working directory when resuming a chat" },
     "permission-mode": { kind: "string", description: "Permission mode for resumed Claude session" },
+    prompt: { kind: "string", description: "Optional follow-up instruction when handing off a chat to Vibe Coordinator" },
     url: { kind: "string", description: "Explicit daemon base URL" },
   },
   run: async ({ flags, positionals }) => {
@@ -153,9 +160,29 @@ export const chatsCommand = defineCommand({
         };
       }
 
+      if (subcommand === "handoff") {
+        const source = positionals[1]?.trim().toLowerCase() ?? "";
+        const id = positionals[2]?.trim() ?? "";
+        if (source.length === 0 || id.length === 0) {
+          return {
+            ok: false,
+            message: "Usage: pnpm cli chats handoff <antigravity|claude|codex> <id> [--prompt <text>] [--json]",
+            exitCode: 2,
+          };
+        }
+        const response = await handoffDiscoveredChatToCoordinator(source, id, flags.prompt, { baseUrl });
+        return {
+          ok: true,
+          data: response,
+          lines: [
+            `Handed off [${response.summary.source}] "${response.summary.title}" (${response.summary.id}) to Vibe Coordinator (${response.session.id}, harness=${response.session.harness})`,
+          ],
+        };
+      }
+
       return {
         ok: false,
-        message: `Unknown chats subcommand "${subcommand}". Expected ls, read, or resume.`,
+        message: `Unknown chats subcommand "${subcommand}". Expected ls, read, resume, or handoff.`,
         exitCode: 2,
       };
     } catch (error: unknown) {

@@ -1,6 +1,98 @@
 import SwiftUI
 
+// MARK: - Rich Markdown & Fenced Code Block Parser
+
+public enum ChatMarkdownSegment: Equatable, Sendable {
+    case prose(String)
+    case codeBlock(language: String?, code: String)
+}
+
+public enum ChatMarkdownParser {
+    /// Splits a chat message into ordered prose blocks and fenced ``` code blocks.
+    public static func parse(_ raw: String) -> [ChatMarkdownSegment] {
+        guard !raw.isEmpty else { return [] }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        var segments: [ChatMarkdownSegment] = []
+        var proseLines: [String] = []
+        var codeLines: [String] = []
+        var inCodeFence = false
+        var activeLanguage: String?
+
+        func flushProse() {
+            let joined = proseLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                segments.append(.prose(joined))
+            }
+            proseLines.removeAll(keepingCapacity: true)
+        }
+
+        func flushCode() {
+            let joined = codeLines.joined(separator: "\n")
+            segments.append(.codeBlock(language: activeLanguage, code: joined))
+            codeLines.removeAll(keepingCapacity: true)
+            activeLanguage = nil
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCodeFence {
+                    flushCode()
+                    inCodeFence = false
+                } else {
+                    flushProse()
+                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    activeLanguage = lang.isEmpty ? nil : lang
+                    inCodeFence = true
+                }
+            } else if inCodeFence {
+                codeLines.append(line)
+            } else {
+                proseLines.append(line)
+            }
+        }
+
+        if inCodeFence {
+            flushCode()
+        } else {
+            flushProse()
+        }
+
+        return segments
+    }
+
+    /// True when the chat updated within the last 2 minutes (or reports RUNNING).
+    public static func isRecentlyActive(
+        updatedAtMs: Double,
+        runState: String? = nil,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> Bool {
+        if let state = runState?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           state == "RUNNING" || state == "WORKING"
+        {
+            return true
+        }
+        guard updatedAtMs > 0 else { return false }
+        let ageMs = nowMs - updatedAtMs
+        return ageMs >= -30_000 && ageMs <= 120_000
+    }
+}
+
+// MARK: - Discovered Local Chat Transcript View (Live Tailing + Markdown + Inline Continue/Handoff)
+
 public struct DiscoveredChatView: View {
+    private struct ScrollBottomMetrics: Equatable {
+        let offsetY: CGFloat
+        let contentHeight: CGFloat
+        let visibleMaxY: CGFloat
+
+        var distanceFromBottom: CGFloat {
+            contentHeight - visibleMaxY
+        }
+    }
+
     @Bindable var store: VibemuxStore
     public let chat: DiscoveredChatSummary
     public let onOpenLiveSession: ((SessionRecord) -> Void)?
@@ -9,6 +101,16 @@ public struct DiscoveredChatView: View {
     @State private var localDetail: DiscoveredChatDetail?
     @State private var localLoading = false
     @State private var localError: String?
+
+    // Sticky-bottom auto-follow + unread pill
+    @State private var autoFollow = true
+    @State private var unreadCount = 0
+    @State private var lastObservedMessageCount = 0
+    @State private var livePulse = false
+
+    // Inline continue / handoff composer
+    @State private var continueDraft = ""
+    @FocusState private var composerFocused: Bool
 
     public init(
         store: VibemuxStore,
@@ -37,6 +139,19 @@ public struct DiscoveredChatView: View {
         return nil
     }
 
+    private var activeSummary: DiscoveredChatSummary {
+        detail?.summary
+            ?? store.discoveredChats.first(where: { $0.compositeId == chat.compositeId })
+            ?? chat
+    }
+
+    private var isLiveChat: Bool {
+        ChatMarkdownParser.isRecentlyActive(
+            updatedAtMs: activeSummary.updatedAt,
+            runState: activeSummary.runState
+        )
+    }
+
     private var isLoading: Bool {
         localLoading || (store.selectedDiscoveredChat?.compositeId == chat.compositeId && store.isLoadingDiscoveredChatDetail)
     }
@@ -57,32 +172,61 @@ public struct DiscoveredChatView: View {
                     .opacity(0.28)
 
                 transcriptBody
+
+                Divider()
+                    .opacity(0.28)
+
+                bottomComposerBar
             }
         }
         .task(id: chat.compositeId) {
-            guard detail == nil else { return }
-            await loadDetailLocally()
+            autoFollow = true
+            unreadCount = 0
+            continueDraft = ""
+            lastObservedMessageCount = detail?.messages.count ?? 0
+            if detail == nil {
+                await loadDetailLocally(silent: false)
+            }
+        }
+        .onChange(of: store.chatsUpdateVersion) { _, _ in
+            Task {
+                await loadDetailLocally(silent: true)
+            }
+        }
+        .onAppear {
+            if isLiveChat {
+                livePulse = true
+            }
+        }
+        .onChange(of: isLiveChat) { _, active in
+            livePulse = active
         }
     }
 
-    private func loadDetailLocally() async {
-        localLoading = true
-        localError = nil
+    private func loadDetailLocally(silent: Bool) async {
+        if !silent {
+            localLoading = true
+            localError = nil
+        }
         do {
             let loaded = try await store.client.fetchDiscoveredChatDetail(source: chat.source, id: chat.id)
             guard !Task.isCancelled else { return }
             localDetail = loaded
         } catch {
             guard !Task.isCancelled else { return }
-            localError = error.localizedDescription
+            if !silent {
+                localError = error.localizedDescription
+            }
         }
-        localLoading = false
+        if !silent {
+            localLoading = false
+        }
     }
 
-    // MARK: - Header Summary & Primary Action
+    // MARK: - Header Summary, Pulsing Live Badge & Primary Action
 
     private var headerBanner: some View {
-        let summary = detail?.summary ?? chat
+        let summary = activeSummary
 
         return HStack(alignment: .center, spacing: 12) {
             ZStack {
@@ -95,10 +239,16 @@ public struct DiscoveredChatView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(summary.cleanTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 7) {
+                    Text(summary.cleanTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isLiveChat {
+                        liveBadgePill
+                    }
+                }
 
                 HStack(spacing: 6) {
                     Text(summary.source.displayName)
@@ -143,6 +293,32 @@ public struct DiscoveredChatView: View {
         .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.65))
     }
 
+    private var liveBadgePill: some View {
+        HStack(spacing: 5) {
+            ZStack {
+                Circle()
+                    .fill(VibemuxTheme.emerald.opacity(livePulse ? 0.14 : 0.48))
+                    .frame(width: 11, height: 11)
+                    .scaleEffect(livePulse ? 1.28 : 0.78)
+                    .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: livePulse)
+                Circle()
+                    .fill(VibemuxTheme.emerald)
+                    .frame(width: 5.5, height: 5.5)
+            }
+            Text("Live")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(VibemuxTheme.emerald)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(VibemuxTheme.emerald.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(VibemuxTheme.emerald.opacity(0.32), lineWidth: 0.75)
+        )
+        .fixedSize()
+    }
+
     @ViewBuilder
     private func primaryActionButton(for summary: DiscoveredChatSummary) -> some View {
         if summary.resumable {
@@ -182,15 +358,16 @@ public struct DiscoveredChatView: View {
             } label: {
                 Label("Open Workspace", systemImage: "folder")
                     .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.90) : Color.primary)
                     .lineLimit(1)
             }
-            .vibemuxGlassButtonStyle(prominent: true)
+            .vibemuxGlassButtonStyle(prominent: false)
             .tint(sourceColor)
             .fixedSize()
         }
     }
 
-    // MARK: - Conversation Transcript
+    // MARK: - Conversation Transcript (Pinned-to-Bottom + Live Auto-Follow + Floating ↓ Latest Pill)
 
     @ViewBuilder
     private var transcriptBody: some View {
@@ -216,58 +393,152 @@ public struct DiscoveredChatView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
                 Button("Retry") {
-                    Task { await loadDetailLocally() }
+                    Task { await loadDetailLocally(silent: false) }
                 }
                 .vibemuxGlassButtonStyle(prominent: false)
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let loaded = detail {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if loaded.truncated {
-                        HStack(spacing: 6) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 11))
-                            Text("Showing latest \(loaded.messages.count) messages (secret-scrubbed)")
-                                .font(.system(size: 11))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 6)
-                    }
+            let messageCount = loaded.messages.count
+            let lastMessageLength = loaded.messages.last?.text.count ?? 0
 
-                    if loaded.messages.isEmpty {
-                        VStack(spacing: 8) {
-                            Text("No text messages found in this chat log.")
-                                .font(.system(size: 13))
+            ScrollViewReader { proxy in
+                ZStack(alignment: .bottom) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if loaded.truncated {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 11))
+                                    Text("Showing latest \(loaded.messages.count) messages (secret-scrubbed)")
+                                        .font(.system(size: 11))
+                                }
                                 .foregroundStyle(.secondary)
-                            if !loaded.summary.preview.isEmpty {
-                                Text(loaded.summary.preview)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.tertiary)
-                                    .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 6)
+                            }
+
+                            if loaded.messages.isEmpty {
+                                VStack(spacing: 8) {
+                                    Text("No text messages found in this chat log.")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.secondary)
+                                    if !loaded.summary.preview.isEmpty {
+                                        Text(loaded.summary.preview)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(.tertiary)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 40)
+                            } else {
+                                ForEach(Array(loaded.messages.enumerated()), id: \.offset) { idx, message in
+                                    messageBubble(message)
+                                        .id("msg-\(idx)")
+                                }
+                            }
+
+                            Color.clear
+                                .frame(height: 20)
+                                .id("__chat_bottom__")
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                        .frame(maxWidth: 860)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .defaultScrollAnchor(.bottom)
+                    .background(VibemuxTheme.terminalSurface(for: colorScheme))
+                    .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                        ScrollBottomMetrics(
+                            offsetY: geo.contentOffset.y,
+                            contentHeight: geo.contentSize.height,
+                            visibleMaxY: geo.visibleRect.maxY
+                        )
+                    } action: { oldMetrics, newMetrics in
+                        if newMetrics.distanceFromBottom <= 56 {
+                            if !autoFollow { autoFollow = true }
+                            if unreadCount != 0 { unreadCount = 0 }
+                        } else if newMetrics.offsetY < oldMetrics.offsetY - 2 && newMetrics.distanceFromBottom > 56 {
+                            if autoFollow { autoFollow = false }
+                        }
+                    }
+                    .onAppear {
+                        lastObservedMessageCount = messageCount
+                        proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                    }
+                    .onChange(of: chat.compositeId) { _, _ in
+                        autoFollow = true
+                        unreadCount = 0
+                        lastObservedMessageCount = messageCount
+                        proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                    }
+                    .onChange(of: messageCount) { oldCount, newCount in
+                        if oldCount == 0 && newCount > 0 {
+                            autoFollow = true
+                            unreadCount = 0
+                            proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                        } else if newCount > oldCount {
+                            if autoFollow {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                                }
+                            } else {
+                                unreadCount += (newCount - oldCount)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 40)
-                    } else {
-                        ForEach(Array(loaded.messages.enumerated()), id: \.offset) { _, message in
-                            messageBubble(message)
+                        lastObservedMessageCount = newCount
+                    }
+                    .onChange(of: lastMessageLength) { _, _ in
+                        if autoFollow && messageCount > 0 {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                            }
                         }
                     }
 
-                    Color.clear.frame(height: 24)
+                    // Crisp floating Liquid Glass "↓ Latest" pill when reading history
+                    if !autoFollow {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            autoFollow = true
+                            unreadCount = 0
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                proxy.scrollTo("__chat_bottom__", anchor: .bottom)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text("Latest")
+                                    .font(.system(size: 12, weight: .semibold))
+                                if unreadCount > 0 {
+                                    Text("\(unreadCount)")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(VibemuxTheme.emerald, in: Capsule())
+                                }
+                            }
+                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.94) : Color.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
+                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14), radius: 14, y: 5)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-                .frame(maxWidth: 840)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .animation(.spring(response: 0.25, dampingFraction: 0.86), value: autoFollow)
             }
-            .background(VibemuxTheme.terminalSurface(for: colorScheme))
         } else {
             VStack(spacing: 10) {
                 Text(chat.preview.isEmpty ? "Select a chat to read its messages." : chat.preview)
@@ -280,9 +551,12 @@ public struct DiscoveredChatView: View {
         }
     }
 
+    // MARK: - Rich Markdown + Copyable Fenced Code Block Message Bubble
+
     private func messageBubble(_ message: DiscoveredChatMessage) -> some View {
         let isUser = message.isUser
         let bubbleShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let segments = ChatMarkdownParser.parse(message.text)
 
         return HStack(alignment: .top, spacing: 10) {
             if isUser {
@@ -312,34 +586,352 @@ public struct DiscoveredChatView: View {
                 }
                 .padding(.horizontal, 4)
 
-                Text(message.text)
-                    .font(.system(size: 13))
-                    .lineSpacing(3.5)
-                    .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        bubbleShape.fill(
-                            isUser
-                                ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
-                                : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.72 : 0.90)
-                        )
+                VStack(alignment: .leading, spacing: 10) {
+                    if segments.isEmpty {
+                        Text(message.text)
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                            .textSelection(.enabled)
+                    } else {
+                        ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                            switch segment {
+                            case .prose(let prose):
+                                MarkdownProseBlockView(text: prose, colorScheme: colorScheme)
+                            case .codeBlock(let language, let code):
+                                CopyableCodeCardView(language: language, code: code, colorScheme: colorScheme)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(
+                    bubbleShape.fill(
+                        isUser
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
+                            : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.76 : 0.92)
                     )
-                    .overlay(
-                        bubbleShape.strokeBorder(
-                            isUser
-                                ? Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.24)
-                                : VibemuxTheme.hairline(for: colorScheme),
-                            lineWidth: 0.75
-                        )
+                )
+                .overlay(
+                    bubbleShape.strokeBorder(
+                        isUser
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.24)
+                            : VibemuxTheme.hairline(for: colorScheme),
+                        lineWidth: 0.75
                     )
+                )
             }
-            .frame(maxWidth: 620, alignment: isUser ? .trailing : .leading)
+            .frame(maxWidth: 660, alignment: isUser ? .trailing : .leading)
 
             if !isUser {
-                Spacer(minLength: 36)
+                Spacer(minLength: 32)
             }
         }
+    }
+
+    // MARK: - Bottom Continue / Handoff Composer Bar
+
+    private var bottomComposerBar: some View {
+        let summary = activeSummary
+
+        return Group {
+            if summary.resumable {
+                resumableComposerBar(summary: summary)
+            } else {
+                handoffCoordinatorBar(summary: summary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.75))
+    }
+
+    private func resumableComposerBar(summary: DiscoveredChatSummary) -> some View {
+        let trimmed = continueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let busy = store.isResumingDiscoveredChat || store.isHandingOffDiscoveredChat
+
+        return LiquidGlassGroup(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(
+                    "Continue \(summary.source.displayName) chat in Vibemux…",
+                    text: $continueDraft,
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5))
+                .lineLimit(1 ... 4)
+                .focused($composerFocused)
+                .disabled(busy)
+                .padding(.vertical, 5)
+                .frame(minHeight: 28, alignment: .center)
+                .onSubmit {
+                    sendContinueResume(summary: summary)
+                }
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task {
+                        let extra = trimmed.isEmpty ? nil : trimmed
+                        continueDraft = ""
+                        if let session = await store.handoffDiscoveredChatToCoordinator(summary, prompt: extra) {
+                            onOpenLiveSession?(session)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.cyan)
+                        .frame(width: 28, height: 28)
+                        .background(VibemuxTheme.cyan.opacity(0.14), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .help("Continue in Vibe Coordinator")
+
+                Button {
+                    sendContinueResume(summary: summary)
+                } label: {
+                    if store.isResumingDiscoveredChat {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(!trimmed.isEmpty ? Color.white : Color.secondary.opacity(0.55))
+                            .frame(width: 28, height: 28)
+                            .background(
+                                !trimmed.isEmpty ? sourceColor : Color.primary.opacity(0.08),
+                                in: Circle()
+                            )
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed.isEmpty || busy)
+                .help("Resume chat and send message")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .vibemuxSmokedGlassSurface(cornerRadius: 20, colorScheme: colorScheme, interactive: false)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 14, y: 4)
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func handoffCoordinatorBar(summary: DiscoveredChatSummary) -> some View {
+        let busy = store.isHandingOffDiscoveredChat
+
+        return LiquidGlassGroup(spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                TextField(
+                    "Optional note for Vibe Coordinator…",
+                    text: $continueDraft,
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .lineLimit(1 ... 3)
+                .focused($composerFocused)
+                .disabled(busy)
+                .padding(.vertical, 4)
+                .frame(minHeight: 28, alignment: .center)
+                .onSubmit {
+                    triggerCoordinatorHandoff(summary: summary)
+                }
+
+                Button {
+                    triggerCoordinatorHandoff(summary: summary)
+                } label: {
+                    HStack(spacing: 6) {
+                        if busy {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text(busy ? "Handing off…" : "Continue in Vibe Coordinator")
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+                .vibemuxGlassButtonStyle(prominent: true)
+                .tint(VibemuxTheme.cyan)
+                .disabled(busy)
+                .fixedSize()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .vibemuxSmokedGlassSurface(cornerRadius: 20, colorScheme: colorScheme, interactive: false)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 14, y: 4)
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func sendContinueResume(summary: DiscoveredChatSummary) {
+        let prompt = continueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !store.isResumingDiscoveredChat else { return }
+        PlatformHaptics.lightImpact()
+        continueDraft = ""
+        Task {
+            if let session = await store.resumeDiscoveredChatAndSend(summary, prompt: prompt) {
+                onOpenLiveSession?(session)
+            }
+        }
+    }
+
+    private func triggerCoordinatorHandoff(summary: DiscoveredChatSummary) {
+        guard !store.isHandingOffDiscoveredChat else { return }
+        PlatformHaptics.lightImpact()
+        let note = continueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        continueDraft = ""
+        Task {
+            if let session = await store.handoffDiscoveredChatToCoordinator(
+                summary,
+                prompt: note.isEmpty ? nil : note
+            ) {
+                onOpenLiveSession?(session)
+            }
+        }
+    }
+}
+
+// MARK: - Markdown Prose & Copyable Obsidian Code Block Views
+
+private struct MarkdownProseBlockView: View {
+    let text: String
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 3)
+                } else if trimmed.hasPrefix("### ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(4)))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                } else if trimmed.hasPrefix("## ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(3)))
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                } else if trimmed.hasPrefix("# ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(2)))
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text("•")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(String(trimmed.dropFirst(2)))
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                    }
+                    .padding(.leading, 4)
+                } else {
+                    inlineMarkdownText(rawLine)
+                        .font(.system(size: 13))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func inlineMarkdownText(_ line: String) -> some View {
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attributed = try? AttributedString(markdown: line, options: opts) {
+            Text(attributed)
+        } else {
+            Text(line)
+        }
+    }
+}
+
+private struct CopyableCodeCardView: View {
+    let language: String?
+    let code: String
+    let colorScheme: ColorScheme
+    @State private var copied = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let cardFill = colorScheme == .dark
+            ? Color(red: 0.055, green: 0.062, blue: 0.088)
+            : Color(red: 0.09, green: 0.10, blue: 0.13)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.cyan.opacity(0.85))
+                    Text((language?.isEmpty == false ? language! : "code").lowercased())
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                }
+
+                Spacer()
+
+                Button {
+                    PlatformClipboard.copy(code)
+                    PlatformHaptics.lightImpact()
+                    copied = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(copied ? "Copied" : "Copy")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(copied ? VibemuxTheme.emerald : Color.white.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6.5)
+            .background(Color.white.opacity(0.04))
+
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 0.5)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.89, green: 0.92, blue: 0.97))
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+            }
+        }
+        .background(shape.fill(cardFill))
+        .overlay(
+            shape.strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+        )
+        .clipShape(shape)
     }
 }

@@ -14,6 +14,7 @@ import {
 } from "@vibemux/core";
 import { parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
 import {
+  VIBE_COORDINATOR_ID,
   parseSafetyPostureId,
   type AccountRecord,
   type AuditRecord,
@@ -680,9 +681,9 @@ export class DaemonStore {
       .prepare(
         `SELECT p.id, p.name, p.root_path, p.root_session_id, p.default_branch, p.auto_merge, p.created_at,
                 (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS active_sessions
-         FROM projects p ORDER BY p.created_at ASC`,
+         FROM projects p WHERE p.id != ? ORDER BY p.created_at ASC`,
       )
-      .all() as SqlRow[];
+      .all(VIBE_COORDINATOR_ID) as SqlRow[];
     return rows.map(mapProjectRow);
   }
 

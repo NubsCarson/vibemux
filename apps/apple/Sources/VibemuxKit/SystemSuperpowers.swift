@@ -200,7 +200,7 @@ extension VibemuxNotificationManager: UNUserNotificationCenterDelegate {
 public struct StartVibemuxVoiceIntent: AppIntent {
     public static let title: LocalizedStringResource = "Start Vibemux Voice"
     public static let description = IntentDescription(
-        "Opens Vibemux and starts two-way live voice mode with your active coding agent."
+        "Opens Vibemux and starts two-way live voice mode with Vibe Coordinator."
     )
     public static let openAppWhenRun: Bool = true
 
@@ -209,23 +209,23 @@ public struct StartVibemuxVoiceIntent: AppIntent {
     @MainActor
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let store = VibemuxStore.sharedActive else {
-            return .result(dialog: "Opening Vibemux Voice Mode.")
+            return .result(dialog: "Opening Vibemux Voice Mode in Vibe Coordinator.")
         }
-        if store.selectedSession == nil {
+        if store.snapshot == nil {
             _ = await store.refreshSnapshot(initial: false)
         }
+        store.selectCoordinator()
         if !store.voice.isLiveVoiceActive {
             store.voice.toggleLiveVoice()
         }
-        let target = store.selectedProject?.name ?? "your active session"
-        return .result(dialog: "Listening in Vibemux for \(target).")
+        return .result(dialog: "Listening in Vibe Coordinator.")
     }
 }
 
 public struct AskVibemuxIntent: AppIntent {
     public static let title: LocalizedStringResource = "Ask Vibemux"
     public static let description = IntentDescription(
-        "Sends a prompt directly to your active Vibemux agent session."
+        "Sends a prompt directly to Vibe Coordinator across your repos and devices."
     )
     public static let openAppWhenRun: Bool = false
 
@@ -242,28 +242,36 @@ public struct AskVibemuxIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            return .result(dialog: "Tell me what you want to ask Vibemux.")
+            return .result(dialog: "Tell me what you want to ask Vibe Coordinator.")
         }
 
         if let store = VibemuxStore.sharedActive {
-            if store.selectedSession == nil {
+            if store.snapshot == nil {
                 _ = await store.refreshSnapshot(initial: false)
             }
-            if let session = store.selectedSession {
-                await store.sendPrompt(text: cleaned, mode: .auto, sessionId: session.id)
-                let projectName = store.selectedProject?.name ?? session.projectId
-                return .result(dialog: "Sent to \(projectName).")
-            }
+            store.selectCoordinator()
+            await store.sendPrompt(
+                text: cleaned,
+                mode: .auto,
+                sessionId: SessionRecord.coordinatorSessionId
+            )
+            return .result(dialog: "Sent to Vibe Coordinator.")
         }
 
         let client = DaemonClient(config: .loadDefault())
-        let snapshot = try await client.getSnapshot()
-        guard let session = snapshot.sessions.first(where: { !$0.archived }) ?? snapshot.sessions.first else {
-            return .result(dialog: "No active Vibemux session is running right now.")
+        do {
+            _ = try await client.sendCoordinator(text: cleaned, submit: true)
+            return .result(dialog: "Sent your prompt to Vibe Coordinator.")
+        } catch {
+            // Graceful fallback for older daemons without /api/coordinator/send
+            let snapshot = try await client.getSnapshot()
+            guard let session = snapshot.sessions.first(where: { !$0.archived }) ?? snapshot.sessions.first else {
+                return .result(dialog: "No active Vibemux session is running right now.")
+            }
+            _ = try await client.sendToSession(sessionId: session.id, text: cleaned, submit: true, mode: .auto)
+            let projectName = snapshot.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
+            return .result(dialog: "Sent your prompt to \(projectName).")
         }
-        _ = try await client.sendToSession(sessionId: session.id, text: cleaned, submit: true, mode: .auto)
-        let projectName = snapshot.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
-        return .result(dialog: "Sent your prompt to \(projectName).")
     }
 }
 

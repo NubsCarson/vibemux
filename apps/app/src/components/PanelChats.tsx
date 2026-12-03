@@ -1,4 +1,4 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"
 import { Alert, Button, EmptyState, Input, Spinner, cn, focusRing } from "@repo/ui";
 import { useMemo, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
@@ -10,14 +10,18 @@ import {
   formatCompactPath,
   formatRelativeTime,
   formatShortTime,
+  isDiscoveredChatLive,
   makeDiscoveredChatKey,
 } from "../types.ts";
+import { useStickyBottomScroll } from "../useStickyScroll.ts";
+import { MarkdownMessage } from "./MarkdownMessage.tsx";
 import { OfflinePanelState, StatusDot } from "./StatusPrimitives.tsx";
 
 export interface PanelChatsProps {
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
   readonly onResumedSession: (projectId: string, sessionId: string) => void;
+  readonly onHandoffToCoordinator?: () => void;
 }
 
 const SOURCE_LABELS: Readonly<Record<DiscoveredChatSource, string>> = {
@@ -60,9 +64,7 @@ interface ChatListItemProps {
 
 function ChatListItem({ chat, selected, onSelect }: ChatListItemProps) {
   const locationLabel = chat.projectName || (chat.cwd ? formatCompactPath(chat.cwd, 2) : "");
-  const isRunning =
-    typeof chat.runState === "string" &&
-    (chat.runState.toLowerCase().includes("run") || chat.runState.toLowerCase().includes("active"));
+  const isLive = isDiscoveredChatLive(chat);
 
   return (
     <li>
@@ -79,13 +81,14 @@ function ChatListItem({ chat, selected, onSelect }: ChatListItemProps) {
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             <SourceBadge source={chat.source} />
-            {chat.runState ? (
+            {isLive ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
+                <StatusDot tone="ok" label="Live chat activity" pulse />
+                <span>Live</span>
+              </span>
+            ) : chat.runState ? (
               <span className="inline-flex shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground">
-                <StatusDot
-                  tone={isRunning ? "ok" : "muted"}
-                  label={`Chat run state ${chat.runState}`}
-                  pulse={isRunning}
-                />
+                <StatusDot tone="muted" label={`Chat run state ${chat.runState}`} />
                 <span className="truncate">{chat.runState}</span>
               </span>
             ) : null}
@@ -117,8 +120,12 @@ interface ChatTranscriptReaderProps {
   readonly loading: boolean;
   readonly error: string | null;
   readonly resuming: boolean;
+  readonly handingOff: boolean;
   readonly onBack: () => void;
   readonly onResume: () => void;
+  readonly onHandoff: () => void;
+  readonly onBrowseHistory: () => void;
+  readonly onFollowBottom: () => void;
 }
 
 function buildKeyedMessages(
@@ -139,12 +146,23 @@ function ChatTranscriptReader({
   loading,
   error,
   resuming,
+  handingOff,
   onBack,
   onResume,
+  onHandoff,
+  onBrowseHistory,
+  onFollowBottom,
 }: ChatTranscriptReaderProps) {
   const activeSummary = detail?.summary ?? summary;
+  const chatKey = makeDiscoveredChatKey(activeSummary.source, activeSummary.id);
+  const { containerRef, browsingHistory, jumpToLatest } = useStickyBottomScroll({
+    resetKey: chatKey,
+    onBrowseHistory,
+    onFollowBottom,
+  });
   const keyedMessages = buildKeyedMessages(detail?.messages ?? []);
   const locationLabel = activeSummary.projectName || (activeSummary.cwd ? formatCompactPath(activeSummary.cwd, 3) : "");
+  const isLive = isDiscoveredChatLive(activeSummary);
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -161,6 +179,12 @@ function ChatTranscriptReader({
               ← Chats
             </Button>
             <SourceBadge source={activeSummary.source} />
+            {isLive ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
+                <StatusDot tone="ok" label="Live chat stream" pulse />
+                <span>Live</span>
+              </span>
+            ) : null}
             <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
               {activeSummary.title}
             </h2>
@@ -178,7 +202,7 @@ function ChatTranscriptReader({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           {activeSummary.resumable ? (
             <Button
               type="button"
@@ -195,69 +219,106 @@ function ChatTranscriptReader({
               Read-only transcript
             </span>
           )}
+          <Button
+            type="button"
+            variant={activeSummary.resumable ? "outline" : "primary"}
+            size="sm"
+            loading={handingOff}
+            className={cn(
+              "min-h-11 whitespace-nowrap rounded-full px-3.5 text-xs sm:h-8 sm:min-h-0",
+              activeSummary.resumable && "border-foreground/15 bg-card/50 hover:bg-foreground/8",
+            )}
+            onClick={onHandoff}
+          >
+            Continue in Vibe Coordinator
+          </Button>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
-        {loading && !detail ? (
-          <div className="flex items-center justify-center py-12">
-            <Spinner label="Loading chat transcript" />
-          </div>
-        ) : error ? (
-          <Alert variant="destructive" className="mx-auto max-w-2xl text-xs">
-            {error}
-          </Alert>
-        ) : keyedMessages.length === 0 ? (
-          <div className="mx-auto max-w-md py-8">
-            <EmptyState
-              title="No messages in this transcript"
-              className="rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md"
-            />
-          </div>
-        ) : (
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
-            <ol role="log" aria-label="Chat transcript" className="flex flex-col gap-3">
-              {keyedMessages.map(({ key, message }) => {
-                const isUser = message.role === "user";
-                return (
-                  <li
-                    key={key}
-                    className={cn(
-                      "flex max-w-[90%] flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-sm",
-                      isUser
-                        ? "ml-auto border-primary/20 bg-primary/10 text-foreground"
-                        : "mr-auto border-foreground/10 bg-card/75 text-foreground backdrop-blur-md",
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-3 font-mono text-xs text-muted-foreground">
-                      <span className="font-medium text-foreground/80">
-                        {isUser ? "You" : SOURCE_LABELS[activeSummary.source]}
-                      </span>
-                      {message.timestamp ? (
-                        <span className="tabular-nums">{formatShortTime(message.timestamp)}</span>
-                      ) : null}
-                    </div>
-                    <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-                      {message.text}
-                    </p>
-                  </li>
-                );
-              })}
-            </ol>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={containerRef}
+          aria-label="Chat transcript scroll container"
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6"
+        >
+          {loading && !detail ? (
+            <div className="flex items-center justify-center py-12">
+              <Spinner label="Loading chat transcript" />
+            </div>
+          ) : error ? (
+            <Alert variant="destructive" className="mx-auto max-w-2xl text-xs">
+              {error}
+            </Alert>
+          ) : keyedMessages.length === 0 ? (
+            <div className="mx-auto max-w-md py-8">
+              <EmptyState
+                title="No messages in this transcript"
+                className="rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md"
+              />
+            </div>
+          ) : (
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+              <ol role="log" aria-label="Chat transcript" className="flex flex-col gap-3">
+                {keyedMessages.map(({ key, message }) => {
+                  const isUser = message.role === "user";
+                  return (
+                    <li
+                      key={key}
+                      className={cn(
+                        "flex max-w-[90%] flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-sm",
+                        isUser
+                          ? "ml-auto border-primary/20 bg-primary/10 text-foreground"
+                          : "mr-auto border-foreground/10 bg-card/75 text-foreground backdrop-blur-md",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-3 font-mono text-xs text-muted-foreground">
+                        <span className="font-medium text-foreground/80">
+                          {isUser ? "You" : SOURCE_LABELS[activeSummary.source]}
+                        </span>
+                        {message.timestamp ? (
+                          <span className="tabular-nums">{formatShortTime(message.timestamp)}</span>
+                        ) : null}
+                      </div>
+                      <MarkdownMessage text={message.text} />
+                    </li>
+                  );
+                })}
+              </ol>
 
-            {detail?.truncated ? (
-              <p className="pt-2 text-center font-mono text-xs text-muted-foreground">
-                Showing the latest {keyedMessages.length} messages (earlier history truncated).
-              </p>
-            ) : null}
+              {detail?.truncated ? (
+                <p className="pt-2 text-center font-mono text-xs text-muted-foreground">
+                  Showing the latest {keyedMessages.length} messages (earlier history truncated).
+                </p>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {browsingHistory ? (
+          <div className="pointer-events-none absolute right-0 bottom-3 left-0 z-10 flex justify-center">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-label="Jump to latest"
+              onClick={jumpToLatest}
+              className="pointer-events-auto min-h-9 rounded-full border border-foreground/15 bg-popover/90 px-3.5 text-xs font-medium text-foreground shadow-md backdrop-blur-xl hover:bg-popover sm:h-8 sm:min-h-0"
+            >
+              Jump to latest ↓
+            </Button>
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   );
 }
 
-export function PanelChats({ state, store, onResumedSession }: PanelChatsProps) {
+export function PanelChats({
+  state,
+  store,
+  onResumedSession,
+  onHandoffToCoordinator,
+}: PanelChatsProps) {
   const [searchText, setSearchText] = useState("");
 
   const needle = searchText.trim().toLowerCase();
@@ -435,12 +496,16 @@ export function PanelChats({ state, store, onResumedSession }: PanelChatsProps) 
 
         {selectedSummary ? (
           <ChatTranscriptReader
+            key={makeDiscoveredChatKey(selectedSummary.source, selectedSummary.id)}
             summary={selectedSummary}
             detail={selectedDetail}
             loading={state.discoveredChatDetailLoading}
             error={state.discoveredChatDetailError}
             resuming={
               state.busyAction === `resume-chat:${selectedSummary.source}:${selectedSummary.id}`
+            }
+            handingOff={
+              state.busyAction === `handoff-chat:${selectedSummary.source}:${selectedSummary.id}`
             }
             onBack={() => store.clearSelectedDiscoveredChat()}
             onResume={() => {
@@ -451,6 +516,16 @@ export function PanelChats({ state, store, onResumedSession }: PanelChatsProps) 
                 }
               })();
             }}
+            onHandoff={() => {
+              void (async () => {
+                const outcome = await store.handoffDiscoveredChatToCoordinator(selectedSummary);
+                if (outcome.ok) {
+                  onHandoffToCoordinator?.();
+                }
+              })();
+            }}
+            onBrowseHistory={store.markBrowsingHistory}
+            onFollowBottom={store.markFollowBottom}
           />
         ) : (
           <div className="hidden min-h-0 flex-1 items-center justify-center p-6 lg:flex">

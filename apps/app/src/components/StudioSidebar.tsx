@@ -1,13 +1,17 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"
 import { Button, Spinner, cn, focusRing } from "@repo/ui";
-import { type ConnectionPhase, type PanelView } from "../../gen/app.effect.vibe";
-import { type ControlPlaneState } from "../controlPlaneStore.ts";
+import { type ConnectionPhase, type CoordinatorBrain, type PanelView } from "../../gen/app.effect.vibe";
+import { type ControlPlaneState, machineBrainToWire } from "../controlPlaneStore.ts";
 import {
   type AccountRecord,
   type ConnectedSnapshot,
+  VIBE_COORDINATOR_SESSION_ID,
+  formatCoordinatorBrainLabel,
+  formatHarnessDisplayName,
   formatProjectLabel,
   isTaskPendingApproval,
   normalizeOscState,
+  resolveCoordinatorSession,
   resolveWorktreeStatus,
 } from "../types.ts";
 import { OscStatusBadge, StatusDot } from "./StatusPrimitives.tsx";
@@ -31,7 +35,9 @@ export function ProjectTreeList({
   onSelectProjectSession,
   onOpenAddProject,
 }: ProjectTreeListProps) {
-  if (snapshot.projects.length === 0) {
+  const visibleProjects = snapshot.projects.filter((p) => p.id !== VIBE_COORDINATOR_SESSION_ID);
+
+  if (visibleProjects.length === 0) {
     return (
       <div className="flex flex-col items-start gap-2 px-2 py-4">
         <p className="text-xs text-muted-foreground">No projects registered yet.</p>
@@ -50,7 +56,7 @@ export function ProjectTreeList({
 
   return (
     <ul className="flex flex-col gap-0.5">
-      {snapshot.projects.map((project) => {
+      {visibleProjects.map((project) => {
         const rootSession = snapshot.sessions.find((s) => s.id === project.rootSessionId);
         const children = snapshot.sessions.filter(
           (s) => s.projectId === project.id && s.parentId !== null && !s.archived,
@@ -133,6 +139,7 @@ export interface StudioSidebarProps {
   readonly state: ControlPlaneState;
   readonly connection: ConnectionPhase;
   readonly activePanel: PanelView;
+  readonly coordinatorBrain: CoordinatorBrain;
   readonly activeSessionId: string;
   readonly selectedProjectId: string;
   readonly canSelectPanel: (panel: PanelView) => boolean;
@@ -368,6 +375,7 @@ export function StudioSidebar({
   state,
   connection,
   activePanel,
+  coordinatorBrain,
   activeSessionId,
   selectedProjectId,
   canSelectPanel,
@@ -382,7 +390,23 @@ export function StudioSidebar({
   const connected = connection === "ConnLive" && state.snapshot.connected;
   const snapshot = state.snapshot.connected ? state.snapshot : null;
 
-  const projectCount = snapshot ? snapshot.projects.length : 0;
+  const projectCount = snapshot
+    ? snapshot.projects.filter((p) => p.id !== VIBE_COORDINATOR_SESSION_ID).length
+    : 0;
+  const coordSession = snapshot ? resolveCoordinatorSession(snapshot, state.coordinatorStatus) : undefined;
+  const coordBrainWire =
+    state.coordinatorStatus?.brain ??
+    snapshot?.coordinator?.brain ??
+    machineBrainToWire(coordinatorBrain);
+  const coordHarness =
+    state.coordinatorStatus?.activeHarness ??
+    snapshot?.coordinator?.activeHarness ??
+    state.coordinatorActiveHarness;
+  const coordBrainBadge =
+    coordBrainWire === "auto"
+      ? `Auto · ${formatHarnessDisplayName(coordHarness)}`
+      : formatCoordinatorBrainLabel(coordBrainWire);
+  const coordActive = activePanel === "PanelCoordinator";
   const activeAccount = snapshot ? findActiveAccount(snapshot) : undefined;
   const quotaPct = activeAccount
     ? Math.min(100, Math.round((activeAccount.used5h / Math.max(1, activeAccount.cap5h)) * 100))
@@ -489,6 +513,36 @@ export function StudioSidebar({
           <span className="font-mono text-muted-foreground">Bearer session</span>
         </div>
       ) : null}
+
+      <div className="shrink-0 border-b border-foreground/8 px-2 py-2">
+        <button
+          type="button"
+          aria-label="Vibe Coordinator"
+          disabled={!canSelectPanel("PanelCoordinator")}
+          onClick={() => onSelectPanel("PanelCoordinator")}
+          className={cn(
+            focusRing,
+            "flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors",
+            coordActive
+              ? "border-primary/35 bg-primary/12 text-foreground shadow-sm"
+              : "border-foreground/10 bg-card/70 text-foreground hover:border-primary/25 hover:bg-foreground/5",
+          )}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            {coordSession ? (
+              <OscStatusBadge state={normalizeOscState(coordSession)} dotOnly />
+            ) : (
+              <StatusDot tone={connected ? "primary" : "muted"} label="Vibe Coordinator status" />
+            )}
+            <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+              Vibe Coordinator
+            </span>
+          </span>
+          <span className="shrink-0 rounded-full border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-xs text-primary">
+            {coordBrainBadge}
+          </span>
+        </button>
+      </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         <div className="mb-1.5 flex items-center justify-between px-2.5">

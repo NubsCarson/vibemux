@@ -71,6 +71,16 @@ public enum ComposerRoute: Hashable, Sendable {
 }
 
 public struct WorkspaceCanvasView: View {
+    private struct ScrollBottomMetrics: Equatable {
+        let offsetY: CGFloat
+        let contentHeight: CGFloat
+        let visibleMaxY: CGFloat
+
+        var distanceFromBottom: CGFloat {
+            contentHeight - visibleMaxY
+        }
+    }
+
     @Bindable var store: VibemuxStore
     public let showInlineHeader: Bool
     public let paneId: UUID?
@@ -222,11 +232,13 @@ public struct WorkspaceCanvasView: View {
     // MARK: - Split Pane Compact Header Bar (Shown when 2–4 Panes Open)
 
     private func splitPaneHeaderBar(paneId: UUID, session: SessionRecord) -> some View {
-        let projectName = store.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
+        let projectName = store.displayTitle(for: session)
         let status = store.effectiveStatus(for: session)
-        let sessionLabel = session.isRoot
-            ? projectName
-            : "\(projectName) · \(session.branch.isEmpty ? session.id : session.branch)"
+        let sessionLabel = session.isCoordinator
+            ? "Vibe Coordinator"
+            : (session.isRoot
+                ? projectName
+                : "\(projectName) · \(session.branch.isEmpty ? session.id : session.branch)")
 
         return HStack(spacing: 8) {
             Circle()
@@ -234,8 +246,22 @@ public struct WorkspaceCanvasView: View {
                 .frame(width: 6.5, height: 6.5)
 
             Menu {
+                if let coord = store.coordinatorSession {
+                    Button {
+                        store.assignSession(coord.id, toPane: paneId)
+                        store.focusPane(paneId)
+                    } label: {
+                        let label = "Vibe Coordinator (\(store.coordinatorBrainBadge))"
+                        if coord.id == session.id {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Label(label, systemImage: "sparkles")
+                        }
+                    }
+                    Divider()
+                }
                 ForEach(store.orderedVisibleSessions) { candidate in
-                    let pName = store.projects.first(where: { $0.id == candidate.projectId })?.name ?? candidate.projectId
+                    let pName = store.displayTitle(for: candidate)
                     let cLabel = candidate.isRoot
                         ? "\(pName) (root · \(candidate.harness.displayName))"
                         : "\(pName) · \(candidate.branch.isEmpty ? candidate.id : candidate.branch) (\(candidate.harness.displayName))"
@@ -332,73 +358,80 @@ public struct WorkspaceCanvasView: View {
         #endif
         let composerClearance: CGFloat = baseClearance + voiceOverlayClearance
 
-        return ZStack {
-            if resolvedTerminalMode == .terminal {
-                InteractiveTerminalView(
-                    sessionId: session.id,
-                    bufferEpoch: store.sessionBufferEpochs[session.id] ?? 0,
-                    fullText: rawText,
-                    fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
-                    isFocusedPane: isActivePane,
-                    onSendRaw: { raw in
-                        store.sendRawInput(sessionId: session.id, text: raw)
-                    },
-                    onResize: { cols, rows in
-                        store.scheduleResize(sessionId: session.id, cols: cols, rows: rows)
-                    }
-                )
-                .overlay(alignment: .top) {
-                    if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
-                        floatingOscStatusCapsule(
-                            sessionId: session.id,
-                            status: status,
-                            oscState: oscState,
-                            message: oscMessage
-                        )
-                        .padding(.top, 10)
-                        .padding(.horizontal, 16)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
-            } else {
-                outputStreamView(
-                    session: session,
-                    rawText: rawText,
-                    composerClearance: composerClearance
-                )
-                .overlay(alignment: .top) {
-                    if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
-                        floatingOscStatusCapsule(
-                            sessionId: session.id,
-                            status: status,
-                            oscState: oscState,
-                            message: oscMessage
-                        )
-                        .padding(.top, 12)
-                        .padding(.horizontal, 16)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    LinearGradient(
-                        colors: [
-                            .clear,
-                            VibemuxTheme.canvasBackground(for: colorScheme).opacity(colorScheme == .dark ? 0.82 : 0.72),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
+        return VStack(spacing: 0) {
+            if session.isCoordinator {
+                coordinatorHeaderStrip(status: status)
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            }
+
+            ZStack {
+                if resolvedTerminalMode == .terminal {
+                    InteractiveTerminalView(
+                        sessionId: session.id,
+                        bufferEpoch: store.sessionBufferEpochs[session.id] ?? 0,
+                        fullText: rawText,
+                        fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
+                        isFocusedPane: isActivePane,
+                        onSendRaw: { raw in
+                            store.sendRawInput(sessionId: session.id, text: raw)
+                        },
+                        onResize: { cols, rows in
+                            store.scheduleResize(sessionId: session.id, cols: cols, rows: rows)
+                        }
                     )
-                    .frame(height: 82)
-                    .allowsHitTesting(false)
-                }
-                .overlay(alignment: .bottom) {
-                    floatingLiquidGlassComposer(
+                    .overlay(alignment: .top) {
+                        if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
+                            floatingOscStatusCapsule(
+                                sessionId: session.id,
+                                status: status,
+                                oscState: oscState,
+                                message: oscMessage
+                            )
+                            .padding(.top, 10)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                } else {
+                    outputStreamView(
                         session: session,
-                        projectName: project?.name ?? session.projectId,
-                        status: status
+                        rawText: rawText,
+                        composerClearance: composerClearance
                     )
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .overlay(alignment: .top) {
+                        if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
+                            floatingOscStatusCapsule(
+                                sessionId: session.id,
+                                status: status,
+                                oscState: oscState,
+                                message: oscMessage
+                            )
+                            .padding(.top, 12)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [
+                                .clear,
+                                VibemuxTheme.canvasBackground(for: colorScheme).opacity(colorScheme == .dark ? 0.82 : 0.72),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 82)
+                        .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: .bottom) {
+                        floatingLiquidGlassComposer(
+                            session: session,
+                            projectName: session.isCoordinator ? "Vibe Coordinator" : (project?.name ?? session.projectId),
+                            status: status
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
+                    }
                 }
             }
         }
@@ -423,6 +456,144 @@ public struct WorkspaceCanvasView: View {
             )
         }
         #endif
+    }
+
+    // MARK: - Vibe Coordinator Header Strip (Auto | Claude | Codex Switcher + Control-Plane Context)
+
+    private func coordinatorHeaderStrip(status: SessionDisplayStatus) -> some View {
+        let ctx = store.coordinatorContextSummary
+        let postureTint = VibemuxTheme.postureColor(for: ctx.posture)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [VibemuxTheme.cyan.opacity(0.26), VibemuxTheme.violet.opacity(0.22)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VibemuxTheme.cyan)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text("Vibe Coordinator")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                            StatusDotView(status: status, size: 5.5)
+                        }
+                        Text("Active brain: \(store.coordinatorBrainBadge)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                // Clean Auto | Claude | Codex Liquid Glass Brain Switcher Pill
+                HStack(spacing: 2) {
+                    ForEach(CoordinatorBrain.allCases) { brain in
+                        let isSelected = store.coordinatorBrain == brain
+                        Button {
+                            guard brain != store.coordinatorBrain else { return }
+                            PlatformHaptics.lightImpact()
+                            Task { _ = await store.setCoordinatorBrain(brain) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isSelected && store.isUpdatingCoordinatorBrain {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(brain.displayName)
+                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(
+                                isSelected
+                                    ? (colorScheme == .dark ? Color.white : Color.primary)
+                                    : (colorScheme == .dark ? Color.white.opacity(0.68) : Color.secondary)
+                            )
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(
+                                        isSelected
+                                            ? VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.28 : 0.20)
+                                            : .clear
+                                    )
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isUpdatingCoordinatorBrain)
+                    }
+                }
+                .padding(3)
+                .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: false)
+                .fixedSize()
+            }
+
+            // Live Control-Plane Context Strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    coordinatorContextChip(
+                        symbol: "folder",
+                        text: "\(ctx.projects) repo\(ctx.projects == 1 ? "" : "s")",
+                        tint: .secondary
+                    )
+                    coordinatorContextChip(
+                        symbol: "network",
+                        text: "\(ctx.onlineNodes) online device\(ctx.onlineNodes == 1 ? "" : "s")",
+                        tint: ctx.onlineNodes > 0 ? VibemuxTheme.emerald : .secondary
+                    )
+                    if ctx.sshHosts > 0 {
+                        coordinatorContextChip(
+                            symbol: "apple.terminal",
+                            text: "\(ctx.sshHosts) SSH",
+                            tint: VibemuxTheme.cyan
+                        )
+                    }
+                    coordinatorContextChip(
+                        symbol: "bubble.left.and.text.bubble.right",
+                        text: "\(ctx.discoveredChats) chats",
+                        tint: VibemuxTheme.violet
+                    )
+                    coordinatorContextChip(
+                        symbol: ctx.posture.sfSymbol,
+                        text: "\(ctx.posture.displayName) posture",
+                        tint: postureTint
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.68))
+    }
+
+    private func coordinatorContextChip(symbol: String, text: String, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+        .fixedSize()
     }
 
     // MARK: - Floating Translucent OSC 7501 Status Capsule (Blocked / Working ONLY)
@@ -516,7 +687,21 @@ public struct WorkspaceCanvasView: View {
                         }
                     }
                 }
+                .defaultScrollAnchor(.bottom)
                 .background(VibemuxTheme.terminalSurface(for: colorScheme))
+                .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                    ScrollBottomMetrics(
+                        offsetY: geo.contentOffset.y,
+                        contentHeight: geo.contentSize.height,
+                        visibleMaxY: geo.visibleRect.maxY
+                    )
+                } action: { oldMetrics, newMetrics in
+                    if newMetrics.distanceFromBottom <= 64 {
+                        if !autoFollow { autoFollow = true }
+                    } else if newMetrics.offsetY < oldMetrics.offsetY - 2 && newMetrics.distanceFromBottom > 64 {
+                        if autoFollow { autoFollow = false }
+                    }
+                }
                 .onChange(of: rawText.count) { _, _ in
                     if autoFollow {
                         withAnimation(.easeOut(duration: 0.14)) {
@@ -529,28 +714,35 @@ public struct WorkspaceCanvasView: View {
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
                 .onChange(of: resolvedTerminalMode) { _, _ in
+                    autoFollow = true
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
                 .onAppear {
+                    autoFollow = true
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
 
-                if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !autoFollow && !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
                         PlatformHaptics.lightImpact()
                         autoFollow = true
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
                             proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                         }
                     } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 30)
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Latest")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .vibemuxSmokedGlassCapsule(colorScheme: colorScheme, interactive: true)
+                        .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
                     }
                     .buttonStyle(.plain)
-                    .vibemuxGlassCircle(interactive: true)
-                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     .padding(.trailing, 20)
                     .padding(.bottom, (session.queuedPrompts.isEmpty ? 74 : 122) + {
                         #if os(macOS)
@@ -559,9 +751,11 @@ public struct WorkspaceCanvasView: View {
                         return 0
                         #endif
                     }())
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     .help("Scroll to latest output")
                 }
             }
+            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: autoFollow)
         }
     }
 
@@ -579,12 +773,20 @@ public struct WorkspaceCanvasView: View {
         return LazyVStack(alignment: .leading, spacing: 12) {
             if items.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("\(session.harness.displayName) session ready")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("Send a prompt below or @mention a harness or remote node.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.tertiary)
+                    Text(
+                        session.isCoordinator
+                            ? "Vibe Coordinator ready (\(store.coordinatorBrainBadge))"
+                            : "\(session.harness.displayName) session ready"
+                    )
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    Text(
+                        session.isCoordinator
+                            ? "Ask across all workspaces, SSH machines, and local chats — or @mention any harness or remote node."
+                            : "Send a prompt below or @mention a harness or remote node."
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.tertiary)
                     if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button("Inspect raw shell output") {
                             updateTerminalMode(.raw)
@@ -849,7 +1051,9 @@ public struct WorkspaceCanvasView: View {
                     attachComposerButton(sessionId: session.id, disabled: session.archived)
 
                     TextField(
-                        session.archived ? "Session archived" : "Message \(projectName)…",
+                        session.archived
+                            ? "Session archived"
+                            : (session.isCoordinator ? "Ask Vibe Coordinator across all repos & devices…" : "Message \(projectName)…"),
                         text: $draft,
                         axis: .vertical
                     )

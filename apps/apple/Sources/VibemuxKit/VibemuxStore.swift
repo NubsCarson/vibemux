@@ -101,6 +101,12 @@ public final class VibemuxStore {
     public var isLoadingDaemonConfig = false
     public var isSavingDaemonConfig = false
 
+    // Wave C: Pinned Vibe Coordinator & Live Local Chat Tailing
+    public var coordinatorStatus: CoordinatorStatusResponse?
+    public var isUpdatingCoordinatorBrain = false
+    public var isHandingOffDiscoveredChat = false
+    public var chatsUpdateVersion: Int = 0
+
     // Composer Attachments & Inline Diff Review Comments
     public var pendingAttachmentsBySession: [String: [AttachmentRecord]] = [:]
     public var isUploadingAttachment = false
@@ -141,6 +147,7 @@ public final class VibemuxStore {
     private var resizeDebounceTasks: [String: Task<Void, Never>] = [:]
     private var rawInputTasks: [String: Task<Void, Never>] = [:]
     private var refreshDebounceTask: Task<Void, Never>?
+    private var chatsRefreshDebounceTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
     private var discoveredChatDetailTask: Task<Void, Never>?
     private var inFlightPairingRedemptions: [String: Task<Result<PairingRedeemResult, Error>, Never>] = [:]
@@ -226,6 +233,8 @@ public final class VibemuxStore {
         rawInputTasks.removeAll()
         refreshDebounceTask?.cancel()
         refreshDebounceTask = nil
+        chatsRefreshDebounceTask?.cancel()
+        chatsRefreshDebounceTask = nil
         discoveredChatDetailTask?.cancel()
         discoveredChatDetailTask = nil
     }
@@ -258,6 +267,7 @@ public final class VibemuxStore {
         pendingAttachmentsBySession.removeAll()
         diffCommentsBySession.removeAll()
         daemonConfig = nil
+        coordinatorStatus = nil
         discoveredChats = []
         discoveredChatCounts = DiscoveredChatsCounts()
         selectedDiscoveredChat = nil
@@ -313,11 +323,78 @@ public final class VibemuxStore {
     public var selectedSession: SessionRecord? {
         guard let id = selectedSessionId else { return nil }
         return sessions.first(where: { $0.id == id })
+            ?? (id == SessionRecord.coordinatorSessionId ? coordinatorStatus?.session : nil)
     }
 
     public var selectedProject: ProjectRecord? {
-        guard let session = selectedSession else { return nil }
+        guard let session = selectedSession, !session.isCoordinator else { return nil }
         return projects.first(where: { $0.id == session.projectId })
+    }
+
+    // MARK: - Pinned Vibe Coordinator Derived Properties
+
+    public var coordinatorSession: SessionRecord? {
+        sessions.first(where: { $0.isCoordinator }) ?? coordinatorStatus?.session
+    }
+
+    public var coordinatorBrain: CoordinatorBrain {
+        coordinatorStatus?.brain ?? snapshot?.coordinator?.brain ?? .auto
+    }
+
+    public var coordinatorActiveHarness: HarnessId {
+        coordinatorStatus?.activeHarness
+            ?? snapshot?.coordinator?.activeHarness
+            ?? coordinatorSession?.harness
+            ?? .claude
+    }
+
+    public var coordinatorAvailableHarnesses: [String] {
+        coordinatorStatus?.availableHarnesses
+            ?? snapshot?.coordinator?.availableHarnesses
+            ?? []
+    }
+
+    public var coordinatorBrainBadge: String {
+        switch coordinatorBrain {
+        case .auto:
+            "Auto · \(coordinatorActiveHarness.displayName)"
+        case .claude:
+            "Claude"
+        case .codex:
+            "Codex"
+        }
+    }
+
+    public var isCoordinatorSelected: Bool {
+        selectedDiscoveredChat == nil && selectedSession?.isCoordinator == true
+    }
+
+    public var coordinatorContextSummary: CoordinatorContextSummary {
+        if let summary = coordinatorStatus?.contextSummary {
+            return CoordinatorContextSummary(
+                projects: max(summary.projects, projects.count),
+                activeSessions: max(summary.activeSessions, sessions.filter { !$0.archived }.count),
+                onlineNodes: max(summary.onlineNodes, onlineNodeCount),
+                sshHosts: max(summary.sshHosts, sshHosts.count),
+                discoveredChats: max(summary.discoveredChats, discoveredChats.count),
+                posture: safetyPosture
+            )
+        }
+        return CoordinatorContextSummary(
+            projects: projects.count,
+            activeSessions: sessions.filter { !$0.archived }.count,
+            onlineNodes: onlineNodeCount,
+            sshHosts: sshHosts.count,
+            discoveredChats: discoveredChats.count,
+            posture: safetyPosture
+        )
+    }
+
+    public func displayTitle(for session: SessionRecord) -> String {
+        if session.isCoordinator {
+            return "Vibe Coordinator"
+        }
+        return projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
     }
 
     public func rootSession(for project: ProjectRecord) -> SessionRecord? {
@@ -331,7 +408,7 @@ public final class VibemuxStore {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
-    /// Ordered list of visible sessions matching sidebar display order (for ⌘1…⌘9 switching).
+    /// Ordered list of visible workspace sessions matching sidebar display order (for ⌘1…⌘9 switching; ⌘0 selects Vibe Coordinator).
     public var orderedVisibleSessions: [SessionRecord] {
         var ordered: [SessionRecord] = []
         var seen = Set<String>()
@@ -345,7 +422,7 @@ public final class VibemuxStore {
                 seen.insert(child.id)
             }
         }
-        for session in sessions where (showArchivedSessions || !session.archived) && !seen.contains(session.id) {
+        for session in sessions where !session.isCoordinator && (showArchivedSessions || !session.archived) && !seen.contains(session.id) {
             ordered.append(session)
             seen.insert(session.id)
         }
@@ -425,6 +502,8 @@ public final class VibemuxStore {
                     splitState.setSession(currentId)
                 }
                 reconcileSessionStreams()
+            } else if let coord = snap.sessions.first(where: { $0.isCoordinator }) {
+                selectSession(coord.id)
             } else if let firstProject = snap.projects.first,
                       let root = snap.sessions.first(where: { $0.id == firstProject.rootSessionId })
             {
@@ -446,7 +525,7 @@ public final class VibemuxStore {
             }
             reconcileSessionStreams()
 
-            if showDiffInspector, let sid = selectedSessionId, initial || currentDiff?.sessionId != sid {
+            if showDiffInspector, let sid = selectedSessionId, sid != SessionRecord.coordinatorSessionId, initial || currentDiff?.sessionId != sid {
                 await loadDiffAndCheckpoints()
             }
             if initial || discoveredChats.isEmpty {
@@ -457,6 +536,9 @@ public final class VibemuxStore {
             }
             if initial || daemonConfig == nil {
                 Task { await refreshDaemonConfig() }
+            }
+            if initial || coordinatorStatus == nil || snap.coordinator?.brain != coordinatorStatus?.brain || snap.coordinator?.activeHarness != coordinatorStatus?.activeHarness {
+                Task { await refreshCoordinatorStatus(silent: true) }
             }
             if let active = selectedSession {
                 voice.handleSessionUpdate(
@@ -607,17 +689,98 @@ public final class VibemuxStore {
     public func session(for sessionId: String?) -> SessionRecord? {
         guard let sessionId else { return nil }
         return sessions.first(where: { $0.id == sessionId })
+            ?? (sessionId == SessionRecord.coordinatorSessionId ? coordinatorStatus?.session : nil)
+    }
+
+    // MARK: - Pinned Vibe Coordinator Actions
+
+    public func selectCoordinator() {
+        selectedDiscoveredChat = nil
+        selectedDiscoveredChatDetail = nil
+        discoveredChatError = nil
+        discoveredChatDetailTask?.cancel()
+        discoveredChatDetailTask = nil
+
+        if let coord = coordinatorSession {
+            selectSession(coord.id)
+            Task { await refreshCoordinatorStatus(silent: true) }
+        } else {
+            selectedSessionId = SessionRecord.coordinatorSessionId
+            splitState.setSession(SessionRecord.coordinatorSessionId)
+            Task {
+                await refreshCoordinatorStatus(silent: false)
+                await refreshSnapshot()
+                if let coord = coordinatorSession {
+                    selectSession(coord.id)
+                }
+            }
+        }
+    }
+
+    public func refreshCoordinatorStatus(silent: Bool = true) async {
+        do {
+            let status = try await client.fetchCoordinator()
+            coordinatorStatus = status
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+        }
+    }
+
+    @discardableResult
+    public func setCoordinatorBrain(_ brain: CoordinatorBrain) async -> Bool {
+        isUpdatingCoordinatorBrain = true
+        defer { isUpdatingCoordinatorBrain = false }
+        do {
+            let updated = try await client.setCoordinatorBrain(brain)
+            coordinatorStatus = updated
+            showBanner(.success, "Vibe Coordinator brain set to \(updated.badgeLabel)")
+            await refreshSnapshot()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Refreshes live chats & snapshot silently whenever the app returns to foreground.
+    public func handleAppDidBecomeActive() {
+        guard isStarted, !isUnpairedMobileClient else { return }
+        Task {
+            await refreshSnapshot(initial: false)
+            await refreshDiscoveredChats(silent: true)
+            chatsUpdateVersion &+= 1
+            if let activeChat = selectedDiscoveredChat {
+                await loadDiscoveredChatDetail(source: activeChat.source, id: activeChat.id, silent: true)
+            }
+        }
     }
 
     // MARK: - Discovered Local Chats (Antigravity, Claude Code, Codex)
 
-    public func refreshDiscoveredChats(limit: Int = 40, source: DiscoveredChatSource? = nil) async {
-        isLoadingDiscoveredChats = true
-        defer { isLoadingDiscoveredChats = false }
+    public func refreshDiscoveredChats(
+        limit: Int = 40,
+        source: DiscoveredChatSource? = nil,
+        silent: Bool = false
+    ) async {
+        if !silent {
+            isLoadingDiscoveredChats = true
+        }
+        defer {
+            if !silent {
+                isLoadingDiscoveredChats = false
+            }
+        }
         do {
             let res = try await client.fetchDiscoveredChats(limit: limit, source: source)
             discoveredChats = res.chats
             discoveredChatCounts = res.counts
+            if let current = selectedDiscoveredChat,
+               let updatedSummary = res.chats.first(where: { $0.compositeId == current.compositeId })
+            {
+                selectedDiscoveredChat = updatedSummary
+            }
         } catch {
             // Older daemons without /api/chats/discovered fail silently without disrupting workspaces
         }
@@ -632,24 +795,35 @@ public final class VibemuxStore {
         discoveredChatDetailTask?.cancel()
         discoveredChatDetailTask = Task { [weak self] in
             guard let self else { return }
-            await self.loadDiscoveredChatDetail(source: chat.source, id: chat.id)
+            await self.loadDiscoveredChatDetail(source: chat.source, id: chat.id, silent: false)
         }
     }
 
-    public func loadDiscoveredChatDetail(source: DiscoveredChatSource, id: String) async {
-        isLoadingDiscoveredChatDetail = true
-        discoveredChatError = nil
+    public func loadDiscoveredChatDetail(
+        source: DiscoveredChatSource,
+        id: String,
+        silent: Bool = false
+    ) async {
+        if !silent {
+            isLoadingDiscoveredChatDetail = true
+            discoveredChatError = nil
+        }
         do {
             let detail = try await client.fetchDiscoveredChatDetail(source: source, id: id)
             guard !Task.isCancelled else { return }
             if selectedDiscoveredChat?.id == id && selectedDiscoveredChat?.source == source {
                 selectedDiscoveredChatDetail = detail
+                selectedDiscoveredChat = detail.summary
             }
         } catch {
             guard !Task.isCancelled else { return }
-            discoveredChatError = error.localizedDescription
+            if !silent {
+                discoveredChatError = error.localizedDescription
+            }
         }
-        isLoadingDiscoveredChatDetail = false
+        if !silent {
+            isLoadingDiscoveredChatDetail = false
+        }
     }
 
     @discardableResult
@@ -662,6 +836,43 @@ public final class VibemuxStore {
             await refreshSnapshot()
             selectSession(res.session.id)
             showBanner(.success, "Resumed \(chat.source.displayName) chat in \(res.project.name)")
+            return res.session
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func resumeDiscoveredChatAndSend(
+        _ chat: DiscoveredChatSummary,
+        prompt: String
+    ) async -> SessionRecord? {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let session = await resumeDiscoveredChat(chat) else { return nil }
+        if !trimmed.isEmpty {
+            await sendPrompt(text: trimmed, mode: .auto, sessionId: session.id)
+        }
+        return session
+    }
+
+    @discardableResult
+    public func handoffDiscoveredChatToCoordinator(
+        _ chat: DiscoveredChatSummary,
+        prompt: String? = nil
+    ) async -> SessionRecord? {
+        isHandingOffDiscoveredChat = true
+        defer { isHandingOffDiscoveredChat = false }
+        do {
+            let res = try await client.handoffDiscoveredChatToCoordinator(
+                source: chat.source,
+                id: chat.id,
+                prompt: prompt
+            )
+            await refreshSnapshot()
+            await refreshCoordinatorStatus(silent: true)
+            selectSession(res.session.id)
+            showBanner(.success, "Continuing “\(chat.cleanTitle)” in Vibe Coordinator")
             return res.session
         } catch {
             showBanner(.error, error.localizedDescription)
@@ -775,6 +986,11 @@ public final class VibemuxStore {
                             await self.refreshSnapshot()
                         case .change(let change):
                             self.scheduleDebouncedRefresh(changedSessionId: change.sessionId)
+                        case .chatsUpdate:
+                            self.scheduleLiveChatsRefresh()
+                        case .coordinatorUpdate:
+                            self.scheduleDebouncedRefresh(changedSessionId: SessionRecord.coordinatorSessionId)
+                            Task { await self.refreshCoordinatorStatus(silent: true) }
                         }
                     }
                     // Stream closed gracefully — reconnect shortly
@@ -806,9 +1022,23 @@ public final class VibemuxStore {
             await self.refreshSnapshot()
             if self.showDiffInspector,
                let activeId = self.selectedSessionId,
+               activeId != SessionRecord.coordinatorSessionId,
                changedSessionId == nil || changedSessionId == activeId
             {
                 await self.loadDiffAndCheckpoints(silent: true)
+            }
+        }
+    }
+
+    private func scheduleLiveChatsRefresh() {
+        chatsRefreshDebounceTask?.cancel()
+        chatsRefreshDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.refreshDiscoveredChats(silent: true)
+            self.chatsUpdateVersion &+= 1
+            if let activeChat = self.selectedDiscoveredChat {
+                await self.loadDiscoveredChatDetail(source: activeChat.source, id: activeChat.id, silent: true)
             }
         }
     }
@@ -876,9 +1106,7 @@ public final class VibemuxStore {
         liveStatuses[sessionId] = event.status
 
         if event.oscState == .blocked || event.status == .blocked {
-            let projName = session(for: sessionId)
-                .flatMap { sess in projects.first(where: { $0.id == sess.projectId })?.name }
-                ?? sessionId
+            let projName = session(for: sessionId).map { displayTitle(for: $0) } ?? sessionId
             VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
                 sessionId: sessionId,
                 sessionTitle: projName,
@@ -929,7 +1157,7 @@ public final class VibemuxStore {
     private func syncLiveActivityIfNeeded() {
         #if os(iOS)
         let active = selectedSession
-        let projectName = active.flatMap { sess in projects.first(where: { $0.id == sess.projectId })?.name }
+        let projectName = active.map { displayTitle(for: $0) }
         let oscState = active.map { effectiveOscState(for: $0) } ?? .idle
         let oscMsg = active.map { effectiveOscMessage(for: $0) } ?? ""
         VibemuxLiveActivityManager.shared.sync(
@@ -964,6 +1192,30 @@ public final class VibemuxStore {
         let finalPayload = parts.joined(separator: "\n")
 
         do {
+            if sessionId == SessionRecord.coordinatorSessionId {
+                let coordMode: CoordinatorSendMode? = switch mode {
+                case .immediate: .steer
+                case .queue: .queue
+                case .raw: .raw
+                case .auto: nil
+                }
+                let res = try await client.sendCoordinator(text: finalPayload, mode: coordMode, submit: true)
+                if !attached.isEmpty {
+                    clearPendingAttachments(for: sessionId)
+                }
+                if res.queued == true {
+                    showBanner(.info, "Queued prompt for Vibe Coordinator")
+                } else if let task = res.dispatchedTask {
+                    if task.status == .pendingApproval {
+                        showBanner(.warning, "Dispatched to \(task.targetNodeId) — approval required")
+                    } else {
+                        showBanner(.success, "Dispatched to \(task.targetNodeId) (\(task.targetHarness))")
+                    }
+                }
+                await refreshSnapshot()
+                return
+            }
+
             let res = try await client.sendToSession(sessionId: sessionId, text: finalPayload, submit: true, mode: mode)
             if !attached.isEmpty {
                 clearPendingAttachments(for: sessionId)
@@ -990,7 +1242,11 @@ public final class VibemuxStore {
             _ = await previous?.value
             guard let self, !Task.isCancelled else { return }
             do {
-                _ = try await self.client.sendRawInput(sessionId: sessionId, text: text)
+                if sessionId == SessionRecord.coordinatorSessionId {
+                    _ = try await self.client.sendCoordinator(text: text, mode: .raw, submit: false)
+                } else {
+                    _ = try await self.client.sendRawInput(sessionId: sessionId, text: text)
+                }
             } catch {
                 // Keep interactive terminal responsive without flashing error banners on every keystroke
             }

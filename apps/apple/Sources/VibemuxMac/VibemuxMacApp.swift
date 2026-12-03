@@ -153,6 +153,11 @@ struct VibemuxMacApp: App {
 
                 Divider()
 
+                Button("0. Vibe Coordinator") {
+                    store.selectCoordinator()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
                 ForEach(1 ... 9, id: \.self) { slot in
                     let target = store.orderedVisibleSessions.indices.contains(slot - 1)
                         ? store.orderedVisibleSessions[slot - 1]

@@ -11,6 +11,7 @@ import {
   assertSafeGitRef,
   assertSafeGitRemote,
   buildPermissionModeArgs,
+  computeLocalChatsFingerprint,
   discoverLocalChats,
   listSshConfigHosts,
   parseInitLua,
@@ -2912,7 +2913,7 @@ describe('Raw VT100 PTY input mode and clamped resize (spec/core/session.md, "St
         assert.strictEqual(captured.text.includes("HEX:40636c617564650a"), false)
         assert.strictEqual(captured.text.includes("HEX:40636c617564650d"), false)
         const snapAfterRaw = await running.daemon.getSnapshot()
-        assert.strictEqual(snapAfterRaw.sessions.length, 2)
+        assert.strictEqual(snapAfterRaw.sessions.filter((s) => s.projectId === "raw-proj").length, 2)
 
         const rawIdleSpawn = await fetchHttp(`${running.url}/api/sessions/raw-proj/send`, {
           method: "POST",
@@ -2943,6 +2944,343 @@ describe('Raw VT100 PTY input mode and clamped resize (spec/core/session.md, "St
         })
         assert.strictEqual(normalResize.status, 200)
         assert.deepStrictEqual(normalResize.json, { ok: true, cols: 132, rows: 42 })
+      } finally {
+        await running.close()
+      }
+    })
+  })
+})
+
+describe('Vibe Coordinator master session, brain failover, chat handoff, discovery filtering, and live chats.update SSE (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  it.live("exposes repo-agnostic Vibe Coordinator, persists brain switches with SSE & transcript handoff, resolves auto quota fallback, and hands off discovered chats", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-coord-"))
+    const dataDir = joinPath(root, "data")
+    const fakeHome = joinPath(root, "home")
+    const binDir = joinPath(root, "bin")
+    const repoDir = joinPath(root, "sample-repo")
+    const sshConfigPath = joinPath(fakeHome, ".ssh", "config")
+    const agId = "33333333-4444-5555-6666-777777777777"
+    const agTranscript = joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs", "transcript.jsonl")
+
+    try Effect.try(() => {
+      makeDir(repoDir)
+      makeDir(joinPath(fakeHome, ".ssh"))
+      makeDir(joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs"))
+      makeDir(binDir)
+      writeTestFile(
+        sshConfigPath,
+        ["Host gpu-box", "  HostName 198.51.100.42", "  User ops", "  Port 2222", ""].join("\n"),
+      )
+      writeTestFile(
+        agTranscript,
+        [
+          JSON.stringify({
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>Investigate auth webhook timeout sk-live-secret-999999999</USER_REQUEST>",
+            created_at: "2026-12-02T16:00:00Z",
+          }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            content: "Found timeout at 5s and prepared retry backoff plan.",
+            created_at: "2026-12-02T16:01:00Z",
+          }),
+        ].join("\n") + "\n",
+      )
+      writeExecutableScript(
+        joinPath(binDir, "mock-claude"),
+        [
+          `#!${nodeExecPath()}`,
+          "process.stdout.write('CLAUDE_COORDINATOR_READY\\n');",
+          "process.stdin.on('data', (chunk) => {",
+          "  process.stdout.write('CLAUDE_GOT:' + chunk.toString('utf8') + '\\n');",
+          "});",
+        ].join("\n"),
+      )
+      writeExecutableScript(
+        joinPath(binDir, "mock-codex"),
+        [
+          `#!${nodeExecPath()}`,
+          "process.stdout.write('CODEX_COORDINATOR_READY\\n');",
+          "process.stdin.on('data', (chunk) => {",
+          "  process.stdout.write('CODEX_GOT:' + chunk.toString('utf8') + '\\n');",
+          "});",
+        ].join("\n"),
+      )
+    })
+
+    try Effect.tryPromise(async () => {
+      const running = await startDaemonServer({
+        dataDir,
+        host: "127.0.0.1",
+        port: 0,
+        homeDir: fakeHome,
+        sshConfigPath,
+        claudeBinary: joinPath(binDir, "mock-claude"),
+        codexBinary: joinPath(binDir, "mock-codex"),
+        coordinatorUsePty: false,
+        harnessesOverride: [
+          { id: "claude", available: true, path: joinPath(binDir, "mock-claude") },
+          { id: "codex", available: true, path: joinPath(binDir, "mock-codex") },
+          { id: "shell", available: true, path: "/bin/sh" },
+        ],
+      })
+      try {
+        await running.daemon.registerProject({ id: "sample", name: "Sample", rootPath: repoDir, harness: "shell" })
+        await running.daemon.registerNode({
+          id: "gpu-box",
+          name: "GPU Box",
+          kind: "LinuxVps",
+          endpoint: "ssh://gpu-box",
+          capabilities: ["codex", "shell"],
+        })
+
+        const snapRes = await fetchHttp(`${running.url}/api/snapshot`)
+        assert.strictEqual(snapRes.status, 200)
+        const snap = snapRes.json as {
+          readonly coordinator: {
+            readonly sessionId: string
+            readonly brain: string
+            readonly activeHarness: string
+            readonly availableHarnesses: readonly string[]
+          }
+          readonly projects: readonly { readonly id: string }[]
+          readonly sessions: readonly { readonly id: string; readonly projectId: string; readonly branch: string }[]
+        }
+        assert.deepStrictEqual(snap.coordinator, {
+          sessionId: "vibe-coordinator",
+          brain: "auto",
+          activeHarness: "claude",
+          availableHarnesses: ["claude", "codex", "shell"],
+        })
+        assert.strictEqual(snap.projects.some((p) => p.id === "vibe-coordinator"), false)
+        const coordInSnap = snap.sessions.find((s) => s.id === "vibe-coordinator")
+        assert.strictEqual(coordInSnap?.projectId, "vibe-coordinator")
+        assert.strictEqual(coordInSnap?.branch, "coordinator")
+
+        const wtReject = await fetchHttp(`${running.url}/api/worktrees`, {
+          method: "POST",
+          body: { projectId: "vibe-coordinator", branch: "feat/nope" },
+        })
+        assert.strictEqual(wtReject.status, 400)
+        assert.strictEqual((wtReject.json as { readonly code?: string }).code, "COORDINATOR_NOT_A_REPO")
+
+        const getCoord = await fetchHttp(`${running.url}/api/coordinator`)
+        assert.strictEqual(getCoord.status, 200)
+        const coordBody = getCoord.json as {
+          readonly ok: boolean
+          readonly brain: string
+          readonly activeHarness: string
+          readonly availableHarnesses: readonly string[]
+          readonly session: { readonly id: string; readonly harness: string }
+          readonly contextSummary: {
+            readonly projects: number
+            readonly activeSessions: number
+            readonly onlineNodes: number
+            readonly sshHosts: number
+            readonly discoveredChats: number
+            readonly posture: string
+          }
+        }
+        assert.strictEqual(coordBody.ok, true)
+        assert.strictEqual(coordBody.brain, "auto")
+        assert.strictEqual(coordBody.activeHarness, "claude")
+        assert.strictEqual(coordBody.session.id, "vibe-coordinator")
+        assert.strictEqual(coordBody.contextSummary.projects, 1)
+        assert.strictEqual(coordBody.contextSummary.sshHosts, 1)
+        assert.strictEqual(coordBody.contextSummary.discoveredChats, 1)
+        assert.strictEqual(coordBody.contextSummary.posture, "supervised")
+
+        const badBrain = await fetchHttp(`${running.url}/api/coordinator/brain`, {
+          method: "PUT",
+          body: { brain: "gpt-99" },
+        })
+        assert.strictEqual(badBrain.status, 400)
+        assert.strictEqual((badBrain.json as { readonly code?: string }).code, "INVALID_BRAIN")
+
+        const sendRes = await fetchHttp(`${running.url}/api/coordinator/send`, {
+          method: "POST",
+          body: { text: "Check all workspace statuses", mode: "steer" },
+        })
+        assert.strictEqual(sendRes.status, 200)
+        assert.strictEqual((sendRes.json as { readonly ok: boolean; readonly sent: boolean }).ok, true)
+        await waitForCondition(async () => {
+          const cap = await running.daemon.captureSession("vibe-coordinator")
+          return (
+            cap.text.includes("CLAUDE_GOT:") &&
+            cap.text.includes("Vibe Coordinator") &&
+            cap.text.includes("Check all workspace statuses")
+          )
+        })
+
+        const mentionRes = await fetchHttp(`${running.url}/api/coordinator/send`, {
+          method: "POST",
+          body: { text: "@gpu-box:codex run quick benchmark", mode: "steer" },
+        })
+        assert.strictEqual(mentionRes.status, 200)
+        const mentionBody = mentionRes.json as {
+          readonly ok: boolean
+          readonly dispatchedTask?: { readonly targetNodeId: string; readonly targetHarness: string; readonly status: string }
+        }
+        assert.strictEqual(mentionBody.dispatchedTask?.targetNodeId, "gpu-box")
+        assert.strictEqual(mentionBody.dispatchedTask?.targetHarness, "codex")
+        assert.strictEqual(mentionBody.dispatchedTask?.status, "pending_approval")
+
+        const brainSse = await readSseUntil(`${running.url}/api/events`, "event: coordinator.update", {
+          onConnected: async () => {
+            const switchRes = await fetchHttp(`${running.url}/api/coordinator/brain`, {
+              method: "PUT",
+              body: { brain: "codex" },
+            })
+            assert.strictEqual(switchRes.status, 200)
+            const switched = switchRes.json as { readonly brain: string; readonly activeHarness: string }
+            assert.strictEqual(switched.brain, "codex")
+            assert.strictEqual(switched.activeHarness, "codex")
+          },
+          timeoutMs: 5000,
+        })
+        assert.strictEqual(brainSse.status, 200)
+        assert.strictEqual(brainSse.log.includes('"brain":"codex"'), true)
+        assert.strictEqual(brainSse.log.includes('"activeHarness":"codex"'), true)
+
+        await waitForCondition(async () => {
+          const cap = await running.daemon.captureSession("vibe-coordinator")
+          return cap.text.includes("CODEX_COORDINATOR_READY") && cap.text.includes("CODEX_GOT:")
+        })
+
+        const cfgRes = await fetchHttp(`${running.url}/api/config`)
+        assert.strictEqual(cfgRes.status, 200)
+        assert.strictEqual((cfgRes.json as { readonly config: { readonly coordinator: { readonly brain: string } } }).config.coordinator.brain, "codex")
+
+        const parsedLua = parseInitLua('vibemux.setup { coordinator = { brain = "claude" } }\n')
+        assert.strictEqual(parsedLua.coordinator?.brain, "claude")
+
+        await running.daemon.registerAccount({ id: "claude-main", provider: "claude", cap5h: 100, capWeekly: 500 })
+        await running.daemon.markAccountRateLimited("claude-main", 600, "5h")
+        const autoFallback = await fetchHttp(`${running.url}/api/coordinator/brain`, {
+          method: "PUT",
+          body: { brain: "auto" },
+        })
+        assert.strictEqual(autoFallback.status, 200)
+        assert.strictEqual((autoFallback.json as { readonly activeHarness: string }).activeHarness, "codex")
+
+        await running.daemon.registerAccount({ id: "codex-main", provider: "codex", cap5h: 100, capWeekly: 500 })
+        await running.daemon.markAccountRateLimited("codex-main", 600, "5h")
+        const shellFallback = await fetchHttp(`${running.url}/api/coordinator`)
+        assert.strictEqual(shellFallback.status, 200)
+        assert.strictEqual((shellFallback.json as { readonly activeHarness: string }).activeHarness, "shell")
+
+        const handoffBadSrc = await fetchHttp(`${running.url}/api/chats/discovered/bogus/${agId}/handoff`, {
+          method: "POST",
+          body: {},
+        })
+        assert.strictEqual(handoffBadSrc.status, 400)
+        assert.strictEqual((handoffBadSrc.json as { readonly code?: string }).code, "INVALID_SOURCE")
+
+        const handoffMissing = await fetchHttp(`${running.url}/api/chats/discovered/antigravity/missing-chat-id/handoff`, {
+          method: "POST",
+          body: {},
+        })
+        assert.strictEqual(handoffMissing.status, 404)
+
+        const handoffRes = await fetchHttp(`${running.url}/api/chats/discovered/antigravity/${agId}/handoff`, {
+          method: "POST",
+          body: { prompt: "Summarize the retry plan" },
+        })
+        assert.strictEqual(handoffRes.status, 200)
+        const handoffBody = handoffRes.json as {
+          readonly ok: boolean
+          readonly session: { readonly id: string }
+          readonly summary: { readonly id: string; readonly source: string; readonly title: string }
+        }
+        assert.strictEqual(handoffBody.ok, true)
+        assert.strictEqual(handoffBody.session.id, "vibe-coordinator")
+        assert.strictEqual(handoffBody.summary.id, agId)
+        assert.strictEqual(handoffBody.summary.source, "antigravity")
+        assert.strictEqual(handoffBody.summary.title.includes("sk-live-secret-999999999"), false)
+      } finally {
+        await running.close()
+      }
+    })
+  })
+
+  it.live("skips non-project dirs in discovery, reads 256 KB tail summaries, and emits chats.update SSE when local chat fingerprint changes", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-live-chats-"))
+    const dataDir = joinPath(root, "data")
+    const fakeHome = joinPath(root, "home")
+    const userLikeRoot = joinPath(root, "Users", "tester")
+    const badLocalDir = joinPath(userLikeRoot, ".local", "share", "node-v26.13.0", "bin")
+    const badCacheDir = joinPath(userLikeRoot, ".cache", "tool-bin")
+    const badNodeModsDir = joinPath(userLikeRoot, "real-app", "node_modules", "pkg")
+    const goodProjectDir = joinPath(userLikeRoot, "real-app")
+    const agId = "88888888-1111-2222-3333-444444444444"
+    const agTranscript = joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs", "transcript.jsonl")
+
+    try Effect.try(() => {
+      makeDir(badLocalDir)
+      makeDir(badCacheDir)
+      makeDir(badNodeModsDir)
+      makeDir(goodProjectDir)
+      makeDir(joinPath(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs"))
+      const fillerPadding = "x".repeat(90_000)
+      const initialLines = [
+        JSON.stringify({
+          type: "USER_INPUT",
+          content: `<USER_REQUEST>Use PATH=${badLocalDir} and ${badCacheDir} and ${badNodeModsDir} while editing ${goodProjectDir}/src/index.ts</USER_REQUEST>`,
+          created_at: "2026-12-02T16:10:00Z",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: `Intermediate build output: ${fillerPadding}`,
+          created_at: "2026-12-02T16:11:00Z",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: "TAIL_256KB_PREVIEW_MARKER ready for inspection.",
+          created_at: "2026-12-02T16:12:00Z",
+        }),
+      ]
+      writeTestFile(agTranscript, `${initialLines.join("\n")}\n`)
+    })
+
+    try Effect.tryPromise(async () => {
+      const discovered = await discoverLocalChats({
+        homeDir: fakeHome,
+        enrichLiveAntigravity: false,
+      })
+      const agChat = discovered.chats.find((c) => c.id === agId)
+      assert.strictEqual(Boolean(agChat), true)
+      assert.strictEqual(agChat?.projectName !== "node-v26.13.0", true)
+      assert.strictEqual(agChat?.projectName !== "bin", true)
+      assert.strictEqual(agChat?.projectName !== "pkg", true)
+      assert.strictEqual(agChat?.preview.includes("TAIL_256KB_PREVIEW_MARKER"), true)
+      assert.strictEqual((agChat?.messageCount ?? 0) >= 3, true)
+
+      const fpBefore = computeLocalChatsFingerprint(fakeHome)
+      const running = await startDaemonServer({
+        dataDir,
+        host: "127.0.0.1",
+        port: 0,
+        homeDir: fakeHome,
+        chatsWatchIntervalMs: 80,
+      })
+      try {
+        const sse = await readSseUntil(`${running.url}/api/events`, "event: chats.update", {
+          onConnected: async () => {
+            const existing = readTestFile(agTranscript)
+            const nextLine = JSON.stringify({
+              type: "PLANNER_RESPONSE",
+              content: "Live streamed update detected by fingerprint watcher!",
+              created_at: "2026-12-02T16:13:00Z",
+            })
+            writeTestFile(agTranscript, `${existing}${nextLine}\n`)
+          },
+          timeoutMs: 4000,
+        })
+        assert.strictEqual(sse.status, 200)
+        assert.strictEqual(sse.log.includes("event: chats.update"), true)
+        assert.strictEqual(sse.log.includes('"changed":true'), true)
+        const fpAfter = computeLocalChatsFingerprint(fakeHome)
+        assert.notStrictEqual(fpAfter, fpBefore)
       } finally {
         await running.close()
       }

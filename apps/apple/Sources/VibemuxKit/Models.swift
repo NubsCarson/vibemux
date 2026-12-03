@@ -433,8 +433,14 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public let recentOutput: String
     public let queuedPrompts: [QueuedPromptRecord]
 
+    public static let coordinatorSessionId = "vibe-coordinator"
+
     public var isRoot: Bool {
         parentId.isEmpty
+    }
+
+    public var isCoordinator: Bool {
+        id == Self.coordinatorSessionId || projectId == Self.coordinatorSessionId
     }
 
     public var effectiveState: SessionDisplayStatus {
@@ -792,6 +798,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
     public let connected: Bool
     public let version: String
     public let posture: SafetyPosture
+    public let coordinator: SnapshotCoordinatorInfo?
     public let daemon: DaemonRuntimeInfo
     public let projects: [ProjectRecord]
     public let sessions: [SessionRecord]
@@ -808,6 +815,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         connected: Bool,
         version: String,
         posture: SafetyPosture = .supervised,
+        coordinator: SnapshotCoordinatorInfo? = nil,
         daemon: DaemonRuntimeInfo,
         projects: [ProjectRecord],
         sessions: [SessionRecord],
@@ -823,6 +831,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         self.connected = connected
         self.version = version
         self.posture = posture
+        self.coordinator = coordinator
         self.daemon = daemon
         self.projects = projects
         self.sessions = sessions
@@ -840,6 +849,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         case connected
         case version
         case posture
+        case coordinator
         case daemon
         case projects
         case sessions
@@ -858,6 +868,7 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         self.connected = try c.decode(Bool.self, forKey: .connected)
         self.version = try c.decode(String.self, forKey: .version)
         self.posture = try c.decodeIfPresent(SafetyPosture.self, forKey: .posture) ?? .supervised
+        self.coordinator = try c.decodeIfPresent(SnapshotCoordinatorInfo.self, forKey: .coordinator)
         self.daemon = try c.decode(DaemonRuntimeInfo.self, forKey: .daemon)
         self.projects = try c.decode([ProjectRecord].self, forKey: .projects)
         self.sessions = try c.decode([SessionRecord].self, forKey: .sessions)
@@ -1874,10 +1885,28 @@ public struct DaemonConfigHook: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct DaemonCoordinatorConfig: Codable, Sendable, Hashable {
+    public var brain: CoordinatorBrain
+
+    public init(brain: CoordinatorBrain = .auto) {
+        self.brain = brain
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case brain
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.brain = try c.decodeIfPresent(CoordinatorBrain.self, forKey: .brain) ?? .auto
+    }
+}
+
 public struct DaemonUserConfig: Codable, Sendable, Hashable {
     public var voice: DaemonVoiceConfig
     public var notifications: DaemonNotificationsConfig
     public var terminal: DaemonTerminalConfig
+    public var coordinator: DaemonCoordinatorConfig
     public var keybindings: [String: String]
     public var hooks: [DaemonConfigHook]
 
@@ -1885,12 +1914,14 @@ public struct DaemonUserConfig: Codable, Sendable, Hashable {
         voice: DaemonVoiceConfig = DaemonVoiceConfig(),
         notifications: DaemonNotificationsConfig = DaemonNotificationsConfig(),
         terminal: DaemonTerminalConfig = DaemonTerminalConfig(),
+        coordinator: DaemonCoordinatorConfig = DaemonCoordinatorConfig(),
         keybindings: [String: String] = [:],
         hooks: [DaemonConfigHook] = []
     ) {
         self.voice = voice
         self.notifications = notifications
         self.terminal = terminal
+        self.coordinator = coordinator
         self.keybindings = keybindings
         self.hooks = hooks
     }
@@ -1899,6 +1930,7 @@ public struct DaemonUserConfig: Codable, Sendable, Hashable {
         case voice
         case notifications
         case terminal
+        case coordinator
         case keybindings
         case hooks
     }
@@ -1908,6 +1940,7 @@ public struct DaemonUserConfig: Codable, Sendable, Hashable {
         self.voice = try c.decodeIfPresent(DaemonVoiceConfig.self, forKey: .voice) ?? DaemonVoiceConfig()
         self.notifications = try c.decodeIfPresent(DaemonNotificationsConfig.self, forKey: .notifications) ?? DaemonNotificationsConfig()
         self.terminal = try c.decodeIfPresent(DaemonTerminalConfig.self, forKey: .terminal) ?? DaemonTerminalConfig()
+        self.coordinator = try c.decodeIfPresent(DaemonCoordinatorConfig.self, forKey: .coordinator) ?? DaemonCoordinatorConfig()
         self.keybindings = try c.decodeIfPresent([String: String].self, forKey: .keybindings) ?? [:]
         self.hooks = try c.decodeIfPresent([DaemonConfigHook].self, forKey: .hooks) ?? []
     }
@@ -2323,5 +2356,319 @@ public enum DiffReviewPromptFormatter {
         }
 
         return ([header] + bullets).joined(separator: "\n")
+    }
+}
+
+// MARK: - Wave C: Pinned Vibe Coordinator & Live Local Chat SSE DTOs
+
+public enum CoordinatorBrain: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case auto
+    case claude
+    case codex
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "Auto"
+        case .claude: "Claude"
+        case .codex: "Codex"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .auto: "sparkles"
+        case .claude: "bubble.left.and.text.bubble.right"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = CoordinatorBrain(rawValue: raw) ?? .auto
+    }
+}
+
+public enum CoordinatorSendMode: String, Codable, Sendable, CaseIterable, Hashable {
+    case steer
+    case queue
+    case raw
+}
+
+public struct SnapshotCoordinatorInfo: Codable, Sendable, Hashable {
+    public let sessionId: String
+    public let brain: CoordinatorBrain
+    public let activeHarness: HarnessId
+    public let availableHarnesses: [String]
+
+    public var badgeLabel: String {
+        switch brain {
+        case .auto:
+            "Auto · \(activeHarness.displayName)"
+        case .claude:
+            "Claude"
+        case .codex:
+            "Codex"
+        }
+    }
+
+    public init(
+        sessionId: String = SessionRecord.coordinatorSessionId,
+        brain: CoordinatorBrain = .auto,
+        activeHarness: HarnessId = .claude,
+        availableHarnesses: [String] = []
+    ) {
+        self.sessionId = sessionId
+        self.brain = brain
+        self.activeHarness = activeHarness
+        self.availableHarnesses = availableHarnesses
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId
+        case brain
+        case activeHarness
+        case availableHarnesses
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? SessionRecord.coordinatorSessionId
+        self.brain = try c.decodeIfPresent(CoordinatorBrain.self, forKey: .brain) ?? .auto
+        let rawHarness = try c.decodeIfPresent(String.self, forKey: .activeHarness)?.lowercased() ?? "shell"
+        self.activeHarness = HarnessId(rawValue: rawHarness) ?? .shell
+        self.availableHarnesses = try c.decodeIfPresent([String].self, forKey: .availableHarnesses) ?? []
+    }
+}
+
+public struct CoordinatorContextSummary: Codable, Sendable, Hashable {
+    public let projects: Int
+    public let activeSessions: Int
+    public let onlineNodes: Int
+    public let sshHosts: Int
+    public let discoveredChats: Int
+    public let posture: SafetyPosture
+
+    public init(
+        projects: Int = 0,
+        activeSessions: Int = 0,
+        onlineNodes: Int = 0,
+        sshHosts: Int = 0,
+        discoveredChats: Int = 0,
+        posture: SafetyPosture = .supervised
+    ) {
+        self.projects = projects
+        self.activeSessions = activeSessions
+        self.onlineNodes = onlineNodes
+        self.sshHosts = sshHosts
+        self.discoveredChats = discoveredChats
+        self.posture = posture
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case projects
+        case activeSessions
+        case onlineNodes
+        case sshHosts
+        case discoveredChats
+        case posture
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.projects = try c.decodeIfPresent(Int.self, forKey: .projects) ?? 0
+        self.activeSessions = try c.decodeIfPresent(Int.self, forKey: .activeSessions) ?? 0
+        self.onlineNodes = try c.decodeIfPresent(Int.self, forKey: .onlineNodes) ?? 0
+        self.sshHosts = try c.decodeIfPresent(Int.self, forKey: .sshHosts) ?? 0
+        self.discoveredChats = try c.decodeIfPresent(Int.self, forKey: .discoveredChats) ?? 0
+        self.posture = try c.decodeIfPresent(SafetyPosture.self, forKey: .posture) ?? .supervised
+    }
+}
+
+public struct CoordinatorStatusResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let session: SessionRecord
+    public let brain: CoordinatorBrain
+    public let activeHarness: HarnessId
+    public let availableHarnesses: [String]
+    public let contextSummary: CoordinatorContextSummary
+
+    public var badgeLabel: String {
+        switch brain {
+        case .auto:
+            "Auto · \(activeHarness.displayName)"
+        case .claude:
+            "Claude"
+        case .codex:
+            "Codex"
+        }
+    }
+
+    public init(
+        ok: Bool = true,
+        session: SessionRecord,
+        brain: CoordinatorBrain,
+        activeHarness: HarnessId,
+        availableHarnesses: [String],
+        contextSummary: CoordinatorContextSummary
+    ) {
+        self.ok = ok
+        self.session = session
+        self.brain = brain
+        self.activeHarness = activeHarness
+        self.availableHarnesses = availableHarnesses
+        self.contextSummary = contextSummary
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case session
+        case brain
+        case activeHarness
+        case availableHarnesses
+        case contextSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.session = try c.decode(SessionRecord.self, forKey: .session)
+        self.brain = try c.decodeIfPresent(CoordinatorBrain.self, forKey: .brain) ?? .auto
+        let rawHarness = try c.decodeIfPresent(String.self, forKey: .activeHarness)?.lowercased() ?? "shell"
+        self.activeHarness = HarnessId(rawValue: rawHarness) ?? .shell
+        self.availableHarnesses = try c.decodeIfPresent([String].self, forKey: .availableHarnesses) ?? []
+        self.contextSummary = try c.decodeIfPresent(CoordinatorContextSummary.self, forKey: .contextSummary) ?? CoordinatorContextSummary()
+    }
+}
+
+public struct CoordinatorSendResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sent: Bool
+    public let session: SessionRecord
+    public let routedToSessionId: String?
+    public let dispatchedTask: BridgeTaskRecord?
+    public let queuedPrompt: QueuedPromptRecord?
+    public let queued: Bool?
+
+    public init(
+        ok: Bool = true,
+        sent: Bool,
+        session: SessionRecord,
+        routedToSessionId: String? = nil,
+        dispatchedTask: BridgeTaskRecord? = nil,
+        queuedPrompt: QueuedPromptRecord? = nil,
+        queued: Bool? = nil
+    ) {
+        self.ok = ok
+        self.sent = sent
+        self.session = session
+        self.routedToSessionId = routedToSessionId
+        self.dispatchedTask = dispatchedTask
+        self.queuedPrompt = queuedPrompt
+        self.queued = queued
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case sent
+        case session
+        case routedToSessionId
+        case dispatchedTask
+        case queuedPrompt
+        case queued
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sent = try c.decode(Bool.self, forKey: .sent)
+        self.session = try c.decode(SessionRecord.self, forKey: .session)
+        self.routedToSessionId = try c.decodeIfPresent(String.self, forKey: .routedToSessionId)
+        self.dispatchedTask = try c.decodeIfPresent(BridgeTaskRecord.self, forKey: .dispatchedTask)
+        self.queuedPrompt = try c.decodeIfPresent(QueuedPromptRecord.self, forKey: .queuedPrompt)
+        self.queued = try c.decodeIfPresent(Bool.self, forKey: .queued)
+    }
+}
+
+public struct HandoffDiscoveredChatResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let session: SessionRecord
+    public let summary: DiscoveredChatSummary
+
+    public init(ok: Bool = true, session: SessionRecord, summary: DiscoveredChatSummary) {
+        self.ok = ok
+        self.session = session
+        self.summary = summary
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case session
+        case summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.session = try c.decode(SessionRecord.self, forKey: .session)
+        self.summary = try c.decode(DiscoveredChatSummary.self, forKey: .summary)
+    }
+}
+
+public struct ChatsUpdateEvent: Codable, Sendable, Hashable {
+    public let scannedAt: Double
+    public let changed: Bool
+
+    public init(scannedAt: Double, changed: Bool = true) {
+        self.scannedAt = scannedAt
+        self.changed = changed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scannedAt
+        case changed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scannedAt = try c.decodeIfPresent(Double.self, forKey: .scannedAt) ?? 0
+        self.changed = try c.decodeIfPresent(Bool.self, forKey: .changed) ?? true
+    }
+}
+
+public struct CoordinatorUpdateEvent: Codable, Sendable, Hashable {
+    public let ts: Double
+    public let sessionId: String
+    public let brain: CoordinatorBrain
+    public let activeHarness: HarnessId
+
+    public init(
+        ts: Double,
+        sessionId: String = SessionRecord.coordinatorSessionId,
+        brain: CoordinatorBrain = .auto,
+        activeHarness: HarnessId = .claude
+    ) {
+        self.ts = ts
+        self.sessionId = sessionId
+        self.brain = brain
+        self.activeHarness = activeHarness
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ts
+        case sessionId
+        case brain
+        case activeHarness
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ts = try c.decodeIfPresent(Double.self, forKey: .ts) ?? 0
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? SessionRecord.coordinatorSessionId
+        self.brain = try c.decodeIfPresent(CoordinatorBrain.self, forKey: .brain) ?? .auto
+        let rawHarness = try c.decodeIfPresent(String.self, forKey: .activeHarness)?.lowercased() ?? "shell"
+        self.activeHarness = HarnessId(rawValue: rawHarness) ?? .shell
     }
 }

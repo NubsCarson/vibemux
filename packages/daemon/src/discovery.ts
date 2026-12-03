@@ -76,12 +76,32 @@ const MAX_TITLE_CHARS = 90;
 const MAX_PREVIEW_CHARS = 180;
 const MAX_MESSAGE_CHARS = 12_000;
 const SUMMARY_HEAD_BYTES = 48 * 1024;
-const SUMMARY_TAIL_BYTES = 64 * 1024;
+const SUMMARY_TAIL_BYTES = 256 * 1024;
 const ANTIGRAVITY_PROBE_BYTES = 16 * 1024;
 const DETAIL_HEAD_BYTES = 64 * 1024;
 const DETAIL_TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_SCAN_PER_SOURCE = 60;
 const MAX_ANTIGRAVITY_SCAN = 120;
+const MAX_FINGERPRINT_AG_DIRS = 64;
+const MAX_FINGERPRINT_CLAUDE_DIRS = 16;
+const MAX_FINGERPRINT_CODEX_BRANCHES = 2;
+const MAX_FINGERPRINT_CODEX_DAYS = 3;
+const MAX_FINGERPRINT_FILES_PER_DIR = 40;
+const NON_PROJECT_DIR_SEGMENTS = [
+  "/.gemini/",
+  "/.claude/",
+  "/.codex/",
+  "/.local/",
+  "/.cache/",
+  "/node_modules/",
+  "/Library/",
+  "/opt/",
+  "/usr/",
+  "/bin/",
+  "/sbin/",
+  "/tmp/",
+  "/var/",
+] as const;
 const VALID_CHAT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const LOOPBACK_LS_ADDRESS_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/i;
 const UUID_EXTRACT_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[^0-9a-f]|$)/gi;
@@ -309,13 +329,21 @@ function readAntigravityArtifactHeading(brainDir: string): string | undefined {
   return undefined;
 }
 
+function isNonProjectDirPath(candidate: string): boolean {
+  const normalized = candidate.endsWith("/") ? candidate : `${candidate}/`;
+  for (const segment of NON_PROJECT_DIR_SEGMENTS) {
+    if (normalized.includes(segment)) return true;
+  }
+  return false;
+}
+
 function detectExistingDirFromText(text: string): string | undefined {
   const matches = text.match(LOCAL_PATH_CANDIDATE_RE);
   if (!matches) return undefined;
   const seen = new Set<string>();
   for (const rawCandidate of matches) {
     const cleaned = rawCandidate.replace(/[.,:;!?]+$/, "");
-    if (seen.has(cleaned) || cleaned.includes("/.gemini/") || cleaned.includes("/.claude/") || cleaned.includes("/.codex/")) {
+    if (seen.has(cleaned) || isNonProjectDirPath(cleaned)) {
       continue;
     }
     seen.add(cleaned);
@@ -325,7 +353,7 @@ function detectExistingDirFromText(text: string): string | undefined {
     const parentIdx = cleaned.lastIndexOf("/");
     if (parentIdx > 6) {
       const parentDir = cleaned.slice(0, parentIdx);
-      if (!seen.has(parentDir) && isRegularExistingDir(parentDir)) {
+      if (!seen.has(parentDir) && !isNonProjectDirPath(parentDir) && isRegularExistingDir(parentDir)) {
         seen.add(parentDir);
         return parentDir;
       }
@@ -1301,4 +1329,156 @@ export async function readDiscoveredChat(
     messages: capped.messages,
     truncated: capped.truncated,
   };
+}
+
+interface FingerprintAccumulator {
+  count: number;
+  maxMtime: number;
+  sumMtime: number;
+  sumSize: number;
+}
+
+function createFingerprintAccumulator(): FingerprintAccumulator {
+  return { count: 0, maxMtime: 0, sumMtime: 0, sumSize: 0 };
+}
+
+function recordFileInAccumulator(acc: FingerprintAccumulator, stat: Stats): void {
+  const mtime = Math.floor(stat.mtimeMs);
+  acc.count += 1;
+  if (mtime > acc.maxMtime) acc.maxMtime = mtime;
+  acc.sumMtime += mtime;
+  acc.sumSize += stat.size;
+}
+
+function fingerprintAntigravity(homeDir: string): string {
+  const root = join(homeDir, ".gemini", "antigravity", "brain");
+  const rootStat = safeLstat(root);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "ag:0";
+  let entries: string[];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return `ag:r:${String(Math.floor(rootStat.mtimeMs))}`;
+  }
+  const dirs: { readonly name: string; readonly mtimeMs: number }[] = [];
+  let dirMtimeSum = 0;
+  for (const name of entries) {
+    if (name === "tempmediaStorage" || !isValidDiscoveredChatId(name)) continue;
+    const dirStat = safeLstat(join(root, name));
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+    const mtimeMs = Math.floor(dirStat.mtimeMs);
+    dirMtimeSum += mtimeMs;
+    dirs.push({ name, mtimeMs });
+  }
+  if (dirs.length > MAX_FINGERPRINT_AG_DIRS) {
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+  const acc = createFingerprintAccumulator();
+  const limit = Math.min(dirs.length, MAX_FINGERPRINT_AG_DIRS);
+  for (let i = 0; i < limit; i += 1) {
+    const entry = dirs[i];
+    if (!entry) continue;
+    const transcriptPath = join(root, entry.name, ".system_generated", "logs", "transcript.jsonl");
+    const fileStat = safeLstat(transcriptPath);
+    if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+    recordFileInAccumulator(acc, fileStat);
+  }
+  return `ag:${String(Math.floor(rootStat.mtimeMs))}:${String(dirs.length)}:${String(dirMtimeSum)}:${String(acc.count)}:${String(acc.maxMtime)}:${String(acc.sumMtime)}:${String(acc.sumSize)}`;
+}
+
+function fingerprintClaude(homeDir: string): string {
+  const root = join(homeDir, ".claude", "projects");
+  const rootStat = safeLstat(root);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "cl:0";
+  let projDirs: string[];
+  try {
+    projDirs = readdirSync(root);
+  } catch {
+    return `cl:r:${String(Math.floor(rootStat.mtimeMs))}`;
+  }
+  const dirs: { readonly dirPath: string; readonly mtimeMs: number }[] = [];
+  let dirMtimeSum = 0;
+  for (const dirName of projDirs) {
+    if (isSyntheticClaudeDir(dirName)) continue;
+    const dirPath = join(root, dirName);
+    const dirStat = safeLstat(dirPath);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+    const mtimeMs = Math.floor(dirStat.mtimeMs);
+    dirMtimeSum += mtimeMs;
+    dirs.push({ dirPath, mtimeMs });
+  }
+  if (dirs.length > MAX_FINGERPRINT_CLAUDE_DIRS) {
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+  const acc = createFingerprintAccumulator();
+  const dirLimit = Math.min(dirs.length, MAX_FINGERPRINT_CLAUDE_DIRS);
+  for (let i = 0; i < dirLimit; i += 1) {
+    const dir = dirs[i];
+    if (!dir) continue;
+    let files: string[];
+    try {
+      files = readdirSync(dir.dirPath);
+    } catch {
+      continue;
+    }
+    let inspected = 0;
+    for (const fileName of files) {
+      if (inspected >= MAX_FINGERPRINT_FILES_PER_DIR) break;
+      if (!fileName.endsWith(".jsonl") || isSyntheticClaudeFile(fileName)) continue;
+      inspected += 1;
+      const fileStat = safeLstat(join(dir.dirPath, fileName));
+      if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+      recordFileInAccumulator(acc, fileStat);
+    }
+  }
+  return `cl:${String(Math.floor(rootStat.mtimeMs))}:${String(dirs.length)}:${String(dirMtimeSum)}:${String(acc.count)}:${String(acc.maxMtime)}:${String(acc.sumMtime)}:${String(acc.sumSize)}`;
+}
+
+function walkCodexFingerprint(dirPath: string, depth: number, acc: FingerprintAccumulator): void {
+  if (depth > 4) return;
+  let entries: string[];
+  try {
+    entries = readdirSync(dirPath);
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => b.localeCompare(a));
+  const subdirs: string[] = [];
+  let filesInspected = 0;
+  for (const name of entries) {
+    const full = join(dirPath, name);
+    if (name.endsWith(".jsonl")) {
+      if (filesInspected >= MAX_FINGERPRINT_FILES_PER_DIR) continue;
+      const stat = safeLstat(full);
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+      filesInspected += 1;
+      recordFileInAccumulator(acc, stat);
+      continue;
+    }
+    subdirs.push(full);
+  }
+  const branchCap = depth >= 2 ? MAX_FINGERPRINT_CODEX_DAYS : MAX_FINGERPRINT_CODEX_BRANCHES;
+  let descended = 0;
+  for (const sub of subdirs) {
+    if (descended >= branchCap) break;
+    const stat = safeLstat(sub);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    descended += 1;
+    walkCodexFingerprint(sub, depth + 1, acc);
+  }
+}
+
+function fingerprintCodex(homeDir: string): string {
+  const root = join(homeDir, ".codex", "sessions");
+  const rootStat = safeLstat(root);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "cx:0";
+  const acc = createFingerprintAccumulator();
+  walkCodexFingerprint(root, 0, acc);
+  return `cx:${String(Math.floor(rootStat.mtimeMs))}:${String(acc.count)}:${String(acc.maxMtime)}:${String(acc.sumMtime)}:${String(acc.sumSize)}`;
+}
+
+/** @throws {never} */
+export function computeLocalChatsFingerprint(homeDirOverride?: string): string {
+  const homeDir = homeDirOverride ?? homedir();
+  return `${fingerprintAntigravity(homeDir)}|${fingerprintClaude(homeDir)}|${fingerprintCodex(homeDir)}`;
 }

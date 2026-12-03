@@ -41,6 +41,9 @@ export error DaemonError {
   message: string
 }
 
+export const VIBE_COORDINATOR_ID = "vibe-coordinator"
+export type CoordinatorBrain = "auto" | "claude" | "codex"
+export type CoordinatorActiveHarness = "claude" | "codex" | "shell"
 export type SessionDisplayStatus = "idle" | "working" | "blocked" | "done" | "archived"
 export type NodeDisplayKind = "Mac" | "WindowsGpu" | "LinuxVps" | "RaspberryPi" | "DockerSwarm"
 export type BridgeTaskDisplayStatus = "pending_approval" | "queued" | "running" | "completed" | "failed" | "rejected"
@@ -265,6 +268,53 @@ export interface AuditRecord {
   readonly summary: string
 }
 
+export interface CoordinatorSnapshotInfo {
+  readonly sessionId: typeof VIBE_COORDINATOR_ID
+  readonly brain: CoordinatorBrain
+  readonly activeHarness: CoordinatorActiveHarness
+  readonly availableHarnesses: readonly CoordinatorActiveHarness[]
+}
+
+export interface CoordinatorContextSummary {
+  readonly projects: number
+  readonly activeSessions: number
+  readonly onlineNodes: number
+  readonly sshHosts: number
+  readonly discoveredChats: number
+  readonly posture: SafetyPostureId
+}
+
+export interface CoordinatorStatusResponse {
+  readonly ok: true
+  readonly session: SessionRecord
+  readonly brain: CoordinatorBrain
+  readonly activeHarness: CoordinatorActiveHarness
+  readonly availableHarnesses: readonly CoordinatorActiveHarness[]
+  readonly contextSummary: CoordinatorContextSummary
+}
+
+export interface CoordinatorSendResponse {
+  readonly ok: true
+  readonly sent: boolean
+  readonly session: SessionRecord
+  readonly routedToSessionId?: string
+  readonly dispatchedTask?: BridgeTaskRecord
+  readonly queuedPrompt?: QueuedPromptRecord
+  readonly queued?: boolean
+}
+
+export interface LocalChatsUpdateEvent {
+  readonly scannedAt: number
+  readonly changed: true
+}
+
+export interface CoordinatorUpdateEvent {
+  readonly ts: number
+  readonly sessionId: typeof VIBE_COORDINATOR_ID
+  readonly brain: CoordinatorBrain
+  readonly activeHarness: CoordinatorActiveHarness
+}
+
 export interface ControlPlaneSnapshot {
   readonly connected: true
   readonly version: string
@@ -275,6 +325,7 @@ export interface ControlPlaneSnapshot {
     readonly dataDir: string
     readonly harnesses: readonly HarnessInfo[]
   }
+  readonly coordinator: CoordinatorSnapshotInfo
   readonly projects: readonly ProjectRecord[]
   readonly sessions: readonly SessionRecord[]
   readonly accounts: readonly AccountRecord[]
@@ -400,6 +451,13 @@ export function parseRateLimitWindow(raw: unknown): RateLimitWindow | undefined 
   if (typeof raw !== "string") return undefined
   const value = raw.trim().toLowerCase()
   if (value === "5h" || value === "weekly" || value === "unknown") return value
+  return undefined
+}
+
+export function parseCoordinatorBrain(raw: unknown): CoordinatorBrain | undefined {
+  if (typeof raw !== "string") return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === "auto" || value === "claude" || value === "codex") return value
   return undefined
 }
 

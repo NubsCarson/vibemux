@@ -4,6 +4,7 @@ import SwiftUI
 public struct IOSRootView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
     @State private var busyWorktreeId: String?
     @State private var showOnboardingQRScanner = false
@@ -70,6 +71,11 @@ public struct IOSRootView: View {
         .onAppear {
             store.start()
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                store.handleAppDidBecomeActive()
+            }
+        }
     }
 
     @ViewBuilder
@@ -112,7 +118,7 @@ public struct IOSRootView: View {
                     unpairedOnboardingView
                 } else if case .offline(let reason) = store.connectionState, store.snapshot == nil {
                     OfflineEmptyStateView(store: store, reason: reason)
-                } else if store.projects.isEmpty && store.discoveredChats.isEmpty {
+                } else if store.projects.isEmpty && store.discoveredChats.isEmpty && store.coordinatorSession == nil && !store.connectionState.isOnline {
                     ContentUnavailableView {
                         Label("No Workspaces Yet", systemImage: "terminal")
                     } description: {
@@ -127,17 +133,35 @@ public struct IOSRootView: View {
                     }
                 } else {
                     List {
+                        // Section 0: Pinned Top-Level Vibe Coordinator Liquid Glass Card
+                        Section {
+                            NavigationLink(
+                                value: SessionRoute(
+                                    sessionId: SessionRecord.coordinatorSessionId,
+                                    title: "Vibe Coordinator",
+                                    subtitle: store.coordinatorBrainBadge
+                                )
+                            ) {
+                                iosCoordinatorPinnedCard
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear)
+                        }
+
                         // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
                         if !store.discoveredChats.isEmpty {
                             Section {
                                 ForEach(store.discoveredChats.prefix(15), id: \.compositeId) { chat in
                                     NavigationLink {
                                         DiscoveredChatView(store: store, chat: chat) { liveSession in
-                                            let projName = store.projects.first(where: { $0.id == liveSession.projectId })?.name ?? liveSession.projectId
+                                            let title = store.displayTitle(for: liveSession)
+                                            let subtitle = liveSession.isCoordinator
+                                                ? store.coordinatorBrainBadge
+                                                : (liveSession.branch.isEmpty ? liveSession.harness.displayName : liveSession.branch)
                                             navPath.append(SessionRoute(
                                                 sessionId: liveSession.id,
-                                                title: projName,
-                                                subtitle: liveSession.branch.isEmpty ? liveSession.harness.displayName : liveSession.branch
+                                                title: title,
+                                                subtitle: subtitle
                                             ))
                                         }
                                         .toolbar(.hidden, for: .tabBar)
@@ -441,8 +465,61 @@ public struct IOSRootView: View {
         }
     }
 
+    private var iosCoordinatorPinnedCard: some View {
+        let status = store.coordinatorSession.map { store.effectiveStatus(for: $0) } ?? .idle
+        let ctx = store.coordinatorContextSummary
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [VibemuxTheme.cyan.opacity(0.32), VibemuxTheme.violet.opacity(0.26)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 40, height: 40)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.cyan)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Vibe Coordinator")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    StatusDotView(status: status, size: 6)
+                }
+
+                HStack(spacing: 6) {
+                    Text(store.coordinatorBrainBadge)
+                        .font(.caption2.weight(.semibold).monospaced())
+                        .foregroundStyle(VibemuxTheme.cyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(VibemuxTheme.cyan.opacity(0.16), in: Capsule())
+                        .fixedSize()
+
+                    Text("\(ctx.projects) repos · \(ctx.onlineNodes) online")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme, interactive: true)
+    }
+
     private func iosDiscoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {
         let tint = VibemuxTheme.chatSourceColor(for: chat.source)
+        let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return HStack(alignment: .center, spacing: 11) {
             ZStack {
@@ -461,9 +538,14 @@ public struct IOSRootView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
+                    if isLive {
+                        Circle()
+                            .fill(VibemuxTheme.emerald)
+                            .frame(width: 6, height: 6)
+                    }
                     Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(isLive ? AnyShapeStyle(VibemuxTheme.emerald) : AnyShapeStyle(.tertiary))
                         .fixedSize()
                 }
 
@@ -1063,12 +1145,14 @@ private struct IOSSessionDetailView: View {
                     }
                     .accessibilityLabel(store.voice.isLiveVoiceActive ? "Close Live Voice" : "Open Live Voice")
 
-                    Button {
-                        PlatformHaptics.lightImpact()
-                        showDiffSheet = true
-                        Task { await store.loadDiffAndCheckpoints() }
-                    } label: {
-                        Image(systemName: "doc.text.magnifyingglass")
+                    if sessionId != SessionRecord.coordinatorSessionId {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            showDiffSheet = true
+                            Task { await store.loadDiffAndCheckpoints() }
+                        } label: {
+                            Image(systemName: "doc.text.magnifyingglass")
+                        }
                     }
 
                     Menu {
@@ -1111,7 +1195,11 @@ private struct IOSSessionDetailView: View {
                 }
             }
             .onAppear {
-                store.selectSession(sessionId)
+                if sessionId == SessionRecord.coordinatorSessionId {
+                    store.selectCoordinator()
+                } else {
+                    store.selectSession(sessionId)
+                }
             }
             .onDisappear {
                 if store.voice.isOpen {

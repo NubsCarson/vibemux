@@ -3,7 +3,14 @@ import { always } from "@antithesishq/bombadil";
 import { extract } from "@antithesishq/bombadil/browser";
 export * from "@antithesishq/bombadil/browser/defaults";
 
-const VALID_PANELS = new Set(["PanelChats", "PanelWorkspace", "PanelQuotas", "PanelWorktrees", "PanelMesh"]);
+const VALID_PANELS = new Set([
+  "PanelCoordinator",
+  "PanelChats",
+  "PanelWorkspace",
+  "PanelQuotas",
+  "PanelWorktrees",
+  "PanelMesh",
+]);
 
 const panelIsValid = extract(({ document }) => {
   const output = document.querySelector<HTMLOutputElement>('output[aria-label="Active panel"]');

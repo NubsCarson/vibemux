@@ -1664,4 +1664,371 @@ struct VibemuxKitTests {
 
         store.stop()
     }
+
+    // MARK: - Wave C: Vibe Coordinator, Brain Switcher, Handoff, Markdown & Live Chat SSE Tests
+
+    @Test("Decodes CoordinatorBrain, SnapshotCoordinatorInfo, and /api/coordinator + /brain + /send + /handoff round-trip")
+    @MainActor
+    func coordinatorContractAndHandoffRoundTrip() async throws {
+        // 1. CoordinatorBrain case-insensitive decoding & fallback
+        #expect(try JSONDecoder().decode(CoordinatorBrain.self, from: Data(#""auto""#.utf8)) == .auto)
+        #expect(try JSONDecoder().decode(CoordinatorBrain.self, from: Data(#""CLAUDE""#.utf8)) == .claude)
+        #expect(try JSONDecoder().decode(CoordinatorBrain.self, from: Data(#""codex""#.utf8)) == .codex)
+        #expect(try JSONDecoder().decode(CoordinatorBrain.self, from: Data(#""unknown""#.utf8)) == .auto)
+
+        // 2. Snapshot top-level coordinator decoding
+        let coordSnapJSON = sampleSnapshotJSON.replacingOccurrences(
+            of: #""version": "0.1.0","#,
+            with: #"""
+            "version": "0.1.0",
+            "coordinator": {
+              "sessionId": "vibe-coordinator",
+              "brain": "auto",
+              "activeHarness": "claude",
+              "availableHarnesses": ["claude", "codex", "shell"]
+            },
+            """#
+        )
+        let snapWithCoord = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(coordSnapJSON.utf8))
+        let coordInfo = try #require(snapWithCoord.coordinator)
+        #expect(coordInfo.sessionId == "vibe-coordinator")
+        #expect(coordInfo.brain == .auto)
+        #expect(coordInfo.activeHarness == .claude)
+        #expect(coordInfo.availableHarnesses == ["claude", "codex", "shell"])
+        #expect(coordInfo.badgeLabel == "Auto · Claude")
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_wave_c"),
+            sessionConfiguration: sessionConfig
+        )
+
+        let coordSessionJSON = #"""
+        {
+          "id": "vibe-coordinator",
+          "projectId": "vibe-coordinator",
+          "parentId": "",
+          "rootId": "vibe-coordinator",
+          "harness": "claude",
+          "permissionMode": "supervised",
+          "accountId": "claude-max-1",
+          "worktreePath": "/Users/nubs/.vibemux",
+          "branch": "coordinator",
+          "status": "idle",
+          "oscState": "idle",
+          "oscMessage": "",
+          "pid": 9100,
+          "alive": true,
+          "archived": false,
+          "createdAt": 1764684000000,
+          "updatedAt": 1764684050000,
+          "lineCount": 12,
+          "recentOutput": "Vibe Coordinator ready.\n",
+          "queuedPrompts": []
+        }
+        """#
+
+        // 3. GET /api/coordinator
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/coordinator")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer vbm_wave_c")
+            let body = """
+            {
+              "ok": true,
+              "session": \(coordSessionJSON),
+              "brain": "auto",
+              "activeHarness": "claude",
+              "availableHarnesses": ["claude", "codex", "shell"],
+              "contextSummary": {
+                "projects": 4,
+                "activeSessions": 5,
+                "onlineNodes": 2,
+                "sshHosts": 3,
+                "discoveredChats": 28,
+                "posture": "supervised"
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let fetched = try await client.fetchCoordinator()
+        #expect(fetched.ok == true)
+        #expect(fetched.session.isCoordinator == true)
+        #expect(fetched.brain == .auto)
+        #expect(fetched.activeHarness == .claude)
+        #expect(fetched.badgeLabel == "Auto · Claude")
+        #expect(fetched.contextSummary.projects == 4)
+        #expect(fetched.contextSummary.onlineNodes == 2)
+        #expect(fetched.contextSummary.discoveredChats == 28)
+        #expect(fetched.contextSummary.posture == .supervised)
+
+        // 4. PUT /api/coordinator/brain -> codex
+        let codexSessionJSON = coordSessionJSON.replacingOccurrences(of: #""harness": "claude""#, with: #""harness": "codex""#)
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/api/coordinator/brain")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["brain"] as? String == "codex")
+            let body = """
+            {
+              "ok": true,
+              "session": \(codexSessionJSON),
+              "brain": "codex",
+              "activeHarness": "codex",
+              "availableHarnesses": ["claude", "codex", "shell"],
+              "contextSummary": {
+                "projects": 4,
+                "activeSessions": 5,
+                "onlineNodes": 2,
+                "sshHosts": 3,
+                "discoveredChats": 28,
+                "posture": "supervised"
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let switched = try await client.setCoordinatorBrain(.codex)
+        #expect(switched.brain == .codex)
+        #expect(switched.activeHarness == .codex)
+        #expect(switched.badgeLabel == "Codex")
+        #expect(switched.session.harness == .codex)
+
+        // 5. POST /api/coordinator/send
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/coordinator/send")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["text"] as? String == "Check all dirty worktrees")
+            #expect(obj["mode"] as? String == "steer")
+            #expect(obj["submit"] as? Bool == true)
+            let body = """
+            {
+              "ok": true,
+              "sent": true,
+              "session": \(codexSessionJSON),
+              "routedToSessionId": "vibe-coordinator",
+              "queued": false
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let sent = try await client.sendCoordinator(text: "Check all dirty worktrees", mode: .steer, submit: true)
+        #expect(sent.ok == true)
+        #expect(sent.sent == true)
+        #expect(sent.routedToSessionId == "vibe-coordinator")
+
+        // 6. POST /api/chats/discovered/:source/:id/handoff
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/chats/discovered/antigravity/conv-ag-42/handoff")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["prompt"] as? String == "Finish Wave C polish")
+            let body = """
+            {
+              "ok": true,
+              "session": \(codexSessionJSON),
+              "summary": {
+                "id": "conv-ag-42",
+                "source": "antigravity",
+                "title": "Wave C Coordinator Build",
+                "preview": "Wiring live tailing and handoff",
+                "projectName": "vibemux",
+                "updatedAt": 1764684090000,
+                "messageCount": 16,
+                "resumable": false
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let handoff = try await client.handoffDiscoveredChatToCoordinator(
+            source: .antigravity,
+            id: "conv-ag-42",
+            prompt: "Finish Wave C polish"
+        )
+        #expect(handoff.ok == true)
+        #expect(handoff.session.id == "vibe-coordinator")
+        #expect(handoff.summary.source == .antigravity)
+        #expect(handoff.summary.title == "Wave C Coordinator Build")
+    }
+
+    @Test("ChatMarkdownParser splits prose and copyable fenced code blocks accurately and detects Live recency")
+    func discoveredChatMarkdownAndRecency() {
+        let message = """
+        ### Summary
+        Updated **VibemuxStore** to tail `chats.update` events.
+
+        ```swift
+        func tailChats() -> Bool {
+            return true
+        }
+        ```
+
+        Next run:
+        ```bash
+        swift test
+        ```
+        All tests green.
+        """
+
+        let segments = ChatMarkdownParser.parse(message)
+        #expect(segments.count == 5)
+        #expect(segments[0] == .prose("### Summary\nUpdated **VibemuxStore** to tail `chats.update` events."))
+        #expect(segments[1] == .codeBlock(language: "swift", code: "func tailChats() -> Bool {\n    return true\n}"))
+        #expect(segments[2] == .prose("Next run:"))
+        #expect(segments[3] == .codeBlock(language: "bash", code: "swift test"))
+        #expect(segments[4] == .prose("All tests green."))
+
+        // Gracefully handles unclosed streaming fence without losing content
+        let streaming = "Working on patch:\n```json\n{\"ok\": true}"
+        let streamingSegments = ChatMarkdownParser.parse(streaming)
+        #expect(streamingSegments.count == 2)
+        #expect(streamingSegments[0] == .prose("Working on patch:"))
+        #expect(streamingSegments[1] == .codeBlock(language: "json", code: "{\"ok\": true}"))
+
+        // Live 2-minute recency detection
+        let nowMs: Double = 1_764_684_000_000
+        #expect(ChatMarkdownParser.isRecentlyActive(updatedAtMs: nowMs - 45_000, nowMs: nowMs) == true)
+        #expect(ChatMarkdownParser.isRecentlyActive(updatedAtMs: nowMs - 119_000, nowMs: nowMs) == true)
+        #expect(ChatMarkdownParser.isRecentlyActive(updatedAtMs: nowMs - 180_000, nowMs: nowMs) == false)
+        #expect(ChatMarkdownParser.isRecentlyActive(updatedAtMs: nowMs - 600_000, runState: "RUNNING", nowMs: nowMs) == true)
+    }
+
+    @Test("Parses Wave C chats.update and coordinator.update SSE frames via SSEParser + DaemonClient.decodeSSEEvent")
+    func waveCSseFrameParsing() throws {
+        var parser = SSEParser()
+
+        #expect(parser.feedLine("event: chats.update") == nil)
+        #expect(parser.feedLine(#"data: {"scannedAt":1764684012345,"changed":true}"#) == nil)
+        let rawChatsFrame = parser.feedLine("")
+        let chatsFrame = try #require(rawChatsFrame)
+        #expect(chatsFrame.event == "chats.update")
+
+        let chatsEvent = DaemonClient.decodeSSEEvent(frame: chatsFrame)
+        #expect(chatsEvent == .chatsUpdate(ChatsUpdateEvent(scannedAt: 1764684012345, changed: true)))
+
+        #expect(parser.feedLine("event: coordinator.update") == nil)
+        #expect(parser.feedLine(#"data: {"ts":1764684099999,"sessionId":"vibe-coordinator","brain":"codex","activeHarness":"codex"}"#) == nil)
+        let rawCoordFrame = parser.feedLine("")
+        let coordFrame = try #require(rawCoordFrame)
+        #expect(coordFrame.event == "coordinator.update")
+
+        let coordEvent = DaemonClient.decodeSSEEvent(frame: coordFrame)
+        #expect(
+            coordEvent == .coordinatorUpdate(
+                CoordinatorUpdateEvent(
+                    ts: 1764684099999,
+                    sessionId: "vibe-coordinator",
+                    brain: .codex,
+                    activeHarness: .codex
+                )
+            )
+        )
+    }
+
+    @Test("CommandPaletteMatcher searches Vibe Coordinator, discovered local chats, sessions, and SSH hosts")
+    func commandPaletteDiscoveredChatsAndCoordinatorMatching() throws {
+        let chats = [
+            DiscoveredChatSummary(
+                id: "ag-1",
+                source: .antigravity,
+                title: "Liquid Glass Voice Polish",
+                preview: "Refining waveform animation",
+                cwd: "/Users/nubs/code/vibemux",
+                projectName: "vibemux",
+                updatedAt: 1764684000000,
+                messageCount: 18,
+                resumable: false,
+                deviceName: "MacBook-Pro.local"
+            ),
+            DiscoveredChatSummary(
+                id: "cl-2",
+                source: .claude,
+                title: "Bluebox Kokoro Streaming Fix",
+                preview: "Reduced TTFB to 48ms",
+                cwd: "/Users/nubs/code/bluebox",
+                projectName: "bluebox",
+                updatedAt: 1764683500000,
+                messageCount: 9,
+                resumable: true
+            ),
+            DiscoveredChatSummary(
+                id: "cx-3",
+                source: .codex,
+                title: "SSH Config Parser",
+                preview: "Supports elizavps proxy jump",
+                updatedAt: 1764683000000,
+                messageCount: 5,
+                resumable: true
+            ),
+        ]
+
+        // Matches Vibe Coordinator by name, alias, and brain badge
+        #expect(CommandPaletteMatcher.matchesCoordinator(query: "", brainBadge: "Auto · Claude") == true)
+        #expect(CommandPaletteMatcher.matchesCoordinator(query: "coord", brainBadge: "Auto · Claude") == true)
+        #expect(CommandPaletteMatcher.matchesCoordinator(query: "codex", brainBadge: "Codex") == true)
+        #expect(CommandPaletteMatcher.matchesCoordinator(query: "kokoro", brainBadge: "Auto · Claude") == false)
+
+        // Matches discovered local chats by title, source, project, preview, and device
+        #expect(CommandPaletteMatcher.filterDiscoveredChats(chats, query: "antigravity").map(\.id) == ["ag-1"])
+        #expect(CommandPaletteMatcher.filterDiscoveredChats(chats, query: "kokoro").map(\.id) == ["cl-2"])
+        #expect(CommandPaletteMatcher.filterDiscoveredChats(chats, query: "48ms").map(\.id) == ["cl-2"])
+        #expect(CommandPaletteMatcher.filterDiscoveredChats(chats, query: "MacBook-Pro").map(\.id) == ["ag-1"])
+        #expect(CommandPaletteMatcher.filterDiscoveredChats(chats, query: "codex").map(\.id) == ["cx-3"])
+
+        // Matches SSH hosts by alias, user/host, and "ssh" keyword
+        let hosts = [
+            SshHostRecord(alias: "elizavps", hostname: "198.51.100.12", user: "root", port: 22, endpoint: "ssh://elizavps"),
+            SshHostRecord(alias: "mac-studio", hostname: "100.64.0.20", user: "nubs", port: 22, endpoint: "ssh://mac-studio"),
+        ]
+        #expect(CommandPaletteMatcher.filterSshHosts(hosts, query: "eliza").map(\.alias) == ["elizavps"])
+        #expect(CommandPaletteMatcher.filterSshHosts(hosts, query: "100.64").map(\.alias) == ["mac-studio"])
+        #expect(CommandPaletteMatcher.filterSshHosts(hosts, query: "ssh").count == 2)
+
+        // Filters workspace sessions while excluding vibe-coordinator from duplicate session list
+        let snap = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
+        let coordSess = SessionRecord(
+            id: "vibe-coordinator",
+            projectId: "vibe-coordinator",
+            parentId: "",
+            rootId: "vibe-coordinator",
+            harness: .claude,
+            permissionMode: .supervised,
+            accountId: "claude-max-1",
+            worktreePath: "/Users/nubs/.vibemux",
+            branch: "coordinator",
+            status: .idle,
+            oscState: .idle,
+            oscMessage: "",
+            pid: 9999,
+            alive: true,
+            archived: false,
+            createdAt: 1764684000000,
+            updatedAt: 1764684000000,
+            lineCount: 1,
+            recentOutput: "",
+            queuedPrompts: []
+        )
+        let filteredSessions = CommandPaletteMatcher.filterSessions(
+            [coordSess] + snap.sessions,
+            projects: snap.projects,
+            query: ""
+        )
+        #expect(filteredSessions.contains(where: { $0.id == "vibe-coordinator" }) == false)
+        #expect(filteredSessions.map(\.id) == ["sess-root-1", "sess-child-codex"])
+    }
 }

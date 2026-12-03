@@ -1,8 +1,9 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { Exit, ManagedRuntime } from "effect";
 import { useSyncExternalStore } from "react";
 import {
   type AppState,
+  type CoordinatorBrain,
   type Event as AppEvent,
   Machine,
   initial as initialAppState,
@@ -19,12 +20,20 @@ import {
   type ConfigUpdateOutcome,
   type ConfigUpdateRequest,
   type ControlPlaneSnapshot,
+  type ControlPlaneSseEvent,
   type ControlPlaneTransport,
+  type CoordinatorBrainUpdateOutcome,
+  type CoordinatorBrainWire,
+  type CoordinatorHarness,
+  type CoordinatorSendOutcome,
+  type CoordinatorSendRequest,
+  type CoordinatorStatusResponse,
   DEFAULT_OFFLINE_REASON,
   DEFAULT_TTS_MODEL,
   type DiscoveredChatCounts,
   type DiscoveredChatDetail,
   type DiscoveredChatFilter,
+  type DiscoveredChatHandoffOutcome,
   type DiscoveredChatResumeOutcome,
   type DiscoveredChatSource,
   type DiscoveredChatSummary,
@@ -43,19 +52,52 @@ import {
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
+  VIBE_COORDINATOR_SESSION_ID,
   type VoiceHealthResponse,
   type VoiceTranscribeOutcome,
   createOfflineVoiceHealth,
   hasPairFragmentParam,
   isAllowedAttachmentMimeType,
+  isCoordinatorSessionRecord,
   makeDiscoveredChatKey,
   normalizeOscState,
+  parseCoordinatorSend,
   parsePairFragment,
   resolveActiveSession,
 } from "./types.ts";
 import { IDLE_VOICE_LEVELS, VoiceSessionController, extractSpokenReply } from "./voiceClient.ts";
 
 export { createHttpTransport, defaultHttpTransport };
+
+export function wireBrainToMachine(brain: CoordinatorBrainWire): CoordinatorBrain {
+  switch (brain) {
+    case "auto":
+      return "BrainAuto";
+    case "claude":
+      return "BrainClaude";
+    case "codex":
+      return "BrainCodex";
+    default: {
+      const exhaustive: never = brain;
+      return exhaustive;
+    }
+  }
+}
+
+export function machineBrainToWire(brain: CoordinatorBrain): CoordinatorBrainWire {
+  switch (brain) {
+    case "BrainAuto":
+      return "auto";
+    case "BrainClaude":
+      return "claude";
+    case "BrainCodex":
+      return "codex";
+    default: {
+      const exhaustive: never = brain;
+      return exhaustive;
+    }
+  }
+}
 
 export type AppMachineRuntime = ManagedRuntime.ManagedRuntime<Machine, unknown>;
 
@@ -146,6 +188,14 @@ export interface ControlPlaneState {
   readonly sshHosts: readonly SshHostRecord[];
   readonly sshHostsLoading: boolean;
   readonly sshHostsLoaded: boolean;
+  readonly coordinatorStatus: CoordinatorStatusResponse | null;
+  readonly coordinatorLoading: boolean;
+  readonly coordinatorLoaded: boolean;
+  readonly coordinatorError: string | null;
+  readonly coordinatorBrain: CoordinatorBrainWire;
+  readonly coordinatorActiveHarness: CoordinatorHarness;
+  readonly coordinatorAvailableHarnesses: readonly string[];
+  readonly coordinatorActive: boolean;
 }
 
 export interface VoiceStoreMethods {
@@ -217,7 +267,10 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
   readonly clearFeedback: () => void;
-  readonly loadDiscoveredChats: (source?: DiscoveredChatFilter) => Promise<void>;
+  readonly loadDiscoveredChats: (
+    source?: DiscoveredChatFilter,
+    options?: { readonly silent?: boolean },
+  ) => Promise<void>;
   readonly setDiscoveredChatFilter: (source: DiscoveredChatFilter) => void;
   readonly selectDiscoveredChat: (source: DiscoveredChatSource, id: string) => Promise<void>;
   readonly clearSelectedDiscoveredChat: () => void;
@@ -225,6 +278,24 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     chat: DiscoveredChatSummary,
     permissionMode?: PermissionMode,
   ) => Promise<DiscoveredChatResumeOutcome>;
+  readonly handoffDiscoveredChatToCoordinator: (
+    chat: DiscoveredChatSummary,
+    prompt?: string,
+  ) => Promise<DiscoveredChatHandoffOutcome>;
+  readonly setCoordinatorActive: (active: boolean) => void;
+  readonly openCoordinatorPanel: () => void;
+  readonly loadCoordinator: (options?: {
+    readonly silent?: boolean;
+  }) => Promise<CoordinatorStatusResponse | null>;
+  readonly setCoordinatorBrain: (
+    brain: CoordinatorBrainWire,
+  ) => Promise<CoordinatorBrainUpdateOutcome>;
+  readonly sendCoordinatorMessage: (
+    request: CoordinatorSendRequest,
+  ) => Promise<CoordinatorSendOutcome>;
+  readonly sendCoordinatorRawInput: (text: string) => Promise<ActionResult>;
+  readonly markBrowsingHistory: () => void;
+  readonly markFollowBottom: () => void;
   readonly loadSshHosts: () => Promise<void>;
   readonly openSshSession: (
     host: string,
@@ -417,6 +488,14 @@ function createInitialState(paired: boolean): ControlPlaneState {
     sshHosts: [],
     sshHostsLoading: false,
     sshHostsLoaded: false,
+    coordinatorStatus: null,
+    coordinatorLoading: false,
+    coordinatorLoaded: false,
+    coordinatorError: null,
+    coordinatorBrain: "auto",
+    coordinatorActiveHarness: "claude",
+    coordinatorAvailableHarnesses: [],
+    coordinatorActive: false,
   };
 }
 
@@ -490,9 +569,12 @@ function applyStreamChunkToState(
 function pickNextSessionId(snapshot: ControlPlaneSnapshot, currentId: string): string {
   if (!snapshot.connected) return currentId;
   if (snapshot.sessions.some((s) => s.id === currentId)) return currentId;
-  const fallback = snapshot.sessions.find((s) => !s.archived && s.parentId === null)
-    ?? snapshot.sessions.find((s) => !s.archived)
-    ?? snapshot.sessions[0];
+  const fallback =
+    snapshot.sessions.find((s) => !s.archived && s.parentId === null && !isCoordinatorSessionRecord(s)) ??
+    snapshot.sessions.find((s) => !s.archived && !isCoordinatorSessionRecord(s)) ??
+    snapshot.sessions.find((s) => !s.archived && s.parentId === null) ??
+    snapshot.sessions.find((s) => !s.archived) ??
+    snapshot.sessions[0];
   return fallback?.id ?? "";
 }
 
@@ -522,6 +604,12 @@ function collectActiveStreamSessionIds(state: ControlPlaneState): readonly strin
   if (state.splitOpen && state.splitSessionId && state.splitSessionId !== state.selectedSessionId) {
     ids.push(state.splitSessionId);
   }
+  if (state.coordinatorActive) {
+    const coordId = state.snapshot.connected
+      ? (state.snapshot.coordinator?.sessionId ?? VIBE_COORDINATOR_SESSION_ID)
+      : VIBE_COORDINATOR_SESSION_ID;
+    if (!ids.includes(coordId)) ids.push(coordId);
+  }
   return ids;
 }
 
@@ -533,7 +621,7 @@ interface StreamController {
 
 function createStreamController(
   transport: ControlPlaneTransport,
-  onEvent: (token: number) => void,
+  onEvent: (token: number, event: ControlPlaneSseEvent) => void,
   onChunk: (token: number, sessionId: string, chunk: StreamChunkEvent) => void,
   onAuthRejected: (token: number) => void,
 ): StreamController {
@@ -588,7 +676,7 @@ function createStreamController(
     }
     if (!eventsUnsub) {
       eventsUnsub = transport.subscribeEvents(
-        () => onEvent(token),
+        (event) => onEvent(token, event ?? "change"),
         (status) => {
           eventsUnsub = null;
           if (status === 401 || status === 403) onAuthRejected(token);
@@ -617,10 +705,12 @@ function applySnapshotToState(
     };
   }
   const validIds = new Set(snapshot.sessions.map((s) => s.id));
+  validIds.add(VIBE_COORDINATOR_SESSION_ID);
   const nextSessionId = pickNextSessionId(snapshot, state.selectedSessionId);
   const nextSplitSessionId = state.splitOpen
     ? pickSplitSessionId(snapshot, nextSessionId, state.splitSessionId)
     : "";
+  const coord = snapshot.coordinator;
   return {
     ...state,
     loading: false,
@@ -628,6 +718,9 @@ function applySnapshotToState(
     snapshotReceivedAt: now,
     snapshot,
     posture: snapshot.posture ?? state.posture,
+    coordinatorBrain: coord?.brain ?? state.coordinatorBrain,
+    coordinatorActiveHarness: coord?.activeHarness ?? state.coordinatorActiveHarness,
+    coordinatorAvailableHarnesses: coord?.availableHarnesses ?? state.coordinatorAvailableHarnesses,
     selectedSessionId: nextSessionId,
     splitSessionId: nextSplitSessionId,
     streamBuffers: pruneRecordByIds(state.streamBuffers, validIds),
@@ -681,6 +774,45 @@ async function syncConnectionOffline(
   }
   if (current.connection === "ConnConnecting" || current.connection === "ConnLive") {
     await machine.send({ type: "connectionLost" });
+  }
+}
+
+async function syncCoordinatorBrainInMachine(
+  machine: MachineDriver,
+  brain: CoordinatorBrainWire,
+): Promise<void> {
+  const target = wireBrainToMachine(brain);
+  const current = await machine.getState();
+  if (current.coordinatorBrain !== target) {
+    await machine.send({ type: "selectCoordinatorBrain", brain: target });
+  }
+}
+
+async function syncScrollBrowsingHistory(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.scrollMode === "ScrollFollowBottom") {
+    await machine.send({ type: "browseHistory" });
+  }
+}
+
+async function syncScrollFollowBottom(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.scrollMode === "ScrollBrowsingHistory") {
+    await machine.send({ type: "jumpToBottom" });
+  }
+}
+
+async function syncSplitPaneOpened(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.activePanel === "PanelWorkspace" && current.paneCount < 4) {
+    await machine.send({ type: "splitPane" });
+  }
+}
+
+async function syncSplitPaneClosed(machine: MachineDriver): Promise<void> {
+  const current = await machine.getState();
+  if (current.paneCount > 1) {
+    await machine.send({ type: "closePane" });
   }
 }
 
@@ -1034,16 +1166,30 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
         if (targetSession) {
           const prefix = options?.targetPrefix?.trim() ?? "";
           const payloadText = prefix && !transcript.startsWith("@") ? `${prefix} ${transcript}` : transcript;
+          const isCoord = isCoordinatorSessionRecord(targetSession);
           const mode: SendMode = options?.steerMode ? "immediate" : "auto";
           if (current.autoSpeakReplies) core.registerVoiceTurnForReply(targetSession.id);
-          const sent = await host.runAction(
-            `send:${targetSession.id}`,
-            `/api/sessions/${encodeURIComponent(targetSession.id)}/send`,
-            { text: payloadText, submit: true, mode },
-            mode === "immediate"
-              ? `Steered voice prompt to ${targetSession.id}`
-              : `Sent voice prompt to ${targetSession.id}`,
-          );
+          const sent = isCoord
+            ? await host.runAction(
+                `send:${targetSession.id}`,
+                "/api/coordinator/send",
+                {
+                  text: payloadText,
+                  submit: true,
+                  ...(options?.steerMode ? { mode: "steer" } : {}),
+                },
+                options?.steerMode
+                  ? "Steered voice prompt to Vibe Coordinator"
+                  : "Sent voice prompt to Vibe Coordinator",
+              )
+            : await host.runAction(
+                `send:${targetSession.id}`,
+                `/api/sessions/${encodeURIComponent(targetSession.id)}/send`,
+                { text: payloadText, submit: true, mode },
+                mode === "immediate"
+                  ? `Steered voice prompt to ${targetSession.id}`
+                  : `Sent voice prompt to ${targetSession.id}`,
+              );
           if (!sent.ok) {
             core.clearPendingReply();
             await host.machine.send({ type: "stopVoice" });
@@ -1170,41 +1316,64 @@ interface DiscoverySliceHost {
   readonly onAuthCleared: () => void;
 }
 
-type DiscoveryStoreMethods = Pick<
-  ControlPlaneStore,
-  | "loadDiscoveredChats"
-  | "setDiscoveredChatFilter"
-  | "selectDiscoveredChat"
-  | "clearSelectedDiscoveredChat"
-  | "resumeDiscoveredChat"
-  | "loadSshHosts"
-  | "openSshSession"
->;
+interface DiscoveryStoreSlice {
+  readonly methods: Pick<
+    ControlPlaneStore,
+    | "loadDiscoveredChats"
+    | "setDiscoveredChatFilter"
+    | "selectDiscoveredChat"
+    | "clearSelectedDiscoveredChat"
+    | "resumeDiscoveredChat"
+    | "handoffDiscoveredChatToCoordinator"
+    | "loadSshHosts"
+    | "openSshSession"
+  >;
+  readonly refreshSelectedDiscoveredChatSilently: () => Promise<void>;
+}
 
-function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMethods {
+function parseDiscoveredChatKeyParts(
+  key: string,
+): { readonly source: DiscoveredChatSource; readonly id: string } | null {
+  const sep = key.indexOf(":");
+  if (sep <= 0 || sep >= key.length - 1) return null;
+  const rawSource = key.slice(0, sep);
+  const id = key.slice(sep + 1);
+  if (rawSource !== "antigravity" && rawSource !== "claude" && rawSource !== "codex") return null;
+  return { source: rawSource, id };
+}
+
+function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreSlice {
   let chatsSeq = 0;
   let chatDetailSeq = 0;
   let sshHostsSeq = 0;
 
-  async function loadDiscoveredChats(source?: DiscoveredChatFilter): Promise<void> {
+  async function loadDiscoveredChats(
+    source?: DiscoveredChatFilter,
+    options?: { readonly silent?: boolean },
+  ): Promise<void> {
     if (!host.transport.fetchDiscoveredChats) return;
+    const silent = options?.silent === true;
     const token = host.getGeneration();
     const seq = ++chatsSeq;
     const activeSource = source ?? host.getState().discoveredChatFilter;
-    host.emit({
-      ...host.getState(),
-      discoveredChatFilter: activeSource,
-      discoveredChatsLoading: true,
-      discoveredChatsError: null,
-    });
+    if (!silent) {
+      host.emit({
+        ...host.getState(),
+        discoveredChatFilter: activeSource,
+        discoveredChatsLoading: true,
+        discoveredChatsError: null,
+      });
+    }
     const result = await host.transport.fetchDiscoveredChats({ limit: 40, source: activeSource });
     if (host.getGeneration() !== token || seq !== chatsSeq) return;
     if (!result) {
-      host.emit({
-        ...host.getState(),
-        discoveredChatsLoading: false,
-        discoveredChatsError: "Unable to load local chats from daemon.",
-      });
+      if (!silent) {
+        host.emit({
+          ...host.getState(),
+          discoveredChatsLoading: false,
+          discoveredChatsError: "Unable to load local chats from daemon.",
+        });
+      }
       return;
     }
     host.emit({
@@ -1218,6 +1387,25 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMeth
     });
   }
 
+  async function refreshSelectedDiscoveredChatSilently(): Promise<void> {
+    if (!host.transport.fetchDiscoveredChatDetail) return;
+    const selectedKey = host.getState().selectedDiscoveredChatKey;
+    if (!selectedKey) return;
+    const parts = parseDiscoveredChatKeyParts(selectedKey);
+    if (!parts) return;
+    const token = host.getGeneration();
+    const seq = ++chatDetailSeq;
+    const detail = await host.transport.fetchDiscoveredChatDetail(parts.source, parts.id);
+    if (host.getGeneration() !== token || seq !== chatDetailSeq || !detail) return;
+    const current = host.getState();
+    if (current.selectedDiscoveredChatKey !== selectedKey) return;
+    host.emit({
+      ...current,
+      discoveredChatDetailError: null,
+      discoveredChatDetailByKey: { ...current.discoveredChatDetailByKey, [selectedKey]: detail },
+    });
+  }
+
   async function loadSshHosts(): Promise<void> {
     if (!host.transport.fetchSshHosts) return;
     const token = host.getGeneration();
@@ -1228,7 +1416,7 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMeth
     host.emit({ ...host.getState(), sshHosts: hosts, sshHostsLoading: false, sshHostsLoaded: true });
   }
 
-  return {
+  const methods: DiscoveryStoreSlice["methods"] = {
     loadDiscoveredChats,
     setDiscoveredChatFilter: (source) => {
       const current = host.getState();
@@ -1240,10 +1428,12 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMeth
       const key = makeDiscoveredChatKey(source, id);
       const token = host.getGeneration();
       const seq = ++chatDetailSeq;
+      void syncScrollFollowBottom(host.machine);
+      const hasCached = host.getState().discoveredChatDetailByKey[key] != null;
       host.emit({
         ...host.getState(),
         selectedDiscoveredChatKey: key,
-        discoveredChatDetailLoading: Boolean(host.transport.fetchDiscoveredChatDetail),
+        discoveredChatDetailLoading: Boolean(host.transport.fetchDiscoveredChatDetail) && !hasCached,
         discoveredChatDetailError: null,
       });
       if (!host.transport.fetchDiscoveredChatDetail) return;
@@ -1310,6 +1500,37 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMeth
       await host.refresh();
       return outcome;
     },
+    handoffDiscoveredChatToCoordinator: async (chat, prompt) => {
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: `handoff-chat:${chat.source}:${chat.id}`, feedback: null });
+      const outcome: DiscoveredChatHandoffOutcome = host.transport.handoffDiscoveredChat
+        ? await host.transport.handoffDiscoveredChat(chat.source, chat.id, prompt)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: {
+            variant: outcome.offline ? "warn" : "destructive",
+            message: outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error,
+          },
+        });
+        return outcome;
+      }
+      const current = host.getState();
+      host.emit({
+        ...current,
+        busyAction: null,
+        coordinatorStatus: current.coordinatorStatus
+          ? { ...current.coordinatorStatus, session: outcome.session }
+          : current.coordinatorStatus,
+        feedback: { variant: "ok", message: `Handed off ${chat.title} to Vibe Coordinator` },
+      });
+      await host.refresh();
+      return outcome;
+    },
     loadSshHosts,
     openSshSession: async (hostAlias, openOptions) => {
       const token = host.getGeneration();
@@ -1348,6 +1569,8 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreMeth
       return outcome;
     },
   };
+
+  return { methods, refreshSelectedDiscoveredChatSilently };
 }
 
 type UtilityStoreMethods = Pick<
@@ -1728,12 +1951,315 @@ function createAttachmentsTerminalSlice(host: DiscoverySliceHost): AttachmentsTe
   };
 }
 
+type CoordinatorStoreMethods = Pick<
+  ControlPlaneStore,
+  "loadCoordinator" | "setCoordinatorBrain" | "sendCoordinatorMessage" | "sendCoordinatorRawInput"
+>;
+
+function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStoreMethods {
+  let coordSeq = 0;
+  let rawTail: Promise<ActionResult> = Promise.resolve({ ok: true });
+
+  async function loadCoordinator(options?: {
+    readonly silent?: boolean;
+  }): Promise<CoordinatorStatusResponse | null> {
+    if (!host.transport.fetchCoordinator) return host.getState().coordinatorStatus;
+    const silent = options?.silent === true;
+    const token = host.getGeneration();
+    const seq = ++coordSeq;
+    if (!silent) {
+      host.emit({ ...host.getState(), coordinatorLoading: true, coordinatorError: null });
+    }
+    const status = await host.transport.fetchCoordinator();
+    if (host.getGeneration() !== token || seq !== coordSeq) return status;
+    if (!status) {
+      if (!silent) {
+        host.emit({
+          ...host.getState(),
+          coordinatorLoading: false,
+          coordinatorError: "Unable to load Vibe Coordinator status.",
+        });
+      }
+      return null;
+    }
+    await syncCoordinatorBrainInMachine(host.machine, status.brain);
+    if (host.getGeneration() !== token || seq !== coordSeq) return status;
+    host.emit({
+      ...host.getState(),
+      coordinatorStatus: status,
+      coordinatorBrain: status.brain,
+      coordinatorActiveHarness: status.activeHarness,
+      coordinatorAvailableHarnesses: status.availableHarnesses,
+      coordinatorLoading: false,
+      coordinatorLoaded: true,
+      coordinatorError: null,
+    });
+    return status;
+  }
+
+  return {
+    loadCoordinator,
+    setCoordinatorBrain: async (brain) => {
+      const token = host.getGeneration();
+      host.emit({
+        ...host.getState(),
+        busyAction: `coordinator-brain:${brain}`,
+        coordinatorError: null,
+        feedback: null,
+      });
+      const outcome: CoordinatorBrainUpdateOutcome = host.transport.updateCoordinatorBrain
+        ? await host.transport.updateCoordinatorBrain(brain)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          coordinatorError: message,
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      await syncCoordinatorBrainInMachine(host.machine, outcome.data.brain);
+      const current = host.getState();
+      host.emit({
+        ...current,
+        busyAction: null,
+        coordinatorStatus: outcome.data,
+        coordinatorBrain: outcome.data.brain,
+        coordinatorActiveHarness: outcome.data.activeHarness,
+        coordinatorAvailableHarnesses: outcome.data.availableHarnesses,
+        coordinatorLoaded: true,
+        coordinatorError: null,
+        snapshot: current.snapshot.connected
+          ? {
+              ...current.snapshot,
+              coordinator: {
+                sessionId: outcome.data.session.id,
+                brain: outcome.data.brain,
+                activeHarness: outcome.data.activeHarness,
+                availableHarnesses: outcome.data.availableHarnesses,
+              },
+            }
+          : current.snapshot,
+        feedback: {
+          variant: "ok",
+          message: `Vibe Coordinator brain set to ${outcome.data.brain} (${outcome.data.activeHarness})`,
+        },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    sendCoordinatorMessage: async (request) => {
+      const token = host.getGeneration();
+      const isRaw = request.mode === "raw";
+      if (!isRaw) {
+        host.emit({
+          ...host.getState(),
+          busyAction: `send:${VIBE_COORDINATOR_SESSION_ID}`,
+          feedback: null,
+        });
+      }
+      let outcome: CoordinatorSendOutcome;
+      if (host.transport.sendCoordinator) {
+        outcome = await host.transport.sendCoordinator(request);
+      } else {
+        const res = await host.transport.postAction("/api/coordinator/send", {
+          text: request.text,
+          ...(request.mode ? { mode: request.mode } : {}),
+          ...(request.submit !== undefined ? { submit: request.submit } : {}),
+          ...(request.paste !== undefined ? { paste: request.paste } : {}),
+        });
+        outcome = parseCoordinatorSend(res.data ?? res, res.ok, res.status);
+      }
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      if (!isRaw) {
+        const current = host.getState();
+        host.emit({
+          ...current,
+          busyAction: null,
+          coordinatorStatus:
+            outcome.session && current.coordinatorStatus
+              ? { ...current.coordinatorStatus, session: outcome.session }
+              : current.coordinatorStatus,
+          feedback: {
+            variant: "ok",
+            message:
+              request.mode === "steer"
+                ? "Steered prompt to Vibe Coordinator"
+                : "Dispatched prompt to Vibe Coordinator",
+          },
+        });
+        await host.refresh();
+      }
+      return outcome;
+    },
+    sendCoordinatorRawInput: (text) => {
+      if (text.length === 0) return Promise.resolve({ ok: true });
+      const token = host.getGeneration();
+      const nextPromise = rawTail
+        .catch(() => ({ ok: false }))
+        .then(async (): Promise<ActionResult> => {
+          if (host.getGeneration() !== token) return { ok: false };
+          const outcome: CoordinatorSendOutcome = host.transport.sendCoordinator
+            ? await host.transport.sendCoordinator({ text, mode: "raw" })
+            : parseCoordinatorSend(
+                await host.transport.postAction("/api/coordinator/send", { text, mode: "raw" }),
+                true,
+              );
+          if (host.getGeneration() !== token) return { ok: outcome.ok };
+          if (!outcome.ok) {
+            if (outcome.status === 401 || outcome.status === 403) {
+              await handleSliceAuthRejection(host, outcome.status);
+              host.emit(
+                applyMutationFailure(host.getState(), {
+                  ok: false,
+                  ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+                  ...(outcome.code ? { code: outcome.code } : {}),
+                  ...(outcome.offline ? { offline: true } : {}),
+                  error: outcome.error,
+                }),
+              );
+            }
+            return {
+              ok: false,
+              ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+              ...(outcome.code ? { code: outcome.code } : {}),
+              ...(outcome.offline ? { offline: true } : {}),
+              error: outcome.error,
+            };
+          }
+          return { ok: true };
+        });
+      rawTail = nextPromise;
+      return nextPromise;
+    },
+  };
+}
+
 function createSuperpowersStoreSlice(
   host: DiscoverySliceHost,
-): PostureConfigStoreMethods & AttachmentsTerminalStoreMethods {
+): PostureConfigStoreMethods & AttachmentsTerminalStoreMethods & CoordinatorStoreMethods {
   return {
     ...createPostureConfigSlice(host),
     ...createAttachmentsTerminalSlice(host),
+    ...createCoordinatorStoreSlice(host),
+  };
+}
+
+interface SessionPaneSliceHost {
+  readonly machine: MachineDriver;
+  readonly streams: StreamController;
+  readonly voice: VoiceStoreSlice;
+  readonly getState: () => ControlPlaneState;
+  readonly emit: (next: ControlPlaneState) => void;
+  readonly getGeneration: () => number;
+  readonly hasListeners: () => boolean;
+  readonly loadCoordinator: ControlPlaneStore["loadCoordinator"];
+}
+
+type SessionPaneMethods = Pick<
+  ControlPlaneStore,
+  | "setCoordinatorActive"
+  | "openCoordinatorPanel"
+  | "markBrowsingHistory"
+  | "markFollowBottom"
+  | "selectSession"
+  | "openSplit"
+  | "setSplitSession"
+  | "closeSplit"
+>;
+
+function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethods {
+  const syncActiveStreams = (next: ControlPlaneState) => {
+    if (host.hasListeners()) {
+      host.streams.syncSessions(
+        host.getGeneration(),
+        next.snapshot.connected,
+        collectActiveStreamSessionIds(next),
+      );
+    }
+  };
+
+  const setCoordinatorActive = (active: boolean) => {
+    const current = host.getState();
+    if (current.coordinatorActive === active) return;
+    const next = { ...current, coordinatorActive: active };
+    host.emit(next);
+    syncActiveStreams(next);
+  };
+
+  return {
+    setCoordinatorActive,
+    openCoordinatorPanel: () => {
+      setCoordinatorActive(true);
+      void (async () => {
+        const current = await host.machine.getState();
+        if (current.activePanel !== "PanelCoordinator") {
+          await host.machine.send({ type: "selectPanel", panel: "PanelCoordinator" });
+        }
+      })();
+      if (host.getState().snapshot.connected) {
+        void host.loadCoordinator();
+      }
+    },
+    markBrowsingHistory: () => {
+      void syncScrollBrowsingHistory(host.machine);
+    },
+    markFollowBottom: () => {
+      void syncScrollFollowBottom(host.machine);
+    },
+    selectSession: (sessionId) => {
+      const current = host.getState();
+      if (current.selectedSessionId === sessionId) return;
+      host.voice.onSessionSelected(sessionId);
+      void syncScrollFollowBottom(host.machine);
+      const next = { ...current, selectedSessionId: sessionId, rollbackError: null };
+      host.emit(next);
+      syncActiveStreams(next);
+    },
+    openSplit: (sessionId) => {
+      const current = host.getState();
+      const wasOpen = current.splitOpen;
+      const targetId = pickSplitSessionId(
+        current.snapshot,
+        current.selectedSessionId,
+        sessionId ?? current.splitSessionId,
+      );
+      const next = { ...current, splitOpen: true, splitSessionId: targetId };
+      host.emit(next);
+      if (!wasOpen) void syncSplitPaneOpened(host.machine);
+      syncActiveStreams(next);
+    },
+    setSplitSession: (sessionId) => {
+      const current = host.getState();
+      if (!sessionId || (current.splitOpen && current.splitSessionId === sessionId)) return;
+      const wasOpen = current.splitOpen;
+      const next = { ...current, splitOpen: true, splitSessionId: sessionId };
+      host.emit(next);
+      if (!wasOpen) void syncSplitPaneOpened(host.machine);
+      syncActiveStreams(next);
+    },
+    closeSplit: () => {
+      const current = host.getState();
+      if (!current.splitOpen && !current.splitSessionId) return;
+      const next = { ...current, splitOpen: false, splitSessionId: "" };
+      host.emit(next);
+      void syncSplitPaneClosed(host.machine);
+      syncActiveStreams(next);
+    },
   };
 }
 
@@ -1812,8 +2338,24 @@ export function createControlPlaneStore(
 
   const streams = createStreamController(
     transport,
-    (token) => {
-      if (generation === token) void refresh();
+    (token, event) => {
+      if (generation !== token) return;
+      if (event === "chats.update") {
+        void discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true });
+        void discovery.refreshSelectedDiscoveredChatSilently();
+        if (state.coordinatorLoaded && transport.fetchCoordinator) {
+          void superpowers.loadCoordinator({ silent: true });
+        }
+        return;
+      }
+      if (event === "coordinator.update") {
+        if (transport.fetchCoordinator) {
+          void superpowers.loadCoordinator({ silent: true });
+        }
+        void refresh();
+        return;
+      }
+      void refresh();
     },
     (token, sessionId, chunk) => {
       if (generation !== token) return;
@@ -1836,6 +2378,17 @@ export function createControlPlaneStore(
     },
   );
 
+  const sessionPaneMethods = createSessionPaneMethods({
+    machine,
+    streams,
+    voice,
+    getState: () => state,
+    emit,
+    getGeneration: () => generation,
+    hasListeners: () => listeners.size > 0,
+    loadCoordinator: superpowers.loadCoordinator,
+  });
+
   async function executeRefresh(): Promise<void> {
     const token = generation;
     const seq = ++refreshSeq;
@@ -1850,6 +2403,9 @@ export function createControlPlaneStore(
       voice.onConnectionReset();
     } else {
       await syncConnectionLive(machine);
+      if (snapshot.coordinator) {
+        await syncCoordinatorBrainInMachine(machine, snapshot.coordinator.brain);
+      }
     }
     const nextState = applySnapshotToState(state, snapshot, Date.now());
     emit(nextState);
@@ -1857,13 +2413,16 @@ export function createControlPlaneStore(
     if (nextState.snapshot.connected && listeners.size > 0) {
       streams.ensureEvents(token, true, collectActiveStreamSessionIds(nextState));
       if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
-        void discovery.loadDiscoveredChats(nextState.discoveredChatFilter);
+        void discovery.methods.loadDiscoveredChats(nextState.discoveredChatFilter);
       }
       if (!nextState.sshHostsLoaded && transport.fetchSshHosts) {
-        void discovery.loadSshHosts();
+        void discovery.methods.loadSshHosts();
       }
       if (!nextState.configLoaded && transport.fetchConfig) {
         void superpowers.loadConfig();
+      }
+      if (!nextState.coordinatorLoaded && transport.fetchCoordinator) {
+        void superpowers.loadCoordinator({ silent: true });
       }
     }
   }
@@ -1890,9 +2449,10 @@ export function createControlPlaneStore(
 
   return {
     ...voice.methods,
-    ...discovery,
+    ...discovery.methods,
     ...utility,
     ...superpowers,
+    ...sessionPaneMethods,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;
       listeners.add(listener);
@@ -1916,43 +2476,6 @@ export function createControlPlaneStore(
     getSnapshot: () => state,
     getMachineState: () => machine.getState(),
     refresh,
-    selectSession: (sessionId) => {
-      if (state.selectedSessionId === sessionId) return;
-      voice.onSessionSelected(sessionId);
-      const next = { ...state, selectedSessionId: sessionId, rollbackError: null };
-      emit(next);
-      if (listeners.size > 0) {
-        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
-      }
-    },
-    openSplit: (sessionId) => {
-      const targetId = pickSplitSessionId(
-        state.snapshot,
-        state.selectedSessionId,
-        sessionId ?? state.splitSessionId,
-      );
-      const next = { ...state, splitOpen: true, splitSessionId: targetId };
-      emit(next);
-      if (listeners.size > 0) {
-        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
-      }
-    },
-    setSplitSession: (sessionId) => {
-      if (!sessionId || (state.splitOpen && state.splitSessionId === sessionId)) return;
-      const next = { ...state, splitOpen: true, splitSessionId: sessionId };
-      emit(next);
-      if (listeners.size > 0) {
-        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
-      }
-    },
-    closeSplit: () => {
-      if (!state.splitOpen && !state.splitSessionId) return;
-      const next = { ...state, splitOpen: false, splitSessionId: "" };
-      emit(next);
-      if (listeners.size > 0) {
-        streams.syncSessions(generation, next.snapshot.connected, collectActiveStreamSessionIds(next));
-      }
-    },
     runAction,
     deleteAction: async (actionKey, path, successMessage) => {
       const token = generation;

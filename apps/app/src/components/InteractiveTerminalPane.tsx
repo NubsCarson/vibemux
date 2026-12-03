@@ -10,6 +10,7 @@ import {
   resolveSessionTerminalOutput,
 } from "../controlPlaneStore.ts";
 import { readDocumentTerminalAppearance } from "../terminalTheme.ts";
+import { type ActionResult } from "../types.ts";
 
 export interface InteractiveTerminalPaneProps {
   readonly sessionId: string;
@@ -17,6 +18,7 @@ export interface InteractiveTerminalPaneProps {
   readonly alive: boolean;
   readonly fontSize?: number;
   readonly ariaLabel?: string;
+  readonly onRawInput?: (text: string) => Promise<ActionResult>;
 }
 
 function readSessionOutputSnapshot(
@@ -49,6 +51,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
   alive,
   fontSize = 13,
   ariaLabel = "Interactive VT100 terminal",
+  onRawInput,
 }: InteractiveTerminalPaneProps) {
   const dimLabelRef = useRef<HTMLSpanElement | null>(null);
 
@@ -100,7 +103,11 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
       syncDimensions();
 
       const dataDisposable = terminal.onData((data) => {
-        void store.sendRawInput(sessionId, data);
+        if (onRawInput) {
+          void onRawInput(data);
+        } else {
+          void store.sendRawInput(sessionId, data);
+        }
       });
 
       const unsubscribeStore = store.subscribe(() => {
@@ -166,7 +173,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
         terminal.dispose();
       };
     },
-    [fontSize, sessionId, store],
+    [fontSize, onRawInput, sessionId, store],
   );
 
   return (
@@ -176,7 +183,7 @@ export const InteractiveTerminalPane = memo(function InteractiveTerminalPane({
         aria-label={ariaLabel}
         className="min-h-0 flex-1 overflow-hidden px-3 py-2"
       >
-        <div ref={terminalHostRef} className="size-full min-h-48" />
+        <div ref={terminalHostRef} className="size-full min-h-48 max-w-full overflow-hidden" />
       </div>
 
       <div className="flex shrink-0 items-center justify-between border-t border-foreground/8 px-4 py-1 font-mono text-xs text-muted-foreground/70 sm:px-6">

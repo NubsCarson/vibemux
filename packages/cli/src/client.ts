@@ -2,6 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { scheduler } from "node:timers/promises";
+import type {
+  CoordinatorBrain,
+  CoordinatorSendResponse,
+  CoordinatorStatusResponse,
+  DiscoveredChatSummary,
+  SessionRecord,
+} from "@vibemux/daemon";
 import type { CommandResult } from "./runner.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -397,4 +404,56 @@ export function isProcessAlive(pid: number): boolean {
     const code = typeof error === "object" && error !== null && "code" in error ? (error as { readonly code?: unknown }).code : undefined;
     return code === "EPERM";
   }
+}
+
+export interface DaemonRequestScope {
+  readonly baseUrl?: string;
+  readonly token?: string;
+  readonly dataDir?: string;
+  readonly signal?: AbortSignal;
+}
+
+export function fetchCoordinatorStatus(options?: DaemonRequestScope): Promise<CoordinatorStatusResponse> {
+  return daemonRequest<CoordinatorStatusResponse>("GET", "/api/coordinator", options);
+}
+
+export function updateCoordinatorBrain(
+  brain: CoordinatorBrain,
+  options?: DaemonRequestScope,
+): Promise<CoordinatorStatusResponse> {
+  return daemonRequest<CoordinatorStatusResponse>("PUT", "/api/coordinator/brain", {
+    ...options,
+    body: { brain },
+  });
+}
+
+export function sendCoordinatorPrompt(
+  input: {
+    readonly text: string;
+    readonly mode?: "steer" | "queue" | "raw";
+    readonly submit?: boolean;
+    readonly paste?: boolean;
+  },
+  options?: DaemonRequestScope,
+): Promise<CoordinatorSendResponse> {
+  return daemonRequest<CoordinatorSendResponse>("POST", "/api/coordinator/send", {
+    ...options,
+    body: input,
+  });
+}
+
+export function handoffDiscoveredChatToCoordinator(
+  source: string,
+  id: string,
+  prompt?: string,
+  options?: DaemonRequestScope,
+): Promise<{ readonly ok: true; readonly session: SessionRecord; readonly summary: DiscoveredChatSummary }> {
+  return daemonRequest<{ readonly ok: true; readonly session: SessionRecord; readonly summary: DiscoveredChatSummary }>(
+    "POST",
+    `/api/chats/discovered/${encodeURIComponent(source)}/${encodeURIComponent(id)}/handoff`,
+    {
+      ...options,
+      body: prompt ? { prompt } : {},
+    },
+  );
 }

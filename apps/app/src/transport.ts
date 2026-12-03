@@ -8,10 +8,17 @@ import {
   type ConfigUpdateOutcome,
   type ConfigUpdateRequest,
   type ControlPlaneSnapshot,
+  type ControlPlaneSseEvent,
   type ControlPlaneTransport,
+  type CoordinatorBrainUpdateOutcome,
+  type CoordinatorBrainWire,
+  type CoordinatorSendOutcome,
+  type CoordinatorSendRequest,
+  type CoordinatorStatusResponse,
   DEFAULT_OFFLINE_REASON,
   type DiscoveredChatDetail,
   type DiscoveredChatFilter,
+  type DiscoveredChatHandoffOutcome,
   type DiscoveredChatResumeOutcome,
   type DiscoveredChatSource,
   type DiscoveredChatsResult,
@@ -38,7 +45,11 @@ import {
   parseChunkEvent,
   parseConfigResponse,
   parseConfigUpdate,
+  parseCoordinatorBrainUpdate,
+  parseCoordinatorSend,
+  parseCoordinatorStatus,
   parseDiscoveredChatDetail,
+  parseDiscoveredChatHandoff,
   parseDiscoveredChatResume,
   parseDiscoveredChats,
   parsePairingCreate,
@@ -832,6 +843,123 @@ async function resizeSessionHttp(
   }
 }
 
+async function handoffDiscoveredChatHttp(
+  auth: HttpAuthContext,
+  source: DiscoveredChatSource,
+  id: string,
+  prompt?: string,
+): Promise<DiscoveredChatHandoffOutcome> {
+  try {
+    const trimmedPrompt = prompt?.trim();
+    const response = await fetch(
+      `/api/chats/discovered/${encodeURIComponent(source)}/${encodeURIComponent(id)}/handoff`,
+      {
+        method: "POST",
+        headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+        body: JSON.stringify(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseDiscoveredChatHandoff(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchCoordinatorHttp(auth: HttpAuthContext): Promise<CoordinatorStatusResponse | null> {
+  try {
+    const response = await fetch("/api/coordinator", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return null;
+    }
+    if (!response.ok) return null;
+    const parsed = await readJsonSafely(response);
+    return parsed.isJson ? parseCoordinatorStatus(parsed.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function updateCoordinatorBrainHttp(
+  auth: HttpAuthContext,
+  brain: CoordinatorBrainWire,
+): Promise<CoordinatorBrainUpdateOutcome> {
+  try {
+    const response = await fetch("/api/coordinator/brain", {
+      method: "PUT",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({ brain }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseCoordinatorBrainUpdate(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function sendCoordinatorHttp(
+  auth: HttpAuthContext,
+  request: CoordinatorSendRequest,
+): Promise<CoordinatorSendOutcome> {
+  try {
+    const response = await fetch("/api/coordinator/send", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({
+        text: request.text,
+        ...(request.mode ? { mode: request.mode } : {}),
+        ...(request.submit !== undefined ? { submit: request.submit } : {}),
+        ...(request.paste !== undefined ? { paste: request.paste } : {}),
+      }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseCoordinatorSend(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
 export function createHttpTransport(): ControlPlaneTransport {
   let authToken: string | null = readStoredToken();
 
@@ -864,6 +992,11 @@ export function createHttpTransport(): ControlPlaneTransport {
       fetchDiscoveredChatDetailHttp(auth, source, id, maxMessages),
     resumeDiscoveredChat: (source, id, options) =>
       resumeDiscoveredChatHttp(auth, source, id, options),
+    handoffDiscoveredChat: (source, id, prompt) =>
+      handoffDiscoveredChatHttp(auth, source, id, prompt),
+    fetchCoordinator: () => fetchCoordinatorHttp(auth),
+    updateCoordinatorBrain: (brain) => updateCoordinatorBrainHttp(auth, brain),
+    sendCoordinator: (request) => sendCoordinatorHttp(auth, request),
     fetchSshHosts: () => fetchSshHostsHttp(auth),
     openSshSession: (request) => openSshSessionHttp(auth, request),
     fetchPosture: () => fetchPostureHttp(auth),
@@ -873,11 +1006,22 @@ export function createHttpTransport(): ControlPlaneTransport {
     uploadAttachment: (sessionId, request) => uploadAttachmentHttp(auth, sessionId, request),
     sendRawInput: (sessionId, text) => sendRawInputHttp(auth, sessionId, text),
     resizeSession: (sessionId, cols, rows) => resizeSessionHttp(auth, sessionId, cols, rows),
-    subscribeEvents(onEvent: () => void, onError?: (status?: number) => void): () => void {
+    subscribeEvents(
+      onEvent: (event?: ControlPlaneSseEvent) => void,
+      onError?: (status?: number) => void,
+    ): () => void {
       return openFetchSseStream(
         "/api/events",
         auth.buildHeaders({}),
         (event) => {
+          if (event === "chats.update") {
+            onEvent("chats.update");
+            return;
+          }
+          if (event === "coordinator.update") {
+            onEvent("coordinator.update");
+            return;
+          }
           if (
             event === "change" ||
             event === "snapshot" ||
@@ -885,7 +1029,7 @@ export function createHttpTransport(): ControlPlaneTransport {
             event === "posture.update" ||
             event === "config.update"
           ) {
-            onEvent();
+            onEvent("change");
           }
         },
         onError,

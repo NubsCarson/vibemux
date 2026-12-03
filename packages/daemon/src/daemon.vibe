@@ -37,6 +37,7 @@ import {
   type VibemuxConfigResponse,
 } from "./config.ts"
 import {
+  computeLocalChatsFingerprint,
   discoverLocalChats,
   isValidDiscoveredChatId,
   parseDiscoveredChatSource,
@@ -44,6 +45,7 @@ import {
   readDiscoveredChat,
   type DiscoverLocalChatsResult,
   type DiscoveredChatDetail,
+  type DiscoveredChatSummary,
 } from "./discovery.ts"
 import { buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
 import {
@@ -86,6 +88,7 @@ import {
 import { CorruptMachineStateError, DaemonStore } from "./store.ts"
 import {
   DaemonError,
+  VIBE_COORDINATOR_ID,
   coreBridgeStatusToDisplay,
   coreNodeKindToDisplay,
   coreProviderToId,
@@ -95,6 +98,7 @@ import {
   harnessIdToCoreKind,
   harnessIdToProviderId,
   normalizeNodeKind,
+  parseCoordinatorBrain,
   parseSafetyPostureId,
   providerIdToCore,
   providerIdToHarnessId,
@@ -103,9 +107,17 @@ import {
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
+  type CoordinatorActiveHarness,
+  type CoordinatorBrain,
+  type CoordinatorContextSummary,
+  type CoordinatorSendResponse,
+  type CoordinatorSnapshotInfo,
+  type CoordinatorStatusResponse,
+  type CoordinatorUpdateEvent,
   type DaemonChangeEvent,
   type HarnessId,
   type HarnessInfo,
+  type LocalChatsUpdateEvent,
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type McpTransportKind,
@@ -114,6 +126,7 @@ import {
   type PairingRedeemResult,
   type PermissionMode,
   type ProjectRecord,
+  type ProviderId,
   type QueuedPromptRecord,
   type SafetyPostureId,
   type SearchHit,
@@ -156,6 +169,9 @@ export interface VibemuxDaemonOptions {
   readonly claudeBinary?: string
   readonly codexBinary?: string
   readonly remoteTaskTimeoutMs?: number
+  readonly chatsWatchIntervalMs?: number
+  readonly harnessesOverride?: readonly HarnessInfo[]
+  readonly coordinatorUsePty?: boolean
 }
 
 interface SessionSpawnSpec {
@@ -188,8 +204,113 @@ interface DaemonBootState {
 }
 
 const STREAM_COALESCE_MS = 50
+const DEFAULT_CHATS_WATCH_INTERVAL_MS = 2500
 const PAIRING_TTL_MS = 5 * 60 * 1000
 const PAIRED_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const COORDINATOR_HANDOFF_MAX_CHARS = 2400
+
+function computeAvailableCoordinatorHarnesses(
+  harnesses: readonly HarnessInfo[],
+  claudeBinary?: string,
+  codexBinary?: string,
+): readonly CoordinatorActiveHarness[] {
+  const claudeAvail = Boolean(claudeBinary) || harnesses.some((h) => h.id === "claude" && h.available)
+  const codexAvail = Boolean(codexBinary) || harnesses.some((h) => h.id === "codex" && h.available)
+  return [
+    ...(claudeAvail ? (["claude"] as const) : []),
+    ...(codexAvail ? (["codex"] as const) : []),
+    "shell",
+  ]
+}
+
+function isProviderQuotaExhausted(accounts: readonly AccountRecord[], provider: ProviderId): boolean {
+  const matching = accounts.filter((acc) => acc.provider === provider)
+  if (matching.length === 0) return false
+  return matching.every(
+    (acc) => acc.disabled || acc.cooldownUntil !== null || acc.used5h >= acc.cap5h || acc.usedWeekly >= acc.capWeekly,
+  )
+}
+
+function resolveCoordinatorActiveHarness(
+  brain: CoordinatorBrain,
+  availableHarnesses: readonly CoordinatorActiveHarness[],
+  accounts: readonly AccountRecord[],
+): CoordinatorActiveHarness {
+  const claudeAvail = availableHarnesses.includes("claude")
+  const codexAvail = availableHarnesses.includes("codex")
+  if (brain === "claude") {
+    return claudeAvail ? "claude" : "shell"
+  }
+  if (brain === "codex") {
+    return codexAvail ? "codex" : "shell"
+  }
+  const claudeExhausted = isProviderQuotaExhausted(accounts, "anthropic")
+  if (claudeAvail && !claudeExhausted) return "claude"
+  const codexExhausted = isProviderQuotaExhausted(accounts, "openai")
+  if (codexAvail && !codexExhausted) return "codex"
+  return "shell"
+}
+
+function buildCoordinatorBootstrapPreamble(input: {
+  readonly dataDir: string
+  readonly brain: CoordinatorBrain
+  readonly activeHarness: CoordinatorActiveHarness
+  readonly contextSummary: CoordinatorContextSummary
+  readonly projects: readonly ProjectRecord[]
+  readonly nodes: readonly NodeRecord[]
+  readonly sshHosts: readonly SshHostRecord[]
+  readonly handoffSummary?: string
+}): string {
+  const projectLines =
+    input.projects.length > 0
+      ? input.projects
+          .slice(0, 12)
+          .map((p) => `- ${p.id} (${p.name}): ${p.rootPath} [branch: ${p.defaultBranch}]`)
+          .join("\n")
+      : "- (no git repositories registered yet)"
+  const nodeLines =
+    input.nodes.length > 0
+      ? input.nodes
+          .slice(0, 12)
+          .map((n) => `- ${n.id} (${n.name}, ${n.online ? "online" : "offline"}, caps: ${n.capabilities.join(",") || "none"})`)
+          .join("\n")
+      : "- local (online)"
+  const sshList = input.sshHosts.length > 0 ? input.sshHosts.slice(0, 12).map((h) => h.alias).join(", ") : "none"
+  const sections = [
+    `You are Vibe Coordinator, the repo-agnostic master orchestrator for Vibemux (brain=${input.brain}, activeHarness=${input.activeHarness}, root=${input.dataDir}).`,
+    "You are not tied to one git repo. Use the `vibemux` CLI (`--json`) and the 13 Vibemux MCP tools (`vibemux_status`, `vibemux_ls`, `vibemux_spawn`, `vibemux_send`, `vibemux_capture`, `vibemux_ask`, `vibemux_search`, `vibemux_quota`, `vibemux_worktrees`, `vibemux_bridge_dispatch`, `vibemux_bridge_approve`, `vibemux_diff`, `vibemux_rollback`) to inspect and coordinate across projects, sessions, mesh devices, SSH hosts, quotas, and discovered chats.",
+    `Live control-plane snapshot: projects=${String(input.contextSummary.projects)}, activeSessions=${String(input.contextSummary.activeSessions)}, onlineNodes=${String(input.contextSummary.onlineNodes)}, sshHosts=${String(input.contextSummary.sshHosts)} (${sshList}), discoveredChats=${String(input.contextSummary.discoveredChats)}, safetyPosture=${input.contextSummary.posture}.`,
+    `Workspaces:\n${projectLines}`,
+    `Mesh Nodes:\n${nodeLines}`,
+    "Human-Only Safety Posture Rule: Strictly obey the active safety posture and human approval gates. NEVER self-escalate safety posture or bypass human approvals (`PUT /api/posture` and `vibemux_bridge_approve` are strictly human-only).",
+  ]
+  if (input.handoffSummary && input.handoffSummary.trim().length > 0) {
+    sections.push(`Recent coordinator transcript handoff:\n${scrubSecrets(input.handoffSummary).trim()}`)
+  }
+  return sections.join("\n")
+}
+
+function buildDiscoveredChatHandoffPrompt(detail: DiscoveredChatDetail, extraPrompt?: string): string {
+  const { summary, messages } = detail
+  const recent = messages.slice(-8)
+  const transcriptLines = recent.map((m) => {
+    const label = m.role === "user" ? "User" : "Assistant"
+    const snippet = scrubSecrets(m.text).replace(/\s+/g, " ").trim().slice(0, 450)
+    return `${label}: ${snippet}`
+  })
+  const header = [
+    "[Discovered Chat Handoff -> Vibe Coordinator]",
+    `Source: ${summary.source} | Chat ID: ${summary.id} | Title: ${scrubSecrets(summary.title)}`,
+    `Device: ${summary.deviceName} (${summary.nodeId}) | Messages: ${String(summary.messageCount)}`,
+    ...(summary.cwd ? [`Workspace: ${summary.cwd}`] : []),
+  ]
+  const body = transcriptLines.length > 0 ? ["Recent messages:", ...transcriptLines] : [`Preview: ${scrubSecrets(summary.preview)}`]
+  const instruction =
+    extraPrompt && extraPrompt.trim().length > 0
+      ? `Next user instruction: ${scrubSecrets(extraPrompt.trim())}`
+      : "Continue assisting the user from this handed-off conversation context. Acknowledge the handoff briefly and propose the next concrete step."
+  return [...header, "", ...body, "", instruction].join("\n")
+}
 
 function safeMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
@@ -336,7 +457,7 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
   try runSyncStep(() => {
     ensureSecureDir(checkpointsDir)
   })
-  const initialHarnesses = probeHarnessesFast()
+  const initialHarnesses = options.harnessesOverride ? [...options.harnessesOverride] : probeHarnessesFast()
 
   const hadBridgeMachineState = try runSyncStep(() => store.loadMachineState("bridge") !== undefined)
   const initialQuota = try runSyncStep(() => store.loadValidatedMachineState("quota", Quota.parseState, () => Quota.initial))
@@ -451,6 +572,72 @@ effect function bootstrapDaemonEffect(options: VibemuxDaemonOptions, localNodeId
     try exit(quotaMachine.send({ type: "setCrossProviderFailover", allow: storedCross }))
   }
 
+  const sessionState = try sessionMachine.get()
+  if (!Session.projectExists(sessionState.projects, VIBE_COORDINATOR_ID)) {
+    try sendMachine(
+      sessionMachine.send({
+        type: "registerProject",
+        projectId: VIBE_COORDINATOR_ID,
+        repoPath: store.dataDir,
+        defaultBranch: "coordinator",
+        autoMerge: false,
+      }),
+      `Failed to register built-in ${VIBE_COORDINATOR_ID} session`,
+    )
+  }
+  const bootConfig = try runSyncStep(() => loadVibemuxConfig(store.dataDir))
+  const bootAvailable = computeAvailableCoordinatorHarnesses(initialHarnesses, options.claudeBinary, options.codexBinary)
+  const bootAccounts = try runSyncStep(() => store.listAccounts())
+  const bootActiveHarness = resolveCoordinatorActiveHarness(bootConfig.coordinator.brain, bootAvailable, bootAccounts)
+  const existingCoordProject = try runSyncStep(() => store.getProject(VIBE_COORDINATOR_ID))
+  const existingCoordSession = try runSyncStep(() => store.getSession(VIBE_COORDINATOR_ID))
+  const now = Date.now()
+  try runSyncStep(() => {
+    store.runInTransaction(() => {
+      if (!existingCoordProject || existingCoordProject.rootPath !== store.dataDir) {
+        store.upsertProject({
+          id: VIBE_COORDINATOR_ID,
+          name: "Vibe Coordinator",
+          rootPath: store.dataDir,
+          rootSessionId: VIBE_COORDINATOR_ID,
+          defaultBranch: "coordinator",
+          autoMerge: false,
+          createdAt: existingCoordProject?.createdAt ?? now,
+        })
+      }
+      if (!existingCoordSession) {
+        store.upsertSession({
+          id: VIBE_COORDINATOR_ID,
+          projectId: VIBE_COORDINATOR_ID,
+          parentId: "",
+          rootId: VIBE_COORDINATOR_ID,
+          harness: bootActiveHarness,
+          permissionMode: "supervised",
+          accountId: "",
+          worktreePath: store.dataDir,
+          branch: "coordinator",
+          status: "idle",
+          oscState: "idle",
+          oscMessage: "",
+          pid: null,
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+          lineCount: 0,
+        })
+      } else {
+        store.upsertSession({
+          ...existingCoordSession,
+          harness: bootActiveHarness,
+          worktreePath: store.dataDir,
+          branch: "coordinator",
+          archived: false,
+          pid: null,
+        })
+      }
+    })
+  })
+
   return {
     store,
     checkpointsDir,
@@ -485,9 +672,14 @@ export class VibemuxDaemon {
   private readonly notificationFibers = new Set<Fiber.Fiber<void, never>>()
   private readonly worktreeBackupHashes = new Map<string, string>()
   private readonly changeListeners = new Set<(event: DaemonChangeEvent) => void>()
+  private readonly chatsUpdateListeners = new Set<(event: LocalChatsUpdateEvent) => void>()
+  private readonly coordinatorUpdateListeners = new Set<(event: CoordinatorUpdateEvent) => void>()
   private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
   private harnessesCache: HarnessInfo[]
   private harnessProbeFiber: Fiber.Fiber<void, never> | null = null
+  private chatsWatcherFiber: Fiber.Fiber<void, never> | null = null
+  private lastChatsFingerprint: string | null = null
+  private coordinatorBootstrapped = false
   private readonly checkpointsDir: string
   private readonly homeDir: string | undefined
   private readonly sshConfigPath: string | undefined
@@ -495,6 +687,9 @@ export class VibemuxDaemon {
   private readonly claudeBinary: string | undefined
   private readonly codexBinary: string | undefined
   private readonly remoteTaskTimeoutMs: number | undefined
+  private readonly chatsWatchIntervalMs: number
+  private readonly coordinatorUsePty: boolean | undefined
+  private readonly hasHarnessesOverride: boolean
   private shuttingDown = false
   private lastQuotaClockMs: number
 
@@ -509,6 +704,9 @@ export class VibemuxDaemon {
     this.claudeBinary = options.claudeBinary
     this.codexBinary = options.codexBinary
     this.remoteTaskTimeoutMs = options.remoteTaskTimeoutMs
+    this.chatsWatchIntervalMs = Math.max(50, Math.floor(options.chatsWatchIntervalMs ?? DEFAULT_CHATS_WATCH_INTERVAL_MS))
+    this.coordinatorUsePty = options.coordinatorUsePty
+    this.hasHarnessesOverride = options.harnessesOverride !== undefined
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.checkpointsDir = boot.checkpointsDir
@@ -517,7 +715,9 @@ export class VibemuxDaemon {
     this.worktreeMachine = boot.worktreeMachine
     this.bridgeMachine = boot.bridgeMachine
     this.harnessesCache = boot.initialHarnesses
-    this.startBackgroundHarnessProbe()
+    if (!this.hasHarnessesOverride) {
+      this.startBackgroundHarnessProbe()
+    }
   }
 
   private startBackgroundHarnessProbe(): void {
@@ -572,6 +772,78 @@ export class VibemuxDaemon {
     return () => {
       this.changeListeners.delete(listener)
     }
+  }
+
+  subscribeChatsUpdates(listener: (event: LocalChatsUpdateEvent) => void): () => void {
+    this.chatsUpdateListeners.add(listener)
+    if (this.chatsUpdateListeners.size === 1) {
+      this.startChatsWatcher()
+    }
+    return () => {
+      this.chatsUpdateListeners.delete(listener)
+      if (this.chatsUpdateListeners.size === 0) {
+        this.stopChatsWatcher()
+      }
+    }
+  }
+
+  subscribeCoordinatorUpdates(listener: (event: CoordinatorUpdateEvent) => void): () => void {
+    this.coordinatorUpdateListeners.add(listener)
+    return () => {
+      this.coordinatorUpdateListeners.delete(listener)
+    }
+  }
+
+  private startChatsWatcher(): void {
+    if (this.chatsWatcherFiber !== null || this.shuttingDown) return
+    this.lastChatsFingerprint = computeLocalChatsFingerprint(this.homeDir)
+    const intervalMs = this.chatsWatchIntervalMs
+    this.chatsWatcherFiber = runFork(
+      Effect.forever(
+        effect {
+          try sleep(Duration.millis(intervalMs))
+          this.pollLocalChatsFingerprint()
+        },
+      ),
+    )
+  }
+
+  private stopChatsWatcher(): void {
+    this.lastChatsFingerprint = null
+    if (this.chatsWatcherFiber !== null) {
+      const fiber = this.chatsWatcherFiber
+      this.chatsWatcherFiber = null
+      runFork(Fiber.interrupt(fiber))
+    }
+  }
+
+  private pollLocalChatsFingerprint(): void {
+    if (this.shuttingDown || this.store.isClosed() || this.chatsUpdateListeners.size === 0) return
+    const nextFingerprint = computeLocalChatsFingerprint(this.homeDir)
+    if (this.lastChatsFingerprint !== null && nextFingerprint !== this.lastChatsFingerprint) {
+      this.lastChatsFingerprint = nextFingerprint
+      const payload: LocalChatsUpdateEvent = { scannedAt: Date.now(), changed: true }
+      for (const listener of this.chatsUpdateListeners) {
+        listener(payload)
+      }
+      return
+    }
+    if (this.lastChatsFingerprint === null) {
+      this.lastChatsFingerprint = nextFingerprint
+    }
+  }
+
+  private emitCoordinatorUpdate(brain: CoordinatorBrain, activeHarness: CoordinatorActiveHarness): void {
+    const payload: CoordinatorUpdateEvent = {
+      ts: Date.now(),
+      sessionId: VIBE_COORDINATOR_ID,
+      brain,
+      activeHarness,
+    }
+    for (const listener of this.coordinatorUpdateListeners) {
+      listener(payload)
+    }
+    this.emitChange("coordinator.update", VIBE_COORDINATOR_ID)
   }
 
   subscribeSessionStream(sessionId: string, listener: (event: SessionStreamEvent) => void): () => void {
@@ -807,6 +1079,32 @@ export class VibemuxDaemon {
     })
   }
 
+  private effect resolveCoordinatorInfoEffect(accounts: readonly AccountRecord[]): CoordinatorSnapshotInfo!DaemonError {
+    const cfg = try runSyncStep(() => loadVibemuxConfig(this.store.dataDir))
+    const brain = cfg.coordinator.brain
+    const availableHarnesses = computeAvailableCoordinatorHarnesses(
+      this.harnessesCache,
+      this.claudeBinary,
+      this.codexBinary,
+    )
+    const activeHarness = resolveCoordinatorActiveHarness(brain, availableHarnesses, accounts)
+    return {
+      sessionId: VIBE_COORDINATOR_ID,
+      brain,
+      activeHarness,
+      availableHarnesses,
+    }
+  }
+
+  private buildCoordinatorSpawnSpec(harness: CoordinatorActiveHarness): SessionSpawnSpec {
+    const command = harness === "claude" ? this.claudeBinary : harness === "codex" ? this.codexBinary : undefined
+    return {
+      permissionMode: "supervised",
+      ...(command !== undefined ? { command } : {}),
+      ...(this.coordinatorUsePty !== undefined ? { usePty: this.coordinatorUsePty } : {}),
+    }
+  }
+
   effect getSnapshotEffect(): ControlPlaneSnapshot!DaemonError {
     const quotaState = try this.syncQuotaClockEffect()
     const worktreeState = try this.worktreeMachine.get()
@@ -814,6 +1112,7 @@ export class VibemuxDaemon {
     const projects = try runSyncStep(() => this.store.listProjects())
     const sessions = try this.listSessionRecordsEffect()
     const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const coordinator = try this.resolveCoordinatorInfoEffect(accounts)
     const worktrees = try runSyncStep(() => this.store.listWorktrees())
     const totalUsedMb = worktrees.filter((wt) => !wt.pruned).reduce((sum, wt) => sum + wt.sizeMb, 0)
     const realFreeDiskMb = try runSyncStep(() => getRealFreeDiskMb(this.store.dataDir))
@@ -832,6 +1131,7 @@ export class VibemuxDaemon {
         dataDir: this.store.dataDir,
         harnesses: this.harnessesCache,
       },
+      coordinator,
       projects,
       sessions,
       accounts,
@@ -898,6 +1198,13 @@ export class VibemuxDaemon {
     const projectId = explicitId && explicitId.length > 0 ? explicitId : makeSlug(name, "proj")
     if (!isValidEntityId(projectId)) {
       throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid project ID: ${JSON.stringify(projectId)}` })
+    }
+    if (projectId === VIBE_COORDINATOR_ID) {
+      throw new DaemonError({
+        status: 409,
+        code: "RESERVED_PROJECT_ID",
+        message: `Project ID "${VIBE_COORDINATOR_ID}" is reserved for the built-in Vibe Coordinator`,
+      })
     }
     const rawBranch = input.defaultBranch?.trim() || "develop"
     const defaultBranch = try runSyncStep(() => assertSafeGitRef(rawBranch), 400, "INVALID_GIT_REF")
@@ -1275,6 +1582,9 @@ export class VibemuxDaemon {
     if (this.ptys.get(sessionId) !== exitingHandle) return
     this.ptys.delete(sessionId)
     this.activeOscWorkingSessions.delete(sessionId)
+    if (sessionId === VIBE_COORDINATOR_ID) {
+      this.coordinatorBootstrapped = false
+    }
     this.flushCoalescedStream(sessionId)
     const current = try runSyncStep(() => this.store.getSession(sessionId))
     if (!current) return
@@ -1341,7 +1651,12 @@ export class VibemuxDaemon {
       const account = session.accountId
         ? try this.getAccountByIdEffect(session.accountId)
         : try this.pickAccountForHarnessEffect(session.harness)
-      const spec = this.spawnSpecs.get(session.id) ?? { permissionMode: session.permissionMode }
+      const fallbackSpec: SessionSpawnSpec =
+        session.id === VIBE_COORDINATOR_ID &&
+        (session.harness === "claude" || session.harness === "codex" || session.harness === "shell")
+          ? this.buildCoordinatorSpawnSpec(session.harness)
+          : { permissionMode: session.permissionMode }
+      const spec = this.spawnSpecs.get(session.id) ?? fallbackSpec
       handle = try this.attachLivePtyEffect(session.id, session.projectId, session.harness, session.worktreePath, account, spec)
       const accepted = try this.tryReportSessionStatusEffect(session.id, "SessionWorking", "")
       if (accepted) {
@@ -1626,7 +1941,7 @@ export class VibemuxDaemon {
 
   private effect captureSessionCheckpointEffect(sessionId: string, label = "manual"): (SessionCheckpointRecord | undefined)!DaemonError {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
-    if (!session || session.worktreePath.length === 0) return undefined
+    if (!session || session.worktreePath.length === 0 || session.projectId === VIBE_COORDINATOR_ID) return undefined
     const turn = try runSyncStep(() => this.store.getNextCheckpointTurn(sessionId))
     const created = try runSyncStep(() =>
       createTurnCheckpoint({
@@ -1920,6 +2235,12 @@ export class VibemuxDaemon {
       this.store.appendAudit("config.update", "Updated daemon configuration")
     })
     this.emitChange("config.update")
+    if (Object.hasOwn(payload, "coordinator") || Object.hasOwn(payload, "initLuaRaw")) {
+      const quotaState = try this.syncQuotaClockEffect()
+      const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+      const coord = try this.resolveCoordinatorInfoEffect(accounts)
+      this.emitCoordinatorUpdate(coord.brain, coord.activeHarness)
+    }
     return updated
   }
 
@@ -2057,6 +2378,9 @@ export class VibemuxDaemon {
       try runAsyncStep(() => handle.stop())
       this.ptys.delete(sessionId)
     }
+    if (sessionId === VIBE_COORDINATOR_ID) {
+      this.coordinatorBootstrapped = false
+    }
     const isRoot = session.parentId === ""
     const targetCore: Session.SessionStatus = isRoot ? "SessionIdle" : "SessionDone"
     let nextDisplay: SessionDisplayStatus = session.status
@@ -2106,6 +2430,9 @@ export class VibemuxDaemon {
     if (handle) {
       try runAsyncStep(() => handle.stop())
       this.ptys.delete(sessionId)
+    }
+    if (sessionId === VIBE_COORDINATOR_ID) {
+      this.coordinatorBootstrapped = false
     }
     try runSyncStep(() => {
       this.store.runInTransaction(() => {
@@ -2580,6 +2907,13 @@ export class VibemuxDaemon {
     readonly branch: string
     readonly baseBranch?: string
   }): WorktreeRecord!DaemonError {
+    if (input.projectId.trim() === VIBE_COORDINATOR_ID) {
+      throw new DaemonError({
+        status: 400,
+        code: "COORDINATOR_NOT_A_REPO",
+        message: "Vibe Coordinator is repo-agnostic and cannot own git worktrees",
+      })
+    }
     const project = try runSyncStep(() => this.store.getProject(input.projectId))
     if (!project) {
       throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${input.projectId}" not found` })
@@ -3930,8 +4264,369 @@ export class VibemuxDaemon {
     }
   }
 
+  private effect ensureCoordinatorSessionRecordEffect(activeHarness: CoordinatorActiveHarness): SessionRecord!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(VIBE_COORDINATOR_ID))
+    const live = this.ptys.get(VIBE_COORDINATOR_ID)
+    const liveAlive = live ? live.isAlive() : false
+    const now = Date.now()
+    if (!existing) {
+      const pickedAccount = try this.pickAccountForHarnessEffect(activeHarness)
+      try runSyncStep(() => {
+        this.store.runInTransaction(() => {
+          if (!this.store.getProject(VIBE_COORDINATOR_ID)) {
+            this.store.upsertProject({
+              id: VIBE_COORDINATOR_ID,
+              name: "Vibe Coordinator",
+              rootPath: this.store.dataDir,
+              rootSessionId: VIBE_COORDINATOR_ID,
+              defaultBranch: "coordinator",
+              autoMerge: false,
+              createdAt: now,
+            })
+          }
+          this.store.upsertSession({
+            id: VIBE_COORDINATOR_ID,
+            projectId: VIBE_COORDINATOR_ID,
+            parentId: "",
+            rootId: VIBE_COORDINATOR_ID,
+            harness: activeHarness,
+            permissionMode: "supervised",
+            accountId: pickedAccount?.id ?? "",
+            worktreePath: this.store.dataDir,
+            branch: "coordinator",
+            status: "idle",
+            oscState: "idle",
+            oscMessage: "",
+            pid: null,
+            archived: false,
+            createdAt: now,
+            updatedAt: now,
+            lineCount: 0,
+          })
+        })
+      })
+    } else if (!liveAlive && (existing.harness !== activeHarness || existing.archived || existing.worktreePath !== this.store.dataDir)) {
+      const pickedAccount = try this.pickAccountForHarnessEffect(activeHarness)
+      try runSyncStep(() => {
+        this.store.upsertSession({
+          ...existing,
+          harness: activeHarness,
+          accountId: pickedAccount?.id ?? "",
+          worktreePath: this.store.dataDir,
+          branch: "coordinator",
+          archived: false,
+          updatedAt: now,
+        })
+      })
+    }
+    const built = try this.buildSessionRecordEffect(VIBE_COORDINATOR_ID)
+    if (!built) {
+      throw new DaemonError({ status: 500, code: "INTERNAL", message: "Vibe Coordinator session failed to initialize" })
+    }
+    return built
+  }
+
+  private effect buildCoordinatorContextSummaryEffect(): {
+    readonly contextSummary: CoordinatorContextSummary
+    readonly projects: readonly ProjectRecord[]
+    readonly nodes: readonly NodeRecord[]
+    readonly sshHosts: readonly SshHostRecord[]
+  }!DaemonError {
+    const projects = try runSyncStep(() => this.store.listProjects())
+    const sessions = try runSyncStep(() => this.store.listSessions())
+    const nodes = try runSyncStep(() => this.store.listNodes())
+    const sshHosts = try this.listSshHostsEffect()
+    const bridgeState = try this.bridgeMachine.get()
+    const discovered = try this.discoverLocalChatsEffect({ limit: 100 })
+    const contextSummary: CoordinatorContextSummary = {
+      projects: projects.length,
+      activeSessions: sessions.filter((s) => !s.archived).length,
+      onlineNodes: nodes.filter((n) => n.online).length,
+      sshHosts: sshHosts.length,
+      discoveredChats: discovered.counts.total,
+      posture: coreSafetyPostureToId(bridgeState.posture),
+    }
+    return { contextSummary, projects, nodes, sshHosts }
+  }
+
+  effect getCoordinatorEffect(): CoordinatorStatusResponse!DaemonError {
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const info = try this.resolveCoordinatorInfoEffect(accounts)
+    const session = try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+    const { contextSummary } = try this.buildCoordinatorContextSummaryEffect()
+    return {
+      ok: true,
+      session,
+      brain: info.brain,
+      activeHarness: info.activeHarness,
+      availableHarnesses: info.availableHarnesses,
+      contextSummary,
+    }
+  }
+
+  async getCoordinator(): Promise<CoordinatorStatusResponse> {
+    return runDaemonPromise(this.getCoordinatorEffect())
+  }
+
+  effect setCoordinatorBrainEffect(rawBrain: unknown): CoordinatorStatusResponse!DaemonError {
+    const parsedBrain = parseCoordinatorBrain(rawBrain)
+    if (parsedBrain === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_BRAIN",
+        message: `Unsupported coordinator brain ${JSON.stringify(rawBrain)}; expected auto, claude, or codex`,
+      })
+    }
+    try runSyncStep(() => updateVibemuxConfig(this.store.dataDir, { coordinator: { brain: parsedBrain } }))
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const info = try this.resolveCoordinatorInfoEffect(accounts)
+    const nextHarness = info.activeHarness
+    const existing = try this.ensureCoordinatorSessionRecordEffect(nextHarness)
+    const pickedAccount = try this.pickAccountForHarnessEffect(nextHarness)
+    const liveHandle = this.ptys.get(VIBE_COORDINATOR_ID)
+
+    if (liveHandle && liveHandle.isAlive() && liveHandle.harness !== nextHarness) {
+      const rawTail =
+        liveHandle.getRecentOutput(4096) || (try runSyncStep(() => this.store.getSessionOutput(VIBE_COORDINATOR_ID, 4096)))
+      const handoffSummary = scrubSecrets(rawTail).trim().slice(-COORDINATOR_HANDOFF_MAX_CHARS)
+      const { contextSummary, projects, nodes, sshHosts } = try this.buildCoordinatorContextSummaryEffect()
+      const spec = this.buildCoordinatorSpawnSpec(nextHarness)
+      this.spawnSpecs.set(VIBE_COORDINATOR_ID, spec)
+      this.restartingSessions.add(VIBE_COORDINATOR_ID)
+      const newHandle = try Effect.ensuring(
+        effect {
+          try runAsyncStep(() => liveHandle.stop(800))
+          this.ptys.delete(VIBE_COORDINATOR_ID)
+          this.coordinatorBootstrapped = false
+          return try this.attachLivePtyEffect(
+            VIBE_COORDINATOR_ID,
+            VIBE_COORDINATOR_ID,
+            nextHarness,
+            this.store.dataDir,
+            pickedAccount,
+            spec,
+          )
+        },
+        sync(() => {
+          this.restartingSessions.delete(VIBE_COORDINATOR_ID)
+        }),
+      )
+      const accepted = try this.tryReportSessionStatusEffect(VIBE_COORDINATOR_ID, "SessionWorking", "")
+      const nextDisplay: SessionDisplayStatus = accepted ? "working" : existing.status
+      const notice = `\n[vibemux] Switched Vibe Coordinator brain to ${parsedBrain} (${nextHarness})\n`
+      const chunk = try runSyncStep(() =>
+        this.store.runInTransaction(() => {
+          this.store.upsertSession({
+            ...existing,
+            harness: nextHarness,
+            accountId: pickedAccount?.id ?? "",
+            pid: newHandle.pid,
+            status: nextDisplay,
+            oscState: displayStatusToOscState(nextDisplay),
+            oscMessage: "",
+            updatedAt: Date.now(),
+          })
+          const appended = this.store.appendSessionChunk(
+            VIBE_COORDINATOR_ID,
+            VIBE_COORDINATOR_ID,
+            notice,
+            displayStatusToOscState(nextDisplay),
+          )
+          this.store.appendAudit("coordinator.brain", `Switched Vibe Coordinator brain to ${parsedBrain} (active: ${nextHarness})`)
+          return appended
+        }),
+      )
+      this.emitStream(VIBE_COORDINATOR_ID, {
+        seq: chunk.seq,
+        text: chunk.text,
+        oscState: displayStatusToOscState(nextDisplay),
+        status: nextDisplay,
+        oscMessage: "",
+      })
+      const preamble = buildCoordinatorBootstrapPreamble({
+        dataDir: this.store.dataDir,
+        brain: parsedBrain,
+        activeHarness: nextHarness,
+        contextSummary,
+        projects,
+        nodes,
+        sshHosts,
+        handoffSummary,
+      })
+      try runAsyncStep(() => newHandle.sendText(preamble, true))
+      this.coordinatorBootstrapped = true
+    } else {
+      try runSyncStep(() => {
+        this.store.runInTransaction(() => {
+          this.store.upsertSession({
+            ...existing,
+            harness: nextHarness,
+            accountId: pickedAccount?.id ?? "",
+            updatedAt: Date.now(),
+          })
+          this.store.appendAudit("coordinator.brain", `Set Vibe Coordinator brain to ${parsedBrain} (active: ${nextHarness})`)
+        })
+      })
+    }
+
+    this.emitCoordinatorUpdate(info.brain, info.activeHarness)
+    return try this.getCoordinatorEffect()
+  }
+
+  async setCoordinatorBrain(rawBrain: unknown): Promise<CoordinatorStatusResponse> {
+    return runDaemonPromise(this.setCoordinatorBrainEffect(rawBrain))
+  }
+
+  effect sendCoordinatorEffect(input: {
+    readonly text: string
+    readonly mode?: string
+    readonly submit?: boolean
+    readonly paste?: boolean
+  }): CoordinatorSendResponse!DaemonError {
+    if (typeof input.text !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_PROMPT", message: "text must be a string" })
+    }
+    const rawMode = input.mode?.trim().toLowerCase() ?? "steer"
+    if (rawMode !== "steer" && rawMode !== "queue" && rawMode !== "raw" && rawMode !== "auto" && rawMode !== "immediate") {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_SEND_MODE",
+        message: `Unsupported coordinator send mode ${JSON.stringify(input.mode)}; expected steer, queue, or raw`,
+      })
+    }
+    if (rawMode !== "raw" && input.text.trim().length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PROMPT", message: "Coordinator prompt text must not be empty" })
+    }
+
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const info = try this.resolveCoordinatorInfoEffect(accounts)
+    try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+    this.spawnSpecs.set(VIBE_COORDINATOR_ID, this.buildCoordinatorSpawnSpec(info.activeHarness))
+
+    if (rawMode === "raw") {
+      const result = try this.sendToSessionEffect(VIBE_COORDINATOR_ID, {
+        text: input.text,
+        mode: "raw",
+      })
+      const session = try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+      return { ok: true, session, ...result }
+    }
+
+    if (rawMode === "queue") {
+      const result = try this.sendToSessionEffect(VIBE_COORDINATOR_ID, {
+        text: input.text,
+        submit: input.submit ?? true,
+        paste: input.paste,
+        mode: "queue",
+      })
+      const session = try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+      return { ok: true, session, ...result }
+    }
+
+    const mappedMode = rawMode === "steer" ? "immediate" : rawMode
+    if (extractMention(input.text) !== undefined) {
+      const result = try this.sendToSessionEffect(VIBE_COORDINATOR_ID, {
+        text: input.text,
+        submit: input.submit ?? true,
+        paste: input.paste,
+        mode: mappedMode,
+      })
+      const session = try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+      return { ok: true, session, ...result }
+    }
+
+    const liveBefore = this.ptys.get(VIBE_COORDINATOR_ID)
+    const needsBootstrap = !this.coordinatorBootstrapped || !liveBefore || !liveBefore.isAlive()
+    let outboundText = input.text
+    if (needsBootstrap) {
+      const { contextSummary, projects, nodes, sshHosts } = try this.buildCoordinatorContextSummaryEffect()
+      const preamble = buildCoordinatorBootstrapPreamble({
+        dataDir: this.store.dataDir,
+        brain: info.brain,
+        activeHarness: info.activeHarness,
+        contextSummary,
+        projects,
+        nodes,
+        sshHosts,
+      })
+      outboundText = `${preamble}\n\n[User Request]\n${input.text}`
+    }
+
+    const result = try this.sendToSessionEffect(VIBE_COORDINATOR_ID, {
+      text: outboundText,
+      submit: input.submit ?? true,
+      paste: input.paste,
+      mode: mappedMode,
+    })
+    if (needsBootstrap && result.sent) {
+      this.coordinatorBootstrapped = true
+    }
+    const session = try this.ensureCoordinatorSessionRecordEffect(info.activeHarness)
+    return { ok: true, session, ...result }
+  }
+
+  async sendCoordinator(input: {
+    readonly text: string
+    readonly mode?: string
+    readonly submit?: boolean
+    readonly paste?: boolean
+  }): Promise<CoordinatorSendResponse> {
+    return runDaemonPromise(this.sendCoordinatorEffect(input))
+  }
+
+  effect handoffDiscoveredChatEffect(
+    sourceRaw: string,
+    idRaw: string,
+    extraPrompt?: string,
+  ): { readonly ok: true; readonly session: SessionRecord; readonly summary: DiscoveredChatSummary }!DaemonError {
+    const source = parseDiscoveredChatSource(sourceRaw)
+    if (source === undefined) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_SOURCE",
+        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+      })
+    }
+    const id = idRaw.trim()
+    if (!isValidDiscoveredChatId(id)) {
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+    }
+    const detail = try this.readDiscoveredChatEffect(source, id, 20)
+    const handoffPrompt = buildDiscoveredChatHandoffPrompt(detail, extraPrompt)
+    const sent = try this.sendCoordinatorEffect({ text: handoffPrompt, mode: "steer" })
+    try runSyncStep(() => {
+      this.store.appendAudit("coordinator.handoff", `Handed off ${source} chat ${id} to ${VIBE_COORDINATOR_ID}`)
+    })
+    const quotaState = try this.syncQuotaClockEffect()
+    const accounts = try this.buildAccountsSnapshotEffect(quotaState)
+    const info = try this.resolveCoordinatorInfoEffect(accounts)
+    this.emitCoordinatorUpdate(info.brain, info.activeHarness)
+    return {
+      ok: true,
+      session: sent.session,
+      summary: detail.summary,
+    }
+  }
+
+  async handoffDiscoveredChat(
+    source: string,
+    id: string,
+    extraPrompt?: string,
+  ): Promise<{ readonly ok: true; readonly session: SessionRecord; readonly summary: DiscoveredChatSummary }> {
+    return runDaemonPromise(this.handoffDiscoveredChatEffect(source, id, extraPrompt))
+  }
+
   effect shutdownEffect(): void!! {
     this.shuttingDown = true
+    this.lastChatsFingerprint = null
+    if (this.chatsWatcherFiber !== null) {
+      const fiber = this.chatsWatcherFiber
+      this.chatsWatcherFiber = null
+      try Fiber.interrupt(fiber)
+    }
     for (const controller of [...this.remoteTaskAborts]) {
       this.remoteTaskAborts.delete(controller)
       controller.abort()

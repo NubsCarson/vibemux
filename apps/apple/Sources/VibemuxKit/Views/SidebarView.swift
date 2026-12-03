@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct SidebarView: View {
     private enum SidebarItem: Hashable {
+        case coordinator
         case discoveredChat(String)
         case session(String)
     }
@@ -14,6 +15,7 @@ public struct SidebarView: View {
     }
 
     @Bindable var store: VibemuxStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredRow: FooterRow?
     @State private var showQuotasPopover = false
     @State private var showWorktreesPopover = false
@@ -30,6 +32,9 @@ public struct SidebarView: View {
                 if let chat = store.selectedDiscoveredChat {
                     return .discoveredChat(chat.compositeId)
                 }
+                if store.selectedSessionId == SessionRecord.coordinatorSessionId {
+                    return .coordinator
+                }
                 if let sid = store.selectedSessionId {
                     return .session(sid)
                 }
@@ -38,6 +43,8 @@ public struct SidebarView: View {
             set: { next in
                 guard let next else { return }
                 switch next {
+                case .coordinator:
+                    store.selectCoordinator()
                 case .discoveredChat(let compositeId):
                     if let chat = store.discoveredChats.first(where: { $0.compositeId == compositeId }) {
                         store.selectDiscoveredChat(chat)
@@ -51,6 +58,41 @@ public struct SidebarView: View {
 
     public var body: some View {
         List(selection: selectionBinding) {
+            // Section 0: Pinned Top-Level Vibe Coordinator Master Chat (⌘0)
+            Section {
+                coordinatorPinnedCard
+                    .tag(SidebarItem.coordinator)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6))
+                    .listRowSeparator(.hidden)
+                    .contextMenu {
+                        Menu("Switch Brain") {
+                            ForEach(CoordinatorBrain.allCases) { brain in
+                                Button {
+                                    Task { _ = await store.setCoordinatorBrain(brain) }
+                                } label: {
+                                    if store.coordinatorBrain == brain {
+                                        Label(brain.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(brain.displayName)
+                                    }
+                                }
+                            }
+                        }
+                        Button("Start Live Voice") {
+                            store.selectCoordinator()
+                            if !store.voice.isLiveVoiceActive {
+                                store.voice.toggleLiveVoice()
+                            }
+                        }
+                        if let coord = store.coordinatorSession {
+                            Divider()
+                            Button("Stop Coordinator Session") {
+                                Task { await store.stopSession(coord.id) }
+                            }
+                        }
+                    }
+            }
+
             // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
             if !store.discoveredChats.isEmpty || store.isLoadingDiscoveredChats {
                 recentChatsSection
@@ -108,6 +150,75 @@ public struct SidebarView: View {
         }
     }
 
+    // MARK: - Pinned Top-Level Vibe Coordinator Liquid Glass Card (⌘0)
+
+    private var coordinatorPinnedCard: some View {
+        let isSelected = store.isCoordinatorSelected
+        let status = store.coordinatorSession.map { store.effectiveStatus(for: $0) } ?? .idle
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [VibemuxTheme.cyan.opacity(0.32), VibemuxTheme.violet.opacity(0.26)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 28, height: 28)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.cyan)
+            }
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 5) {
+                    Text("Vibe Coordinator")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 4)
+
+                    Text("⌘0")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize()
+                }
+
+                HStack(spacing: 5) {
+                    StatusDotView(status: status, size: 5)
+                    Text(store.coordinatorBrainBadge)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.cyan)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            cardShape.fill(
+                isSelected
+                    ? VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                    : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.56 : 0.72)
+            )
+        )
+        .overlay(
+            cardShape.strokeBorder(
+                isSelected
+                    ? AnyShapeStyle(VibemuxTheme.cyan.opacity(0.55))
+                    : AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme)),
+                lineWidth: isSelected ? 1.0 : 0.65
+            )
+            .allowsHitTesting(false)
+        )
+    }
+
     // MARK: - Recent Local Chats Section
 
     private var recentChatsSection: some View {
@@ -130,6 +241,9 @@ public struct SidebarView: View {
                     recentChatRow(chat)
                         .tag(SidebarItem.discoveredChat(chat.compositeId))
                         .contextMenu {
+                            Button("Continue in Vibe Coordinator") {
+                                Task { _ = await store.handoffDiscoveredChatToCoordinator(chat) }
+                            }
                             if chat.resumable {
                                 Button("Resume in Vibemux") {
                                     Task { _ = await store.resumeDiscoveredChat(chat) }
@@ -179,6 +293,7 @@ public struct SidebarView: View {
 
     private func recentChatRow(_ chat: DiscoveredChatSummary) -> some View {
         let tint = VibemuxTheme.chatSourceColor(for: chat.source)
+        let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: chat.source.sfSymbol)
@@ -198,9 +313,15 @@ public struct SidebarView: View {
 
                     Spacer(minLength: 4)
 
+                    if isLive {
+                        Circle()
+                            .fill(VibemuxTheme.emerald)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+
                     Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                         .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(isLive ? AnyShapeStyle(VibemuxTheme.emerald) : AnyShapeStyle(.tertiary))
                         .lineLimit(1)
                         .fixedSize()
                 }

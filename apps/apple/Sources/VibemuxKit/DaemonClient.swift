@@ -237,6 +237,8 @@ public enum DaemonClientError: Error, LocalizedError, Sendable, Equatable {
 public enum DaemonSSEEvent: Sendable, Equatable {
     case ready(ts: Double)
     case change(DaemonChangeEvent)
+    case chatsUpdate(ChatsUpdateEvent)
+    case coordinatorUpdate(CoordinatorUpdateEvent)
 }
 
 // MARK: - SSE Parser
@@ -1055,7 +1057,100 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Wave C: Pinned Vibe Coordinator & Discovered Chat Handoff
+
+    public func fetchCoordinator() async throws -> CoordinatorStatusResponse {
+        try await send(method: "GET", path: "/api/coordinator")
+    }
+
+    public func setCoordinatorBrain(_ brain: CoordinatorBrain) async throws -> CoordinatorStatusResponse {
+        struct Body: Encodable {
+            let brain: String
+        }
+        return try await send(
+            method: "PUT",
+            path: "/api/coordinator/brain",
+            body: Body(brain: brain.rawValue)
+        )
+    }
+
+    public func sendCoordinator(
+        text: String,
+        mode: CoordinatorSendMode? = nil,
+        submit: Bool? = true,
+        paste: Bool? = nil
+    ) async throws -> CoordinatorSendResponse {
+        struct Body: Encodable {
+            let text: String
+            let mode: String?
+            let submit: Bool?
+            let paste: Bool?
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/coordinator/send",
+            body: Body(
+                text: text,
+                mode: mode?.rawValue,
+                submit: submit,
+                paste: paste
+            )
+        )
+    }
+
+    public func handoffDiscoveredChatToCoordinator(
+        source: DiscoveredChatSource,
+        id: String,
+        prompt: String? = nil
+    ) async throws -> HandoffDiscoveredChatResponse {
+        struct Body: Encodable {
+            let prompt: String?
+        }
+        let encodedSource = encodePathSegment(source.rawValue)
+        let encodedId = encodePathSegment(id)
+        let cleanedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        return try await send(
+            method: "POST",
+            path: "/api/chats/discovered/\(encodedSource)/\(encodedId)/handoff",
+            body: Body(prompt: cleanedPrompt)
+        )
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
+
+    public static func decodeSSEEvent(
+        frame: SSEFrame,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> DaemonSSEEvent? {
+        guard let payloadData = frame.data.data(using: .utf8) else {
+            return nil
+        }
+        switch frame.event {
+        case "ready":
+            struct ReadyPayload: Decodable { let ts: Double }
+            if let ready = try? decoder.decode(ReadyPayload.self, from: payloadData) {
+                return .ready(ts: ready.ts)
+            }
+            return nil
+        case "change":
+            if let change = try? decoder.decode(DaemonChangeEvent.self, from: payloadData) {
+                return .change(change)
+            }
+            return nil
+        case "chats.update":
+            if let update = try? decoder.decode(ChatsUpdateEvent.self, from: payloadData) {
+                return .chatsUpdate(update)
+            }
+            return nil
+        case "coordinator.update":
+            if let update = try? decoder.decode(CoordinatorUpdateEvent.self, from: payloadData) {
+                return .coordinatorUpdate(update)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
 
     public func eventsStream() -> AsyncThrowingStream<DaemonSSEEvent, Error> {
         let current = self.config
@@ -1080,22 +1175,9 @@ public actor DaemonClient {
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         guard let frame = parser.feedLine(line),
-                              let payloadData = frame.data.data(using: .utf8)
+                              let event = Self.decodeSSEEvent(frame: frame, decoder: jsonDecoder)
                         else { continue }
-
-                        switch frame.event {
-                        case "ready":
-                            struct ReadyPayload: Decodable { let ts: Double }
-                            if let ready = try? jsonDecoder.decode(ReadyPayload.self, from: payloadData) {
-                                continuation.yield(.ready(ts: ready.ts))
-                            }
-                        case "change":
-                            if let change = try? jsonDecoder.decode(DaemonChangeEvent.self, from: payloadData) {
-                                continuation.yield(.change(change))
-                            }
-                        default:
-                            break
-                        }
+                        continuation.yield(event)
                     }
                     continuation.finish()
                 } catch is CancellationError {

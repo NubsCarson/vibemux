@@ -1,19 +1,21 @@
 # Control Plane App
 
-The web, desktop, and mobile Control Plane UI models active product surfaces, daemon pairing and connection health, and two mutually exclusive voice workflows (composer speech-to-text dictation vs. two-way Live Voice conversation via Bluebox), with zero mock fallback state.
+The web, desktop, and mobile Control Plane UI models active product surfaces including the pinned Vibe Coordinator, Coordinator brain selection (`Auto`, `Claude`, `Codex`), sticky-bottom scroll-follow state, multi-pane workspace splits (`1..4`), daemon pairing and connection health, and two mutually exclusive voice workflows (composer speech-to-text dictation vs. two-way Live Voice conversation via Bluebox), with zero mock fallback state.
 
 ## Story: Navigate Control Plane panels cleanly across desktop and mobile
 
-> As a developer managing recent AI chats, project workspaces, account quotas, git worktrees, and remote mesh devices across desktop and mobile, I want to switch cleanly between Chats, Workspace, Quotas, Worktrees, and Mesh panels while keeping the active project selected.
+> As a developer managing the pinned Vibe Coordinator, recent AI chats, project workspaces, account quotas, git worktrees, and remote mesh devices across desktop and mobile, I want to switch cleanly between Coordinator, Chats, Workspace, Quotas, Worktrees, and Mesh panels while keeping the active project selected, resetting scroll follow to the bottom on every view switch, choosing the Coordinator brain, and managing split workspace panes.
 
 ### Control plane navigation tracks the active view and selected project
 
-The app exposes five product surfaces (`PanelChats`, `PanelWorkspace`, `PanelQuotas`, `PanelWorktrees`, `PanelMesh`), four daemon connection phases (`ConnUnpaired`, `ConnConnecting`, `ConnLive`, `ConnOffline`), and five voice phases (`VoiceIdle`, `VoiceDictating`, and the three Live Voice phases `VoiceLiveListening`, `VoiceLiveThinking`, and `VoiceLiveSpeaking`). It starts on `PanelWorkspace` with no project selected, unpaired (`ConnUnpaired`), voice idle (`VoiceIdle`), hands-free Live Voice enabled, and no active barge-in interruption. Switching panels requires choosing a different `PanelView`, and selecting a project requires a non-empty, different `projectId`.
+The app exposes six product surfaces (`PanelCoordinator`, `PanelChats`, `PanelWorkspace`, `PanelQuotas`, `PanelWorktrees`, `PanelMesh`), four daemon connection phases (`ConnUnpaired`, `ConnConnecting`, `ConnLive`, `ConnOffline`), five voice phases (`VoiceIdle`, `VoiceDictating`, and the three Live Voice phases `VoiceLiveListening`, `VoiceLiveThinking`, and `VoiceLiveSpeaking`), three Coordinator brain modes (`BrainAuto`, `BrainClaude`, `BrainCodex`), two scroll-follow modes (`ScrollFollowBottom`, `ScrollBrowsingHistory`), and a bounded workspace pane count (`1..4`). It starts on `PanelWorkspace` with no project selected, unpaired (`ConnUnpaired`), voice idle (`VoiceIdle`), hands-free Live Voice enabled, no active barge-in interruption, Coordinator brain `BrainAuto`, scroll pinned to the bottom (`ScrollFollowBottom`), and `paneCount` set to `1`. Switching panels requires choosing a different `PanelView` and resets `scrollMode` to `ScrollFollowBottom`; selecting a project requires a non-empty, different `projectId` and also resets `scrollMode` to `ScrollFollowBottom`.
 
 ```quint
-type PanelView = PanelChats | PanelWorkspace | PanelQuotas | PanelWorktrees | PanelMesh
+type PanelView = PanelCoordinator | PanelChats | PanelWorkspace | PanelQuotas | PanelWorktrees | PanelMesh
 type ConnectionPhase = ConnUnpaired | ConnConnecting | ConnLive | ConnOffline
 type VoicePhase = VoiceIdle | VoiceDictating | VoiceLiveListening | VoiceLiveThinking | VoiceLiveSpeaking
+type CoordinatorBrain = BrainAuto | BrainClaude | BrainCodex
+type ScrollFollowMode = ScrollFollowBottom | ScrollBrowsingHistory
 
 type AppState = {
   activePanel: PanelView,
@@ -21,7 +23,10 @@ type AppState = {
   connection: ConnectionPhase,
   voice: VoicePhase,
   handsFree: bool,
-  interrupted: bool
+  interrupted: bool,
+  coordinatorBrain: CoordinatorBrain,
+  scrollMode: ScrollFollowMode,
+  paneCount: int
 }
 
 pure val initial: AppState = {
@@ -30,7 +35,10 @@ pure val initial: AppState = {
   connection: ConnUnpaired,
   voice: VoiceIdle,
   handsFree: true,
-  interrupted: false
+  interrupted: false,
+  coordinatorBrain: BrainAuto,
+  scrollMode: ScrollFollowBottom,
+  paneCount: 1
 }
 
 pure val projectIdValues = Set("", "alpha", "vibemux")
@@ -43,9 +51,15 @@ pure val weight_submitVoiceTurn = 6
 pure val weight_beginVoiceReply = 6
 pure val weight_finishVoiceReply = 6
 pure val weight_bargeInVoice = 6
+pure val weight_selectCoordinatorBrain = 3
+pure val weight_browseHistory = 4
+pure val weight_jumpToBottom = 4
+pure val weight_splitPane = 4
+pure val weight_closePane = 3
 
 pure def isValidPanel(panel: PanelView): bool =
-  panel == PanelChats
+  panel == PanelCoordinator
+    or panel == PanelChats
     or panel == PanelWorkspace
     or panel == PanelQuotas
     or panel == PanelWorktrees
@@ -64,6 +78,15 @@ pure def isValidVoice(voice: VoicePhase): bool =
     or voice == VoiceLiveThinking
     or voice == VoiceLiveSpeaking
 
+pure def isValidCoordinatorBrain(brain: CoordinatorBrain): bool =
+  brain == BrainAuto
+    or brain == BrainClaude
+    or brain == BrainCodex
+
+pure def isValidScrollMode(mode: ScrollFollowMode): bool =
+  mode == ScrollFollowBottom
+    or mode == ScrollBrowsingHistory
+
 pure def isLiveVoice(voice: VoicePhase): bool =
   voice == VoiceLiveListening
     or voice == VoiceLiveThinking
@@ -73,13 +96,61 @@ pure def canSelectPanel(u: AppState, panel: PanelView): bool =
   u.activePanel != panel
 
 pure def selectPanel(u: AppState, panel: PanelView): AppState =
-  { ...u, activePanel: panel }
+  { ...u, activePanel: panel, scrollMode: ScrollFollowBottom }
 
 pure def canSelectProject(u: AppState, projectId: str): bool =
   projectId != "" and u.selectedProjectId != projectId
 
 pure def selectProject(u: AppState, projectId: str): AppState =
-  { ...u, selectedProjectId: projectId }
+  { ...u, selectedProjectId: projectId, scrollMode: ScrollFollowBottom }
+```
+
+### Coordinator brain selection switches cleanly between Auto, Claude, and Codex
+
+Choosing a Coordinator brain (`selectCoordinatorBrain`) is enabled whenever the requested `CoordinatorBrain` differs from `u.coordinatorBrain` and updates `coordinatorBrain` to the chosen value.
+
+```quint
+pure def canSelectCoordinatorBrain(u: AppState, brain: CoordinatorBrain): bool =
+  u.coordinatorBrain != brain
+
+pure def selectCoordinatorBrain(u: AppState, brain: CoordinatorBrain): AppState =
+  { ...u, coordinatorBrain: brain }
+```
+
+### Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch
+
+Scrolling upward into chat or terminal history (`browseHistory`) is enabled while pinned to the bottom (`ScrollFollowBottom`) and moves `scrollMode` to `ScrollBrowsingHistory`. Jumping to the latest output (`jumpToBottom`) is enabled while `ScrollBrowsingHistory` and returns `scrollMode` to `ScrollFollowBottom`.
+
+```quint
+pure def canBrowseHistory(u: AppState): bool =
+  u.scrollMode == ScrollFollowBottom
+
+pure def browseHistory(u: AppState): AppState =
+  { ...u, scrollMode: ScrollBrowsingHistory }
+
+pure def canJumpToBottom(u: AppState): bool =
+  u.scrollMode == ScrollBrowsingHistory
+
+pure def jumpToBottom(u: AppState): AppState =
+  { ...u, scrollMode: ScrollFollowBottom }
+```
+
+### Multi-pane workspaces split up to four panes and close safely down to one
+
+Splitting the workspace (`splitPane`) is enabled only while viewing `PanelWorkspace` with fewer than four open panes (`u.paneCount < 4`) and increments `paneCount` by `1`. Closing a pane (`closePane`) is enabled whenever more than one pane is open (`u.paneCount > 1`) and decrements `paneCount` by `1`.
+
+```quint
+pure def canSplitPane(u: AppState): bool =
+  u.activePanel == PanelWorkspace and u.paneCount < 4
+
+pure def splitPane(u: AppState): AppState =
+  { ...u, paneCount: u.paneCount + 1 }
+
+pure def canClosePane(u: AppState): bool =
+  u.paneCount > 1
+
+pure def closePane(u: AppState): AppState =
+  { ...u, paneCount: u.paneCount - 1 }
 ```
 
 ## Story: Pair with a live daemon and recover cleanly from disconnects
@@ -192,7 +263,7 @@ pure def setHandsFree(u: AppState, handsFree: bool): AppState =
 
 ### Active voice always requires a live connection and valid app state
 
-Any non-idle voice phase requires `connection == ConnLive`. The `interrupted` flag is `true` only while in `VoiceLiveListening`. Every state keeps valid `PanelView`, `ConnectionPhase`, and `VoicePhase` values.
+Any non-idle voice phase requires `connection == ConnLive`. The `interrupted` flag is `true` only while in `VoiceLiveListening`. Every state keeps valid `PanelView`, `ConnectionPhase`, `VoicePhase`, `CoordinatorBrain`, and `ScrollFollowMode` values, and keeps `paneCount` within `1..4`.
 
 ```quint
 pure def alwaysVoiceRequiresLiveConnection(u: AppState): bool =
@@ -205,6 +276,10 @@ pure def alwaysValidAppState(u: AppState): bool =
   isValidPanel(u.activePanel)
     and isValidConnection(u.connection)
     and isValidVoice(u.voice)
+    and isValidCoordinatorBrain(u.coordinatorBrain)
+    and isValidScrollMode(u.scrollMode)
+    and 1 <= u.paneCount
+    and u.paneCount <= 4
 ```
 
 ### Disconnects reset voice, barge-in enters listening, and voice modes never cross directly
@@ -230,6 +305,18 @@ pure def stepVoiceModesNeverCrossDirectly(before: AppState, after: AppState): bo
     and (isLiveVoice(before.voice) implies after.voice != VoiceDictating)
 ```
 
+### Switching panels or projects always resets scroll follow to bottom
+
+Any transition that switches `activePanel` or `selectedProjectId` lands with `scrollMode == ScrollFollowBottom` so opening or switching chats, workspaces, or the Vibe Coordinator always starts pinned to the latest messages.
+
+```quint
+pure def stepSwitchResetsScrollToBottom(before: AppState, after: AppState): bool =
+  (before.activePanel != after.activePanel
+    or before.selectedProjectId != after.selectedProjectId) implies (
+    after.scrollMode == ScrollFollowBottom
+  )
+```
+
 ### Live voice replies, barge-in, dictation, chats, and mesh navigation with a project are all reachable
 
 Reachable user journeys include speaking a Live Voice reply, interrupting a reply via barge-in, dictating into the composer, visiting Chats while live, and visiting Mesh with a selected project.
@@ -249,4 +336,19 @@ pure def sometimesVisitedMeshWithProject(u: AppState): bool =
 
 pure def sometimesVisitedChatsLive(u: AppState): bool =
   u.activePanel == PanelChats and u.connection == ConnLive
+```
+
+### Coordinator brain selection, split workspaces, and history browsing are all reachable
+
+Reachable user journeys also include opening the pinned Vibe Coordinator with `BrainClaude` selected, splitting the workspace into multiple panes (`paneCount >= 2`), and scrolling up to browse history (`ScrollBrowsingHistory`).
+
+```quint
+pure def sometimesCoordinatorClaude(u: AppState): bool =
+  u.activePanel == PanelCoordinator and u.coordinatorBrain == BrainClaude
+
+pure def sometimesSplitWorkspace(u: AppState): bool =
+  u.activePanel == PanelWorkspace and u.paneCount >= 2
+
+pure def sometimesBrowsedHistory(u: AppState): bool =
+  u.scrollMode == ScrollBrowsingHistory
 ```

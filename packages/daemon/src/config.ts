@@ -15,7 +15,7 @@ import {
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { scrubSecrets } from "@vibemux/core";
-import { DaemonError } from "./types.vibe";
+import { DaemonError, parseCoordinatorBrain, type CoordinatorBrain } from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
 
 export type VibemuxTerminalMode = "clean" | "raw" | "terminal";
@@ -47,7 +47,12 @@ export interface VibemuxHookConfig {
   readonly messageTemplate?: string;
 }
 
+export interface VibemuxCoordinatorConfig {
+  readonly brain: CoordinatorBrain;
+}
+
 export interface VibemuxConfig {
+  readonly coordinator: VibemuxCoordinatorConfig;
   readonly voice: VibemuxVoiceConfig;
   readonly notifications: VibemuxNotificationsConfig;
   readonly terminal: VibemuxTerminalConfig;
@@ -83,6 +88,9 @@ export interface NotificationDeliveryResult {
 }
 
 export interface VibemuxConfigPatch {
+  readonly coordinator?: {
+    readonly brain?: CoordinatorBrain;
+  };
   readonly voice?: {
     readonly defaultVoiceId?: string | null;
     readonly defaultTtsModel?: string | null;
@@ -114,6 +122,9 @@ const MAX_HOOKS = 32;
 const WEBHOOK_TIMEOUT_MS = 5_000;
 
 export const DEFAULT_VIBEMUX_CONFIG: VibemuxConfig = {
+  coordinator: {
+    brain: "auto",
+  },
   voice: {},
   notifications: {
     onBlocked: true,
@@ -133,6 +144,9 @@ export const DEFAULT_VIBEMUX_CONFIG: VibemuxConfig = {
 
 export const DEFAULT_INIT_LUA_TEMPLATE = [
   "vibemux.setup {",
+  "  coordinator = {",
+  '    brain = "auto",',
+  "  },",
   "  voice = {",
   '    defaultVoiceId = "af_heart",',
   '    defaultTtsModel = "paradee-8m",',
@@ -686,6 +700,30 @@ function parseConfigPatchObject(raw: unknown): VibemuxConfigPatch {
   if (!isPlainRecord(raw)) {
     throw new DaemonError({ status: 400, code: "INVALID_CONFIG", message: "Config payload must be an object" });
   }
+  let coordinator: VibemuxConfigPatch["coordinator"];
+  const rawCoordinator = raw.coordinator;
+  if (rawCoordinator !== undefined) {
+    if (!isPlainRecord(rawCoordinator)) {
+      throw new DaemonError({ status: 400, code: "INVALID_CONFIG", message: "coordinator config must be an object" });
+    }
+    const rawBrain = readOptionalField(rawCoordinator, "brain");
+    let brain: CoordinatorBrain | undefined;
+    if (rawBrain !== undefined && rawBrain !== null) {
+      const parsedBrain = parseCoordinatorBrain(rawBrain);
+      if (parsedBrain === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_BRAIN",
+          message: `Unsupported coordinator.brain ${JSON.stringify(rawBrain)}; expected auto, claude, or codex`,
+        });
+      }
+      brain = parsedBrain;
+    }
+    coordinator = {
+      ...(brain !== undefined ? { brain } : {}),
+    };
+  }
+
   let voice: VibemuxConfigPatch["voice"];
   const rawVoice = raw.voice;
   if (rawVoice !== undefined) {
@@ -812,6 +850,7 @@ function parseConfigPatchObject(raw: unknown): VibemuxConfigPatch {
   }
 
   return {
+    ...(coordinator !== undefined ? { coordinator } : {}),
     ...(voice !== undefined ? { voice } : {}),
     ...(notifications !== undefined ? { notifications } : {}),
     ...(terminal !== undefined ? { terminal } : {}),
@@ -828,6 +867,11 @@ export function parseInitLua(source: string): VibemuxConfigPatch {
 }
 
 function applyConfigPatch(base: VibemuxConfig, patch: VibemuxConfigPatch): VibemuxConfig {
+  const coordinator: { brain: CoordinatorBrain } = { ...base.coordinator };
+  if (patch.coordinator?.brain !== undefined) {
+    coordinator.brain = patch.coordinator.brain;
+  }
+
   const voice: {
     defaultVoiceId?: string;
     defaultTtsModel?: string;
@@ -884,7 +928,7 @@ function applyConfigPatch(base: VibemuxConfig, patch: VibemuxConfigPatch): Vibem
 
   const hooks = patch.hooks !== undefined ? [...patch.hooks] : [...base.hooks];
 
-  return { voice, notifications, terminal, keybindings, hooks };
+  return { coordinator, voice, notifications, terminal, keybindings, hooks };
 }
 
 function readContainedTextFile(dataDir: string, filename: string): string | undefined {
@@ -1012,6 +1056,14 @@ export function getVibemuxConfigResponse(dataDir: string): VibemuxConfigResponse
 }
 
 function mergeJsonPatch(existing: VibemuxConfigPatch, incoming: VibemuxConfigPatch): VibemuxConfigPatch {
+  const mergedCoordinator =
+    existing.coordinator || incoming.coordinator
+      ? {
+          ...(existing.coordinator ?? {}),
+          ...(incoming.coordinator ?? {}),
+        }
+      : undefined;
+
   const mergedVoice =
     existing.voice || incoming.voice
       ? {
@@ -1066,6 +1118,7 @@ function mergeJsonPatch(existing: VibemuxConfigPatch, incoming: VibemuxConfigPat
   const mergedHooks = incoming.hooks !== undefined ? incoming.hooks : existing.hooks;
 
   return {
+    ...(mergedCoordinator !== undefined ? { coordinator: mergedCoordinator } : {}),
     ...(mergedVoice !== undefined ? { voice: mergedVoice } : {}),
     ...(mergedNotifications !== undefined ? { notifications: mergedNotifications } : {}),
     ...(mergedTerminal !== undefined ? { terminal: mergedTerminal } : {}),
@@ -1087,6 +1140,7 @@ export function updateVibemuxConfig(dataDir: string, payload: Record<string, unk
 
   const nestedConfig = isPlainRecord(payload.config) ? payload.config : undefined;
   const hasTopLevelSections =
+    Object.hasOwn(payload, "coordinator") ||
     Object.hasOwn(payload, "voice") ||
     Object.hasOwn(payload, "notifications") ||
     Object.hasOwn(payload, "terminal") ||
@@ -1097,6 +1151,7 @@ export function updateVibemuxConfig(dataDir: string, payload: Record<string, unk
   if (nestedConfig !== undefined || hasTopLevelSections) {
     const combinedRaw: Record<string, unknown> = {
       ...(nestedConfig ?? {}),
+      ...(Object.hasOwn(payload, "coordinator") ? { coordinator: payload.coordinator } : {}),
       ...(Object.hasOwn(payload, "voice") ? { voice: payload.voice } : {}),
       ...(Object.hasOwn(payload, "notifications") ? { notifications: payload.notifications } : {}),
       ...(Object.hasOwn(payload, "terminal") ? { terminal: payload.terminal } : {}),

@@ -4,6 +4,7 @@ import SwiftUI
 public struct MacWorkspaceRootView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     public init(store: VibemuxStore) {
@@ -12,7 +13,12 @@ public struct MacWorkspaceRootView: View {
 
     private var inspectorBinding: Binding<Bool> {
         Binding(
-            get: { store.showDiffInspector && store.selectedSession != nil && store.selectedDiscoveredChat == nil },
+            get: {
+                store.showDiffInspector
+                    && store.selectedSession != nil
+                    && store.selectedSession?.isCoordinator != true
+                    && store.selectedDiscoveredChat == nil
+            },
             set: { next in
                 if next != store.showDiffInspector {
                     store.toggleDiffInspector()
@@ -97,13 +103,15 @@ public struct MacWorkspaceRootView: View {
                             .tint(store.splitState.isSplit ? .accentColor : nil)
                             .help("Split Workspace Panes (⌘\\ Split Right, ⇧⌘\\ Split Down, ⇧⌘W Close)")
 
-                            Button {
-                                store.toggleDiffInspector()
-                            } label: {
-                                Label("Diff", systemImage: "doc.text.magnifyingglass")
+                            if store.selectedSession?.isCoordinator != true {
+                                Button {
+                                    store.toggleDiffInspector()
+                                } label: {
+                                    Label("Diff", systemImage: "doc.text.magnifyingglass")
+                                }
+                                .tint(store.showDiffInspector ? .accentColor : nil)
+                                .help("Toggle Diff & Checkpoints Inspector (⌘D)")
                             }
-                            .tint(store.showDiffInspector ? .accentColor : nil)
-                            .help("Toggle Diff & Checkpoints Inspector (⌘D)")
                         }
 
                             Button {
@@ -240,6 +248,11 @@ public struct MacWorkspaceRootView: View {
         .onAppear {
             store.start()
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                store.handleAppDidBecomeActive()
+            }
+        }
     }
 
     @ViewBuilder
@@ -316,6 +329,9 @@ public struct MacWorkspaceRootView: View {
         if let chat = store.selectedDiscoveredChat {
             return chat.cleanTitle
         }
+        if store.selectedSession?.isCoordinator == true {
+            return "Vibe Coordinator"
+        }
         if let project = store.selectedProject {
             return project.name
         }
@@ -338,6 +354,9 @@ public struct MacWorkspaceRootView: View {
         }
         guard let session = store.selectedSession else {
             return store.connectionState.isOnline ? "Ready" : "Daemon Offline"
+        }
+        if session.isCoordinator {
+            return "\(store.coordinatorBrainBadge) · \(store.safetyPosture.displayName)"
         }
         var parts: [String] = []
         if !session.isRoot {

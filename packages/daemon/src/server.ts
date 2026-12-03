@@ -672,8 +672,53 @@ async function routeApiRequest(
   if (method === "GET" && path === "/api/events") {
     openSse(req, res, sseTracker, (writeEvent) => {
       writeEvent("ready", { ts: Date.now() });
-      return daemon.subscribeChanges((event) => writeEvent("change", event));
+      const unsubChanges = daemon.subscribeChanges((event) => writeEvent("change", event));
+      const unsubChats = daemon.subscribeChatsUpdates((event) => writeEvent("chats.update", event));
+      const unsubCoordinator = daemon.subscribeCoordinatorUpdates((event) => writeEvent("coordinator.update", event));
+      return () => {
+        unsubChanges();
+        unsubChats();
+        unsubCoordinator();
+      };
     });
+    return true;
+  }
+
+  if (path === "/api/coordinator") {
+    if (method === "GET") {
+      sendJson(res, 200, await daemon.getCoordinator());
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use GET /api/coordinator" }, { allow: "GET" });
+    return true;
+  }
+
+  if (path === "/api/coordinator/brain") {
+    if (method === "PUT") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await daemon.setCoordinatorBrain(body.brain));
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use PUT /api/coordinator/brain" }, { allow: "PUT" });
+    return true;
+  }
+
+  if (path === "/api/coordinator/send") {
+    if (method === "POST") {
+      const body = await readJsonBody(req);
+      sendJson(
+        res,
+        200,
+        await daemon.sendCoordinator({
+          text: typeof body.text === "string" ? body.text : "",
+          mode: asOptionalString(body, "mode"),
+          submit: asOptionalBoolean(body, "submit"),
+          paste: asOptionalBoolean(body, "paste"),
+        }),
+      );
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed; use POST /api/coordinator/send" }, { allow: "POST" });
     return true;
   }
 
@@ -711,6 +756,16 @@ async function routeApiRequest(
       permissionMode: asOptionalString(body, "permissionMode"),
     });
     sendJson(res, 201, result);
+    return true;
+  }
+
+  const discoveredHandoffMatch = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/handoff$/.exec(path);
+  if (method === "POST" && discoveredHandoffMatch) {
+    const source = safeDecodeParam(discoveredHandoffMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredHandoffMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.handoffDiscoveredChat(source, chatId, asOptionalString(body, "prompt"));
+    sendJson(res, 200, result);
     return true;
   }
 

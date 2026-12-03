@@ -1980,4 +1980,99 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(workDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("coordinator status/brain/ask and chats handoff commands work end-to-end", async () => {
+    const dataDir = makeTempDir("vibemux-cli-coord-data-");
+    const fakeHome = makeTempDir("vibemux-cli-coord-home-");
+    const binDir = makeTempDir("vibemux-cli-coord-bin-");
+    const agId = "99999999-aaaa-bbbb-cccc-dddddddddddd";
+    const agDir = path.join(fakeHome, ".gemini", "antigravity", "brain", agId, ".system_generated", "logs");
+    fs.mkdirSync(agDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agDir, "transcript.jsonl"),
+      `${[
+        JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>Review Wave C coordinator CLI</USER_REQUEST>", created_at: "2026-12-02T16:15:00Z" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", content: "Ready to verify CLI coordinator commands.", created_at: "2026-12-02T16:16:00Z" }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const mockScript = [
+      `#!${process.execPath}`,
+      "process.stdout.write('MOCK_COORD_READY\\n');",
+      "process.stdin.on('data', (chunk) => process.stdout.write('ECHO:' + chunk.toString('utf8')));",
+    ].join("\n");
+    const mockClaude = path.join(binDir, "mock-claude");
+    const mockCodex = path.join(binDir, "mock-codex");
+    fs.writeFileSync(mockClaude, mockScript, { mode: 0o755 });
+    fs.writeFileSync(mockCodex, mockScript, { mode: 0o755 });
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: fakeHome,
+      claudeBinary: mockClaude,
+      codexBinary: mockCodex,
+      coordinatorUsePty: false,
+      harnessesOverride: [
+        { id: "claude", available: true, path: mockClaude },
+        { id: "codex", available: true, path: mockCodex },
+        { id: "shell", available: true, path: "/bin/sh" },
+      ],
+    });
+    try {
+      const statusRes = await runJson<{
+        readonly ok: true;
+        readonly brain: string;
+        readonly activeHarness: string;
+        readonly session: { readonly id: string };
+        readonly contextSummary: { readonly discoveredChats: number; readonly posture: string };
+      }>(["coordinator", "status", "--url", running.url]);
+      expect(statusRes.code).toBe(0);
+      expect(statusRes.payload.ok).toBe(true);
+      expect(statusRes.payload.data?.brain).toBe("auto");
+      expect(statusRes.payload.data?.activeHarness).toBe("claude");
+      expect(statusRes.payload.data?.session.id).toBe("vibe-coordinator");
+      expect(statusRes.payload.data?.contextSummary.discoveredChats).toBe(1);
+      expect(statusRes.payload.data?.contextSummary.posture).toBe("supervised");
+
+      const brainRes = await runJson<{
+        readonly ok: true;
+        readonly brain: string;
+        readonly activeHarness: string;
+      }>(["coordinator", "brain", "codex", "--url", running.url]);
+      expect(brainRes.code).toBe(0);
+      expect(brainRes.payload.data?.brain).toBe("codex");
+      expect(brainRes.payload.data?.activeHarness).toBe("codex");
+
+      const badBrainRes = await runJson(["coordinator", "brain", "invalid-brain", "--url", running.url]);
+      expect(badBrainRes.code).toBe(2);
+      expect(badBrainRes.payload.ok).toBe(false);
+
+      const askRes = await runJson<{
+        readonly ok: true;
+        readonly sent: boolean;
+        readonly session: { readonly id: string; readonly harness: string };
+      }>(["coordinator", "ask", "Summarize", "workspace", "health", "--url", running.url]);
+      expect(askRes.code).toBe(0);
+      expect(askRes.payload.data?.sent).toBe(true);
+      expect(askRes.payload.data?.session.id).toBe("vibe-coordinator");
+      expect(askRes.payload.data?.session.harness).toBe("codex");
+
+      const handoffRes = await runJson<{
+        readonly ok: true;
+        readonly session: { readonly id: string };
+        readonly summary: { readonly id: string; readonly source: string };
+      }>(["chats", "handoff", "antigravity", agId, "--prompt", "Take over review", "--url", running.url]);
+      expect(handoffRes.code).toBe(0);
+      expect(handoffRes.payload.data?.session.id).toBe("vibe-coordinator");
+      expect(handoffRes.payload.data?.summary.id).toBe(agId);
+      expect(handoffRes.payload.data?.summary.source).toBe("antigravity");
+    } finally {
+      await running.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

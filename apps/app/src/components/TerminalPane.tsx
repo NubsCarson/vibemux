@@ -1,4 +1,4 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"
 import { Button, cn } from "@repo/ui";
 import { memo, useMemo } from "react";
 import {
@@ -10,6 +10,7 @@ import {
   parseAnsiLines,
 } from "../ansi.ts";
 import { type TerminalViewMode } from "../types.ts";
+import { useStickyBottomScroll } from "../useStickyScroll.ts";
 
 export type { TerminalViewMode };
 
@@ -17,9 +18,12 @@ export interface TerminalPaneProps {
   readonly output: string;
   readonly lineCount: number;
   readonly alive: boolean;
+  readonly resetKey?: string;
   readonly viewMode?: Exclude<TerminalViewMode, "terminal">;
   readonly ariaLabel?: string;
   readonly onChangeViewMode?: (mode: TerminalViewMode) => void;
+  readonly onBrowseHistory?: () => void;
+  readonly onFollowBottom?: () => void;
 }
 
 const CARD_KIND_LABEL: Readonly<Record<CleanCardKind, string>> = {
@@ -54,10 +58,18 @@ export const TerminalPane = memo(function TerminalPane({
   output,
   lineCount,
   alive,
+  resetKey,
   viewMode = "clean",
   ariaLabel = "Session terminal output",
   onChangeViewMode,
+  onBrowseHistory,
+  onFollowBottom,
 }: TerminalPaneProps) {
+  const { containerRef, browsingHistory, jumpToLatest } = useStickyBottomScroll({
+    resetKey: `${resetKey ?? ariaLabel}:${viewMode}`,
+    ...(onBrowseHistory ? { onBrowseHistory } : {}),
+    ...(onFollowBottom ? { onFollowBottom } : {}),
+  });
   const rawLines = useMemo(() => parseAnsiLines(output), [output]);
   const lines = useMemo(
     () => (viewMode === "clean" ? filterCleanAnsiLines(rawLines) : rawLines),
@@ -75,11 +87,13 @@ export const TerminalPane = memo(function TerminalPane({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div
-        role="log"
-        aria-label={ariaLabel}
-        className="min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-xs leading-relaxed text-foreground sm:px-6 sm:py-4"
-      >
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={containerRef}
+          role="log"
+          aria-label={ariaLabel}
+          className="min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-xs leading-relaxed text-foreground sm:px-6 sm:py-4"
+        >
         <div className={cn(viewMode === "clean" && "mx-auto w-full max-w-3xl")}>
           {lines.length === 0 ? (
             viewMode === "clean" && hasRawContent ? (
@@ -182,6 +196,21 @@ export const TerminalPane = memo(function TerminalPane({
             </pre>
           )}
         </div>
+        </div>
+        {browsingHistory ? (
+          <div className="pointer-events-none absolute right-0 bottom-3 left-0 z-10 flex justify-center">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-label="Jump to latest"
+              onClick={jumpToLatest}
+              className="pointer-events-auto min-h-9 rounded-full border border-foreground/15 bg-popover/90 px-3.5 text-xs font-medium text-foreground shadow-md backdrop-blur-xl hover:bg-popover sm:h-8 sm:min-h-0"
+            >
+              Jump to latest ↓
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       <div className="flex shrink-0 items-center justify-between px-4 py-1 font-mono text-xs text-muted-foreground/60 sm:px-6">

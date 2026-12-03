@@ -1,23 +1,33 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { assert, it } from "@effect/vitest"
 import { Machine, machine } from "../gen/app.effect.vibe"
 import { filterCleanAnsiLines, groupCleanAnsiBlocks, parseAnsiLines } from "../src/ansi.ts"
 import { App } from "../src/App.tsx"
-import { createControlPlaneStore } from "../src/controlPlaneStore.ts"
+import { createControlPlaneStore, machineBrainToWire, wireBrainToMachine } from "../src/controlPlaneStore.ts"
 import { formatDiffReviewPrompt, parseUnifiedDiffLines } from "../src/diffReview.ts"
+import { parseMarkdownBlocks, parseMarkdownInlines } from "../src/markdown.ts"
 import { buildXtermThemeFromComputedStyles } from "../src/terminalTheme.ts"
 import {
   type ConfigResponse,
   type ConfigUpdateRequest,
   type ConnectedSnapshot,
+  type ControlPlaneSseEvent,
+  type CoordinatorBrainWire,
+  type CoordinatorSendRequest,
+  type CoordinatorStatusResponse,
+  type DiscoveredChatDetail,
+  type DiscoveredChatSummary,
   type SafetyPosture,
   type StreamChunkEvent,
+  VIBE_COORDINATOR_SESSION_ID,
   type VoiceSpeakRequest,
   buildComposerRouteGroups,
   formatAttachmentBytes,
   formatAttachmentPromptLines,
+  formatCoordinatorBrainLabel,
   formatRelativeTime,
   hasPairFragmentParam,
+  isDiscoveredChatLive,
   isSafeQrSvg,
   isWorktreeAutoMergeable,
   isWorktreeBackupable,
@@ -30,7 +40,11 @@ import {
   parseCheckpoints,
   parseConfigResponse,
   parseConfigUpdate,
+  parseCoordinatorBrainUpdate,
+  parseCoordinatorSend,
+  parseCoordinatorStatus,
   parseDiscoveredChatDetail,
+  parseDiscoveredChatHandoff,
   parseDiscoveredChatResume,
   parseDiscoveredChats,
   parsePairFragment,
@@ -45,7 +59,9 @@ import {
   parseSshSessionOpen,
   parseVoiceHealth,
   parseVoiceTranscribe,
+  resolveActiveSession,
 } from "../src/types.ts"
+import { isNearScrollBottom } from "../src/useStickyScroll.ts"
 import { MAX_SPOKEN_REPLY_CHARS, encodePcm16Wav, extractSpokenReply } from "../src/voiceClient.ts"
 
 const sampleConnectedSnapshot: ConnectedSnapshot = {
@@ -954,6 +970,311 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       assert.strictEqual(waveBStoreCheck.postureUpdatesCount, 1)
       assert.strictEqual(waveBStoreCheck.savedWebhook, "https://ntfy.sh/updated")
       assert.strictEqual(waveBStoreCheck.savedConfigCalls, 1)
+    })
+  }
+})
+
+it.effect("Verify Wave C Coordinator brain machine, sticky scroll, paneCount, safe Markdown, and live chats.update store", () => effect {
+  provide machine() {
+    const m = try Machine
+    const onCoord = try m.send({ type: "selectPanel", panel: "PanelCoordinator" })
+    const brainClaude = try m.send({ type: "selectCoordinatorBrain", brain: "BrainClaude" })
+    const brainCodex = try m.send({ type: "selectCoordinatorBrain", brain: "BrainCodex" })
+    const brainAuto = try m.send({ type: "selectCoordinatorBrain", brain: "BrainAuto" })
+    const browsed = try m.send({ type: "browseHistory" })
+    const backToWork = try m.send({ type: "selectPanel", panel: "PanelWorkspace" })
+    const split2 = try m.send({ type: "splitPane" })
+    const split3 = try m.send({ type: "splitPane" })
+    const split4 = try m.send({ type: "splitPane" })
+    const split5Refused = m.send({ type: "splitPane" }) catch (error) => error._tag
+    const closed3 = try m.send({ type: "closePane" })
+    const browsedAgain = try m.send({ type: "browseHistory" })
+    const jumped = try m.send({ type: "jumpToBottom" })
+
+    try Effect.try(() => {
+      assert.strictEqual(onCoord.activePanel, "PanelCoordinator")
+      assert.strictEqual(brainClaude.coordinatorBrain, "BrainClaude")
+      assert.strictEqual(brainCodex.coordinatorBrain, "BrainCodex")
+      assert.strictEqual(brainAuto.coordinatorBrain, "BrainAuto")
+      assert.strictEqual(browsed.scrollMode, "ScrollBrowsingHistory")
+      assert.strictEqual(backToWork.scrollMode, "ScrollFollowBottom")
+      assert.strictEqual(split2.paneCount, 2)
+      assert.strictEqual(split3.paneCount, 3)
+      assert.strictEqual(split4.paneCount, 4)
+      assert.strictEqual(split5Refused, "Rejected")
+      assert.strictEqual(closed3.paneCount, 3)
+      assert.strictEqual(browsedAgain.scrollMode, "ScrollBrowsingHistory")
+      assert.strictEqual(jumped.scrollMode, "ScrollFollowBottom")
+      assert.strictEqual(wireBrainToMachine("claude"), "BrainClaude")
+      assert.strictEqual(machineBrainToWire("BrainCodex"), "codex")
+      assert.strictEqual(formatCoordinatorBrainLabel("auto"), "Auto")
+      assert.strictEqual(isNearScrollBottom(1200, 700, 500), true)
+      assert.strictEqual(isNearScrollBottom(1200, 100, 500), false)
+
+      const mdBlocks = parseMarkdownBlocks(
+        "# Heading One\n\nUse **bold**, *italic*, `pnpm test`, and [Docs](https://example.com) plus [bad](javascript:alert(1)).\n\n- item one\n- item two\n\n```ts\nconst x = 42;\n```\n",
+      )
+      assert.strictEqual(mdBlocks.length, 4)
+      assert.strictEqual(mdBlocks[0]?.kind, "heading")
+      assert.strictEqual(mdBlocks[1]?.kind, "paragraph")
+      assert.strictEqual(mdBlocks[2]?.kind, "list")
+      assert.strictEqual(mdBlocks[3]?.kind, "code")
+      if (mdBlocks[3]?.kind === "code") {
+        assert.strictEqual(mdBlocks[3].language, "ts")
+        assert.strictEqual(mdBlocks[3].code, "const x = 42;")
+      }
+      const inlines = parseMarkdownInlines("Safe [ok](https://ok.test) and [no](javascript:void(0))")
+      assert.strictEqual(inlines.some((t) => t.kind === "link" && t.href === "https://ok.test"), true)
+      assert.strictEqual(inlines.some((t) => t.kind === "link" && t.href.startsWith("javascript:")), false)
+
+      const now = 1764684000000
+      assert.strictEqual(isDiscoveredChatLive({ updatedAt: now - 30_000 }, now), true)
+      assert.strictEqual(isDiscoveredChatLive({ updatedAt: now - 300_000 }, now), false)
+      assert.strictEqual(isDiscoveredChatLive({ updatedAt: now - 300_000, runState: "running" }, now), true)
+
+      const coordSession = {
+        ...sampleConnectedSnapshot.sessions[0]!,
+        id: VIBE_COORDINATOR_SESSION_ID,
+        projectId: VIBE_COORDINATOR_SESSION_ID,
+        rootId: VIBE_COORDINATOR_SESSION_ID,
+        branch: "coordinator",
+      }
+      const parsedSnap = parseSnapshot({
+        ...sampleConnectedSnapshot,
+        coordinator: {
+          sessionId: VIBE_COORDINATOR_SESSION_ID,
+          brain: "codex",
+          activeHarness: "codex",
+          availableHarnesses: ["claude", "codex", "shell"],
+        },
+        sessions: [coordSession, ...sampleConnectedSnapshot.sessions],
+      })
+      assert.strictEqual(parsedSnap.connected, true)
+      if (parsedSnap.connected) {
+        assert.strictEqual(parsedSnap.coordinator?.brain, "codex")
+        const fallbackWorkspace = resolveActiveSession(parsedSnap, "", "")
+        assert.strictEqual(fallbackWorkspace?.id, "s1")
+      }
+      const parsedCoord = parseCoordinatorStatus({
+        ok: true,
+        session: coordSession,
+        brain: "auto",
+        activeHarness: "claude",
+        availableHarnesses: ["claude", "codex", "shell"],
+        contextSummary: {
+          projects: 3,
+          activeSessions: 4,
+          onlineNodes: 2,
+          sshHosts: 1,
+          discoveredChats: 18,
+          posture: "supervised",
+        },
+      })
+      assert.strictEqual(parsedCoord?.contextSummary.discoveredChats, 18)
+      const parsedBrain = parseCoordinatorBrainUpdate(
+        {
+          ok: true,
+          session: coordSession,
+          brain: "claude",
+          activeHarness: "claude",
+          availableHarnesses: ["claude", "codex"],
+          contextSummary: {
+            projects: 3,
+            activeSessions: 4,
+            onlineNodes: 2,
+            sshHosts: 1,
+            discoveredChats: 18,
+            posture: "supervised",
+          },
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(parsedBrain.ok, true)
+      const parsedSend = parseCoordinatorSend({ ok: true, sent: true, session: coordSession }, true, 200)
+      assert.strictEqual(parsedSend.ok, true)
+      const parsedHandoff = parseDiscoveredChatHandoff(
+        {
+          ok: true,
+          session: coordSession,
+          summary: {
+            id: "ag-1",
+            source: "antigravity",
+            title: "Wave C",
+            preview: "Ready",
+            updatedAt: now,
+            messageCount: 4,
+            resumable: false,
+            nodeId: "local",
+            deviceName: "Mac",
+          },
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(parsedHandoff.ok, true)
+    })
+
+    const waveCStoreCheck = try Effect.tryPromise(async () => {
+      const now = Date.now()
+      const coordSession = {
+        ...sampleConnectedSnapshot.sessions[0]!,
+        id: VIBE_COORDINATOR_SESSION_ID,
+        projectId: VIBE_COORDINATOR_SESSION_ID,
+        rootId: VIBE_COORDINATOR_SESSION_ID,
+        branch: "coordinator",
+        recentOutput: "Coordinator ready\n",
+      }
+      let currentBrain: CoordinatorBrainWire = "auto"
+      let chatRevision = 1
+      const sseHooks: { push: ((event?: ControlPlaneSseEvent) => void) | null } = { push: null }
+      const streamSubs = new Map<string, (chunk: StreamChunkEvent) => void>()
+      const sentRequests: CoordinatorSendRequest[] = []
+      const loadingTransitions: boolean[] = []
+
+      const makeCoordStatus = (): CoordinatorStatusResponse => ({
+        session: coordSession,
+        brain: currentBrain,
+        activeHarness: currentBrain === "codex" ? "codex" : "claude",
+        availableHarnesses: ["claude", "codex", "shell"],
+        contextSummary: {
+          projects: 1,
+          activeSessions: 2,
+          onlineNodes: 1,
+          sshHosts: 1,
+          discoveredChats: chatRevision,
+          posture: "supervised",
+        },
+      })
+
+      const chatSummary: DiscoveredChatSummary = {
+        id: "ag-live-1",
+        source: "antigravity",
+        title: "Live tail chat",
+        preview: "First reply",
+        projectName: "vibemux",
+        updatedAt: now,
+        messageCount: 2,
+        resumable: false,
+        nodeId: "local",
+        deviceName: "Mac",
+      }
+
+      const store = createControlPlaneStore({
+        fetchSnapshot: () =>
+          Promise.resolve({
+            ...sampleConnectedSnapshot,
+            coordinator: {
+              sessionId: VIBE_COORDINATOR_SESSION_ID,
+              brain: currentBrain,
+              activeHarness: currentBrain === "codex" ? "codex" : "claude",
+              availableHarnesses: ["claude", "codex", "shell"],
+            },
+            sessions: [coordSession, ...sampleConnectedSnapshot.sessions],
+          }),
+        postAction: () => Promise.resolve({ ok: true }),
+        searchArchive: () => Promise.resolve([]),
+        fetchCoordinator: () => Promise.resolve(makeCoordStatus()),
+        updateCoordinatorBrain: (brain) => {
+          currentBrain = brain
+          return Promise.resolve({ ok: true, data: makeCoordStatus() })
+        },
+        sendCoordinator: (req) => {
+          sentRequests.push(req)
+          return Promise.resolve({ ok: true, sent: true, session: coordSession })
+        },
+        fetchDiscoveredChats: () =>
+          Promise.resolve({
+            chats: [{ ...chatSummary, messageCount: chatRevision + 1 }],
+            counts: { antigravity: 1, claude: 0, codex: 0, total: 1 },
+            scannedAt: now + chatRevision * 1000,
+          }),
+        fetchDiscoveredChatDetail: (): Promise<DiscoveredChatDetail> =>
+          Promise.resolve({
+            summary: { ...chatSummary, messageCount: chatRevision + 1 },
+            messages:
+              chatRevision === 1
+                ? [{ role: "user", text: "Hello", timestamp: now }]
+                : [
+                    { role: "user", text: "Hello", timestamp: now },
+                    { role: "assistant", text: "Live update arrived", timestamp: now + 1000 },
+                  ],
+            truncated: false,
+          }),
+        handoffDiscoveredChat: () =>
+          Promise.resolve({ ok: true, session: coordSession, summary: chatSummary }),
+        subscribeEvents: (onEvent) => {
+          sseHooks.push = onEvent
+          return () => {
+            sseHooks.push = null
+          }
+        },
+        subscribeSessionStream: (sessionId, onChunk) => {
+          streamSubs.set(sessionId, onChunk)
+          return () => {
+            streamSubs.delete(sessionId)
+          }
+        },
+      })
+
+      const unsub = store.subscribe(() => {
+        loadingTransitions.push(store.getSnapshot().discoveredChatDetailLoading)
+      })
+      const flush = async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await Promise.resolve()
+        }
+      }
+      await store.refresh()
+      await flush()
+
+      store.setCoordinatorActive(true)
+      const coordSubscribed = streamSubs.has(VIBE_COORDINATOR_SESSION_ID)
+      await store.setCoordinatorBrain("claude")
+      const machineAfterClaude = await store.getMachineState()
+      await store.sendCoordinatorMessage({ text: "Summarize repos", submit: true })
+      await store.sendCoordinatorRawInput("ls\r")
+
+      await store.selectDiscoveredChat("antigravity", "ag-live-1")
+      loadingTransitions.length = 0
+      chatRevision = 2
+      sseHooks.push?.("chats.update")
+      await flush()
+      const liveDetailMessages =
+        store.getSnapshot().discoveredChatDetailByKey["antigravity:ag-live-1"]?.messages.length ?? 0
+      const flickeredSpinner = loadingTransitions.some((flag) => flag)
+
+      store.markBrowsingHistory()
+      await flush()
+      const scrollAfterBrowse = (await store.getMachineState()).scrollMode
+      store.markFollowBottom()
+      await flush()
+      const scrollAfterFollow = (await store.getMachineState()).scrollMode
+
+      const handoffRes = await store.handoffDiscoveredChatToCoordinator(chatSummary)
+      unsub()
+
+      return {
+        coordSubscribed,
+        brainInMachine: machineAfterClaude.coordinatorBrain,
+        sentModes: sentRequests.map((r) => r.mode ?? "default"),
+        liveDetailMessages,
+        flickeredSpinner,
+        scrollAfterBrowse,
+        scrollAfterFollow,
+        handoffOk: handoffRes.ok,
+      }
+    })
+
+    try Effect.try(() => {
+      assert.strictEqual(waveCStoreCheck.coordSubscribed, true)
+      assert.strictEqual(waveCStoreCheck.brainInMachine, "BrainClaude")
+      assert.deepStrictEqual(waveCStoreCheck.sentModes, ["default", "raw"])
+      assert.strictEqual(waveCStoreCheck.liveDetailMessages, 2)
+      assert.strictEqual(waveCStoreCheck.flickeredSpinner, false)
+      assert.strictEqual(waveCStoreCheck.scrollAfterBrowse, "ScrollBrowsingHistory")
+      assert.strictEqual(waveCStoreCheck.scrollAfterFollow, "ScrollFollowBottom")
+      assert.strictEqual(waveCStoreCheck.handoffOk, true)
     })
   }
 })

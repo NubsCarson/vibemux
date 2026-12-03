@@ -1,4 +1,4 @@
-// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
+// spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Control plane navigation tracks the active view and selected project"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Pair with a live daemon and recover cleanly from disconnects"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { ManagedRuntime } from "effect";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, expect, it } from "vitest";
@@ -10,33 +10,50 @@ import {
   type ConfigResponse,
   type ConfigUpdateRequest,
   type ConnectedSnapshot,
+  type ControlPlaneSseEvent,
   type ControlPlaneTransport,
+  type CoordinatorBrainWire,
+  type CoordinatorSendRequest,
+  type CoordinatorStatusResponse,
   DEFAULT_OFFLINE_REASON,
   type DiscoveredChatFilter,
+  type DiscoveredChatMessage,
   type DiscoveredChatSummary,
   type SafetyPosture,
   type StreamChunkEvent,
+  VIBE_COORDINATOR_SESSION_ID,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
 } from "../src/types.ts";
 import { encodePcm16Wav } from "../src/voiceClient.ts";
 
-const opened: { container: HTMLDivElement; root: Root; runtime: ManagedRuntime.ManagedRuntime<Machine, unknown> }[] = [];
+const opened: {
+  container: HTMLDivElement;
+  root: Root;
+  runtime: ManagedRuntime.ManagedRuntime<Machine, unknown>;
+  styleEl?: HTMLStyleElement;
+}[] = [];
 
 async function closeOpened() {
-  for (const { container, root, runtime } of opened.splice(0)) {
+  for (const { container, root, runtime, styleEl } of opened.splice(0)) {
     root.unmount();
     container.remove();
+    styleEl?.remove();
     await runtime.dispose();
   }
 }
 
-async function openWith(transport: ControlPlaneTransport) {
+async function openWith(transport: ControlPlaneTransport, extraCss?: string) {
   await closeOpened();
+  let styleEl: HTMLStyleElement | undefined;
+  if (extraCss) {
+    styleEl = document.head.appendChild(document.createElement("style"));
+    styleEl.textContent = extraCss;
+  }
   const runtime = ManagedRuntime.make(machine());
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
-  opened.push({ container, root, runtime });
+  opened.push({ container, root, runtime, ...(styleEl ? { styleEl } : {}) });
   root.render(<App runtime={runtime} transport={transport} />);
   await Promise.resolve();
 }
@@ -1553,4 +1570,459 @@ it("manages 3 Safety Postures and Push Webhook / init.lua config in PanelMesh", 
     initLuaRaw: "vibemux.setup { notifications = { onDone = true } }",
   });
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("pins Vibe Coordinator, switches brains, and routes sends + raw Terminal", async () => {
+  await page.viewport(1440, 900);
+  const base = makeLiveSnapshot();
+  const baseSession = base.sessions[0];
+  if (!baseSession) throw new Error("Missing base session");
+  const coordSession = {
+    ...baseSession,
+    id: VIBE_COORDINATOR_SESSION_ID,
+    projectId: VIBE_COORDINATOR_SESSION_ID,
+    parentId: null,
+    rootId: VIBE_COORDINATOR_SESSION_ID,
+    harness: "claude",
+    branch: "coordinator",
+    oscState: "idle",
+    status: "idle",
+    oscMessage: "",
+    recentOutput: "Vibe Coordinator online across all workspaces\n",
+  };
+
+  let brain: CoordinatorBrainWire = "auto";
+  const brainUpdates: CoordinatorBrainWire[] = [];
+  const coordinatorSends: CoordinatorSendRequest[] = [];
+
+  const buildStatus = (): CoordinatorStatusResponse => {
+    const activeHarness = brain === "codex" ? "codex" : "claude";
+    return {
+      session: { ...coordSession, harness: activeHarness },
+      brain,
+      activeHarness,
+      availableHarnesses: ["claude", "codex", "shell"],
+      contextSummary: {
+        projects: 2,
+        activeSessions: 4,
+        onlineNodes: 2,
+        sshHosts: 1,
+        discoveredChats: 9,
+        posture: "supervised",
+      },
+    };
+  };
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => {
+      const activeHarness = brain === "codex" ? "codex" : "claude";
+      return Promise.resolve({
+        ...base,
+        posture: "supervised",
+        coordinator: {
+          sessionId: VIBE_COORDINATOR_SESSION_ID,
+          brain,
+          activeHarness,
+          availableHarnesses: ["claude", "codex", "shell"],
+        },
+        sessions: [{ ...coordSession, harness: activeHarness }, ...base.sessions],
+      });
+    },
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchCoordinator: () => Promise.resolve(buildStatus()),
+    updateCoordinatorBrain: (nextBrain) => {
+      brainUpdates.push(nextBrain);
+      brain = nextBrain;
+      return Promise.resolve({ ok: true, data: buildStatus() });
+    },
+    sendCoordinator: (request) => {
+      coordinatorSends.push(request);
+      return Promise.resolve({ ok: true, sent: true, session: buildStatus().session });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await expect.element(page.getByRole("status", { name: "Connection phase" })).toHaveTextContent("ConnLive");
+
+  const coordSidebarBtn = page.getByRole("button", { name: "Vibe Coordinator" });
+  await expect.element(coordSidebarBtn).toBeVisible();
+  await expect.element(coordSidebarBtn.getByText("Auto · Claude")).toBeVisible();
+
+  const workspacesHeader = Array.from(document.querySelectorAll("aside span")).find(
+    (el) => el.textContent.trim() === "Workspaces",
+  );
+  const coordDomBtn = document.querySelector<HTMLButtonElement>('aside button[aria-label="Vibe Coordinator"]');
+  expect(workspacesHeader).toBeTruthy();
+  expect(coordDomBtn).toBeTruthy();
+  if (workspacesHeader && coordDomBtn) {
+    expect(coordDomBtn.getBoundingClientRect().top).toBeLessThan(
+      workspacesHeader.getBoundingClientRect().top,
+    );
+  }
+
+  await userEvent.click(coordSidebarBtn);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent("PanelCoordinator");
+  await expect.element(page.getByRole("status", { name: "Coordinator brain" })).toHaveTextContent("BrainAuto");
+  await expect.element(page.getByText("2 repos")).toBeVisible();
+  await expect.element(page.getByText("2 online devices")).toBeVisible();
+  await expect.element(page.getByText("1 SSH hosts")).toBeVisible();
+  await expect.element(page.getByText("9 chats")).toBeVisible();
+  await expect.element(page.getByText("Posture: supervised")).toBeVisible();
+
+  const brainGroup = page.getByRole("group", { name: "Coordinator brain" });
+  await userEvent.click(brainGroup.getByRole("button", { name: "Claude", exact: true }));
+  await expect.poll(() => brainUpdates).toEqual(["claude"]);
+  await expect.element(page.getByRole("status", { name: "Coordinator brain" })).toHaveTextContent("BrainClaude");
+
+  await userEvent.click(brainGroup.getByRole("button", { name: "Codex", exact: true }));
+  await expect.poll(() => brainUpdates).toEqual(["claude", "codex"]);
+  await expect.element(page.getByRole("status", { name: "Coordinator brain" })).toHaveTextContent("BrainCodex");
+
+  await userEvent.type(page.getByLabelText("Send command or @mention prompt"), "Check fleet health");
+  await userEvent.click(page.getByRole("button", { name: "Send", exact: true }));
+  await expect.poll(() => coordinatorSends.some((s) => s.text === "Check fleet health")).toBe(true);
+
+  await userEvent.click(page.getByRole("button", { name: "Terminal", exact: true }));
+  await expect
+    .element(page.getByRole("region", { name: "Coordinator interactive VT100 terminal" }))
+    .toBeVisible();
+  const xtermInput = document.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
+  expect(xtermInput).toBeTruthy();
+  if (xtermInput) {
+    xtermInput.focus();
+    await userEvent.keyboard("hi");
+  }
+  await expect
+    .poll(() =>
+      coordinatorSends
+        .filter((s) => s.mode === "raw")
+        .map((s) => s.text)
+        .join(""),
+    )
+    .toContain("hi");
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await userEvent.click(page.getByRole("button", { name: "Clean", exact: true }));
+  await expect.element(page.getByRole("log", { name: "Vibe Coordinator output" })).toBeVisible();
+  await page.viewport(390, 844);
+  await expect.element(page.getByRole("button", { name: "Vibe Coordinator" })).toBeDisabled();
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("auto-scrolls PanelChats, live-tails chats.update, renders Markdown, and hands off", async () => {
+  await page.viewport(1440, 900);
+  const now = Date.now();
+  const base = makeLiveSnapshot();
+  const baseSession = base.sessions[0];
+  if (!baseSession) throw new Error("Missing base session");
+  const coordSession = {
+    ...baseSession,
+    id: VIBE_COORDINATOR_SESSION_ID,
+    projectId: VIBE_COORDINATOR_SESSION_ID,
+    parentId: null,
+    rootId: VIBE_COORDINATOR_SESSION_ID,
+    branch: "coordinator",
+    recentOutput: "Coordinator received handoff\n",
+  };
+
+  let messages: DiscoveredChatMessage[] = Array.from({ length: 24 }, (_, idx) => ({
+    role: idx % 2 === 0 ? "user" : "assistant",
+    text:
+      idx === 23
+        ? "## Verification Report\n\nAll **checks** passed using `pnpm test`.\n\n```ts\nexport const ready = true;\n```"
+        : `Historical turn #${idx + 1}: reviewing long transcript details for sticky bottom scroll verification.`,
+    timestamp: now - (25 - idx) * 1000,
+  }));
+
+  const chatSummary: DiscoveredChatSummary = {
+    id: "ag-long-1",
+    source: "antigravity",
+    title: "Long live Antigravity thread",
+    preview: "All checks passed",
+    projectName: "vibemux",
+    updatedAt: now - 10_000,
+    messageCount: messages.length,
+    resumable: false,
+    runState: "running",
+    nodeId: "local",
+    deviceName: "MacBook-Pro.local",
+  };
+
+  const sseHooks: { push: ((event?: ControlPlaneSseEvent) => void) | null } = { push: null };
+  const handoffCalls: { readonly source: string; readonly id: string }[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () =>
+      Promise.resolve({
+        ...base,
+        coordinator: {
+          sessionId: VIBE_COORDINATOR_SESSION_ID,
+          brain: "auto",
+          activeHarness: "claude",
+          availableHarnesses: ["claude", "codex"],
+        },
+        sessions: [coordSession, ...base.sessions],
+      }),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchDiscoveredChats: () =>
+      Promise.resolve({
+        chats: [{ ...chatSummary, messageCount: messages.length, updatedAt: Date.now() }],
+        counts: { antigravity: 1, claude: 0, codex: 0, total: 1 },
+        scannedAt: Date.now(),
+      }),
+    fetchDiscoveredChatDetail: () =>
+      Promise.resolve({
+        summary: { ...chatSummary, messageCount: messages.length, updatedAt: Date.now() },
+        messages,
+        truncated: false,
+      }),
+    handoffDiscoveredChat: (source, id) => {
+      handoffCalls.push({ source, id });
+      return Promise.resolve({ ok: true, session: coordSession, summary: chatSummary });
+    },
+    subscribeEvents: (onEvent) => {
+      sseHooks.push = onEvent;
+      return () => {
+        sseHooks.push = null;
+      };
+    },
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(
+    transport,
+    'div[aria-label="Chat transcript scroll container"] { height: 240px; overflow-y: auto; }',
+  );
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await expect.element(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: /Long live Antigravity thread/ }));
+
+  await expect.element(page.getByText("Verification Report")).toBeVisible();
+  await expect.element(page.getByText("export const ready = true;")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Copy code block" }));
+  await expect.element(page.getByRole("button", { name: "Copied code block" })).toBeVisible();
+
+  const scroller = document.querySelector<HTMLDivElement>(
+    'div[aria-label="Chat transcript scroll container"]',
+  );
+  expect(scroller).toBeTruthy();
+  await expect
+    .poll(() => {
+      if (!scroller) return false;
+      return (
+        scroller.scrollHeight > scroller.clientHeight + 40 &&
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24
+      );
+    })
+    .toBe(true);
+  await expect.element(page.getByRole("status", { name: "Scroll mode" })).toHaveTextContent(
+    "ScrollFollowBottom",
+  );
+
+  if (scroller) {
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll"));
+  }
+  await expect.element(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  await expect.element(page.getByRole("status", { name: "Scroll mode" })).toHaveTextContent(
+    "ScrollBrowsingHistory",
+  );
+
+  messages = [
+    ...messages,
+    { role: "assistant", text: "Live streamed update while reading history", timestamp: Date.now() },
+  ];
+  sseHooks.push?.("chats.update");
+  await expect
+    .element(page.getByText("Live streamed update while reading history"))
+    .toBeInTheDocument();
+  expect(scroller?.scrollTop ?? 999).toBeLessThan(100);
+
+  await userEvent.click(page.getByRole("button", { name: "Jump to latest" }));
+  await expect.element(page.getByRole("button", { name: "Jump to latest" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("status", { name: "Scroll mode" })).toHaveTextContent(
+    "ScrollFollowBottom",
+  );
+  await expect
+    .poll(() =>
+      scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24 : false,
+    )
+    .toBe(true);
+
+  messages = [
+    ...messages,
+    { role: "assistant", text: "Auto-followed final live message", timestamp: Date.now() },
+  ];
+  sseHooks.push?.("chats.update");
+  await expect.element(page.getByText("Auto-followed final live message")).toBeVisible();
+  await expect
+    .poll(() =>
+      scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24 : false,
+    )
+    .toBe(true);
+
+  await userEvent.click(page.getByRole("button", { name: "Continue in Vibe Coordinator" }));
+  expect(handoffCalls).toEqual([{ source: "antigravity", id: "ag-long-1" }]);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent(
+    "PanelCoordinator",
+  );
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("searches Coordinator, local chats, and SSH hosts in Cmd+K and tracks paneCount", async () => {
+  await page.viewport(1440, 900);
+  const base = makeLiveSnapshot();
+  const tallOutput = Array.from(
+    { length: 70 },
+    (_, i) => `output line #${i + 1}: compiling workspace module`,
+  ).join("\n");
+  let snapshot: ConnectedSnapshot = {
+    ...base,
+    coordinator: {
+      sessionId: VIBE_COORDINATOR_SESSION_ID,
+      brain: "auto",
+      activeHarness: "claude",
+      availableHarnesses: ["claude", "codex"],
+    },
+    sessions: base.sessions.map((s) =>
+      s.id === "vibemux" ? { ...s, lineCount: 70, recentOutput: tallOutput } : s,
+    ),
+  };
+
+  const discoveredChat: DiscoveredChatSummary = {
+    id: "codex-search-1",
+    source: "codex",
+    title: "Markdown streaming audit",
+    preview: "Checked safe JSX blocks",
+    projectName: "vibemux",
+    updatedAt: Date.now() - 30_000,
+    messageCount: 6,
+    resumable: true,
+    nodeId: "local",
+    deviceName: "MacBook-Pro.local",
+  };
+  const openedSsh: string[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchDiscoveredChats: () =>
+      Promise.resolve({
+        chats: [discoveredChat],
+        counts: { antigravity: 0, claude: 0, codex: 1, total: 1 },
+        scannedAt: Date.now(),
+      }),
+    fetchDiscoveredChatDetail: () =>
+      Promise.resolve({
+        summary: discoveredChat,
+        messages: [{ role: "assistant", text: "Markdown audit complete", timestamp: Date.now() }],
+        truncated: false,
+      }),
+    fetchSshHosts: () =>
+      Promise.resolve([
+        {
+          alias: "elizavps",
+          hostname: "1.2.3.4",
+          user: "root",
+          port: 22,
+          endpoint: "ssh://elizavps",
+        },
+      ]),
+    openSshSession: (req) => {
+      openedSsh.push(req.host);
+      const baseSession = base.sessions[0];
+      const baseProject = base.projects[0];
+      if (!baseSession || !baseProject) {
+        return Promise.resolve({ ok: false, error: "Missing base session" });
+      }
+      const sshSession = {
+        ...baseSession,
+        id: "ssh-palette-1",
+        projectId: "vibemux",
+        parentId: "vibemux",
+        harness: "shell",
+        recentOutput: "SSH palette terminal ready\n",
+      };
+      snapshot = { ...snapshot, sessions: [...snapshot.sessions, sshSession] };
+      return Promise.resolve({
+        ok: true,
+        host: req.host,
+        session: sshSession,
+        project: baseProject,
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(
+    transport,
+    'div[role="log"][aria-label="Session terminal output"] { height: 240px; overflow-y: auto; }',
+  );
+  await expect.element(page.getByRole("status", { name: "Pane count" })).toHaveTextContent("1");
+
+  const termLog = document.querySelector<HTMLDivElement>('div[role="log"][aria-label="Session terminal output"]');
+  expect(termLog).toBeTruthy();
+  await expect
+    .poll(() =>
+      termLog
+        ? termLog.scrollHeight > termLog.clientHeight + 40 &&
+          termLog.scrollHeight - termLog.scrollTop - termLog.clientHeight <= 24
+        : false,
+    )
+    .toBe(true);
+
+  if (termLog) {
+    termLog.scrollTop = 0;
+    termLog.dispatchEvent(new Event("scroll"));
+  }
+  await expect.element(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Jump to latest" }));
+  await expect.element(page.getByRole("status", { name: "Scroll mode" })).toHaveTextContent(
+    "ScrollFollowBottom",
+  );
+
+  await userEvent.click(page.getByRole("button", { name: "Split", exact: true }));
+  await expect.element(page.getByRole("status", { name: "Pane count" })).toHaveTextContent("2");
+  await userEvent.click(page.getByRole("button", { name: "Close Split" }));
+  await expect.element(page.getByRole("status", { name: "Pane count" })).toHaveTextContent("1");
+
+  await userEvent.click(page.getByRole("button", { name: "Open command palette" }));
+  const paletteInput = page.getByLabelText("Command palette and FTS5 archive search");
+  await userEvent.type(paletteInput, "Coordinator");
+  await userEvent.click(
+    page.getByRole("dialog").getByRole("button", { name: /Vibe Coordinator/ }),
+  );
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent(
+    "PanelCoordinator",
+  );
+
+  await userEvent.click(page.getByRole("button", { name: "Open command palette" }));
+  await userEvent.type(
+    page.getByLabelText("Command palette and FTS5 archive search"),
+    "Markdown streaming audit",
+  );
+  await userEvent.click(
+    page.getByRole("dialog").getByRole("button", { name: /Markdown streaming audit/ }),
+  );
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent(
+    "PanelChats",
+  );
+  await expect.element(page.getByText("Markdown audit complete")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Open command palette" }));
+  await userEvent.type(page.getByLabelText("Command palette and FTS5 archive search"), "elizavps");
+  await userEvent.click(page.getByRole("dialog").getByRole("button", { name: /elizavps/ }));
+  expect(openedSsh).toEqual(["elizavps"]);
+  await expect.element(page.getByRole("status", { name: "Active panel" })).toHaveTextContent(
+    "PanelWorkspace",
+  );
+  await expect.element(page.getByRole("log", { name: "Session terminal output" })).toHaveTextContent(
+    "SSH palette terminal ready",
+  );
 });

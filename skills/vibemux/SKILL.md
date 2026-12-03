@@ -132,13 +132,23 @@ vibemux capture <sessionId> --lines 200 [--max-chars 65536] --json
 vibemux search "token rotation" --limit 25 --json
 ```
 
-### Real Local Chats Discovery & 1-Click Resume (`Antigravity`, `Claude Code`, `Codex`)
-Fast, bounded, secret-scrubbed read-only discovery across `~/.gemini/antigravity/brain`, `~/.claude/projects`, and `~/.codex/sessions`, with 1-click live PTY resume for Claude (`claude --resume <id>`) and Codex (`codex resume <id>`):
+### Pinned Repo-Agnostic `Vibe Coordinator` Master Session
+Built-in singleton system session (`sessionId: "vibe-coordinator"`, rooted at `~/.vibemux`, never tied to one repo or pruned as a git worktree) with switchable brains (`auto | claude | codex`, persisted in `config.json` / `init.lua`), live control-plane context summary, `@<nodeId>:<harness>` fast-path routing, and 1-click discovered chat handoff (including read-only Antigravity IDE chats):
+
+```bash
+vibemux coordinator [status] --json
+vibemux coordinator brain auto|claude|codex --json
+vibemux coordinator ask "Summarize active repos, quotas, and pending approvals" [--mode steer|queue|raw] --json
+```
+
+### Real Local Chats Discovery, Live Tailing, 1-Click Resume & Handoff (`Antigravity`, `Claude Code`, `Codex`)
+Fast, bounded, secret-scrubbed read-only discovery across `~/.gemini/antigravity/brain`, `~/.claude/projects`, and `~/.codex/sessions` with real-time `chats.update` SSE notifications while clients are connected, 1-click live PTY resume for Claude (`claude --resume <id>`) / Codex (`codex resume <id>`), and 1-click handoff into `vibe-coordinator` for any source:
 
 ```bash
 vibemux chats ls [--source all|antigravity|claude|codex] [--limit 30] --json
 vibemux chats read <antigravity|claude|codex> <id> [--max-messages 120] --json
 vibemux chats resume <claude|codex> <id> [--cwd /path/to/repo] [--permission-mode supervised] --json
+vibemux chats handoff <antigravity|claude|codex> <id> [--prompt "Continue fixing tests"] --json
 ```
 
 ### Hidden Git Turn Checkpoints, Per-Turn Diff & Isolated Rollback
@@ -273,8 +283,9 @@ Feature query `\x1b]7501;?\x1b\\` (or BEL `\x07`) receives `\x1b]7501;ok\x1b\\` 
 
 - **Agent Skill Discovery:** `GET`/`HEAD` `/SKILL.md`, `/.well-known/agent-skills/vibemux/SKILL.md` (`text/markdown; charset=utf-8`, security headers, loopback-guarded when bound loopback)
 - **MCP:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0)
-- **Health, State, Postures & Config:** `GET /api/health`, `GET /api/snapshot` (includes `posture`), `GET /api/events` (SSE), `GET /api/sessions`, `GET /api/search?q=...&limit=25`, `GET/PUT /api/posture` (human-only `paranoid|supervised|autonomous`), `GET/PUT /api/config` (`config.json` + safe declarative `init.lua`, `webhookBearer` redacted as `"***"`)
-- **Real Local Chats Discovery & Resume:** `GET /api/chats/discovered?limit=40&source=all|antigravity|claude|codex`, `GET /api/chats/discovered/:source/:id`, `POST /api/chats/discovered/:source/:id/resume`
+- **Health, State, Postures & Config:** `GET /api/health`, `GET /api/snapshot` (includes `posture` & `coordinator`), `GET /api/events` (SSE emitting `ready`, `change`, `chats.update`, `coordinator.update`), `GET /api/sessions`, `GET /api/search?q=...&limit=25`, `GET/PUT /api/posture` (human-only `paranoid|supervised|autonomous`), `GET/PUT /api/config` (`config.json` + safe declarative `init.lua` including `coordinator.brain`, `webhookBearer` redacted as `"***"`)
+- **Pinned Vibe Coordinator Master Session:** `GET /api/coordinator`, `PUT /api/coordinator/brain` (`{ brain: "auto" | "claude" | "codex" }`, emits `coordinator.update` SSE), `POST /api/coordinator/send` (`{ text, mode?: "steer" | "queue" | "raw" }`)
+- **Real Local Chats Discovery, Live Tailing, Resume & Handoff:** `GET /api/chats/discovered?limit=40&source=all|antigravity|claude|codex`, `GET /api/chats/discovered/:source/:id`, `POST /api/chats/discovered/:source/:id/resume`, `POST /api/chats/discovered/:source/:id/handoff`
 - **Sessions & Attachments:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff,attachments}`, `POST /api/sessions/:id/attachments` (raw `image/png|image/jpeg|image/webp|image/gif|application/pdf|text/plain` ≤12 MB or JSON `{ filename?, mimeType, dataBase64 }` ≤16 MB), `GET /api/sessions/:id/attachments/:attachmentId` (`nosniff`, `private, no-store`), `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}` (`send` supports `mode: "raw"` direct VT100 stdin; `resize` clamps `20..400` × `5..200` and returns `{ ok, cols, rows }`), `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
 - **Devices, SSH & Mesh Dispatch (with Bonjour `_vibemux._tcp` LAN discovery on non-loopback macOS listeners):** `GET /api/devices/ssh-hosts`, `POST /api/devices/ssh-session`, `POST /api/ask`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`
 - **Quotas, Worktrees, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`

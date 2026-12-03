@@ -31,6 +31,7 @@ export {
   type VibemuxConfig,
   type VibemuxConfigPatch,
   type VibemuxConfigResponse,
+  type VibemuxCoordinatorConfig,
   type VibemuxHookConfig,
   type VibemuxHookEvent,
   type VibemuxNotificationsConfig,
@@ -40,6 +41,7 @@ export {
 } from "./config.ts"
 export { DaemonError, VibemuxDaemon, createVibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe"
 export {
+  computeLocalChatsFingerprint,
   discoverLocalChats,
   isValidDiscoveredChatId,
   parseDiscoveredChatSource,
@@ -119,11 +121,13 @@ export {
 } from "./server.ts"
 export { CorruptMachineStateError, DaemonStore, type MachineName } from "./store.ts"
 export {
+  VIBE_COORDINATOR_ID,
   coreSafetyPostureToId,
   isValidEntityId,
   normalizePermissionMode,
   normalizeProviderId,
   normalizeSendMode,
+  parseCoordinatorBrain,
   parseHarnessId,
   parsePermissionMode,
   parseRateLimitWindow,
@@ -135,11 +139,19 @@ export {
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
+  type CoordinatorActiveHarness,
+  type CoordinatorBrain,
+  type CoordinatorContextSummary,
+  type CoordinatorSendResponse,
+  type CoordinatorSnapshotInfo,
+  type CoordinatorStatusResponse,
+  type CoordinatorUpdateEvent,
   type DaemonChangeEvent,
   type DiffFileStat,
   type DiskSnapshot,
   type HarnessId,
   type HarnessInfo,
+  type LocalChatsUpdateEvent,
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type McpTransportKind,
