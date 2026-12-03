@@ -21,6 +21,7 @@ public enum DaemonConnectionState: Equatable, Sendable {
 
 public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     case quotas
+    case accountReauth(accountId: String)
     case worktrees
     case mesh
     case pair
@@ -33,6 +34,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     public var id: String {
         switch self {
         case .quotas: "quotas"
+        case .accountReauth(let accountId): "accountReauth-\(accountId)"
         case .worktrees: "worktrees"
         case .mesh: "mesh"
         case .pair: "pair"
@@ -211,6 +213,12 @@ public final class VibemuxStore {
     public var isMutatingAutomationId: String?
     public var isRegisteringAutomation = false
     public var automationRunNowTracker = AutomationRunNowTracker()
+
+    // Isolated Per-Account Auth Profiles & Official Multi-Method Re-Auth
+    public var accountAuthProfiles: [String: AccountAuthProfileStatus] = [:]
+    public var isLoadingAccountAuthProfiles = false
+    public var activeReauthAccountIds: Set<String> = []
+    public var accountAuthError: String?
 
     public var terminalEngineCapabilities: TerminalEngineCapabilities {
         TerminalEngineCapabilities(preference: terminalEnginePreference)
@@ -2064,6 +2072,143 @@ public final class VibemuxStore {
             await refreshSnapshot()
         } catch {
             showBanner(.error, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Isolated Per-Account Auth Profiles & Re-Auth
+
+    public func accountAuthProfile(for accountId: String) -> AccountAuthProfileStatus? {
+        accountAuthProfiles[accountId]
+    }
+
+    public func resolvedAccountAuthProfile(for account: AccountRecord) -> AccountAuthProfileStatus {
+        accountAuthProfiles[account.id] ?? AccountAuthProfileStatus.fallback(for: account)
+    }
+
+    @discardableResult
+    public func fetchAccountAuthProfiles(silent: Bool = false) async -> [AccountAuthProfileStatus] {
+        isLoadingAccountAuthProfiles = true
+        defer { isLoadingAccountAuthProfiles = false }
+        do {
+            let profiles = try await client.fetchAccountAuthProfiles()
+            var nextMap: [String: AccountAuthProfileStatus] = [:]
+            for profile in profiles {
+                nextMap[profile.accountId] = profile
+            }
+            accountAuthProfiles = nextMap
+            accountAuthError = nil
+            return profiles
+        } catch {
+            accountAuthError = error.localizedDescription
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return []
+        }
+    }
+
+    @discardableResult
+    public func fetchAccountAuthStatus(accountId: String, silent: Bool = false) async -> AccountAuthProfileStatus? {
+        activeReauthAccountIds.insert(accountId)
+        defer { activeReauthAccountIds.remove(accountId) }
+        do {
+            let profile = try await client.fetchAccountAuthStatus(accountId: accountId)
+            accountAuthProfiles[profile.accountId] = profile
+            accountAuthError = nil
+            return profile
+        } catch {
+            accountAuthError = error.localizedDescription
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func startAccountReauth(
+        accountId: String,
+        method: AccountReauthMethod
+    ) async -> AccountReauthResponse? {
+        activeReauthAccountIds.insert(accountId)
+        defer { activeReauthAccountIds.remove(accountId) }
+        do {
+            let response = try await client.startAccountReauth(accountId: accountId, method: method)
+            accountAuthProfiles[response.profile.accountId] = response.profile
+            accountAuthError = nil
+            return response
+        } catch {
+            accountAuthError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func fetchAccountReauthStatus(accountId: String, silent: Bool = true) async -> AccountReauthResponse? {
+        do {
+            let response = try await client.fetchAccountReauthStatus(accountId: accountId)
+            accountAuthProfiles[response.profile.accountId] = response.profile
+            accountAuthError = nil
+            return response
+        } catch {
+            accountAuthError = error.localizedDescription
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func cancelAccountReauth(accountId: String) async -> AccountReauthResponse? {
+        activeReauthAccountIds.insert(accountId)
+        defer { activeReauthAccountIds.remove(accountId) }
+        do {
+            let response = try await client.cancelAccountReauth(accountId: accountId)
+            accountAuthProfiles[response.profile.accountId] = response.profile
+            accountAuthError = nil
+            showBanner(.info, "Cancelled re-authentication for \(response.profile.label)")
+            return response
+        } catch {
+            accountAuthError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func verifyAccountAuth(accountId: String) async -> AccountAuthProfileStatus? {
+        activeReauthAccountIds.insert(accountId)
+        defer { activeReauthAccountIds.remove(accountId) }
+        do {
+            let profile = try await client.verifyAccountAuth(accountId: accountId)
+            accountAuthProfiles[profile.accountId] = profile
+            accountAuthError = nil
+            if profile.authState == .ready {
+                await refreshSnapshot()
+                showBanner(.success, "\(profile.label) authentication verified")
+            } else {
+                showBanner(.warning, "\(profile.label): \(profile.authState.label)")
+            }
+            return profile
+        } catch {
+            accountAuthError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func clearIsolatedBrowserProfile(accountId: String) async -> Bool {
+        do {
+            try await AccountIsolatedWebProfileManager.shared.clearProfileData(forAccountId: accountId)
+            let shortId = AccountBrowserProfileIdentity.shortIdentifier(forAccountId: accountId)
+            showBanner(.info, "Cleared isolated local browser profile \(shortId)")
+            return true
+        } catch {
+            showBanner(.error, "Failed to clear isolated browser profile: \(error.localizedDescription)")
+            return false
         }
     }
 

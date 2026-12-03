@@ -870,6 +870,67 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Isolated Per-Account Auth Profiles & Official Multi-Method Re-Auth
+
+    public func fetchAccountAuthProfiles() async throws -> [AccountAuthProfileStatus] {
+        let response: AccountAuthProfilesResponse = try await send(
+            method: "GET",
+            path: "/api/accounts/auth-profiles"
+        )
+        return response.profiles
+    }
+
+    public func fetchAccountAuthStatus(accountId: String) async throws -> AccountAuthProfileStatus {
+        let encodedId = encodeStrictPathSegment(accountId)
+        let response: AccountAuthProfileResponse = try await send(
+            method: "GET",
+            path: "/api/accounts/\(encodedId)/auth-status"
+        )
+        return response.profile
+    }
+
+    public func startAccountReauth(
+        accountId: String,
+        method: AccountReauthMethod = .cliLogin
+    ) async throws -> AccountReauthResponse {
+        struct Body: Encodable {
+            let method: String
+        }
+        let encodedId = encodeStrictPathSegment(accountId)
+        return try await send(
+            method: "POST",
+            path: "/api/accounts/\(encodedId)/reauth/start",
+            body: Body(method: method.rawValue)
+        )
+    }
+
+    public func fetchAccountReauthStatus(accountId: String) async throws -> AccountReauthResponse {
+        let encodedId = encodeStrictPathSegment(accountId)
+        return try await send(
+            method: "GET",
+            path: "/api/accounts/\(encodedId)/reauth/status"
+        )
+    }
+
+    public func cancelAccountReauth(accountId: String) async throws -> AccountReauthResponse {
+        let encodedId = encodeStrictPathSegment(accountId)
+        return try await send(
+            method: "POST",
+            path: "/api/accounts/\(encodedId)/reauth/cancel",
+            body: EmptyBody()
+        )
+    }
+
+    public func verifyAccountAuth(accountId: String) async throws -> AccountAuthProfileStatus {
+        let encodedId = encodeStrictPathSegment(accountId)
+        let response: AccountAuthProfileResponse = try await send(
+            method: "POST",
+            path: "/api/accounts/\(encodedId)/reauth/verify",
+            body: EmptyBody()
+        )
+        return response.profile
+    }
+
     // MARK: - Worktrees
 
     public func scanWorktrees(roots: [String] = []) async throws -> [WorktreeRecord] {

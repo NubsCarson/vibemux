@@ -14,6 +14,7 @@ public struct QuotasSheetView: View {
     @State private var cap5hText = "1000"
     @State private var capWeeklyText = "5000"
     @State private var isSubmitting = false
+    @State private var reauthTargetAccount: AccountRecord?
 
     public init(store: VibemuxStore, isPopover: Bool = false) {
         self.store = store
@@ -63,7 +64,7 @@ public struct QuotasSheetView: View {
             }
         }
         #if os(macOS)
-        .frame(width: isPopover ? 464 : 540, height: isPopover ? 430 : 480)
+        .frame(width: isPopover ? 480 : 560, height: isPopover ? 450 : 500)
         #else
         .navigationTitle("Quotas & Failover")
         .navigationBarTitleDisplayMode(.inline)
@@ -78,6 +79,18 @@ public struct QuotasSheetView: View {
             }
         }
         #endif
+        .task {
+            await store.fetchAccountAuthProfiles(silent: true)
+        }
+        .sheet(item: $reauthTargetAccount) { target in
+            #if os(iOS)
+            NavigationStack {
+                AccountReauthSheetView(store: store, accountId: target.id)
+            }
+            #else
+            AccountReauthSheetView(store: store, accountId: target.id)
+            #endif
+        }
     }
 
     private func policyCard(_ policy: QuotaPolicySnapshot) -> some View {
@@ -132,6 +145,9 @@ public struct QuotasSheetView: View {
     private func accountRow(_ account: AccountRecord) -> some View {
         let inCooldown = account.isInCooldown()
         let remainingSec = account.remainingCooldownSeconds()
+        let authProfile = store.resolvedAccountAuthProfile(for: account)
+        let authState = authProfile.authState
+        let shortUUID = authProfile.shortProfileUUID
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -177,6 +193,58 @@ public struct QuotasSheetView: View {
                     .controlSize(.mini)
                     .fixedSize()
                 }
+            }
+
+            // Live auth status badge + isolated browser profile UUID pill + crisp Re-Auth trigger
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: authState.systemImage)
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(authState.label)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                }
+                .foregroundStyle(authState.tintColor)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(authState.tintColor.opacity(0.14), in: Capsule())
+                .fixedSize()
+                .accessibilityIdentifier("account.authState.\(account.id)")
+
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.rectangle.stack")
+                        .font(.system(size: 9))
+                    Text(shortUUID)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                .fixedSize()
+                .help("Isolated local browser profile UUID: \(authProfile.browserProfileUuid)")
+                .accessibilityIdentifier("account.profileUuid.\(account.id)")
+
+                Spacer(minLength: 6)
+
+                Button {
+                    #if os(macOS)
+                    if isPopover {
+                        dismiss()
+                        store.activeSheet = .accountReauth(accountId: account.id)
+                    } else {
+                        reauthTargetAccount = account
+                    }
+                    #else
+                    reauthTargetAccount = account
+                    #endif
+                } label: {
+                    Label("Re-Auth", systemImage: "person.badge.key")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+                .accessibilityIdentifier("account.reauth.\(account.id)")
             }
 
             HStack(spacing: 14) {
@@ -289,6 +357,7 @@ public struct QuotasSheetView: View {
                             label = ""
                             profileDir = ""
                             showAddForm = false
+                            await store.fetchAccountAuthProfiles(silent: true)
                         }
                     }
                 }

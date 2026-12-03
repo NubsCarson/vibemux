@@ -40,6 +40,8 @@ public struct IOSRootView: View {
                 switch sheet {
                 case .quotas:
                     QuotasSheetView(store: store)
+                case .accountReauth(let accountId):
+                    AccountReauthSheetView(store: store, accountId: accountId)
                 case .worktrees:
                     WorktreesSheetView(store: store)
                 case .mesh:
@@ -1037,6 +1039,46 @@ public struct IOSRootView: View {
                                 ProgressView(value: acc.fiveHourFraction)
                                     .tint(VibemuxTheme.quotaColor(for: acc.fiveHourFraction))
 
+                                HStack(spacing: 6) {
+                                    let authProfile = store.resolvedAccountAuthProfile(for: acc)
+                                    let authState = authProfile.authState
+
+                                    HStack(spacing: 3) {
+                                        Image(systemName: authState.systemImage)
+                                            .font(.caption2.weight(.semibold))
+                                        Text(authState.label)
+                                            .font(.caption2.weight(.semibold).monospaced())
+                                    }
+                                    .foregroundStyle(authState.tintColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(authState.tintColor.opacity(0.14), in: Capsule())
+                                    .fixedSize()
+
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "lock.rectangle.stack")
+                                            .font(.caption2)
+                                        Text(authProfile.shortProfileUUID)
+                                            .font(.caption2.monospaced())
+                                    }
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                    .fixedSize()
+
+                                    Spacer(minLength: 4)
+
+                                    Button("Re-Auth") {
+                                        PlatformHaptics.lightImpact()
+                                        store.activeSheet = .accountReauth(accountId: acc.id)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .font(.caption.weight(.medium))
+                                    .accessibilityIdentifier("account.reauth.\(acc.id)")
+                                }
+
                                 HStack {
                                     Text("Weekly: \(acc.weeklyPercent)%")
                                         .font(.caption2.monospaced())
@@ -1145,7 +1187,13 @@ public struct IOSRootView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .refreshable { await store.refreshSnapshot() }
+            .refreshable {
+                await store.refreshSnapshot()
+                await store.fetchAccountAuthProfiles(silent: true)
+            }
+            .task {
+                await store.fetchAccountAuthProfiles(silent: true)
+            }
             .navigationTitle("Quotas")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
