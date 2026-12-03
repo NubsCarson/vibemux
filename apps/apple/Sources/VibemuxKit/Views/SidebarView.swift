@@ -17,6 +17,7 @@ public struct SidebarView: View {
 
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     @State private var hoveredRow: FooterRow?
     @State private var showQuotasPopover = false
     @State private var showWorktreesPopover = false
@@ -100,6 +101,9 @@ public struct SidebarView: View {
 
                 automationsSidebarRow
                     .tag(SidebarItem.automations)
+                    .listRowSeparator(.hidden)
+
+                windowGlassDemoSidebarRow
                     .listRowSeparator(.hidden)
             }
 
@@ -254,6 +258,33 @@ public struct SidebarView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    // MARK: - Window Glass Demo Sidebar Action
+
+    private var windowGlassDemoSidebarRow: some View {
+        Button {
+            openWindow(id: "window-glass-demo")
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 15)
+
+                Text("Window Glass Demo")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open Milestone 1 Synthetic Window Glass Demo (Zero OS Permissions)")
+        .accessibilityIdentifier("glass.openButton")
     }
 
     // MARK: - Recent Local Chats Section

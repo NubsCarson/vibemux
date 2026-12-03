@@ -14,6 +14,17 @@ import {
 } from "@vibemux/core";
 import { getAttachmentKind, parseAttachmentMimeType, type AttachmentRecord } from "./attachments.ts";
 import type { AntigravityContinueReceipt } from "./antigravityBridge.ts";
+import {
+  BOOTSTRAP_PRIMARY_ROW_ID,
+  filterAllowedDeviceScopes,
+  generateHostId,
+  type BootstrapEnrollmentRecord,
+  type DeviceGrantRecord,
+  type DeviceGrantScope,
+  type DeviceGrantSource,
+  type EnrollmentStatus,
+  type PendingDeviceEnrollmentRecord,
+} from "./deviceGrants.ts";
 import { FusionAdapterError, type FusionReviewRun, type FusionReviewStartResponse } from "./fusions.ts";
 import {
   VIBE_COORDINATOR_ID,
@@ -256,6 +267,64 @@ function mapBridgeTaskRow(row: SqlRow): BridgeTaskRecord {
   };
 }
 
+function mapDeviceGrantRow(row: SqlRow): DeviceGrantRecord {
+  const rawSource = asString(row.source, "bootstrap");
+  const source: DeviceGrantSource =
+    rawSource === "qr" || rawSource === "manual" ? rawSource : "bootstrap";
+  return {
+    grantId: asString(row.grant_id),
+    deviceId: asString(row.device_id),
+    deviceLabel: asString(row.device_label),
+    tokenHash: asString(row.token_hash),
+    scopes: filterAllowedDeviceScopes(asStringArray(row.scopes_json)),
+    source,
+    createdAt: asNumber(row.created_at),
+    lastUsedAt: asNullableNumber(row.last_used_at),
+    expiresAt: asNullableNumber(row.expires_at),
+    revokedAt: asNullableNumber(row.revoked_at),
+  };
+}
+
+function mapPendingEnrollmentRow(row: SqlRow): PendingDeviceEnrollmentRecord {
+  const rawStatus = asString(row.status, "pending_approval");
+  const status: EnrollmentStatus =
+    rawStatus === "approved" || rawStatus === "denied" || rawStatus === "claimed" || rawStatus === "expired"
+      ? rawStatus
+      : "pending_approval";
+  const rawApproved = asOptionalStringArray(row.approved_scopes_json);
+  const rawIssuedGrant = asString(row.issued_grant_id);
+  return {
+    enrollmentId: asString(row.enrollment_id),
+    deviceId: asString(row.device_id),
+    deviceLabel: asString(row.device_label),
+    devicePublicKey: asString(row.device_public_key),
+    deviceKeyFingerprint: asString(row.device_key_fingerprint),
+    approvalCode: asString(row.approval_code),
+    claimSecretHash: asString(row.claim_secret_hash),
+    requestedScopes: filterAllowedDeviceScopes(asStringArray(row.requested_scopes_json)),
+    approvedScopes: rawApproved !== undefined ? filterAllowedDeviceScopes(rawApproved) : null,
+    status,
+    issuedGrantId: rawIssuedGrant.length > 0 ? rawIssuedGrant : null,
+    createdAt: asNumber(row.created_at),
+    expiresAt: asNumber(row.expires_at),
+    decidedAt: asNullableNumber(row.decided_at),
+    claimedAt: asNullableNumber(row.claimed_at),
+  };
+}
+
+function mapBootstrapEnrollmentRow(row: SqlRow): BootstrapEnrollmentRecord {
+  return {
+    id: asString(row.id, BOOTSTRAP_PRIMARY_ROW_ID),
+    enabled: asBool(row.enabled),
+    hostId: asString(row.host_id),
+    secretHash: asString(row.secret_hash),
+    rotatedAt: asNumber(row.rotated_at),
+    expiresAt: asNullableNumber(row.expires_at),
+    redemptionsCount: asNumber(row.redemptions_count),
+    revokedAt: asNullableNumber(row.revoked_at),
+  };
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS machine_states (
   name TEXT PRIMARY KEY,
@@ -457,6 +526,48 @@ CREATE TABLE IF NOT EXISTS paired_tokens (
   revoked_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS device_grants (
+  grant_id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  device_label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  scopes_json TEXT NOT NULL,
+  source TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  expires_at INTEGER,
+  revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS bootstrap_enrollments (
+  id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  host_id TEXT NOT NULL,
+  secret_hash TEXT NOT NULL,
+  rotated_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  redemptions_count INTEGER NOT NULL DEFAULT 0,
+  revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS pending_device_enrollments (
+  enrollment_id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  device_label TEXT NOT NULL,
+  device_public_key TEXT NOT NULL,
+  device_key_fingerprint TEXT NOT NULL,
+  approval_code TEXT NOT NULL,
+  claim_secret_hash TEXT NOT NULL,
+  requested_scopes_json TEXT NOT NULL,
+  approved_scopes_json TEXT,
+  status TEXT NOT NULL,
+  issued_grant_id TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  claimed_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS bridge_tasks (
   id TEXT PRIMARY KEY,
   idempotency_key TEXT NOT NULL UNIQUE,
@@ -530,6 +641,8 @@ CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON session_chunks(session_id, 
 CREATE INDEX IF NOT EXISTS idx_prompt_queue_session ON session_prompt_queue(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_quota_events_acct_kind_ts ON quota_events(account_id, kind, ts, tokens);
 CREATE INDEX IF NOT EXISTS idx_attachments_session_created ON session_attachments(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_device_grants_device_created ON device_grants(device_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pending_enrollments_status_created ON pending_device_enrollments(status, created_at DESC);
 `;
 
 export class DaemonStore {
@@ -1382,6 +1495,245 @@ export class DaemonStore {
       )
       .get(tokenHash, now) as SqlRow | undefined;
     return row !== undefined;
+  }
+
+  getOrInitBootstrapEnrollment(): BootstrapEnrollmentRecord {
+    const existing = this.db
+      .prepare("SELECT * FROM bootstrap_enrollments WHERE id = ?")
+      .get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
+    if (existing) {
+      return mapBootstrapEnrollmentRow(existing);
+    }
+    const hostId = generateHostId();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO bootstrap_enrollments (
+           id, enabled, host_id, secret_hash, rotated_at, expires_at, redemptions_count, revoked_at
+         ) VALUES (?, 0, ?, '', 0, NULL, 0, NULL)`,
+      )
+      .run(BOOTSTRAP_PRIMARY_ROW_ID, hostId);
+    const created = this.db
+      .prepare("SELECT * FROM bootstrap_enrollments WHERE id = ?")
+      .get(BOOTSTRAP_PRIMARY_ROW_ID) as SqlRow | undefined;
+    if (!created) {
+      return {
+        id: BOOTSTRAP_PRIMARY_ROW_ID,
+        enabled: false,
+        hostId,
+        secretHash: "",
+        rotatedAt: 0,
+        expiresAt: null,
+        redemptionsCount: 0,
+        revokedAt: null,
+      };
+    }
+    return mapBootstrapEnrollmentRow(created);
+  }
+
+  enableBootstrapEnrollment(secretHash: string, expiresAt: number | null, now = Date.now()): BootstrapEnrollmentRecord {
+    const current = this.getOrInitBootstrapEnrollment();
+    this.db
+      .prepare(
+        `UPDATE bootstrap_enrollments
+         SET enabled = 1, secret_hash = ?, rotated_at = ?, expires_at = ?, revoked_at = NULL
+         WHERE id = ?`,
+      )
+      .run(secretHash, now, expiresAt, current.id);
+    return this.getOrInitBootstrapEnrollment();
+  }
+
+  disableBootstrapEnrollment(now = Date.now()): BootstrapEnrollmentRecord {
+    const current = this.getOrInitBootstrapEnrollment();
+    this.db
+      .prepare(
+        `UPDATE bootstrap_enrollments
+         SET enabled = 0, secret_hash = '', revoked_at = ?
+         WHERE id = ?`,
+      )
+      .run(now, current.id);
+    return this.getOrInitBootstrapEnrollment();
+  }
+
+  incrementBootstrapRedemptions(): void {
+    this.db
+      .prepare("UPDATE bootstrap_enrollments SET redemptions_count = redemptions_count + 1 WHERE id = ?")
+      .run(BOOTSTRAP_PRIMARY_ROW_ID);
+  }
+
+  createDeviceGrant(record: DeviceGrantRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO device_grants (
+           grant_id, device_id, device_label, token_hash, scopes_json, source,
+           created_at, last_used_at, expires_at, revoked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.grantId,
+        record.deviceId,
+        record.deviceLabel,
+        record.tokenHash,
+        JSON.stringify(record.scopes),
+        record.source,
+        record.createdAt,
+        record.lastUsedAt,
+        record.expiresAt,
+        record.revokedAt,
+      );
+  }
+
+  listDeviceGrants(): DeviceGrantRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM device_grants ORDER BY created_at DESC, rowid DESC")
+      .all() as SqlRow[];
+    return rows.map(mapDeviceGrantRow);
+  }
+
+  listActiveDeviceGrants(): DeviceGrantRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM device_grants WHERE revoked_at IS NULL ORDER BY created_at DESC")
+      .all() as SqlRow[];
+    return rows.map(mapDeviceGrantRow);
+  }
+
+  getDeviceGrant(grantId: string): DeviceGrantRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM device_grants WHERE grant_id = ?")
+      .get(grantId) as SqlRow | undefined;
+    return row ? mapDeviceGrantRow(row) : undefined;
+  }
+
+  touchDeviceGrantLastUsed(grantId: string, now = Date.now()): void {
+    this.db
+      .prepare("UPDATE device_grants SET last_used_at = ? WHERE grant_id = ?")
+      .run(now, grantId);
+  }
+
+  revokeDeviceGrant(grantId: string, now = Date.now()): DeviceGrantRecord | undefined {
+    const existing = this.getDeviceGrant(grantId);
+    if (!existing) return undefined;
+    if (existing.revokedAt === null) {
+      this.db
+        .prepare("UPDATE device_grants SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL")
+        .run(now, grantId);
+    }
+    return this.getDeviceGrant(grantId);
+  }
+
+  countActiveDeviceGrants(now = Date.now()): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM device_grants WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+      )
+      .get(now) as SqlRow | undefined;
+    return asNumber(row?.cnt, 0);
+  }
+
+  updateDeviceGrantTokenHash(grantId: string, tokenHash: string): void {
+    this.db
+      .prepare("UPDATE device_grants SET token_hash = ? WHERE grant_id = ?")
+      .run(tokenHash, grantId);
+  }
+
+  createPendingEnrollment(record: PendingDeviceEnrollmentRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO pending_device_enrollments (
+           enrollment_id, device_id, device_label, device_public_key, device_key_fingerprint,
+           approval_code, claim_secret_hash, requested_scopes_json, approved_scopes_json,
+           status, issued_grant_id, created_at, expires_at, decided_at, claimed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.enrollmentId,
+        record.deviceId,
+        record.deviceLabel,
+        record.devicePublicKey,
+        record.deviceKeyFingerprint,
+        record.approvalCode,
+        record.claimSecretHash,
+        JSON.stringify(record.requestedScopes),
+        record.approvedScopes ? JSON.stringify(record.approvedScopes) : null,
+        record.status,
+        record.issuedGrantId,
+        record.createdAt,
+        record.expiresAt,
+        record.decidedAt,
+        record.claimedAt,
+      );
+  }
+
+  getPendingEnrollment(enrollmentId: string): PendingDeviceEnrollmentRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM pending_device_enrollments WHERE enrollment_id = ?")
+      .get(enrollmentId) as SqlRow | undefined;
+    return row ? mapPendingEnrollmentRow(row) : undefined;
+  }
+
+  listPendingEnrollments(includeAll = false, now = Date.now()): PendingDeviceEnrollmentRecord[] {
+    const rows = includeAll
+      ? (this.db
+          .prepare("SELECT * FROM pending_device_enrollments ORDER BY created_at DESC, rowid DESC LIMIT 100")
+          .all() as SqlRow[])
+      : (this.db
+          .prepare(
+            "SELECT * FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ? ORDER BY created_at DESC, rowid DESC",
+          )
+          .all(now) as SqlRow[]);
+    return rows.map(mapPendingEnrollmentRow);
+  }
+
+  countPendingEnrollments(now = Date.now()): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM pending_device_enrollments WHERE status = 'pending_approval' AND expires_at > ?")
+      .get(now) as SqlRow | undefined;
+    return asNumber(row?.cnt, 0);
+  }
+
+  approvePendingEnrollment(
+    enrollmentId: string,
+    approvedScopes: readonly DeviceGrantScope[],
+    issuedGrantId: string,
+    now = Date.now(),
+  ): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE pending_device_enrollments
+         SET status = 'approved', approved_scopes_json = ?, issued_grant_id = ?, decided_at = ?
+         WHERE enrollment_id = ? AND status = 'pending_approval' AND expires_at > ?`,
+      )
+      .run(JSON.stringify(approvedScopes), issuedGrantId, now, enrollmentId, now);
+    return Number(result.changes) === 1;
+  }
+
+  denyPendingEnrollment(enrollmentId: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE pending_device_enrollments
+         SET status = 'denied', decided_at = ?
+         WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')`,
+      )
+      .run(now, enrollmentId);
+    return Number(result.changes) === 1;
+  }
+
+  markPendingEnrollmentClaimed(enrollmentId: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE pending_device_enrollments
+         SET status = 'claimed', claimed_at = ?
+         WHERE enrollment_id = ? AND status = 'approved' AND claimed_at IS NULL AND expires_at > ?`,
+      )
+      .run(now, enrollmentId, now);
+    return Number(result.changes) === 1;
+  }
+
+  markPendingEnrollmentExpired(enrollmentId: string): void {
+    this.db
+      .prepare(
+        "UPDATE pending_device_enrollments SET status = 'expired' WHERE enrollment_id = ? AND status IN ('pending_approval', 'approved')",
+      )
+      .run(enrollmentId);
   }
 
   upsertBridgeTask(task: BridgeTaskRecord): void {

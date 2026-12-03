@@ -28,6 +28,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     case newProject
     case spawnSubAgent(projectId: String?)
     case newAntigravityChat
+    case windowGlass
 
     public var id: String {
         switch self {
@@ -39,6 +40,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
         case .newProject: "newProject"
         case .spawnSubAgent(let pid): "spawnSubAgent-\(pid ?? "default")"
         case .newAntigravityChat: "newAntigravityChat"
+        case .windowGlass: "windowGlass"
         }
     }
 }
@@ -61,6 +63,43 @@ public struct VibemuxBanner: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct ActivePendingBootstrapEnrollment: Sendable, Equatable {
+    public let baseURL: String
+    public let enrollmentId: String
+    public let approvalCode: String
+    public let claimSecret: String
+    public let deviceId: String
+    public let devicePublicKey: String
+    public let deviceKeyFingerprint: String
+    public let hostName: String?
+    public let expiresAt: Double
+    public let transportSecurity: String?
+
+    public init(
+        baseURL: String,
+        enrollmentId: String,
+        approvalCode: String,
+        claimSecret: String,
+        deviceId: String,
+        devicePublicKey: String,
+        deviceKeyFingerprint: String,
+        hostName: String?,
+        expiresAt: Double,
+        transportSecurity: String?
+    ) {
+        self.baseURL = baseURL
+        self.enrollmentId = enrollmentId
+        self.approvalCode = approvalCode
+        self.claimSecret = claimSecret
+        self.deviceId = deviceId
+        self.devicePublicKey = devicePublicKey
+        self.deviceKeyFingerprint = deviceKeyFingerprint
+        self.hostName = hostName
+        self.expiresAt = expiresAt
+        self.transportSecurity = transportSecurity
+    }
+}
+
 // MARK: - Observable Main-Actor Store
 
 @MainActor
@@ -71,6 +110,7 @@ public final class VibemuxStore {
     public let client: DaemonClient
     public let voice: VoiceModeController
     public let bonjour: BonjourDiscovery
+    public let cloudBootstrapStore: CloudBootstrapStore
 
     // Wave G: Stable Per-App-Launch Client Identity (mac-<uuid8> / ios-<uuid8>)
     public let clientId: String
@@ -226,6 +266,24 @@ public final class VibemuxStore {
     public var prefilledPairBaseURL: String?
     public var prefilledPairMacName: String?
 
+    // Pillar A: Opt-In Same-Owner iCloud Keychain Bootstrap & Revocable Device Grants
+    public var cloudPairingCapability: CloudPairingCapability
+    public var cloudBootstrapOptIn: Bool
+    public var bootstrapStatus: BootstrapStatusResponse?
+    public var syncedBootstrapRecord: CloudBootstrapRecord?
+    public var deviceGrants: [DeviceGrantPublicRecord] = []
+    public var pendingEnrollments: [PendingEnrollmentRecord] = []
+    public var activePendingBootstrapEnrollment: ActivePendingBootstrapEnrollment?
+    public var isLoadingBootstrap = false
+    public var isMutatingBootstrap = false
+    public var isRedeemingCloudBootstrap = false
+    public var isLoadingDeviceGrants = false
+    public var isLoadingPendingEnrollments = false
+    public var decidingEnrollmentId: String?
+    public var revokingGrantId: String?
+    public var cloudBootstrapError: String?
+    private var enrollmentClaimPollTask: Task<Void, Never>?
+
     // Internal Tasks
     private var eventsTask: Task<Void, Never>?
     private var sessionStreamTasks: [String: Task<Void, Never>] = [:]
@@ -275,7 +333,8 @@ public final class VibemuxStore {
         defaults: UserDefaults = .standard,
         clientKind: ControlClientKind = VibemuxStore.defaultClientKind,
         clientId: String? = nil,
-        clientLabel: String? = nil
+        clientLabel: String? = nil,
+        cloudBootstrapStore: CloudBootstrapStore? = nil
     ) {
         self.config = config
         self.client = client ?? DaemonClient(config: config)
@@ -284,6 +343,11 @@ public final class VibemuxStore {
         self.clientKind = clientKind
         self.clientId = clientId ?? Self.makeClientId(for: clientKind)
         self.clientLabel = clientLabel ?? Self.defaultClientLabel
+        let resolvedBootstrapStore = cloudBootstrapStore ?? CloudBootstrapStore(defaults: defaults)
+        self.cloudBootstrapStore = resolvedBootstrapStore
+        self.cloudPairingCapability = resolvedBootstrapStore.capability()
+        self.cloudBootstrapOptIn = resolvedBootstrapStore.isOptedIn
+        self.syncedBootstrapRecord = try? resolvedBootstrapStore.readSyncedBootstrapRecord()
         self.voice = VoiceModeController()
         self.bonjour = BonjourDiscovery()
         self.voice.store = self
@@ -2311,6 +2375,386 @@ public final class VibemuxStore {
 
         inFlightPairingRedemptions[payload.code] = task
         return await task.value
+    }
+
+    // MARK: - Opt-In Same-Owner iCloud Keychain Bootstrap & Revocable Device Grants
+
+    public func refreshCloudPairingCapability() {
+        cloudPairingCapability = cloudBootstrapStore.capability()
+        if cloudPairingCapability.isReady {
+            syncedBootstrapRecord = try? cloudBootstrapStore.readSyncedBootstrapRecord()
+        } else {
+            syncedBootstrapRecord = nil
+        }
+    }
+
+    @discardableResult
+    public func fetchBootstrapStatus(silent: Bool = false) async -> BootstrapStatusResponse? {
+        refreshCloudPairingCapability()
+        if !silent {
+            isLoadingBootstrap = true
+        }
+        defer {
+            if !silent {
+                isLoadingBootstrap = false
+            }
+        }
+        do {
+            let status = try await client.fetchBootstrapStatus()
+            bootstrapStatus = status
+            cloudBootstrapError = nil
+            return status
+        } catch {
+            if !silent {
+                cloudBootstrapError = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func enableBootstrap(ttlHours: Int? = 24, rotate: Bool = true) async -> CloudBootstrapRecord? {
+        refreshCloudPairingCapability()
+        guard cloudPairingCapability.isReady else {
+            let reason = cloudPairingCapability.unavailableReason ?? CloudPairingCapability.adHocOrMismatchedReason
+            cloudBootstrapError = reason
+            cloudBootstrapOptIn = false
+            cloudBootstrapStore.isOptedIn = false
+            showBanner(.warning, reason)
+            return nil
+        }
+
+        isMutatingBootstrap = true
+        cloudBootstrapError = nil
+        defer { isMutatingBootstrap = false }
+
+        do {
+            let response = try await client.enableBootstrap(ttlHours: ttlHours, rotate: rotate)
+            cloudBootstrapStore.isOptedIn = true
+            cloudBootstrapOptIn = true
+            try cloudBootstrapStore.publishBootstrapRecord(response.bootstrapRecord)
+            syncedBootstrapRecord = response.bootstrapRecord
+            _ = await fetchBootstrapStatus(silent: true)
+            _ = await fetchDeviceGrants(silent: true)
+            showBanner(.success, "Same-Owner iCloud Keychain bootstrap enabled")
+            return response.bootstrapRecord
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func disableBootstrap() async -> Bool {
+        isMutatingBootstrap = true
+        cloudBootstrapError = nil
+        defer { isMutatingBootstrap = false }
+
+        do {
+            _ = try await client.disableBootstrap()
+            try? cloudBootstrapStore.clearBootstrapRecord()
+            cloudBootstrapStore.isOptedIn = false
+            cloudBootstrapOptIn = false
+            syncedBootstrapRecord = nil
+            _ = await fetchBootstrapStatus(silent: true)
+            showBanner(.info, "Same-Owner auto-pairing disabled & bootstrap secret revoked")
+            return true
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func redeemBootstrap(
+        baseURL: String? = nil,
+        bootstrapSecret: String? = nil,
+        deviceId: String? = nil,
+        deviceLabel: String? = nil,
+        requestedScopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes,
+        startPolling: Bool = true
+    ) async -> Result<BootstrapRedeemPendingResponse, Error> {
+        refreshCloudPairingCapability()
+        isRedeemingCloudBootstrap = true
+        cloudBootstrapError = nil
+        defer { isRedeemingCloudBootstrap = false }
+
+        let resolvedBaseURL: String
+        let resolvedSecret: String
+
+        if let explicitURL = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitURL.isEmpty,
+           let explicitSecret = bootstrapSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitSecret.isEmpty
+        {
+            resolvedBaseURL = DaemonConnectionConfig.normalizeBaseURL(explicitURL)
+            resolvedSecret = explicitSecret
+        } else {
+            guard cloudPairingCapability.isReady else {
+                let reason = cloudPairingCapability.unavailableReason ?? CloudPairingCapability.adHocOrMismatchedReason
+                let err = CloudBootstrapError.capabilityUnavailable(reason)
+                cloudBootstrapError = err.localizedDescription
+                showBanner(.warning, err.localizedDescription)
+                return .failure(err)
+            }
+            guard let record = (try? cloudBootstrapStore.readSyncedBootstrapRecord()) ?? syncedBootstrapRecord,
+                  let endpoint = record.primaryEndpoint
+            else {
+                let err = DaemonClientError.networkError("No active iCloud Keychain bootstrap record found. Use QR pairing instead.")
+                cloudBootstrapError = err.localizedDescription
+                showBanner(.warning, err.localizedDescription)
+                return .failure(err)
+            }
+            resolvedBaseURL = DaemonConnectionConfig.normalizeBaseURL(endpoint)
+            resolvedSecret = record.bootstrapSecret
+        }
+
+        // Device-local (non-iCloud-synced!) P-256 identity key binds this enrollment to this physical device.
+        let localIdentity = cloudBootstrapStore.loadOrCreateDeviceLocalIdentity()
+        let resolvedDeviceId = (deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? deviceId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : localIdentity.deviceId
+        let resolvedDeviceLabel = (deviceLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? deviceLabel!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : clientLabel
+
+        do {
+            let pending = try await client.redeemBootstrap(
+                baseURL: resolvedBaseURL,
+                bootstrapSecret: resolvedSecret,
+                deviceId: resolvedDeviceId,
+                deviceLabel: resolvedDeviceLabel,
+                devicePublicKey: localIdentity.publicKeyBase64,
+                requestedScopes: requestedScopes
+            )
+            let tracked = ActivePendingBootstrapEnrollment(
+                baseURL: resolvedBaseURL,
+                enrollmentId: pending.enrollmentId,
+                approvalCode: pending.approvalCode,
+                claimSecret: pending.claimSecret,
+                deviceId: resolvedDeviceId,
+                devicePublicKey: localIdentity.publicKeyBase64,
+                deviceKeyFingerprint: pending.deviceKeyFingerprint ?? localIdentity.keyFingerprint,
+                hostName: pending.hostName,
+                expiresAt: pending.expiresAt,
+                transportSecurity: pending.transportSecurity
+            )
+            activePendingBootstrapEnrollment = tracked
+            showBanner(.info, "Verify code \(pending.approvalCode) on your Mac to approve pairing")
+            if startPolling {
+                startPollingPendingEnrollmentClaim()
+            }
+            return .success(pending)
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return .failure(error)
+        }
+    }
+
+    public func cancelPendingBootstrapEnrollment() {
+        enrollmentClaimPollTask?.cancel()
+        enrollmentClaimPollTask = nil
+        activePendingBootstrapEnrollment = nil
+    }
+
+    @discardableResult
+    public func claimPendingEnrollmentOnce(
+        persistLocalToken: Bool = true
+    ) async -> Result<EnrollmentClaimResponse, Error> {
+        guard let pending = activePendingBootstrapEnrollment else {
+            return .failure(DaemonClientError.networkError("No pending bootstrap enrollment to claim."))
+        }
+        do {
+            let claimed = try await client.claimEnrollment(
+                baseURL: pending.baseURL,
+                enrollmentId: pending.enrollmentId,
+                claimSecret: pending.claimSecret,
+                deviceId: pending.deviceId,
+                devicePublicKey: pending.devicePublicKey
+            )
+            if claimed.isApproved, let token = claimed.deviceToken {
+                cancelPendingBootstrapEnrollment()
+                // Save ONLY the minted per-device revocable `vbm_dev_...` token into device-local Keychain!
+                _ = await applyConnection(
+                    baseURL: pending.baseURL,
+                    bearerToken: token,
+                    persist: persistLocalToken
+                )
+                let host = claimed.hostName ?? pending.hostName ?? pending.baseURL
+                showBanner(.success, "Approved & connected to \(host)")
+            }
+            return .success(claimed)
+        } catch {
+            if let clientErr = error as? DaemonClientError,
+               clientErr.errorCode == "ENROLLMENT_DENIED"
+                || clientErr.errorCode == "ENROLLMENT_EXPIRED"
+                || clientErr.errorCode == "ENROLLMENT_ALREADY_CLAIMED"
+            {
+                cancelPendingBootstrapEnrollment()
+            }
+            cloudBootstrapError = error.localizedDescription
+            return .failure(error)
+        }
+    }
+
+    public func startPollingPendingEnrollmentClaim(
+        intervalNanoseconds: UInt64 = 1_500_000_000,
+        persistLocalToken: Bool = true
+    ) {
+        enrollmentClaimPollTask?.cancel()
+        enrollmentClaimPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+                guard let self, !Task.isCancelled else { break }
+                guard let pending = self.activePendingBootstrapEnrollment else { break }
+                if Date().timeIntervalSince1970 * 1000.0 >= pending.expiresAt {
+                    self.cancelPendingBootstrapEnrollment()
+                    self.cloudBootstrapError = "Pending approval expired. Request a fresh enrollment or scan QR."
+                    self.showBanner(.warning, "Pending Mac approval expired")
+                    break
+                }
+                let result = await self.claimPendingEnrollmentOnce(persistLocalToken: persistLocalToken)
+                switch result {
+                case .success(let claim):
+                    if claim.isApproved {
+                        return
+                    }
+                case .failure(let err):
+                    if self.activePendingBootstrapEnrollment == nil {
+                        self.showBanner(.error, err.localizedDescription)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func fetchPendingEnrollments(silent: Bool = false) async -> [PendingEnrollmentRecord] {
+        if !silent {
+            isLoadingPendingEnrollments = true
+        }
+        defer {
+            if !silent {
+                isLoadingPendingEnrollments = false
+            }
+        }
+        do {
+            let list = try await client.fetchPendingEnrollments()
+            pendingEnrollments = list
+            return list
+        } catch {
+            if !silent {
+                cloudBootstrapError = error.localizedDescription
+            }
+            return pendingEnrollments
+        }
+    }
+
+    @discardableResult
+    public func approvePendingEnrollment(
+        enrollmentId: String,
+        allowGlassControl: Bool = false
+    ) async -> Bool {
+        decidingEnrollmentId = enrollmentId
+        defer { decidingEnrollmentId = nil }
+        let scopes = allowGlassControl
+            ? DeviceGrantScope.watchAndControlScopes
+            : DeviceGrantScope.defaultWatchOnlyScopes
+        do {
+            _ = try await client.approveEnrollment(enrollmentId: enrollmentId, scopes: scopes)
+            _ = await fetchPendingEnrollments(silent: true)
+            _ = await fetchDeviceGrants(silent: true)
+            _ = await fetchBootstrapStatus(silent: true)
+            showBanner(
+                .success,
+                allowGlassControl
+                    ? "Approved device (Watch + Control)"
+                    : "Approved device (Watch-only)"
+            )
+            return true
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func denyPendingEnrollment(enrollmentId: String) async -> Bool {
+        decidingEnrollmentId = enrollmentId
+        defer { decidingEnrollmentId = nil }
+        do {
+            _ = try await client.denyEnrollment(enrollmentId: enrollmentId)
+            _ = await fetchPendingEnrollments(silent: true)
+            _ = await fetchBootstrapStatus(silent: true)
+            showBanner(.info, "Denied device enrollment")
+            return true
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func fetchDeviceGrants(silent: Bool = false) async -> [DeviceGrantPublicRecord] {
+        if !silent {
+            isLoadingDeviceGrants = true
+        }
+        defer {
+            if !silent {
+                isLoadingDeviceGrants = false
+            }
+        }
+        do {
+            let grants = try await client.fetchDeviceGrants()
+            deviceGrants = grants
+            return grants
+        } catch {
+            if let clientErr = error as? DaemonClientError,
+               clientErr.httpStatus == 403 && clientErr.errorCode == "ADMIN_REQUIRED"
+            {
+                deviceGrants = []
+                return []
+            }
+            if !silent {
+                cloudBootstrapError = error.localizedDescription
+            }
+            return deviceGrants
+        }
+    }
+
+    @discardableResult
+    public func revokeDeviceGrant(grantId: String) async -> Bool {
+        revokingGrantId = grantId
+        defer { revokingGrantId = nil }
+        do {
+            let response = try await client.revokeDeviceGrant(grantId: grantId)
+            if response.bootstrapInvalidated == true {
+                try? cloudBootstrapStore.clearBootstrapRecord()
+                cloudBootstrapStore.isOptedIn = false
+                cloudBootstrapOptIn = false
+                syncedBootstrapRecord = nil
+            }
+            _ = await fetchDeviceGrants(silent: true)
+            _ = await fetchPendingEnrollments(silent: true)
+            _ = await fetchBootstrapStatus(silent: true)
+            showBanner(
+                .info,
+                response.bootstrapInvalidated == true
+                    ? "Revoked device grant & disabled bootstrap secret"
+                    : "Revoked device grant"
+            )
+            return true
+        } catch {
+            cloudBootstrapError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
     }
 
     // MARK: - Search & Notifications

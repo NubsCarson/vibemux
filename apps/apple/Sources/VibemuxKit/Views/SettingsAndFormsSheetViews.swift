@@ -24,6 +24,7 @@ public struct SettingsSheetView: View {
     @State private var defaultTerminalMode: TerminalRenderMode = .clean
     @State private var initLuaRaw = ""
     @State private var didHydrateConfig = false
+    @State private var allowControlByEnrollmentId: [String: Bool] = [:]
 
     private static let starterInitLua = """
     vibemux.setup {
@@ -150,6 +151,11 @@ public struct SettingsSheetView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+
+                    Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                    // Pillar A: Opt-In Same-Owner iCloud Keychain Bootstrap, Pending Approvals & Revocable Device Grants
+                    cloudBootstrapAndGrantsSection
 
                     Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -397,6 +403,277 @@ public struct SettingsSheetView: View {
             }
             hydrateFromDaemonConfig()
             await store.refreshVaultStatus(silent: true)
+            store.refreshCloudPairingCapability()
+            if store.connectionState.isOnline {
+                _ = await store.fetchBootstrapStatus(silent: true)
+                #if os(macOS)
+                _ = await store.fetchDeviceGrants(silent: true)
+                _ = await store.fetchPendingEnrollments(silent: true)
+                #endif
+            }
+        }
+    }
+
+    private var cloudBootstrapAndGrantsSection: some View {
+        let capability = store.cloudPairingCapability
+        let isReady = capability.isReady
+        let isBootstrapEnabled = store.bootstrapStatus?.enabled == true
+        let transportClass = BootstrapTransportSecurity.classify(baseURL: store.config.baseURL)
+
+        let optInBinding = Binding<Bool>(
+            get: { isReady && (store.cloudBootstrapOptIn || isBootstrapEnabled) },
+            set: { next in
+                Task {
+                    if next {
+                        _ = await store.enableBootstrap(ttlHours: 24, rotate: true)
+                    } else {
+                        _ = await store.disableBootstrap()
+                    }
+                }
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("SAME-OWNER AUTO-PAIRING & DEVICE GRANTS")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if store.isLoadingBootstrap || store.isMutatingBootstrap || store.isLoadingDeviceGrants {
+                    ProgressView().controlSize(.mini)
+                } else if store.connectionState.isOnline {
+                    Button {
+                        Task {
+                            _ = await store.fetchBootstrapStatus(silent: false)
+                            #if os(macOS)
+                            _ = await store.fetchDeviceGrants(silent: false)
+                            _ = await store.fetchPendingEnrollments(silent: false)
+                            #endif
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Refresh iCloud Bootstrap Status, Pending Approvals & Device Grants")
+                }
+            }
+
+            // Explicit Opt-In Toggle + Honest Signing Gate
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Same-Owner Auto-Pairing (iCloud Keychain)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("Opt-in (OFF by default). Syncs ONLY a revocable vbm_boot_* secret — never AI provider credentials or your host admin token.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Enable Same-Owner Auto-Pairing", isOn: optInBinding)
+                        .labelsHidden()
+                        .disabled(!isReady || !store.connectionState.isOnline || store.isMutatingBootstrap)
+                }
+
+                switch capability {
+                case .ready(let accessGroup):
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(VibemuxTheme.emerald)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("Shared Keychain Group: \(accessGroup)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if !transportClass.isProtected {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "lock.trianglebadge.exclamationmark")
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.amber)
+                            Text("Unverified HTTP endpoint: bootstrap redeem & claim require HTTPS/TLS, loopback, or positively verified Tailscale peer (426 otherwise). QR pairing remains available.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                case .unavailable(let reason):
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "key.slash")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.amber)
+                                .padding(.top, 1)
+                            Text(reason)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button {
+                            store.activeSheet = .pair
+                        } label: {
+                            Label("Open QR Pairing", systemImage: "qrcode")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+                if let err = store.cloudBootstrapError, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.rose)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(11)
+            .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+            )
+
+            #if os(macOS)
+            // Mac-Side Mandatory Local Approvals Queue (with 6-digit SAS Code + Scope Selector)
+            if !store.pendingEnrollments.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("PENDING DEVICE APPROVALS (\(store.pendingEnrollments.count))")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(VibemuxTheme.amber)
+
+                    ForEach(store.pendingEnrollments) { pending in
+                        let allowControlBinding = Binding<Bool>(
+                            get: { allowControlByEnrollmentId[pending.enrollmentId] ?? false },
+                            set: { allowControlByEnrollmentId[pending.enrollmentId] = $0 }
+                        )
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pending.deviceLabel)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text("Key: \(pending.deviceKeyFingerprint)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("VERIFY CODE")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(pending.approvalCode)
+                                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                }
+                            }
+
+                            Toggle("Allow Window Glass Remote Control (glass:control)", isOn: allowControlBinding)
+                                .font(.system(size: 11))
+
+                            HStack(spacing: 8) {
+                                Spacer()
+                                Button("Deny", role: .destructive) {
+                                    Task { _ = await store.denyPendingEnrollment(enrollmentId: pending.enrollmentId) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(store.decidingEnrollmentId == pending.enrollmentId)
+
+                                Button(allowControlBinding.wrappedValue ? "Approve (Watch + Control)" : "Approve (Watch-Only)") {
+                                    let allow = allowControlBinding.wrappedValue
+                                    Task {
+                                        _ = await store.approvePendingEnrollment(
+                                            enrollmentId: pending.enrollmentId,
+                                            allowGlassControl: allow
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(VibemuxTheme.emerald)
+                                .controlSize(.small)
+                                .disabled(store.decidingEnrollmentId == pending.enrollmentId)
+                            }
+                        }
+                        .padding(10)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(VibemuxTheme.amber.opacity(0.35), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+
+            // Paired Device Grants List (One-Tap Revoke Per Phone!)
+            VStack(alignment: .leading, spacing: 6) {
+                let activeGrants = store.deviceGrants.filter { $0.isActive() }
+                HStack {
+                    Text("PAIRED DEVICE GRANTS (\(activeGrants.count) active)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+
+                if store.deviceGrants.isEmpty {
+                    Text("No paired mobile device grants yet. Pair via QR or opt-in iCloud Keychain bootstrap.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(store.deviceGrants) { grant in
+                        let active = grant.isActive()
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(active ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
+                                .frame(width: 7, height: 7)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(grant.deviceLabel)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(active ? .primary : .secondary)
+                                    Text(grant.source)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
+                                }
+                                Text("Scopes: \(grant.scopes.joined(separator: ", "))")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if active {
+                                Button(store.revokingGrantId == grant.grantId ? "Revoking…" : "Revoke", role: .destructive) {
+                                    Task { _ = await store.revokeDeviceGrant(grantId: grant.grantId) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .tint(VibemuxTheme.rose)
+                                .disabled(store.revokingGrantId == grant.grantId)
+                            } else {
+                                Text("Revoked")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+            #endif
         }
     }
 

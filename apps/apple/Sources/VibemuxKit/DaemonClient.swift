@@ -1140,6 +1140,466 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Opt-In Same-Owner iCloud Keychain Bootstrap & Revocable Device Grants
+
+    public func fetchBootstrapStatus() async throws -> BootstrapStatusResponse {
+        try await send(
+            method: "GET",
+            path: "/api/pair/bootstrap/status",
+            timeoutInterval: 15
+        )
+    }
+
+    public func enableBootstrap(
+        ttlHours: Int? = nil,
+        rotate: Bool? = nil
+    ) async throws -> BootstrapEnableResponse {
+        struct Body: Encodable {
+            let ttlHours: Int?
+            let rotate: Bool?
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/pair/bootstrap/enable",
+            body: Body(ttlHours: ttlHours, rotate: rotate),
+            timeoutInterval: 15
+        )
+    }
+
+    public func disableBootstrap() async throws -> BootstrapDisableResponse {
+        try await send(
+            method: "POST",
+            path: "/api/pair/bootstrap/disable",
+            body: EmptyBody(),
+            timeoutInterval: 15
+        )
+    }
+
+    public func redeemBootstrap(
+        baseURL: String? = nil,
+        bootstrapSecret: String,
+        deviceId: String,
+        deviceLabel: String,
+        devicePublicKey: String,
+        requestedScopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes
+    ) async throws -> BootstrapRedeemPendingResponse {
+        struct Body: Encodable {
+            let bootstrapSecret: String
+            let deviceId: String
+            let deviceLabel: String
+            let devicePublicKey: String
+            let requestedScopes: [String]
+        }
+        let cleanedSecret = bootstrapSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudBootstrapStore.isValidBootstrapSecretFormat(cleanedSecret) else {
+            throw CloudBootstrapError.invalidBootstrapSecret
+        }
+        let cleanScopes = DeviceGrantScope.sanitizeRequestedScopes(requestedScopes)
+        return try await send(
+            method: "POST",
+            path: "/api/pair/bootstrap/redeem",
+            body: Body(
+                bootstrapSecret: cleanedSecret,
+                deviceId: deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+                deviceLabel: deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+                devicePublicKey: devicePublicKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                requestedScopes: cleanScopes
+            ),
+            overrideBaseURL: baseURL,
+            includeAuthHeader: false,
+            timeoutInterval: 15
+        )
+    }
+
+    public func fetchPendingEnrollments() async throws -> [PendingEnrollmentRecord] {
+        let response: PendingEnrollmentsListResponse = try await send(
+            method: "GET",
+            path: "/api/pair/enrollments",
+            timeoutInterval: 15
+        )
+        return response.enrollments
+    }
+
+    public func approveEnrollment(
+        enrollmentId: String,
+        scopes: [String] = DeviceGrantScope.defaultWatchOnlyScopes
+    ) async throws -> EnrollmentDecisionResponse {
+        struct Body: Encodable {
+            let scopes: [String]
+        }
+        let encodedId = encodeStrictPathSegment(enrollmentId)
+        let cleanScopes = DeviceGrantScope.sanitizeRequestedScopes(scopes)
+        return try await send(
+            method: "POST",
+            path: "/api/pair/enrollments/\(encodedId)/approve",
+            body: Body(scopes: cleanScopes),
+            timeoutInterval: 15
+        )
+    }
+
+    public func denyEnrollment(enrollmentId: String) async throws -> EnrollmentDecisionResponse {
+        let encodedId = encodeStrictPathSegment(enrollmentId)
+        return try await send(
+            method: "POST",
+            path: "/api/pair/enrollments/\(encodedId)/deny",
+            body: EmptyBody(),
+            timeoutInterval: 15
+        )
+    }
+
+    public func claimEnrollment(
+        baseURL: String? = nil,
+        enrollmentId: String,
+        claimSecret: String,
+        deviceId: String,
+        devicePublicKey: String
+    ) async throws -> EnrollmentClaimResponse {
+        struct Body: Encodable {
+            let claimSecret: String
+            let deviceId: String
+            let devicePublicKey: String
+        }
+        let encodedId = encodeStrictPathSegment(enrollmentId)
+        let response: EnrollmentClaimResponse = try await send(
+            method: "POST",
+            path: "/api/pair/enrollments/\(encodedId)/claim",
+            body: Body(
+                claimSecret: claimSecret.trimmingCharacters(in: .whitespacesAndNewlines),
+                deviceId: deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+                devicePublicKey: devicePublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            ),
+            overrideBaseURL: baseURL,
+            includeAuthHeader: false,
+            timeoutInterval: 15
+        )
+        if let token = response.deviceToken, !token.isEmpty {
+            guard CloudBootstrapStore.isValidDeviceGrantTokenFormat(token) else {
+                throw CloudBootstrapError.invalidDeviceToken
+            }
+        }
+        return response
+    }
+
+    public func fetchDeviceGrants() async throws -> [DeviceGrantPublicRecord] {
+        let response: DeviceGrantsListResponse = try await send(
+            method: "GET",
+            path: "/api/pair/grants",
+            timeoutInterval: 15
+        )
+        return response.grants
+    }
+
+    public func revokeDeviceGrant(grantId: String) async throws -> DeviceGrantRevokeResponse {
+        let encodedId = encodeStrictPathSegment(grantId)
+        return try await send(
+            method: "DELETE",
+            path: "/api/pair/grants/\(encodedId)",
+            timeoutInterval: 15
+        )
+    }
+
+    // MARK: - Window Glass Milestone 1 Relay (/api/window-glass/* ONLY)
+
+    public func fetchWindowGlassSessions(includeStopped: Bool = false) async throws -> [GlassSessionState] {
+        let queryItems = includeStopped ? [URLQueryItem(name: "includeStopped", value: "true")] : []
+        let response: GlassSessionsListResponse = try await send(
+            method: "GET",
+            path: "/api/window-glass/sessions",
+            queryItems: queryItems,
+            timeoutInterval: 15
+        )
+        return response.sessions
+    }
+
+    public func fetchWindowGlassSession(sessionId: String) async throws -> GlassSessionState {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        let response: GlassSessionResponse = try await send(
+            method: "GET",
+            path: "/api/window-glass/sessions/\(encodedId)",
+            timeoutInterval: 15
+        )
+        return response.session
+    }
+
+    public func createWindowGlassSession(
+        _ payload: GlassCreateSessionRequest
+    ) async throws -> GlassCreateSessionResponse {
+        try await send(
+            method: "POST",
+            path: "/api/window-glass/sessions",
+            body: payload,
+            timeoutInterval: 15
+        )
+    }
+
+    public func updateWindowGlassState(
+        sessionId: String,
+        hostSecret: String? = nil,
+        state: GlassStateUpdateRequest
+    ) async throws -> GlassSessionState {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/state",
+            queryItems: [],
+            accept: "application/json",
+            includeAuthHeader: true,
+            timeoutInterval: 15
+        )
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let hostSecret, !hostSecret.isEmpty {
+            request.setValue(hostSecret, forHTTPHeaderField: "X-Glass-Host-Secret")
+        }
+        request.httpBody = try encoder.encode(state)
+        let response: GlassSessionResponse = try await execute(request)
+        return response.session
+    }
+
+    public func stopWindowGlassSession(
+        sessionId: String,
+        clientId: String? = nil,
+        reason: GlassStopReason? = nil,
+        hostSecret: String? = nil
+    ) async throws -> GlassSessionState {
+        struct Body: Encodable {
+            let clientId: String?
+            let reason: String?
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/stop",
+            queryItems: [],
+            accept: "application/json",
+            includeAuthHeader: true,
+            timeoutInterval: 15
+        )
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let hostSecret, !hostSecret.isEmpty {
+            request.setValue(hostSecret, forHTTPHeaderField: "X-Glass-Host-Secret")
+        }
+        request.httpBody = try encoder.encode(Body(clientId: clientId, reason: reason?.rawValue))
+        let response: GlassSessionResponse = try await execute(request)
+        return response.session
+    }
+
+    public func uploadWindowGlassFrame(
+        sessionId: String,
+        hostSecret: String? = nil,
+        chunk: GlassEncodedChunk
+    ) async throws -> GlassFrameUploadResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        var request = try Self.makeRequest(
+            config: config,
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/frames",
+            queryItems: [],
+            accept: "application/json",
+            includeAuthHeader: true,
+            timeoutInterval: 10
+        )
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(chunk.frameSeq), forHTTPHeaderField: "X-Glass-Frame-Seq")
+        request.setValue(chunk.codec.rawValue, forHTTPHeaderField: "X-Glass-Codec")
+        request.setValue(String(chunk.flags.rawValue), forHTTPHeaderField: "X-Glass-Flags")
+        request.setValue(String(chunk.captureMs), forHTTPHeaderField: "X-Glass-Capture-Ms")
+        request.setValue(String(chunk.encodeUs), forHTTPHeaderField: "X-Glass-Encode-Us")
+        request.setValue(String(chunk.echoInputSeq), forHTTPHeaderField: "X-Glass-Echo-Input-Seq")
+        request.setValue(String(chunk.widthPx), forHTTPHeaderField: "X-Glass-Width")
+        request.setValue(String(chunk.heightPx), forHTTPHeaderField: "X-Glass-Height")
+        if let hostSecret, !hostSecret.isEmpty {
+            request.setValue(hostSecret, forHTTPHeaderField: "X-Glass-Host-Secret")
+        }
+        request.httpBody = chunk.payload
+        return try await execute(request)
+    }
+
+    public func requestWindowGlassKeyframe(
+        sessionId: String,
+        clientId: String? = nil
+    ) async throws -> GlassKeyframeResponse {
+        struct Body: Encodable {
+            let clientId: String?
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/keyframe",
+            body: Body(clientId: clientId),
+            timeoutInterval: 10
+        )
+    }
+
+    public func takeOverWindowGlass(
+        sessionId: String,
+        clientId: String,
+        label: String?,
+        expectedWindowId: String,
+        expectedWindowInstanceId: String,
+        expectedOwnerPid: Int
+    ) async throws -> GlassControlResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let label: String?
+            let expectedWindowId: String
+            let expectedWindowInstanceId: String
+            let expectedOwnerPid: Int
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/control/takeover",
+            body: Body(
+                clientId: clientId,
+                label: label,
+                expectedWindowId: expectedWindowId,
+                expectedWindowInstanceId: expectedWindowInstanceId,
+                expectedOwnerPid: expectedOwnerPid
+            ),
+            timeoutInterval: 15
+        )
+    }
+
+    public func releaseWindowGlassControl(
+        sessionId: String,
+        clientId: String,
+        controlEpoch: Int? = nil
+    ) async throws -> GlassControlResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let controlEpoch: Int?
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/control/release",
+            body: Body(clientId: clientId, controlEpoch: controlEpoch),
+            timeoutInterval: 15
+        )
+    }
+
+    public func sendWindowGlassInput(
+        sessionId: String,
+        clientId: String,
+        controlEpoch: Int,
+        expectedWindowId: String,
+        expectedWindowInstanceId: String,
+        expectedOwnerPid: Int,
+        inputSeq: Int,
+        clientSentMs: Double,
+        event: GlassInputEvent
+    ) async throws -> GlassInputAcceptedResponse {
+        struct Body: Encodable {
+            let clientId: String
+            let controlEpoch: Int
+            let expectedWindowId: String
+            let expectedWindowInstanceId: String
+            let expectedOwnerPid: Int
+            let inputSeq: Int
+            let clientSentMs: Double
+            let event: GlassInputEvent
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/window-glass/sessions/\(encodedId)/input",
+            body: Body(
+                clientId: clientId,
+                controlEpoch: controlEpoch,
+                expectedWindowId: expectedWindowId,
+                expectedWindowInstanceId: expectedWindowInstanceId,
+                expectedOwnerPid: expectedOwnerPid,
+                inputSeq: inputSeq,
+                clientSentMs: clientSentMs,
+                event: event
+            ),
+            timeoutInterval: 10
+        )
+    }
+
+    /// Streams raw `VGLS` 48-byte-framed binary packets from `/api/window-glass/sessions/:id/stream`
+    /// using chunked `URLSessionDataDelegate` callbacks (zero per-byte async overhead).
+    public func windowGlassFrameStream(
+        sessionId: String,
+        clientId: String,
+        role: String = "watch"
+    ) -> AsyncThrowingStream<GlassFramePacket, Error> {
+        let current = self.config
+        let baseConfig = self.sseSession.configuration
+        let encodedId = encodeStrictPathSegment(sessionId)
+        let queryItems = [
+            URLQueryItem(name: "clientId", value: clientId),
+            URLQueryItem(name: "role", value: role),
+        ]
+
+        return AsyncThrowingStream { continuation in
+            do {
+                let request = try Self.makeRequest(
+                    config: current,
+                    method: "GET",
+                    path: "/api/window-glass/sessions/\(encodedId)/stream",
+                    queryItems: queryItems,
+                    accept: "application/vnd.vibemux.window-glass+vgls",
+                    includeAuthHeader: true
+                )
+                let delegate = GlassBinaryStreamDelegate(continuation: continuation)
+                let streamSession = URLSession(configuration: baseConfig, delegate: delegate, delegateQueue: nil)
+                let task = streamSession.dataTask(with: request)
+                continuation.onTermination = { _ in
+                    task.cancel()
+                    streamSession.invalidateAndCancel()
+                }
+                task.resume()
+            } catch {
+                continuation.finish(throwing: Self.mapError(error))
+            }
+        }
+    }
+
+    /// Streams Mac-host SSE control/input/keyframe/stop events from `/api/window-glass/sessions/:id/host-events`
+    /// using a chunked `URLSessionDataDelegate` that preserves blank `\n\n` SSE frame delimiters
+    /// (unlike `URLSession.AsyncBytes.lines`, which skips empty lines on Apple platforms).
+    public func windowGlassHostEventsStream(
+        sessionId: String,
+        hostSecret: String? = nil
+    ) -> AsyncThrowingStream<GlassHostSSEEvent, Error> {
+        let current = self.config
+        let baseConfig = self.sseSession.configuration
+        let jsonDecoder = self.decoder
+        let encodedId = encodeStrictPathSegment(sessionId)
+
+        return AsyncThrowingStream { continuation in
+            do {
+                var request = try Self.makeRequest(
+                    config: current,
+                    method: "GET",
+                    path: "/api/window-glass/sessions/\(encodedId)/host-events",
+                    queryItems: [],
+                    accept: "text/event-stream",
+                    includeAuthHeader: true
+                )
+                if let hostSecret, !hostSecret.isEmpty {
+                    request.setValue(hostSecret, forHTTPHeaderField: "X-Glass-Host-Secret")
+                }
+                let delegate = GlassHostSSEStreamDelegate(
+                    decoder: jsonDecoder,
+                    continuation: continuation
+                )
+                let streamSession = URLSession(configuration: baseConfig, delegate: delegate, delegateQueue: nil)
+                let task = streamSession.dataTask(with: request)
+                continuation.onTermination = { _ in
+                    task.cancel()
+                    streamSession.invalidateAndCancel()
+                }
+                task.resume()
+            } catch {
+                continuation.finish(throwing: Self.mapError(error))
+            }
+        }
+    }
+
     // MARK: - Bluebox Voice Relay
 
     public func fetchVoiceHealth() async throws -> VoiceHealthResponse {
@@ -2084,5 +2544,264 @@ public actor DaemonClient {
 private extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+}
+
+private final class GlassBinaryStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var parser = GlassBinaryStreamParser()
+    private var continuation: AsyncThrowingStream<GlassFramePacket, Error>.Continuation?
+    private var finished = false
+    private var pendingErrorStatus: Int?
+    private var errorBody = Data()
+
+    init(continuation: AsyncThrowingStream<GlassFramePacket, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(throwing: DaemonClientError.networkError("Invalid non-HTTP response from Window Glass stream."))
+            completionHandler(.cancel)
+            return
+        }
+        if !(200 ..< 300).contains(http.statusCode) {
+            lock.lock()
+            pendingErrorStatus = http.statusCode
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        if pendingErrorStatus != nil {
+            errorBody.append(data)
+            lock.unlock()
+            return
+        }
+        do {
+            let packets = try parser.append(data)
+            let cont = continuation
+            lock.unlock()
+            for packet in packets {
+                cont?.yield(packet)
+            }
+        } catch {
+            lock.unlock()
+            dataTask.cancel()
+            finish(throwing: DaemonClientError.decodingError(error.localizedDescription))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let status = pendingErrorStatus
+        let errData = errorBody
+        lock.unlock()
+
+        if let status {
+            let envelope = try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: errData)
+            let message = envelope?.error ?? HTTPURLResponse.localizedString(forStatusCode: status)
+            if status == 401 {
+                finish(throwing: DaemonClientError.unauthorized(message))
+            } else {
+                finish(throwing: DaemonClientError.httpError(status: status, code: envelope?.code, message: message))
+            }
+            return
+        }
+
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                finish(throwing: nil)
+            } else if DaemonClientError.isTransientLANError(error) {
+                finish(throwing: DaemonClientError.transientNetworkError(error.localizedDescription))
+            } else {
+                finish(throwing: DaemonClientError.networkError(error.localizedDescription))
+            }
+            return
+        }
+
+        finish(throwing: nil)
+    }
+
+    private func finish(throwing error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+
+        if let error {
+            cont?.finish(throwing: error)
+        } else {
+            cont?.finish()
+        }
+    }
+}
+
+/// Chunked SSE stream delegate for `/api/window-glass/sessions/:id/host-events` that preserves empty
+/// delimiter lines (`\n\n`) so SSE events fire immediately with sub-millisecond latency.
+private final class GlassHostSSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let jsonDecoder: JSONDecoder
+    private var lineBuffer = Data()
+    private var sseParser = SSEParser()
+    private var continuation: AsyncThrowingStream<GlassHostSSEEvent, Error>.Continuation?
+    private var pendingErrorStatus: Int?
+    private var errorBody = Data()
+    private var finished = false
+
+    init(
+        decoder: JSONDecoder,
+        continuation: AsyncThrowingStream<GlassHostSSEEvent, Error>.Continuation
+    ) {
+        self.jsonDecoder = decoder
+        self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(throwing: DaemonClientError.networkError("Invalid non-HTTP response from host-events stream."))
+            completionHandler(.cancel)
+            return
+        }
+        if !(200 ..< 300).contains(http.statusCode) {
+            lock.lock()
+            pendingErrorStatus = http.statusCode
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        if pendingErrorStatus != nil {
+            errorBody.append(data)
+            lock.unlock()
+            return
+        }
+        lineBuffer.append(data)
+        var eventsToYield: [GlassHostSSEEvent] = []
+        let newline: UInt8 = 0x0A
+        while let nlIndex = lineBuffer.firstIndex(of: newline) {
+            let lineData = lineBuffer[lineBuffer.startIndex ..< nlIndex]
+            lineBuffer.removeSubrange(lineBuffer.startIndex ... nlIndex)
+            let line = String(decoding: lineData, as: UTF8.self)
+            if let frame = sseParser.feedLine(line),
+               let payloadData = frame.data.data(using: .utf8),
+               let decoded = decodeHostEvent(frame: frame, payloadData: payloadData)
+            {
+                eventsToYield.append(decoded)
+            }
+        }
+        let cont = continuation
+        lock.unlock()
+        for ev in eventsToYield {
+            cont?.yield(ev)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let status = pendingErrorStatus
+        let errData = errorBody
+        lock.unlock()
+
+        if let status {
+            let envelope = try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: errData)
+            let message = envelope?.error ?? HTTPURLResponse.localizedString(forStatusCode: status)
+            if status == 401 {
+                finish(throwing: DaemonClientError.unauthorized(message))
+            } else {
+                finish(throwing: DaemonClientError.httpError(status: status, code: envelope?.code, message: message))
+            }
+            return
+        }
+
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                finish(throwing: nil)
+            } else if DaemonClientError.isTransientLANError(error) {
+                finish(throwing: DaemonClientError.transientNetworkError(error.localizedDescription))
+            } else {
+                finish(throwing: DaemonClientError.networkError(error.localizedDescription))
+            }
+            return
+        }
+        finish(throwing: nil)
+    }
+
+    private func decodeHostEvent(frame: SSEFrame, payloadData: Data) -> GlassHostSSEEvent? {
+        switch frame.event {
+        case "ready":
+            struct ReadyPayload: Decodable { let ts: Double? }
+            let ready = try? jsonDecoder.decode(ReadyPayload.self, from: payloadData)
+            return .ready(ts: ready?.ts ?? Date().timeIntervalSince1970 * 1000.0)
+        case "glass.input":
+            if let ev = try? jsonDecoder.decode(GlassHostInputEnvelope.self, from: payloadData) {
+                return .input(ev)
+            }
+            return nil
+        case "glass.keyframe":
+            if let ev = try? jsonDecoder.decode(GlassHostKeyframeEnvelope.self, from: payloadData) {
+                return .keyframe(ev)
+            }
+            return nil
+        case "glass.control":
+            if let ev = try? jsonDecoder.decode(GlassHostControlEnvelope.self, from: payloadData) {
+                return .control(ev)
+            }
+            return nil
+        case "glass.stop":
+            if let ev = try? jsonDecoder.decode(GlassHostStopEnvelope.self, from: payloadData) {
+                return .stop(ev)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private func finish(throwing error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+
+        if let error {
+            cont?.finish(throwing: error)
+        } else {
+            cont?.finish()
+        }
     }
 }

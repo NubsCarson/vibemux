@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import SwiftUI
 import Testing
@@ -2904,7 +2905,7 @@ struct VibemuxKitTests {
             sessionConfiguration: sessionConfig
         )
 
-        MockURLProtocol.setSendableHandler { request in
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
             let path = request.url?.path ?? ""
             let method = request.httpMethod ?? "GET"
             let rawBody = readRequestBody(request) ?? Data()
@@ -3270,7 +3271,7 @@ struct VibemuxKitTests {
             sessionConfiguration: sessionConfig
         )
 
-        MockURLProtocol.setSendableHandler { request in
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
             let path = request.url?.path ?? ""
             let rawBody = readRequestBody(request) ?? Data()
             let jsonObj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] ?? [:]
@@ -3443,7 +3444,7 @@ struct VibemuxKitTests {
             sessionConfiguration: sessionConfig
         )
 
-        MockURLProtocol.setSendableHandler { request in
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
             let urlStr = request.url?.absoluteString ?? ""
             let rawBody = readRequestBody(request) ?? Data()
             let jsonObj = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] ?? [:]
@@ -3552,7 +3553,7 @@ extension VibemuxKitTests {
           {"provider":"codex","installed":true,"authenticated":true}]},
          "diffPreview":{"scope":"staged","hasDiff":true,"diffHash":"abc","summary":"1 file","files":["a"],"truncated":false},"runs":[]}
         """
-        MockURLProtocol.setSendableHandler { request in
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
             let url = try #require(request.url)
             let method = request.httpMethod
             let response = { (status: Int, body: String) in
@@ -3664,7 +3665,7 @@ extension VibemuxKitTests {
         session["modelConnectionId"] = "test-lan"
         let projectResponse = try JSONSerialization.data(withJSONObject: ["project":project,"rootSession":session])
         let sessionResponse = try JSONSerialization.data(withJSONObject: ["session":session])
-        MockURLProtocol.setSendableHandler { request in
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
             let url = try #require(request.url)
             let body = try (readRequestBody(request).map { try JSONSerialization.jsonObject(with: $0) } as? [String:Any]) ?? [:]
             let data: Data
@@ -3705,4 +3706,809 @@ extension VibemuxKitTests {
         #expect(child.modelConnectionId == edited.id)
         try await client.deleteModelConnection(edited.id, host: host)
     }
+}
+
+// MARK: - Milestone 1: Same-Owner iCloud Bootstrap, Revocable Grants & Window Glass Tests
+
+extension VibemuxKitTests {
+    @Test("CloudBootstrapStore enforces signing gate, opt-in gate, secret allowlist, and local-only P-256 identity")
+    func cloudBootstrapSigningGateAndInvariants() throws {
+        // 1. Explicit signing & shared keychain access group gate (Codex finding)
+        let adHocSnapshot = CloudPairingSigningSnapshot(
+            teamIdentifier: nil,
+            applicationIdentifier: nil,
+            keychainAccessGroups: [],
+            isAdHocSigned: true
+        )
+        let adHocCap = CloudPairingSigningProbe.evaluate(adHocSnapshot)
+        #expect(!adHocCap.isReady)
+        #expect(adHocCap.unavailableReason == CloudPairingCapability.adHocOrMismatchedReason)
+        #expect(adHocCap.unavailableReason?.contains("QR pairing remains available") == true)
+
+        let missingGroupCap = CloudPairingSigningProbe.evaluate(CloudPairingSigningSnapshot(
+            teamIdentifier: "ABCDE12345",
+            applicationIdentifier: "ABCDE12345.dev.vibemux.mac",
+            keychainAccessGroups: [],
+            isAdHocSigned: false
+        ))
+        #expect(!missingGroupCap.isReady)
+
+        let mismatchedTeamGroupCap = CloudPairingSigningProbe.evaluate(CloudPairingSigningSnapshot(
+            teamIdentifier: "ABCDE12345",
+            applicationIdentifier: "ABCDE12345.dev.vibemux.mac",
+            keychainAccessGroups: ["ZZZZZ99999.dev.vibemux.shared"],
+            isAdHocSigned: false
+        ))
+        #expect(!mismatchedTeamGroupCap.isReady)
+
+        let readyCap = CloudPairingSigningProbe.evaluate(CloudPairingSigningSnapshot(
+            teamIdentifier: "ABCDE12345",
+            applicationIdentifier: "ABCDE12345.dev.vibemux.mac",
+            keychainAccessGroups: ["ABCDE12345.dev.vibemux.shared"],
+            isAdHocSigned: false
+        ))
+        #expect(readyCap == .ready(accessGroup: "ABCDE12345.dev.vibemux.shared"))
+
+        // 2. Explicit distinction between live iCloud Keychain backing and in-memory mock backing
+        let liveBacking = AppleSynchronizableKeychainBacking()
+        let mockBacking = InMemoryCloudKeychainMock()
+        let localKeyBacking = InMemoryLocalDeviceKeyBacking()
+        #expect(liveBacking.backingKind == .liveAppleCloudKeychain)
+        #expect(mockBacking.backingKind == .inMemoryTestMock)
+
+        let suiteName = "dev.vibemux.tests.bootstrap.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Ad-hoc build rejects publish even if opted in
+        let adHocStore = CloudBootstrapStore(
+            probe: CloudPairingSigningProbe { adHocSnapshot },
+            backing: mockBacking,
+            localKeyBacking: localKeyBacking,
+            defaults: defaults
+        )
+        #expect(!adHocStore.isOptedIn) // OFF by default!
+        adHocStore.isOptedIn = true
+        let validRecord = CloudBootstrapRecord(
+            hostId: "host-studio-1",
+            hostName: "Studio Mac",
+            endpoints: ["https://studio.example.test:4390"],
+            bootstrapSecret: "vbm_boot_0123456789abcdef0123456789abcdef",
+            rotatedAt: 1_764_650_000_000,
+            expiresAt: 1_964_650_000_000
+        )
+        #expect(throws: CloudBootstrapError.capabilityUnavailable(CloudPairingCapability.adHocOrMismatchedReason)) {
+            try adHocStore.publishBootstrapRecord(validRecord)
+        }
+        #expect(mockBacking.allStoredKeys().isEmpty)
+
+        // Ready signed build enforces opt-in gate first, then strict secret allowlist
+        defaults.removePersistentDomain(forName: suiteName)
+        let readyStore = CloudBootstrapStore(
+            probe: CloudPairingSigningProbe {
+                CloudPairingSigningSnapshot(
+                    teamIdentifier: "ABCDE12345",
+                    applicationIdentifier: "ABCDE12345.dev.vibemux.mac",
+                    keychainAccessGroups: ["ABCDE12345.dev.vibemux.shared"],
+                    isAdHocSigned: false
+                )
+            },
+            backing: mockBacking,
+            localKeyBacking: localKeyBacking,
+            defaults: defaults
+        )
+        #expect(!readyStore.isOptedIn)
+        #expect(throws: CloudBootstrapError.optInRequired) {
+            try readyStore.publishBootstrapRecord(validRecord)
+        }
+
+        readyStore.isOptedIn = true
+
+        // Hard Security Invariant: reject provider keys, admin tokens, and per-device tokens
+        let forbiddenSecrets = [
+            "sk-ant-api03-1234567890abcdef1234567890",
+            "sk-proj-1234567890abcdef1234567890",
+            "vbm_dev_0123456789abcdef0123456789abcdef",
+            "vbm_admin_0123456789abcdef0123456789abcdef",
+            "raw-host-admin-token-0123456789abcdef",
+        ]
+        for secret in forbiddenSecrets {
+            let bad = CloudBootstrapRecord(
+                hostId: "host-studio-1",
+                hostName: "Studio Mac",
+                endpoints: ["https://studio.example.test:4390"],
+                bootstrapSecret: secret,
+                rotatedAt: 1_764_650_000_000,
+                expiresAt: nil
+            )
+            #expect(throws: CloudBootstrapError.invalidBootstrapSecret) {
+                try readyStore.publishBootstrapRecord(bad)
+            }
+        }
+        #expect(mockBacking.allStoredKeys().isEmpty)
+
+        // Publish valid bootstrap record and verify round-trip + expiration filtering
+        try readyStore.publishBootstrapRecord(validRecord)
+        let readBack = try readyStore.readSyncedBootstrapRecord(nowMs: 1_764_650_001_000)
+        #expect(readBack == validRecord)
+        let expiredRead = try readyStore.readSyncedBootstrapRecord(nowMs: 1_964_650_001_000)
+        #expect(expiredRead == nil)
+
+        // Device-local P-256 identity key stays ONLY in localKeyBacking (never touches iCloud mockBacking)
+        let keyCountBefore = mockBacking.allStoredKeys().count
+        let id1 = readyStore.loadOrCreateDeviceLocalIdentity()
+        let id2 = readyStore.loadOrCreateDeviceLocalIdentity()
+        #expect(id1 == id2)
+        #expect(id1.keyFingerprint.split(separator: "-").count == 4)
+        #expect(mockBacking.allStoredKeys().count == keyCountBefore)
+
+        // #251 Precision Transport Security: NEVER trust raw CGNAT 100.64.x.x or ULA fd7a:... client-side!
+        #expect(BootstrapTransportSecurity.classify(baseURL: "https://studio.example.test:4390") == .tls)
+        #expect(BootstrapTransportSecurity.classify(baseURL: "http://127.0.0.1:4390") == .loopback)
+        #expect(BootstrapTransportSecurity.classify(baseURL: "http://[::1]:4390") == .loopback)
+        #expect(BootstrapTransportSecurity.classify(baseURL: "http://100.64.0.42:4390") == .unverified)
+        #expect(BootstrapTransportSecurity.classify(baseURL: "http://[fd7a:115c:a1e0::1]:4390") == .unverified)
+        #expect(BootstrapTransportSecurity.classify(baseURL: "http://192.168.1.50:4390") == .unverified)
+    }
+
+    @Test("Revocable grant approval, revocation invalidating bootstrap, Watch-only 403 scope, admin 403, and 426 transport")
+    @MainActor
+    func cloudBootstrapApprovalRevocationScopeAndTransportHTTPFlow() async throws {
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "admin-test-token"),
+            sessionConfiguration: network
+        )
+
+        final class FlowState: @unchecked Sendable {
+            let lock = NSLock()
+            var bootstrapEnabled = true
+            var approved = false
+            var claimed = false
+            var revoked = false
+        }
+        let state = FlowState()
+
+        MockURLProtocol.setSendableHandler { (request: URLRequest) throws -> (HTTPURLResponse, Data) in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            let isDeviceToken = auth == "Bearer vbm_dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+            // Cleartext non-loopback non-Tailscale redeem/claim -> 426 PROTECTED_TRANSPORT_REQUIRED
+            if url.host == "192.168.1.99" || url.host == "100.64.0.99" {
+                let err = Data(#"{"ok":false,"code":"PROTECTED_TRANSPORT_REQUIRED","error":"Protected transport required"}"#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 426, httpVersion: nil, headerFields: nil)!, err)
+            }
+
+            switch (method, url.path) {
+            case ("POST", "/api/pair/bootstrap/redeem"):
+                state.lock.lock()
+                let enabled = state.bootstrapEnabled
+                state.lock.unlock()
+                if !enabled {
+                    let err = Data(#"{"ok":false,"code":"BOOTSTRAP_DISABLED","error":"Bootstrap secret revoked"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!, err)
+                }
+                let payload = Data(#"""
+                {
+                  "ok": true,
+                  "status": "pending_approval",
+                  "enrollmentId": "enr_101",
+                  "approvalCode": "482913",
+                  "claimSecret": "vbm_claim_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "deviceKeyFingerprint": "A1B2-C3D4-E5F6-0708",
+                  "requestedScopes": ["read", "glass:watch"],
+                  "expiresAt": 1999999999000,
+                  "hostId": "host-1",
+                  "hostName": "Mac Studio",
+                  "transportSecurity": "loopback"
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: nil)!, payload)
+
+            case ("POST", "/api/pair/enrollments/enr_101/approve"):
+                if isDeviceToken {
+                    let err = Data(#"{"ok":false,"code":"ADMIN_REQUIRED","error":"Admin token required"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, err)
+                }
+                state.lock.lock()
+                state.approved = true
+                state.lock.unlock()
+                let payload = Data(#"""
+                {
+                  "ok": true,
+                  "enrollment": {
+                    "enrollmentId": "enr_101",
+                    "deviceId": "dev-phone-1",
+                    "deviceLabel": "iPhone Companion",
+                    "deviceKeyFingerprint": "A1B2-C3D4-E5F6-0708",
+                    "approvalCode": "482913",
+                    "requestedScopes": ["read", "glass:watch"],
+                    "approvedScopes": ["read", "glass:watch"],
+                    "status": "approved",
+                    "createdAt": 1764650000000,
+                    "expiresAt": 1999999999000
+                  },
+                  "grant": {
+                    "grantId": "gr_phone_1",
+                    "deviceId": "dev-phone-1",
+                    "deviceLabel": "iPhone Companion",
+                    "scopes": ["read", "glass:watch"],
+                    "source": "bootstrap",
+                    "createdAt": 1764650000000,
+                    "active": true
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+
+            case ("POST", "/api/pair/enrollments/enr_101/claim"):
+                state.lock.lock()
+                let isApproved = state.approved
+                let alreadyClaimed = state.claimed
+                if isApproved && !alreadyClaimed { state.claimed = true }
+                state.lock.unlock()
+                if !isApproved {
+                    let pending = Data(#"{"ok":true,"status":"pending_approval","enrollmentId":"enr_101","approvalCode":"482913","expiresAt":1999999999000,"transportSecurity":"loopback"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, pending)
+                }
+                if alreadyClaimed {
+                    let err = Data(#"{"ok":false,"code":"ENROLLMENT_ALREADY_CLAIMED","error":"Already claimed"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: nil)!, err)
+                }
+                let approvedPayload = Data(#"""
+                {
+                  "ok": true,
+                  "status": "approved",
+                  "grant": {
+                    "grantId": "gr_phone_1",
+                    "deviceId": "dev-phone-1",
+                    "deviceLabel": "iPhone Companion",
+                    "scopes": ["read", "glass:watch"],
+                    "source": "bootstrap",
+                    "createdAt": 1764650000000,
+                    "active": true
+                  },
+                  "deviceToken": "vbm_dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "hostId": "host-1",
+                  "hostName": "Mac Studio",
+                  "transportSecurity": "loopback"
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, approvedPayload)
+
+            case ("POST", "/api/window-glass/sessions/wg-1/control/takeover"),
+                 ("POST", "/api/window-glass/sessions/wg-1/input"):
+                let err = Data(#"{"ok":false,"code":"INSUFFICIENT_SCOPE","error":"glass:control scope required"}"#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, err)
+
+            case ("POST", "/api/pair/bootstrap/enable"), ("GET", "/api/pair/enrollments"):
+                if isDeviceToken {
+                    let err = Data(#"{"ok":false,"code":"ADMIN_REQUIRED","error":"Admin token required"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, err)
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"enrollments":[]}"#.utf8))
+
+            case ("DELETE", "/api/pair/grants/gr_phone_1"):
+                if isDeviceToken {
+                    let err = Data(#"{"ok":false,"code":"ADMIN_REQUIRED","error":"Admin token required"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, err)
+                }
+                state.lock.lock()
+                state.revoked = true
+                state.bootstrapEnabled = false
+                state.lock.unlock()
+                let payload = Data(#"""
+                {
+                  "ok": true,
+                  "grant": {
+                    "grantId": "gr_phone_1",
+                    "deviceId": "dev-phone-1",
+                    "deviceLabel": "iPhone Companion",
+                    "scopes": ["read", "glass:watch"],
+                    "source": "bootstrap",
+                    "createdAt": 1764650000000,
+                    "revokedAt": 1764650100000,
+                    "active": false
+                  },
+                  "revokedGlassSessions": ["wg-1"],
+                  "bootstrapInvalidated": true
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+
+            case ("GET", "/api/pair/grants"):
+                if isDeviceToken {
+                    let err = Data(#"{"ok":false,"code":"ADMIN_REQUIRED","error":"Admin token required"}"#.utf8)
+                    return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, err)
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"grants":[]}"#.utf8))
+
+            case ("GET", "/api/pair/bootstrap/status"):
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"enabled":false,"hostId":"host-1","hostName":"Mac Studio","endpoints":["http://127.0.0.1:4390"],"rotatedAt":null,"expiresAt":null,"redemptionsCount":1,"activeGrantCount":0,"pendingEnrollmentCount":0}"#.utf8))
+
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":false,"error":"Not found"}"#.utf8))
+            }
+        }
+
+        let suiteName = "dev.vibemux.tests.flow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mockCloud = InMemoryCloudKeychainMock()
+        let mockLocalKey = InMemoryLocalDeviceKeyBacking()
+        let bootstrapStore = CloudBootstrapStore(
+            probe: CloudPairingSigningProbe {
+                CloudPairingSigningSnapshot(
+                    teamIdentifier: "ABCDE12345",
+                    applicationIdentifier: "ABCDE12345.dev.vibemux.mac",
+                    keychainAccessGroups: ["ABCDE12345.dev.vibemux.shared"],
+                    isAdHocSigned: false
+                )
+            },
+            backing: mockCloud,
+            localKeyBacking: mockLocalKey,
+            defaults: defaults
+        )
+        bootstrapStore.isOptedIn = true
+        try bootstrapStore.publishBootstrapRecord(CloudBootstrapRecord(
+            hostId: "host-1",
+            hostName: "Mac Studio",
+            endpoints: ["http://127.0.0.1:4390"],
+            bootstrapSecret: "vbm_boot_0123456789abcdef0123456789abcdef",
+            rotatedAt: 1_764_650_000_000,
+            expiresAt: nil
+        ))
+
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "admin-test-token"),
+            client: client,
+            defaults: defaults,
+            cloudBootstrapStore: bootstrapStore
+        )
+
+        // (c) Cleartext non-loopback LAN HTTP and unverified CGNAT return 426 PROTECTED_TRANSPORT_REQUIRED
+        do {
+            _ = try await client.redeemBootstrap(
+                baseURL: "http://192.168.1.99:4390",
+                bootstrapSecret: "vbm_boot_0123456789abcdef0123456789abcdef",
+                deviceId: "dev-phone-1",
+                deviceLabel: "iPhone",
+                devicePublicKey: "test-public-key-1234567890"
+            )
+            Issue.record("Expected 426 PROTECTED_TRANSPORT_REQUIRED on cleartext LAN HTTP")
+        } catch let err as DaemonClientError {
+            #expect(err.httpStatus == 426)
+            #expect(err.errorCode == "PROTECTED_TRANSPORT_REQUIRED")
+        }
+
+        // (a) Redeem creates pending approval (202), NEVER silently mints a token!
+        let redeemRes = await store.redeemBootstrap(startPolling: false)
+        let pending = try redeemRes.get()
+        #expect(pending.status == "pending_approval")
+        #expect(pending.approvalCode == "482913")
+        #expect(store.activePendingBootstrapEnrollment?.approvalCode == "482913")
+
+        // Claim while pending returns pending_approval without a token
+        let pendingClaim = try await store.claimPendingEnrollmentOnce(persistLocalToken: false).get()
+        #expect(!pendingClaim.isApproved)
+        #expect(pendingClaim.deviceToken == nil)
+
+        // Mac admin approves with Watch-only scope, then one-time claim mints vbm_dev_*
+        _ = try await client.approveEnrollment(enrollmentId: "enr_101", scopes: DeviceGrantScope.defaultWatchOnlyScopes)
+        let approvedClaim = try await store.claimPendingEnrollmentOnce(persistLocalToken: false).get()
+        #expect(approvedClaim.isApproved)
+        #expect(approvedClaim.deviceToken == "vbm_dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        // (b) Watch-only device grant gets 403 INSUFFICIENT_SCOPE on takeover & input
+        let phoneClient = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "vbm_dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            sessionConfiguration: network
+        )
+        do {
+            _ = try await phoneClient.takeOverWindowGlass(
+                sessionId: "wg-1",
+                clientId: "ios-1",
+                label: "iPhone",
+                expectedWindowId: "w-1",
+                expectedWindowInstanceId: "inst-1",
+                expectedOwnerPid: 123
+            )
+            Issue.record("Expected 403 INSUFFICIENT_SCOPE for glass:watch-only grant")
+        } catch let err as DaemonClientError {
+            #expect(err.httpStatus == 403)
+            #expect(err.errorCode == "INSUFFICIENT_SCOPE")
+        }
+
+        // (d) Phone grant gets 403 ADMIN_REQUIRED on admin/enrollment/grants endpoints (#257)
+        do {
+            _ = try await phoneClient.enableBootstrap(ttlHours: 24, rotate: true)
+            Issue.record("Expected 403 ADMIN_REQUIRED for device grant")
+        } catch let err as DaemonClientError {
+            #expect(err.httpStatus == 403)
+            #expect(err.errorCode == "ADMIN_REQUIRED")
+        }
+        do {
+            _ = try await phoneClient.fetchDeviceGrants()
+            Issue.record("Expected 403 ADMIN_REQUIRED on GET /api/pair/grants for device grant")
+        } catch let err as DaemonClientError {
+            #expect(err.httpStatus == 403)
+            #expect(err.errorCode == "ADMIN_REQUIRED")
+        }
+
+        // (e) Admin revoking grant invalidates active bootstrap secret & clears local synced record so revoked device cannot silently re-enroll
+        let adminClient = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "admin-test-token"),
+            sessionConfiguration: network
+        )
+        let adminStore = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "admin-test-token"),
+            client: adminClient,
+            defaults: defaults,
+            cloudBootstrapStore: bootstrapStore
+        )
+        let revokedOk = await adminStore.revokeDeviceGrant(grantId: "gr_phone_1")
+        #expect(revokedOk)
+        #expect(!adminStore.cloudBootstrapOptIn)
+        #expect(try bootstrapStore.readSyncedBootstrapRecord() == nil)
+
+        // Attempting to redeem the invalidated bootstrap secret fails closed (401)
+        do {
+            _ = try await adminClient.redeemBootstrap(
+                baseURL: "http://127.0.0.1:4390",
+                bootstrapSecret: "vbm_boot_0123456789abcdef0123456789abcdef",
+                deviceId: "dev-phone-spoofed",
+                deviceLabel: "Revoked Phone Retry",
+                devicePublicKey: "spoofed-pub-key-1234567890"
+            )
+            Issue.record("Expected 401 after grant revocation invalidated bootstrap secret")
+        } catch let err as DaemonClientError {
+            #expect(err.httpStatus == 401)
+        }
+    }
+
+    @Test("GlassBinaryFrameCodec 48-byte VGLS round-trip, chunked stream parsing, and WindowGlassAccessGuard fail-closed rules")
+    func windowGlassBinaryCodecAndAccessGuard() throws {
+        // 1. 48-byte VGLS binary packet round-trip + incremental chunked stream framing
+        let payloadA = Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28])
+        let headerA = GlassFrameHeader(
+            flags: [.codecConfig],
+            codec: .h264,
+            frameSeq: 1,
+            echoInputSeq: 0,
+            captureMs: 1_764_650_123_456,
+            encodeUs: 1_450,
+            serverRelayUs: 210,
+            widthPx: 960,
+            heightPx: 600,
+            payloadLen: UInt32(payloadA.count),
+            controlEpoch: 3
+        )
+        let encodedA = try GlassBinaryFrameCodec.encode(GlassFramePacket(header: headerA, payload: payloadA))
+        #expect(encodedA.count == 48 + payloadA.count)
+        #expect(Array(encodedA.prefix(4)) == GlassFrameHeader.magicBytes)
+        let decodedA = try GlassBinaryFrameCodec.decode(encodedA)
+        #expect(decodedA.header == headerA)
+        #expect(decodedA.payload == payloadA)
+
+        let payloadB = Data([0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x99, 0x10])
+        let headerB = GlassFrameHeader(
+            flags: [.keyframe],
+            codec: .hevc,
+            frameSeq: 2,
+            echoInputSeq: 7,
+            captureMs: 1_764_650_123_500,
+            encodeUs: 2_100,
+            serverRelayUs: 180,
+            widthPx: 960,
+            heightPx: 600,
+            payloadLen: UInt32(payloadB.count),
+            controlEpoch: 3
+        )
+        let encodedB = try GlassBinaryFrameCodec.encode(GlassFramePacket(header: headerB, payload: payloadB))
+
+        // Feed combined packets split across odd byte boundaries
+        var combined = Data()
+        combined.append(encodedA)
+        combined.append(encodedB)
+        var parser = GlassBinaryStreamParser()
+        var parsed: [GlassFramePacket] = []
+        var offset = 0
+        while offset < combined.count {
+            let end = min(offset + 13, combined.count)
+            parsed.append(contentsOf: try parser.append(Data(combined[offset ..< end])))
+            offset = end
+        }
+        #expect(parsed.count == 2)
+        #expect(parsed[0] == decodedA)
+        #expect(parsed[1].header == headerB)
+        #expect(parsed[1].payload == payloadB)
+
+        // 2. WindowGlassAccessGuard fail-closed security matrix
+        let guardEngine = WindowGlassAccessGuard()
+        let baseWindow = GlassWindowIdentity(
+            windowId: "win-42",
+            windowInstanceId: "inst-uuid-alpha",
+            ownerPid: 5510,
+            appBundleId: "dev.vibemux.mac",
+            title: "Synthetic Studio",
+            sourceKind: .syntheticInApp,
+            widthPx: 960,
+            heightPx: 600,
+            focused: true,
+            secureInputActive: false,
+            screenLocked: false
+        )
+        let controlledSession = GlassSessionState(
+            sessionId: "wg-session-1",
+            window: baseWindow,
+            status: .controlled,
+            epoch: 5,
+            controllerClientId: "ios-abcd1234",
+            controllerLabel: "iPhone"
+        )
+        let validRequest = WindowGlassControlRequest(
+            clientId: "ios-abcd1234",
+            controlEpoch: 5,
+            expectedWindowId: "win-42",
+            expectedWindowInstanceId: "inst-uuid-alpha",
+            expectedOwnerPid: 5510
+        )
+        #expect(guardEngine.validateInput(session: controlledSession, request: validRequest) == .allowed)
+
+        // PID-only match with WRONG windowInstanceId MUST fail closed!
+        let pidOnlySpoof = WindowGlassControlRequest(
+            clientId: "ios-abcd1234",
+            controlEpoch: 5,
+            expectedWindowId: "win-42",
+            expectedWindowInstanceId: "inst-uuid-DIFFERENT",
+            expectedOwnerPid: 5510
+        )
+        #expect(guardEngine.validateInput(session: controlledSession, request: pidOnlySpoof) == .denied(.windowIdentityMismatch))
+
+        // Focus loss MUST fail closed!
+        let unfocusedWindow = GlassWindowIdentity(
+            windowId: baseWindow.windowId,
+            windowInstanceId: baseWindow.windowInstanceId,
+            ownerPid: baseWindow.ownerPid,
+            appBundleId: baseWindow.appBundleId,
+            title: baseWindow.title,
+            sourceKind: .syntheticInApp,
+            widthPx: 960,
+            heightPx: 600,
+            focused: false
+        )
+        let unfocusedSession = GlassSessionState(
+            sessionId: "wg-session-1",
+            window: unfocusedWindow,
+            status: .controlled,
+            epoch: 5,
+            controllerClientId: "ios-abcd1234"
+        )
+        #expect(guardEngine.validateInput(session: unfocusedSession, request: validRequest) == .denied(.windowNotFocused))
+
+        // Secure Input active MUST fail closed!
+        #expect(guardEngine.validateInput(session: controlledSession, request: validRequest, systemSecureInputActive: true) == .denied(.secureInputActive))
+
+        // Screen lock MUST fail closed!
+        #expect(guardEngine.validateInput(session: controlledSession, request: validRequest, systemScreenLocked: true) == .denied(.screenLocked))
+
+        // Stale controlEpoch MUST fail closed!
+        let staleEpochReq = WindowGlassControlRequest(
+            clientId: "ios-abcd1234",
+            controlEpoch: 4,
+            expectedWindowId: "win-42",
+            expectedWindowInstanceId: "inst-uuid-alpha",
+            expectedOwnerPid: 5510
+        )
+        #expect(guardEngine.validateInput(session: controlledSession, request: staleEpochReq) == .denied(.staleControlEpoch))
+
+        // Watch mode rejects input!
+        let watchSession = GlassSessionState(
+            sessionId: "wg-session-1",
+            window: baseWindow,
+            status: .watching,
+            epoch: 5
+        )
+        #expect(guardEngine.validateInput(session: watchSession, request: validRequest) == .denied(.controlRequired))
+    }
+
+    @Test("GlassLatencyMetrics separates sub-stage timers, headless decode ack, and display-transaction ack (#253)")
+    @MainActor
+    func windowGlassLatencyMetricsAndHeadlessBoundary() throws {
+        var metrics = GlassLatencyMetrics()
+        // Record 5 inputs on one local monotonic clock and complete them via display transaction ack
+        let samplesMs: [UInt64] = [10, 20, 30, 40, 100]
+        for (idx, ms) in samplesMs.enumerated() {
+            let seq = UInt32(idx + 1)
+            let sentNs: UInt64 = 1_000_000_000 + UInt64(idx) * 10_000_000
+            metrics.recordInputSent(inputSeq: seq, nowNs: sentNs)
+            metrics.recordDisplayTransactionCommitted(
+                echoInputSeq: seq,
+                committedAtNs: sentNs + ms * 1_000_000
+            )
+        }
+        #expect(metrics.displayTransactionSampleCount == 5)
+        #expect(metrics.headlessSampleCount == 0)
+        #expect(metrics.displayTransactionAckP50Ms == 30.0)
+        #expect(try #require(metrics.displayTransactionAckP95Ms) >= 88.0)
+
+        let report = metrics.makeBenchmarkReport(
+            codec: .h264,
+            widthPx: 960,
+            heightPx: 600,
+            fps: 60,
+            usingHardwareEncoder: true,
+            transportSecurity: "loopback"
+        )
+        #expect(report.metricLabel == "input-to-display-transaction-ack")
+        #expect(!report.metricLabel.lowercased().contains("glass-to-glass"))
+        #expect(report.resolution == "960x600")
+        #expect(report.usingHardwareEncoder == true)
+
+        #if os(macOS)
+        // #253 Explicit Boundary Test: When displayLayer == nil, displayTransactionSampleCount MUST stay 0 while headlessSampleCount > 0!
+        let encoder = try WindowGlassHardwareEncoder(codec: .h264, width: 320, height: 240, targetFps: 30)
+        let pb = try WindowGlassPixelBufferFactory.makeIOSurfaceBGRA(width: 320, height: 240)
+        SyntheticGlassRenderer.render(state: SyntheticGlassWindowState(), codec: .h264, statusLabel: "HEADLESS", into: pb)
+        let chunks = try encoder.encode(pixelBuffer: pb, echoInputSeq: 1, forceKeyframe: true)
+
+        let displayController = WindowGlassDisplayController()
+        #expect(displayController.displayLayer == nil)
+
+        var headlessMetrics = GlassLatencyMetrics()
+        headlessMetrics.recordInputSent(inputSeq: 1)
+        displayController.onDisplayTransactionCommitted = { seq, ts in
+            headlessMetrics.recordDisplayTransactionCommitted(echoInputSeq: seq, committedAtNs: ts)
+        }
+        displayController.onHeadlessFrameDecoded = { seq, ts in
+            headlessMetrics.recordHeadlessFrameDecoded(echoInputSeq: seq, decodedAtNs: ts)
+        }
+
+        for chunk in chunks {
+            _ = displayController.enqueue(packet: chunk.toPacket())
+        }
+        #expect(headlessMetrics.displayTransactionSampleCount == 0)
+        #expect(headlessMetrics.headlessSampleCount == 1)
+        #expect(headlessMetrics.headlessDecodeAckP50Ms != nil)
+
+        // #254 Single-in-flight publisher coalescing & overrun accounting + honest M1 HTTP relay label
+        var pacing = GlassFramePacingState()
+        pacing.markDirty(echoInputSeq: 1, forceKeyframe: true)
+        let first = pacing.beginPublish(isHeartbeat: false)
+        #expect(first.echoInputSeq == 1)
+        #expect(first.forceKeyframe)
+        #expect(pacing.inFlight)
+        // Multiple rapid inputs while publish is in-flight coalesce cleanly into newest dirty marker
+        pacing.markDirty(echoInputSeq: 2, forceKeyframe: false)
+        pacing.markDirty(echoInputSeq: 3, forceKeyframe: false)
+        #expect(pacing.coalescedFrames == 2)
+        #expect(pacing.latestEchoInputSeq == 3)
+        pacing.finishPublish(wasActiveDirty: true, missedDeadline: true)
+        #expect(!pacing.inFlight)
+        #expect(pacing.overrunTicks == 1)
+        #expect(pacing.activePublishedFrames == 1)
+
+        let m1Report = headlessMetrics.makeBenchmarkReport(
+            codec: .h264,
+            widthPx: 320,
+            heightPx: 240,
+            fps: 60,
+            measuredActiveFps: 58.0,
+            usingHardwareEncoder: encoder.usingHardwareEncoder,
+            transportSecurity: "loopback",
+            coalescedFrames: pacing.coalescedFrames,
+            overrunTicks: pacing.overrunTicks
+        )
+        #expect(m1Report.transportRelayKind == "m1_http_prototype_relay")
+        #expect(m1Report.metricLabel == "input-to-headless-decode-ack")
+        #expect(m1Report.displayTransactionSampleCount == 0)
+        #expect(m1Report.headlessSampleCount == 1)
+        #expect(m1Report.coalescedFrames == 2)
+        #expect(m1Report.overrunTicks == 1)
+        #endif
+    }
+
+    #if os(macOS)
+    @Test("Real macOS VideoToolbox H.264/HEVC encode -> VGLS -> VTDecompressionSession decode & sequence-gap keyframe resync")
+    func windowGlassVideoToolboxHardwareEncodeDecodeAndGapResync() throws {
+        for codec in [GlassCodec.h264, GlassCodec.hevc] {
+            let width = 640
+            let height = 400
+            let encoder = try WindowGlassHardwareEncoder(codec: codec, width: width, height: height, targetFps: 60)
+            let decoder = WindowGlassHardwareDecoder()
+            let pb = try WindowGlassPixelBufferFactory.makeIOSurfaceBGRA(width: width, height: height)
+
+            var state = SyntheticGlassWindowState()
+            state.frameSeq = 1
+            SyntheticGlassRenderer.render(state: state, codec: codec, statusLabel: "WATCHING", into: pb)
+
+            // Frame 1: forced keyframe + codecConfig
+            let chunks1 = try encoder.encode(pixelBuffer: pb, echoInputSeq: 0, forceKeyframe: true)
+            #expect(chunks1.contains(where: { $0.flags.contains(.codecConfig) }))
+            #expect(chunks1.contains(where: { $0.flags.contains(.keyframe) }))
+
+            var decodedFrame1: CVPixelBuffer?
+            for chunk in chunks1 {
+                let wire = try GlassBinaryFrameCodec.encode(chunk.toPacket(controlEpoch: 1))
+                let packet = try GlassBinaryFrameCodec.decode(wire)
+                if let decoded = try decoder.decodeToPixelBuffer(from: packet) {
+                    decodedFrame1 = decoded
+                }
+            }
+            let firstPB = try #require(decodedFrame1)
+            #expect(CVPixelBufferGetWidth(firstPB) == width)
+            #expect(CVPixelBufferGetHeight(firstPB) == height)
+            #expect(decoder.hasFormatDescription)
+            #expect(!decoder.awaitingKeyframe)
+
+            // Frame 2: apply synthetic input event (Button A click + echoInputSeq = 1) -> contiguous P-frame
+            state.apply(input: .click(xNorm: 0.15, yNorm: 0.18), inputSeq: 1)
+            #expect(state.buttonACount == 1)
+            #expect(state.lastInputSeq == 1)
+            state.frameSeq = 2
+            SyntheticGlassRenderer.render(state: state, codec: codec, statusLabel: "CONTROLLED", into: pb)
+
+            let chunks2 = try encoder.encode(pixelBuffer: pb, echoInputSeq: state.lastInputSeq, forceKeyframe: false)
+            var decodedFrame2: CVPixelBuffer?
+            for chunk in chunks2 {
+                let packet = try GlassBinaryFrameCodec.decode(try GlassBinaryFrameCodec.encode(chunk.toPacket(controlEpoch: 1)))
+                #expect(packet.header.echoInputSeq == 1)
+                if let decoded = try decoder.decodeToPixelBuffer(from: packet) {
+                    decodedFrame2 = decoded
+                }
+            }
+            #expect(decodedFrame2 != nil)
+
+            // #252 Bounded Slow-Viewer Recovery: Drop seq 3, deliver dependent P-frames seq 4 & seq 5, then resync on forced IDR seq 6!
+            state.frameSeq = 3
+            SyntheticGlassRenderer.render(state: state, codec: codec, statusLabel: "DROPPED_3", into: pb)
+            _ = try encoder.encode(pixelBuffer: pb, echoInputSeq: 1, forceKeyframe: false) // deliberately dropped by slow relay!
+
+            state.frameSeq = 4
+            SyntheticGlassRenderer.render(state: state, codec: codec, statusLabel: "DEPENDENT_4", into: pb)
+            let chunks4 = try encoder.encode(pixelBuffer: pb, echoInputSeq: 1, forceKeyframe: false)
+            var sawGapNeedKeyframe = false
+            for chunk in chunks4 where !chunk.flags.contains(.codecConfig) {
+                let packet = chunk.toPacket(controlEpoch: 1)
+                if !packet.header.flags.contains(.keyframe) {
+                    let outcome = try decoder.ingestPacket(packet)
+                    if case .discardedAwaitingKeyframe(let gapDetected, let needsKeyframe) = outcome {
+                        #expect(gapDetected)
+                        if needsKeyframe { sawGapNeedKeyframe = true }
+                    } else {
+                        Issue.record("Expected dependent P-frame after sequence gap to be discarded, not decoded")
+                    }
+                }
+            }
+            #expect(sawGapNeedKeyframe)
+            #expect(decoder.awaitingKeyframe)
+            #expect(decoder.discardedDependentFrames >= 1)
+
+            // Forced fresh IDR keyframe (seq 5) cleanly resyncs decoder and decodes real pixels!
+            state.apply(input: .text("resync ok"), inputSeq: 2)
+            state.frameSeq = 5
+            SyntheticGlassRenderer.render(state: state, codec: codec, statusLabel: "RESYNCED", into: pb)
+            let chunks5 = try encoder.encode(pixelBuffer: pb, echoInputSeq: 2, forceKeyframe: true)
+            var decodedAfterResync: CVPixelBuffer?
+            for chunk in chunks5 {
+                let packet = chunk.toPacket(controlEpoch: 1)
+                if let decoded = try decoder.decodeToPixelBuffer(from: packet) {
+                    decodedAfterResync = decoded
+                }
+            }
+            let resyncPB = try #require(decodedAfterResync)
+            #expect(CVPixelBufferGetWidth(resyncPB) == width)
+            #expect(CVPixelBufferGetHeight(resyncPB) == height)
+            #expect(!decoder.awaitingKeyframe)
+            #expect(decoder.resyncCount >= 1)
+
+            encoder.invalidate()
+            decoder.invalidate()
+        }
+    }
+    #endif
 }

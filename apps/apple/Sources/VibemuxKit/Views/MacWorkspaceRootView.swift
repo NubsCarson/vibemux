@@ -5,6 +5,7 @@ public struct MacWorkspaceRootView: View {
     @Bindable var store: VibemuxStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     public init(store: VibemuxStore) {
@@ -160,6 +161,18 @@ public struct MacWorkspaceRootView: View {
                                 Label("Pair Device… (⌘P)", systemImage: "qrcode")
                             }
 
+                            Button {
+                                openWindow(id: "window-glass-demo")
+                            } label: {
+                                Label("Window Glass Demo", systemImage: "macwindow.on.rectangle")
+                            }
+
+                            Button {
+                                store.activeSheet = .windowGlass
+                            } label: {
+                                Label("Window Glass Viewer…", systemImage: "rectangle.inset.filled.on.rectangle")
+                            }
+
                             if let session = store.selectedSession {
                                 Divider()
 
@@ -273,6 +286,8 @@ public struct MacWorkspaceRootView: View {
                 SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
             case .newAntigravityChat:
                 NewAntigravityChatSheetView(store: store)
+            case .windowGlass:
+                WindowGlassViewerView(store: store)
             }
         }
         .onAppear {

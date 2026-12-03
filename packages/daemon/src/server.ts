@@ -13,6 +13,20 @@ import {
   parseAttachmentMimeType,
 } from "./attachments.ts";
 import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
+import {
+  DeviceGrantError,
+  authorizeApiRequest,
+  callerHasScope,
+  classifyTransportSecurity,
+  isScopedGrantAllowedChangeEvent,
+  redactSessionForScopedGrant,
+  redactSnapshotForScopedGrant,
+  sha256TokenHash,
+  type ApiCallerIdentity,
+  type DeviceGrantScope,
+  type TailnetPeerVerifier,
+  type TransportSecurityResult,
+} from "./deviceGrants.ts";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { registerModelInferencePort, routeModelConnections, routeModelInference, unregisterModelInferencePort } from "./modelConnections.ts";
 import { IpRateLimiter } from "./pairing.ts";
@@ -42,6 +56,15 @@ import {
   synthesizeBlueboxSpeech,
   transcribeBlueboxAudio,
 } from "./voice.ts";
+import {
+  GLASS_FRAME_MAX_PAYLOAD_BYTES,
+  GLASS_STREAM_CONTENT_TYPE,
+  WindowGlassError,
+  parseGlassCodec,
+  parseGlassFlagsHeader,
+  type GlassViewerRole,
+  type IngestGlassFrameInput,
+} from "./windowGlass.ts";
 import { assertRealpathContained } from "./worktrees.ts";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -174,6 +197,31 @@ function verifyAdminBearerToken(req: IncomingMessage, expectedToken: string): bo
   return constantTimeEquals(raw, expectedToken);
 }
 
+function resolveApiCallerIdentity(
+  req: IncomingMessage,
+  expectedToken: string,
+  daemon: VibemuxDaemon,
+  loopbackOnly: boolean,
+): ApiCallerIdentity | null {
+  const rawAuthHeader = req.headers.authorization;
+  if (loopbackOnly && rawAuthHeader === undefined) {
+    return { kind: "admin" };
+  }
+  const raw = extractBearerHeader(req);
+  if (!raw) return null;
+  if (expectedToken.length > 0 && constantTimeEquals(raw, expectedToken)) {
+    return { kind: "admin" };
+  }
+  const deviceGrant = daemon.deviceGrants.authenticateDeviceGrantToken(raw);
+  if (deviceGrant !== undefined) {
+    return deviceGrant;
+  }
+  if (daemon.verifyPairedToken(raw)) {
+    return { kind: "paired_legacy", legacyTokenId: sha256TokenHash(raw).slice(0, 16) };
+  }
+  return null;
+}
+
 function verifyBearerToken(
   req: IncomingMessage,
   expectedToken: string,
@@ -185,6 +233,18 @@ function verifyBearerToken(
     return true;
   }
   return daemon ? daemon.verifyPairedToken(raw) : false;
+}
+
+function requireAdminCaller(caller: ApiCallerIdentity, message: string): void {
+  if (caller.kind !== "admin") {
+    throw new DeviceGrantError(403, "ADMIN_REQUIRED", message);
+  }
+}
+
+function requireCallerScope(caller: ApiCallerIdentity, scope: DeviceGrantScope): void {
+  if (!callerHasScope(caller, scope)) {
+    throw new DeviceGrantError(403, "INSUFFICIENT_SCOPE", `Device grant lacks required scope: ${scope}`);
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
@@ -349,8 +409,38 @@ function asOptionalStringRecord(body: Record<string, unknown>, key: string): Rec
   return out;
 }
 
+interface SseConnectionHandle {
+  readonly grantId: string | null;
+  readonly close: () => void;
+}
+
 interface SseTracker {
   active: number;
+  readonly connections: Set<SseConnectionHandle>;
+  readonly closeGrant: (grantId: string) => number;
+}
+
+function createSseTracker(): SseTracker {
+  const connections = new Set<SseConnectionHandle>();
+  return {
+    active: 0,
+    connections,
+    closeGrant: (grantId: string): number => {
+      let closed = 0;
+      for (const conn of [...connections]) {
+        if (conn.grantId === grantId) {
+          connections.delete(conn);
+          closed += 1;
+          try {
+            conn.close();
+          } catch {
+            continue;
+          }
+        }
+      }
+      return closed;
+    },
+  };
 }
 
 function openSse(
@@ -358,6 +448,7 @@ function openSse(
   res: ServerResponse,
   tracker: SseTracker,
   setup: (writeEvent: (event: string, data: unknown) => void) => () => void,
+  grantId: string | null = null,
 ): void {
   if (tracker.active >= MAX_CONCURRENT_SSE_CLIENTS) {
     sendJson(res, 503, { error: "Too many concurrent SSE streams", code: "SSE_LIMIT_REACHED" });
@@ -375,10 +466,23 @@ function openSse(
   let cleaned = false;
   let unsubscribe = (): void => undefined;
   let heartbeatFiber: Fiber.Fiber<unknown, never> | null = null;
+  const connHandle: SseConnectionHandle = {
+    grantId,
+    close: () => {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+      if (!res.destroyed) {
+        res.destroy();
+      }
+    },
+  };
 
   const cleanup = (): void => {
     if (cleaned) return;
     cleaned = true;
+    tracker.connections.delete(connHandle);
     tracker.active = Math.max(0, tracker.active - 1);
     unsubscribe();
     if (heartbeatFiber !== null) {
@@ -387,6 +491,8 @@ function openSse(
       void Effect.runPromise(Fiber.interrupt(fiber));
     }
   };
+
+  tracker.connections.add(connHandle);
 
   const writeRaw = (frame: string): void => {
     if (cleaned || res.writableEnded || res.destroyed) return;
@@ -1098,6 +1204,49 @@ async function routeCoordinatorRequest(
 
 const modelHttpHelpers = { isLoopback: checkDirectLoopbackRequest, read: readJsonBody, send: sendJson };
 
+function openEventsSse(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  sseTracker: SseTracker,
+  caller: ApiCallerIdentity,
+): void {
+  const grantId = caller.kind === "device_grant" ? caller.grantId : null;
+  openSse(
+    req,
+    res,
+    sseTracker,
+    (writeEvent) => {
+      writeEvent("ready", { ts: Date.now(), ...(grantId !== null ? { scoped: true } : {}) });
+      if (caller.kind === "device_grant") {
+        const unsubChanges = daemon.subscribeChanges((event) => {
+          if (isScopedGrantAllowedChangeEvent(event.kind)) {
+            writeEvent("change", {
+              kind: event.kind,
+              ts: event.ts,
+              ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
+            });
+          }
+        });
+        return () => {
+          unsubChanges();
+        };
+      }
+      const unsubChanges = daemon.subscribeChanges((event) => writeEvent("change", event));
+      const unsubChats = daemon.subscribeChatsUpdates((event) => writeEvent("chats.update", event));
+      const unsubCoordinator = daemon.subscribeCoordinatorUpdates((event) => writeEvent("coordinator.update", event));
+      const unsubControl = daemon.subscribeControlUpdates((event) => writeEvent("control.update", event));
+      return () => {
+        unsubChanges();
+        unsubChats();
+        unsubCoordinator();
+        unsubControl();
+      };
+    },
+    grantId,
+  );
+}
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -1105,6 +1254,7 @@ async function routeApiRequest(
   url: URL,
   sseTracker: SseTracker,
   previewSessions: PreviewSessionRegistry,
+  caller: ApiCallerIdentity,
   blueboxUrl?: string,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
@@ -1133,14 +1283,15 @@ async function routeApiRequest(
       ok: true,
       service: "vibemux-daemon",
       version: VIBEMUX_VERSION,
-      pid: process.pid,
+      pid: caller.kind === "device_grant" ? 0 : process.pid,
       uptimeMs: Date.now() - daemon.startedAt,
     });
     return true;
   }
 
   if (method === "GET" && path === "/api/snapshot") {
-    sendJson(res, 200, await daemon.getSnapshot());
+    const snapshot = await daemon.getSnapshot();
+    sendJson(res, 200, caller.kind === "device_grant" ? redactSnapshotForScopedGrant(snapshot) : snapshot);
     return true;
   }
 
@@ -1149,19 +1300,7 @@ async function routeApiRequest(
   }
 
   if (method === "GET" && path === "/api/events") {
-    openSse(req, res, sseTracker, (writeEvent) => {
-      writeEvent("ready", { ts: Date.now() });
-      const unsubChanges = daemon.subscribeChanges((event) => writeEvent("change", event));
-      const unsubChats = daemon.subscribeChatsUpdates((event) => writeEvent("chats.update", event));
-      const unsubCoordinator = daemon.subscribeCoordinatorUpdates((event) => writeEvent("coordinator.update", event));
-      const unsubControl = daemon.subscribeControlUpdates((event) => writeEvent("control.update", event));
-      return () => {
-        unsubChanges();
-        unsubChats();
-        unsubCoordinator();
-        unsubControl();
-      };
-    });
+    openEventsSse(daemon, req, res, sseTracker, caller);
     return true;
   }
 
@@ -1170,7 +1309,10 @@ async function routeApiRequest(
   }
 
   if (method === "GET" && path === "/api/sessions") {
-    sendJson(res, 200, { sessions: await daemon.listSessions() });
+    const sessions = await daemon.listSessions();
+    sendJson(res, 200, {
+      sessions: caller.kind === "device_grant" ? sessions.map(redactSessionForScopedGrant) : sessions,
+    });
     return true;
   }
 
@@ -1339,6 +1481,7 @@ async function routeApiRequest(
       safeDecodeParam(sessionMatch[1] ?? ""),
       sessionMatch[2] ?? "",
       sseTracker,
+      caller,
     );
   }
 
@@ -1357,6 +1500,7 @@ async function routeSessionAction(
   sessionId: string,
   action: string,
   sseTracker: SseTracker,
+  caller: ApiCallerIdentity,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
   if (method === "GET" && action === "capture") {
@@ -1367,27 +1511,34 @@ async function routeSessionAction(
   if (method === "GET" && action === "stream") {
     const captured = await daemon.captureSession(sessionId, 16384);
     const streamClientId = url.searchParams.get("clientId")?.trim() || undefined;
-    openSse(req, res, sseTracker, (writeEvent) => {
-      writeEvent("chunk", {
-        seq: 0,
-        text: captured.text,
-        oscState: captured.oscState,
-        status: captured.status,
-        oscMessage: captured.oscMessage,
-      });
-      const unsubClient = daemon.registerSessionStreamClient(sessionId, streamClientId);
-      const unsubStream = daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
-      const unsubControl = daemon.subscribeControlUpdates((event) => {
-        if (event.sessionId === sessionId) {
-          writeEvent("control.update", event);
-        }
-      });
-      return () => {
-        unsubControl();
-        unsubStream();
-        unsubClient();
-      };
-    });
+    const grantId = caller.kind === "device_grant" ? caller.grantId : null;
+    openSse(
+      req,
+      res,
+      sseTracker,
+      (writeEvent) => {
+        writeEvent("chunk", {
+          seq: 0,
+          text: captured.text,
+          oscState: captured.oscState,
+          status: captured.status,
+          oscMessage: captured.oscMessage,
+        });
+        const unsubClient = daemon.registerSessionStreamClient(sessionId, streamClientId);
+        const unsubStream = daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
+        const unsubControl = daemon.subscribeControlUpdates((event) => {
+          if (event.sessionId === sessionId) {
+            writeEvent("control.update", event);
+          }
+        });
+        return () => {
+          unsubControl();
+          unsubStream();
+          unsubClient();
+        };
+      },
+      grantId,
+    );
     return true;
   }
   if (method === "GET" && action === "checkpoints") {
@@ -1760,6 +1911,437 @@ function serveAgentSkillDocument(skillPath: string | undefined, res: ServerRespo
   res.end(headOnly ? undefined : content);
 }
 
+async function handleUnauthenticatedBootstrapRoutes(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  pairRateLimiter: IpRateLimiter,
+  transportCheck: (incoming: IncomingMessage) => TransportSecurityResult,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+  const isBootstrapRedeem = method === "POST" && path === "/api/pair/bootstrap/redeem";
+  const claimMatch = method === "POST" ? /^\/api\/pair\/enrollments\/([^/]+)\/claim$/.exec(path) : null;
+  if (!isBootstrapRedeem && !claimMatch) return false;
+
+  const transport = transportCheck(req);
+  if (!transport.ok) {
+    sendJson(res, 426, {
+      error: transport.reason,
+      code: "PROTECTED_TRANSPORT_REQUIRED",
+      transportSecurity: transport.transportSecurity,
+    });
+    return true;
+  }
+
+  if (!pairRateLimiter.consume(req.socket.remoteAddress ?? "")) {
+    sendJson(res, 429, { error: "Too many pairing attempts; try again later", code: "RATE_LIMITED" });
+    return true;
+  }
+
+  const body = await readJsonBody(req);
+  if (isBootstrapRedeem) {
+    const result = daemon.deviceGrants.redeemBootstrapEnrollment({
+      bootstrapSecret: typeof body.bootstrapSecret === "string" ? body.bootstrapSecret : "",
+      deviceId: body.deviceId,
+      deviceLabel: body.deviceLabel,
+      devicePublicKey: body.devicePublicKey,
+      requestedScopes: body.requestedScopes,
+      transportSecurity: transport.transportSecurity,
+    });
+    sendJson(res, 202, result);
+    return true;
+  }
+
+  const enrollmentId = safeDecodeParam(claimMatch?.[1] ?? "");
+  const claimed = daemon.deviceGrants.claimPendingEnrollment(enrollmentId, {
+    claimSecret: typeof body.claimSecret === "string" ? body.claimSecret : "",
+    deviceId: body.deviceId,
+    devicePublicKey: body.devicePublicKey,
+    transportSecurity: transport.transportSecurity,
+  });
+  sendJson(res, claimed.status, claimed.body);
+  return true;
+}
+
+async function routeDeviceGrantsAndEnrollmentsRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  caller: ApiCallerIdentity,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+
+  if (method === "GET" && path === "/api/pair/bootstrap/status") {
+    if (!callerHasScope(caller, "read") && !callerHasScope(caller, "glass:watch")) {
+      throw new DeviceGrantError(403, "INSUFFICIENT_SCOPE", "Device grant lacks read or glass:watch scope");
+    }
+    sendJson(res, 200, daemon.deviceGrants.getBootstrapStatus());
+    return true;
+  }
+  if (method === "POST" && path === "/api/pair/bootstrap/enable") {
+    requireAdminCaller(caller, "Host admin required to enable bootstrap enrollment");
+    const body = await readJsonBody(req);
+    const hasTtl = Object.hasOwn(body, "ttlHours");
+    sendJson(
+      res,
+      200,
+      daemon.deviceGrants.enableBootstrap({
+        ...(hasTtl ? { ttlHours: body.ttlHours } : {}),
+        ...(typeof body.rotate === "boolean" ? { rotate: body.rotate } : {}),
+      }),
+    );
+    return true;
+  }
+  if (method === "POST" && path === "/api/pair/bootstrap/disable") {
+    requireAdminCaller(caller, "Host admin required to disable bootstrap enrollment");
+    await readJsonBody(req);
+    sendJson(res, 200, daemon.deviceGrants.disableBootstrap());
+    return true;
+  }
+  if (method === "GET" && path === "/api/pair/grants") {
+    requireAdminCaller(caller, "Host admin required to list device grants");
+    sendJson(res, 200, { ok: true, grants: daemon.deviceGrants.listDeviceGrants() });
+    return true;
+  }
+  const grantDeleteMatch = /^\/api\/pair\/grants\/([^/]+)$/.exec(path);
+  if (method === "DELETE" && grantDeleteMatch) {
+    requireAdminCaller(caller, "Host admin required to revoke device grants");
+    const grantId = safeDecodeParam(grantDeleteMatch[1] ?? "");
+    sendJson(res, 200, daemon.deviceGrants.revokeDeviceGrant(grantId));
+    return true;
+  }
+  if (method === "GET" && path === "/api/pair/enrollments") {
+    requireAdminCaller(caller, "Host admin required to list pending enrollments");
+    const includeAll = url.searchParams.get("includeAll") === "true" || url.searchParams.get("includeAll") === "1";
+    sendJson(res, 200, { ok: true, enrollments: daemon.deviceGrants.listPendingEnrollments(includeAll) });
+    return true;
+  }
+  const enrollmentDecisionMatch = /^\/api\/pair\/enrollments\/([^/]+)\/(approve|deny)$/.exec(path);
+  if (method === "POST" && enrollmentDecisionMatch) {
+    requireAdminCaller(caller, "Host admin required to approve or deny enrollments");
+    const enrollmentId = safeDecodeParam(enrollmentDecisionMatch[1] ?? "");
+    const action = enrollmentDecisionMatch[2];
+    const body = await readJsonBody(req);
+    if (action === "approve") {
+      sendJson(res, 200, daemon.deviceGrants.approvePendingEnrollment(enrollmentId, body.scopes));
+      return true;
+    }
+    sendJson(res, 200, daemon.deviceGrants.denyPendingEnrollment(enrollmentId));
+    return true;
+  }
+  return false;
+}
+
+function readOptionalHeaderString(req: IncomingMessage, name: string): string | undefined {
+  const val = req.headers[name.toLowerCase()];
+  if (typeof val === "string" && val.trim().length > 0) return val.trim();
+  return undefined;
+}
+
+function readOptionalHeaderUint(req: IncomingMessage, name: string): number | undefined {
+  const raw = readOptionalHeaderString(req, name);
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.trunc(parsed);
+}
+
+function parseGlassFrameHeaders(req: IncomingMessage): IngestGlassFrameInput {
+  const rawCodec = readOptionalHeaderString(req, "x-glass-codec");
+  const codec = rawCodec !== undefined ? parseGlassCodec(rawCodec) : undefined;
+  if (rawCodec !== undefined && codec === undefined) {
+    throw new WindowGlassError(400, "INVALID_GLASS_CODEC", `Unsupported X-Glass-Codec header: ${rawCodec}`);
+  }
+  const frameSeq = readOptionalHeaderUint(req, "x-glass-frame-seq");
+  const widthPx = readOptionalHeaderUint(req, "x-glass-width");
+  const heightPx = readOptionalHeaderUint(req, "x-glass-height");
+  return {
+    ...(frameSeq !== undefined ? { frameSeq } : {}),
+    ...(codec !== undefined ? { codec } : {}),
+    flags: parseGlassFlagsHeader(readOptionalHeaderString(req, "x-glass-flags")),
+    captureMs: readOptionalHeaderUint(req, "x-glass-capture-ms") ?? Date.now(),
+    encodeUs: readOptionalHeaderUint(req, "x-glass-encode-us") ?? 0,
+    echoInputSeq: readOptionalHeaderUint(req, "x-glass-echo-input-seq") ?? 0,
+    ...(widthPx !== undefined ? { widthPx } : {}),
+    ...(heightPx !== undefined ? { heightPx } : {}),
+  };
+}
+
+function openWindowGlassViewerStream(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  sessionId: string,
+  caller: ApiCallerIdentity,
+): void {
+  const current = daemon.windowGlass.getSession(sessionId, caller);
+  if (current.status === "stopped") {
+    throw new WindowGlassError(409, "WINDOW_GLASS_STOPPED", "Window Glass session is stopped");
+  }
+  const clientId = url.searchParams.get("clientId")?.trim() || `viewer-${String(Date.now())}`;
+  const rawRole = url.searchParams.get("role")?.trim().toLowerCase();
+  const role: GlassViewerRole = rawRole === "control" ? "control" : "watch";
+  req.socket.setNoDelay(true);
+  res.socket?.setNoDelay(true);
+  res.writeHead(200, {
+    ...buildSecurityHeaders(false),
+    "content-type": GLASS_STREAM_CONTENT_TYPE,
+    "cache-control": "no-store, no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+    "x-glass-session-id": sessionId,
+    "x-glass-control-epoch": String(current.epoch),
+  });
+  res.flushHeaders();
+  const { detach } = daemon.windowGlass.attachViewer(
+    sessionId,
+    {
+      clientId,
+      role,
+      callerKind: caller.kind,
+      grantId: caller.kind === "device_grant" ? caller.grantId : null,
+      legacyTokenId: caller.kind === "paired_legacy" ? (caller.legacyTokenId ?? null) : null,
+      getQueuedBytes: () => res.writableLength,
+      write: (packet) => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(packet);
+        }
+      },
+      close: () => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      },
+    },
+    caller,
+  );
+  req.once("close", detach);
+  res.once("close", detach);
+  res.once("error", detach);
+}
+
+async function routeWindowGlassSessionAction(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  sessionId: string,
+  action: string | undefined,
+  caller: ApiCallerIdentity,
+  sseTracker: SseTracker,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const hostSecret = readOptionalHeaderString(req, "x-glass-host-secret");
+
+  if (action === undefined && method === "GET") {
+    requireCallerScope(caller, "glass:watch");
+    sendJson(res, 200, { ok: true, session: daemon.windowGlass.getSession(sessionId, caller) });
+    return true;
+  }
+  if (action === "state" && method === "POST") {
+    requireAdminCaller(caller, "Host admin required to update Window Glass session state");
+    const body = await readJsonBody(req);
+    const updated = daemon.windowGlass.updateSessionState(
+      sessionId,
+      {
+        focused: asOptionalBoolean(body, "focused"),
+        secureInputActive: asOptionalBoolean(body, "secureInputActive"),
+        screenLocked: asOptionalBoolean(body, "screenLocked"),
+        widthPx: asOptionalNumber(body, "widthPx"),
+        heightPx: asOptionalNumber(body, "heightPx"),
+        scaleFactor: asOptionalNumber(body, "scaleFactor"),
+        title: asOptionalString(body, "title"),
+        fps: asOptionalNumber(body, "fps"),
+      },
+      hostSecret,
+    );
+    sendJson(res, 200, updated);
+    return true;
+  }
+  if (action === "stop" && method === "POST") {
+    const body = await readJsonBody(req);
+    const stopped = daemon.windowGlass.stopSession(sessionId, caller, {
+      clientId: asOptionalString(body, "clientId"),
+      reason: asOptionalString(body, "reason"),
+      hostSecret,
+    });
+    sendJson(res, 200, stopped);
+    return true;
+  }
+  if (action === "frames" && method === "POST") {
+    requireAdminCaller(caller, "Host admin required to push Window Glass frames");
+    const meta = parseGlassFrameHeaders(req);
+    const payload = await readRawBody(req, GLASS_FRAME_MAX_PAYLOAD_BYTES);
+    sendJson(res, 200, daemon.windowGlass.ingestFrame(sessionId, meta, payload, hostSecret));
+    return true;
+  }
+  if (action === "stream" && method === "GET") {
+    requireCallerScope(caller, "glass:watch");
+    openWindowGlassViewerStream(daemon, req, res, url, sessionId, caller);
+    return true;
+  }
+  if (action === "host-events" && method === "GET") {
+    requireAdminCaller(caller, "Host admin required to subscribe to Window Glass host events");
+    const buffered: { readonly event: string; readonly data: unknown }[] = [];
+    let emit: ((event: string, data: unknown) => void) | null = null;
+    const { session, unsubscribe } = daemon.windowGlass.subscribeHostEvents(
+      sessionId,
+      (ev) => {
+        if (emit) emit(ev.event, ev.data);
+        else buffered.push(ev);
+      },
+      hostSecret,
+    );
+    req.socket.setNoDelay(true);
+    res.socket?.setNoDelay(true);
+    openSse(req, res, sseTracker, (writeEvent) => {
+      emit = writeEvent;
+      writeEvent("ready", { sessionId: session.sessionId, epoch: session.epoch, status: session.status, ts: Date.now() });
+      for (const item of buffered.splice(0, buffered.length)) {
+        writeEvent(item.event, item.data);
+      }
+      return unsubscribe;
+    });
+    return true;
+  }
+  if (action === "keyframe" && method === "POST") {
+    requireCallerScope(caller, "glass:watch");
+    const body = await readJsonBody(req);
+    sendJson(res, 200, daemon.windowGlass.requestKeyframe(sessionId, asOptionalString(body, "clientId"), caller));
+    return true;
+  }
+  if (action === "control/takeover" && method === "POST") {
+    requireCallerScope(caller, "glass:control");
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      daemon.windowGlass.takeOverControl(
+        sessionId,
+        {
+          clientId: asOptionalString(body, "clientId") ?? "",
+          label: asOptionalString(body, "label"),
+          expectedWindowId: typeof body.expectedWindowId === "string" ? body.expectedWindowId : "",
+          expectedWindowInstanceId:
+            typeof body.expectedWindowInstanceId === "string" ? body.expectedWindowInstanceId : "",
+          expectedOwnerPid: asOptionalNumber(body, "expectedOwnerPid"),
+        },
+        caller,
+      ),
+    );
+    return true;
+  }
+  if (action === "control/release" && method === "POST") {
+    requireCallerScope(caller, "glass:control");
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      daemon.windowGlass.releaseControl(
+        sessionId,
+        {
+          clientId: asOptionalString(body, "clientId") ?? "",
+          controlEpoch: asOptionalNumber(body, "controlEpoch"),
+        },
+        caller,
+      ),
+    );
+    return true;
+  }
+  if (action === "input" && method === "POST") {
+    requireCallerScope(caller, "glass:control");
+    const body = await readJsonBody(req);
+    const controlEpoch = asOptionalNumber(body, "controlEpoch");
+    const inputSeq = asOptionalNumber(body, "inputSeq");
+    const clientSentMs = asOptionalNumber(body, "clientSentMs") ?? Date.now();
+    sendJson(
+      res,
+      200,
+      daemon.windowGlass.submitInput(
+        sessionId,
+        {
+          clientId: asOptionalString(body, "clientId") ?? "",
+          controlEpoch: controlEpoch ?? -1,
+          expectedWindowId: typeof body.expectedWindowId === "string" ? body.expectedWindowId : "",
+          expectedWindowInstanceId:
+            typeof body.expectedWindowInstanceId === "string" ? body.expectedWindowInstanceId : "",
+          expectedOwnerPid: asOptionalNumber(body, "expectedOwnerPid"),
+          inputSeq: inputSeq ?? -1,
+          clientSentMs,
+          event: body.event as never,
+        },
+        caller,
+      ),
+    );
+    return true;
+  }
+  return false;
+}
+
+async function routeWindowGlassRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  caller: ApiCallerIdentity,
+  sseTracker: SseTracker,
+): Promise<boolean> {
+  const path = url.pathname;
+  if (path !== "/api/window-glass/sessions" && !path.startsWith("/api/window-glass/sessions/")) {
+    return false;
+  }
+  const method = req.method ?? "GET";
+  if (path === "/api/window-glass/sessions") {
+    if (method === "GET") {
+      requireCallerScope(caller, "glass:watch");
+      const includeStopped =
+        url.searchParams.get("includeStopped") === "true" || url.searchParams.get("includeStopped") === "1";
+      sendJson(res, 200, { ok: true, sessions: daemon.windowGlass.listSessions(includeStopped, caller) });
+      return true;
+    }
+    if (method === "POST") {
+      requireAdminCaller(caller, "Host admin required to create Window Glass sessions");
+      const body = await readJsonBody(req);
+      const created = daemon.windowGlass.createSession({
+        windowId: typeof body.windowId === "string" ? body.windowId : "",
+        windowInstanceId: asOptionalString(body, "windowInstanceId"),
+        windowToken: asOptionalString(body, "windowToken"),
+        ownerPid: asOptionalNumber(body, "ownerPid") ?? -1,
+        appBundleId: typeof body.appBundleId === "string" ? body.appBundleId : "",
+        title: typeof body.title === "string" ? body.title : "",
+        sourceKind: typeof body.sourceKind === "string" ? body.sourceKind : "",
+        widthPx: asOptionalNumber(body, "widthPx") ?? -1,
+        heightPx: asOptionalNumber(body, "heightPx") ?? -1,
+        scaleFactor: asOptionalNumber(body, "scaleFactor"),
+        focused: asOptionalBoolean(body, "focused"),
+        secureInputActive: asOptionalBoolean(body, "secureInputActive"),
+        screenLocked: asOptionalBoolean(body, "screenLocked"),
+        codec: asOptionalString(body, "codec"),
+        fps: asOptionalNumber(body, "fps"),
+        allowLegacySyntheticDemo: asOptionalBoolean(body, "allowLegacySyntheticDemo"),
+      });
+      sendJson(res, 201, created);
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed on /api/window-glass/sessions" }, { allow: "GET, POST" });
+    return true;
+  }
+
+  const match =
+    /^\/api\/window-glass\/sessions\/([^/]+)(?:\/(state|stop|frames|stream|host-events|keyframe|input|control\/takeover|control\/release))?$/.exec(
+      path,
+    );
+  if (!match) return false;
+  const sessionId = safeDecodeParam(match[1] ?? "");
+  const action = match[2];
+  return routeWindowGlassSessionAction(daemon, req, res, url, sessionId, action, caller, sseTracker);
+}
+
 export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly host?: string;
   readonly port?: number;
@@ -1768,6 +2350,8 @@ export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly skillFilePath?: string;
   readonly blueboxUrl?: string;
   readonly daemon?: VibemuxDaemon;
+  readonly tailnetVerifier?: TailnetPeerVerifier;
+  readonly transportClassifier?: (req: IncomingMessage) => TransportSecurityResult;
 }
 
 export interface RunningDaemonServer {
@@ -1789,6 +2373,15 @@ async function handlePreviewProxyRequest(
   loopbackOnly: boolean,
   boundPort: number,
 ): Promise<void> {
+  const rawBearer = extractBearerHeader(req);
+  if (rawBearer !== undefined && daemon.deviceGrants.authenticateDeviceGrantToken(rawBearer) !== undefined) {
+    sendJson(res, 403, {
+      error: "Scoped device grants are not permitted to access preview proxy",
+      code: "ADMIN_REQUIRED",
+    });
+    return;
+  }
+
   const method = req.method ?? "GET";
   if (method !== "GET" && method !== "HEAD") {
     sendJson(
@@ -1949,8 +2542,14 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
   const pairRateLimiter = new IpRateLimiter(10, 60_000, 4096);
   const previewSessions = new PreviewSessionRegistry();
-  const sseTracker: SseTracker = { active: 0 };
+  const sseTracker = createSseTracker();
+  const unregisterSseRevokeHook = daemon.deviceGrants.registerGrantRevokeHook((grantId) =>
+    sseTracker.closeGrant(grantId),
+  );
   const bundledSkillPath = resolveBundledSkillPath(options.skillFilePath);
+  const transportCheck =
+    options.transportClassifier ??
+    ((incoming: IncomingMessage) => classifyTransportSecurity(incoming, options.tailnetVerifier));
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -1994,7 +2593,10 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
 
         const isPairCreate = method === "POST" && (url.pathname === "/api/pair/create" || url.pathname === "/api/pairing/create");
         const isPairRedeem = method === "POST" && (url.pathname === "/api/pair/redeem" || url.pathname === "/api/pairing/redeem");
-        const isSsePath = url.pathname === "/api/events" || /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname);
+        const isSsePath =
+          url.pathname === "/api/events" ||
+          /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname) ||
+          /^\/api\/window-glass\/sessions\/[^/]+\/(?:stream|host-events)$/.test(url.pathname);
         const isPublicStaticRequest =
           (method === "GET" || method === "HEAD") &&
           Boolean(options.staticDir) &&
@@ -2060,26 +2662,27 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        if (loopbackOnly) {
-          if (req.headers.authorization && !verifyBearerToken(req, authToken, daemon)) {
-            sendJson(res, 401, { error: "Invalid Bearer token" });
-            return;
-          }
-        } else if (!verifyBearerToken(req, authToken, daemon)) {
-          sendJson(res, 401, { error: "Bearer token required on non-loopback listener" });
+        if (await handleUnauthenticatedBootstrapRoutes(daemon, req, res, url, pairRateLimiter, transportCheck)) {
           return;
         }
 
-        const handled = await routeApiRequest(
-          daemon,
-          req,
-          res,
-          url,
-          sseTracker,
-          previewSessions,
-          options.blueboxUrl,
-        );
-        if (handled) return;
+        const caller = resolveApiCallerIdentity(req, authToken, daemon, loopbackOnly);
+        if (caller === null) {
+          sendJson(res, 401, {
+            error: loopbackOnly ? "Invalid Bearer token" : "Bearer token required on non-loopback listener",
+          });
+          return;
+        }
+
+        authorizeApiRequest(caller, method, url.pathname);
+
+        if (
+          (await routeDeviceGrantsAndEnrollmentsRequest(daemon, req, res, url, caller)) ||
+          (await routeWindowGlassRequest(daemon, req, res, url, caller, sseTracker)) ||
+          (await routeApiRequest(daemon, req, res, url, sseTracker, previewSessions, caller, options.blueboxUrl))
+        ) {
+          return;
+        }
 
         sendJson(res, 404, { error: `Not found: ${url.pathname}` });
       } catch (error) {
@@ -2087,11 +2690,18 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           if (!res.writableEnded) res.end();
           return;
         }
-        if (error instanceof DaemonError) {
+        if (error instanceof DaemonError || error instanceof WindowGlassError) {
           sendJson(res, error.status, {
             error: scrubSecrets(error.message),
             code: error.code,
             ...(error.details !== undefined ? error.details : {}),
+          });
+          return;
+        }
+        if (error instanceof DeviceGrantError) {
+          sendJson(res, error.status, {
+            error: scrubSecrets(error.message),
+            code: error.code,
           });
           return;
         }
@@ -2114,7 +2724,10 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   boundPort = actualPort;
   daemon.setPort(actualPort);
   registerModelInferencePort(daemon.store.dataDir, actualPort);
-  server.once("close", () => unregisterModelInferencePort(daemon.store.dataDir, actualPort));
+  server.once("close", () => {
+    unregisterSseRevokeHook();
+    unregisterModelInferencePort(daemon.store.dataDir, actualPort);
+  });
   const bonjour = !loopbackOnly ? startBonjourAdvertiser({ port: actualPort, host }) : undefined;
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${String(actualPort)}`;
 

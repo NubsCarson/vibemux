@@ -104,6 +104,7 @@ public struct PairSheetView: View {
         }
         #endif
         .task {
+            store.refreshCloudPairingCapability()
             if mode == .share, store.activePairing == nil, store.connectionState.isOnline {
                 await store.generatePairingCode(overrideBaseURL: nil)
             }
@@ -357,6 +358,78 @@ public struct PairSheetView: View {
         let parsed = try? PairingFragmentPayload.decode(from: effectiveLink)
 
         return VStack(alignment: .leading, spacing: 14) {
+            // Pillar A: Same-Owner iCloud Keychain Bootstrap (Shown ONLY when capability is .ready AND a valid synced record exists!)
+            if let pending = store.activePendingBootstrapEnrollment {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Waiting for Mac Approval…")
+                            .font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        Button("Cancel") {
+                            store.cancelPendingBootstrapEnrollment()
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Confirm this 6-digit code in Vibemux Settings on your Mac:")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Text("Key: \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        Text(pending.approvalCode)
+                            .font(.system(size: 20, weight: .bold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.emerald)
+                    }
+                }
+                .padding(12)
+                .vibemuxSmokedGlassSurface(cornerRadius: 12, colorScheme: colorScheme)
+            } else if store.cloudPairingCapability.isReady, let synced = store.syncedBootstrapRecord {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.icloud.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(VibemuxTheme.emerald)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Same-Owner Mac Found in iCloud Keychain")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("\(synced.hostName) · \(synced.primaryEndpoint ?? "")")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                    }
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        Task {
+                            _ = await store.redeemBootstrap(deviceLabel: deviceLabel)
+                        }
+                    } label: {
+                        Label(
+                            store.isRedeemingCloudBootstrap ? "Requesting Mac Approval…" : "Connect via iCloud Keychain",
+                            systemImage: "key.icloud"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    #if os(macOS)
+                    .buttonStyle(.borderedProminent)
+                    #else
+                    .vibemuxGlassButtonStyle(prominent: true)
+                    #endif
+                    .disabled(store.isRedeemingCloudBootstrap)
+                }
+                .padding(12)
+                .vibemuxSmokedGlassSurface(cornerRadius: 12, colorScheme: colorScheme)
+            }
+
             #if os(iOS)
             HStack(spacing: 10) {
                 Button {

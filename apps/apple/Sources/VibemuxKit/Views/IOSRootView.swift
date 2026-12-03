@@ -62,6 +62,8 @@ public struct IOSRootView: View {
                     SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
                 case .newAntigravityChat:
                     NewAntigravityChatSheetView(store: store)
+                case .windowGlass:
+                    WindowGlassViewerView(store: store)
                 }
             }
         }
@@ -287,6 +289,15 @@ public struct IOSRootView: View {
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if !store.isUnpairedMobileClient {
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            store.activeSheet = .windowGlass
+                        } label: {
+                            Image(systemName: "macwindow.on.rectangle")
+                        }
+                        .accessibilityLabel("Window Glass")
+                        .accessibilityIdentifier("glass.openButton")
+
                         Menu {
                             Button {
                                 store.activeSheet = .newAntigravityChat
@@ -447,9 +458,60 @@ public struct IOSRootView: View {
                     }
                 }
 
-                // Primary Pairing CTAs
+                // Primary Pairing CTAs (iCloud Keychain shown ONLY when signed with shared access group & valid record exists)
                 LiquidGlassGroup(spacing: 12) {
                     VStack(spacing: 12) {
+                        if let pending = store.activePendingBootstrapEnrollment {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Waiting for Mac Approval…")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Button("Cancel") {
+                                        store.cancelPendingBootstrapEnrollment()
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                }
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Confirm this 6-digit code in Vibemux Settings on your Mac:")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text("Key: \(pending.deviceKeyFingerprint)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Spacer()
+                                    Text(pending.approvalCode)
+                                        .font(.title2.weight(.bold).monospaced())
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                }
+                            }
+                            .padding(14)
+                            .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme)
+                        } else if store.cloudPairingCapability.isReady, let synced = store.syncedBootstrapRecord {
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                Task {
+                                    _ = await store.redeemBootstrap(deviceLabel: store.clientLabel)
+                                }
+                            } label: {
+                                Label(
+                                    store.isRedeemingCloudBootstrap
+                                        ? "Requesting Mac Approval…"
+                                        : "Connect via iCloud Keychain (\(synced.hostName))",
+                                    systemImage: "key.icloud"
+                                )
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                            }
+                            .vibemuxGlassButtonStyle(prominent: true)
+                            .disabled(store.isRedeemingCloudBootstrap)
+                        }
+
                         Button {
                             PlatformHaptics.lightImpact()
                             showOnboardingQRScanner = true
@@ -493,6 +555,7 @@ public struct IOSRootView: View {
             .padding(.bottom, 32)
         }
         .onAppear {
+            store.refreshCloudPairingCapability()
             store.bonjour.start()
         }
     }

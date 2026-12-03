@@ -68,6 +68,12 @@ import {
   probeNodesConcurrently,
   redeemPeerPairingCode,
 } from "./fleet.ts"
+import {
+  BOOTSTRAP_SECRET_PREFIX,
+  CLAIM_SECRET_PREFIX,
+  DeviceGrantService,
+  buildBootstrapEndpoints,
+} from "./deviceGrants.ts"
 import { InvalidPairingUrlError, buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
 import { extractPreviewUrls, type PreviewUrlEntry } from "./preview.ts"
 import {
@@ -85,8 +91,10 @@ import {
   randomBase64Url,
   randomHex,
   resolveAbsolutePath,
+  resolveSmartPairingNetwork,
   writeSecureJsonFile,
 } from "./platform.ts"
+import { WindowGlassManager } from "./windowGlass.ts"
 import {
   InvalidDockerImageError,
   PtySessionHandle,
@@ -809,6 +817,8 @@ export class VibemuxDaemon {
   readonly store: DaemonStore
   readonly startedAt: number
   readonly localNodeId: string
+  readonly windowGlass = new WindowGlassManager()
+  readonly deviceGrants: DeviceGrantService
   private port: number
   private readonly quotaMachine: Quota.Machine.Shape
   private readonly sessionMachine: Session.Machine.Shape
@@ -904,6 +914,13 @@ export class VibemuxDaemon {
     this.fusionSkipCapabilityCache = options.fusionSkipCapabilityCache
     const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
+    this.deviceGrants = new DeviceGrantService({
+      store: this.store,
+      getHostName: () => hostName(),
+      resolveEndpoints: () => buildBootstrapEndpoints(resolveSmartPairingNetwork({ port: this.port }), this.port),
+      onRevokeGrant: (grantId) => this.windowGlass.revokeGrant(grantId),
+      onChange: (kind) => this.emitChange(kind),
+    })
     this.store.failInterruptedFusionReviews()
     this.checkpointsDir = boot.checkpointsDir
     this.quotaMachine = boot.quotaMachine
@@ -6084,6 +6101,9 @@ export class VibemuxDaemon {
   verifyPairedToken(token: string): boolean {
     const trimmed = token.trim()
     if (trimmed.length === 0) return false
+    if (trimmed.startsWith(BOOTSTRAP_SECRET_PREFIX) || trimmed.startsWith(CLAIM_SECRET_PREFIX)) {
+      return false
+    }
     try {
       return this.store.isValidPairedToken(sha256Hex(trimmed))
     } catch {
@@ -6449,6 +6469,8 @@ export class VibemuxDaemon {
   effect shutdownEffect(): void!! {
     this.shuttingDown = true
     this.lastChatsFingerprint = null
+    Effect.try(() => this.deviceGrants.shutdown()) catch () => undefined
+    Effect.try(() => this.windowGlass.shutdown()) catch () => undefined
     if (this.controlLeaseSweeperFiber !== null) {
       const fiber = this.controlLeaseSweeperFiber
       this.controlLeaseSweeperFiber = null

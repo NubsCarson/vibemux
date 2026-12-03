@@ -144,7 +144,12 @@ struct VibemuxMacApp: App {
                 Button("Pair Mobile QR…") {
                     store.activeSheet = .pair
                 }
+                Button("Window Glass Viewer…") {
+                    store.activeSheet = .windowGlass
+                }
             }
+
+            VibemuxWindowGlassCommands()
 
             CommandMenu("Session") {
                 Button("Send Ctrl-C") {
@@ -185,6 +190,12 @@ struct VibemuxMacApp: App {
                 }
             }
         }
+
+        Window("Window Glass Demo", id: "window-glass-demo") {
+            SyntheticGlassWindowView(store: store)
+                .preferredColorScheme(store.appAppearance.colorScheme)
+        }
+        .defaultSize(width: 960, height: 680)
 
         MenuBarExtra {
             MacMenuBarHUDView(store: store) {
@@ -237,6 +248,20 @@ struct VibemuxMacApp: App {
         guard raw.contains("#pair=") || url.scheme?.lowercased() == "vibemux" else { return }
         Task {
             _ = await store.redeemPairingLink(raw, deviceLabel: "vibemux-mac")
+        }
+    }
+}
+
+private struct VibemuxWindowGlassCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .windowList) {
+            Divider()
+            Button("Window Glass Demo") {
+                openWindow(id: "window-glass-demo")
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
         }
     }
 }
