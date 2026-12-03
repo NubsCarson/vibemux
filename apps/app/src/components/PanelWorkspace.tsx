@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Multi-pane workspaces split up to four panes and close safely down to one"; spec/app/index.md, "Story: Separate composer dictation from two-way Live Voice conversation"
 import { Button, EmptyState, Input, cn, focusRing } from "@repo/ui";
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useCallback, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -254,6 +254,7 @@ interface WorkspaceHeaderProps {
   readonly permissionMode: string;
   readonly oscState: ReturnType<typeof normalizeOscState>;
   readonly viewMode: TerminalViewMode;
+  readonly searchOpen: boolean;
   readonly splitOpen: boolean;
   readonly showDiff: boolean;
   readonly alive: boolean;
@@ -262,6 +263,7 @@ interface WorkspaceHeaderProps {
   readonly stopLoading: boolean;
   readonly archiveLoading: boolean;
   readonly onChangeViewMode: (mode: TerminalViewMode) => void;
+  readonly onToggleSearch: () => void;
   readonly onToggleSplit: () => void;
   readonly onToggleDiff: () => void;
   readonly onOpenSpawn: () => void;
@@ -277,6 +279,7 @@ function WorkspaceHeader({
   permissionMode,
   oscState,
   viewMode,
+  searchOpen,
   splitOpen,
   showDiff,
   alive,
@@ -285,6 +288,7 @@ function WorkspaceHeader({
   stopLoading,
   archiveLoading,
   onChangeViewMode,
+  onToggleSearch,
   onToggleSplit,
   onToggleDiff,
   onOpenSpawn,
@@ -313,6 +317,22 @@ function WorkspaceHeader({
 
       <div className="flex shrink-0 flex-wrap items-center gap-1">
         <ViewModeToggle viewMode={viewMode} onChangeViewMode={onChangeViewMode} />
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Search terminal"
+          aria-pressed={searchOpen}
+          title="Find in terminal transcript (⌘F)"
+          className={cn(
+            "min-h-11 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2.5",
+            searchOpen && "bg-foreground/10 text-foreground",
+          )}
+          onClick={onToggleSearch}
+        >
+          Search
+        </Button>
 
         <Button
           type="button"
@@ -386,8 +406,10 @@ interface PrimaryWorkspacePaneProps {
   readonly store: ControlPlaneStore;
   readonly activeSession: SessionRecord;
   readonly viewMode: TerminalViewMode;
+  readonly searchOpen: boolean;
   readonly splitActive: boolean;
   readonly terminalFontSize: number;
+  readonly onCloseSearch: () => void;
   readonly onChangeViewMode: (mode: TerminalViewMode) => void;
 }
 
@@ -398,8 +420,10 @@ function PrimaryWorkspacePane({
   store,
   activeSession,
   viewMode,
+  searchOpen,
   splitActive,
   terminalFontSize,
+  onCloseSearch,
   onChangeViewMode,
 }: PrimaryWorkspacePaneProps) {
   const terminalOutput = resolveSessionTerminalOutput(state, activeSession);
@@ -460,6 +484,8 @@ function PrimaryWorkspacePane({
           lineCount={activeSession.lineCount}
           alive={activeSession.alive}
           viewMode={viewMode}
+          searchOpen={searchOpen}
+          onCloseSearch={onCloseSearch}
           onChangeViewMode={onChangeViewMode}
           onBrowseHistory={store.markBrowsingHistory}
           onFollowBottom={store.markFollowBottom}
@@ -528,6 +554,22 @@ export function PanelWorkspace({
 }: PanelWorkspaceProps) {
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [viewMode, setViewMode] = useState<TerminalViewMode>("clean");
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const findShortcutRef = useCallback((node: HTMLDivElement | null) => {
+    if (!node || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setViewMode((current) => (current === "terminal" ? "clean" : current));
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   if (!state.snapshot.connected) {
     return (
@@ -579,7 +621,7 @@ export function PanelWorkspace({
     : null;
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <WorkspaceHeader
         projectLabel={projectLabel}
         sessionLabel={isRootSession ? "root" : activeSession.id}
@@ -588,6 +630,7 @@ export function PanelWorkspace({
         permissionMode={permissionMode}
         oscState={oscState}
         viewMode={viewMode}
+        searchOpen={searchOpen}
         splitOpen={state.splitOpen}
         showDiff={showDiff}
         alive={activeSession.alive}
@@ -596,6 +639,13 @@ export function PanelWorkspace({
         stopLoading={state.busyAction === `stop:${activeSession.id}`}
         archiveLoading={state.busyAction === `archive:${activeSession.id}`}
         onChangeViewMode={setViewMode}
+        onToggleSearch={() => {
+          setSearchOpen((prev) => {
+            const next = !prev;
+            if (next && viewMode === "terminal") setViewMode("clean");
+            return next;
+          });
+        }}
         onToggleSplit={() => {
           if (state.splitOpen) store.closeSplit();
           else store.openSplit();
@@ -648,8 +698,10 @@ export function PanelWorkspace({
             store={store}
             activeSession={activeSession}
             viewMode={viewMode}
+            searchOpen={searchOpen}
             splitActive={splitSession !== null}
             terminalFontSize={terminalFontSize}
+            onCloseSearch={() => setSearchOpen(false)}
             onChangeViewMode={setViewMode}
           />
 

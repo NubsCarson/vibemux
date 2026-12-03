@@ -886,7 +886,7 @@ async function routeApiRequest(
     return true;
   }
 
-  return routeControlSubsystems(daemon, req, res, method, path);
+  return routeControlSubsystems(daemon, req, res, url, method, path);
 }
 
 async function routeSessionAction(
@@ -997,6 +997,7 @@ async function routeControlSubsystems(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
   res: ServerResponse,
+  url: URL,
   method: string,
   path: string,
 ): Promise<boolean> {
@@ -1095,6 +1096,11 @@ async function routeControlSubsystems(
     return true;
   }
 
+  if (method === "GET" && path === "/api/nodes") {
+    sendJson(res, 200, { ok: true, nodes: await daemon.listNodes() });
+    return true;
+  }
+
   if (method === "POST" && path === "/api/nodes") {
     const body = await readJsonBody(req);
     const node = await daemon.registerNode({
@@ -1106,6 +1112,34 @@ async function routeControlSubsystems(
       allowedCapabilities: asOptionalStringArray(body, "allowedCapabilities"),
     });
     sendJson(res, 201, { node });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/nodes/pair-peer") {
+    const body = await readJsonBody(req);
+    const result = await daemon.pairPeerNode({
+      pairingUrl: asOptionalString(body, "pairingUrl", "url") ?? "",
+      id: asOptionalString(body, "id", "nodeId"),
+      name: asOptionalString(body, "name", "label"),
+      kind: asOptionalString(body, "kind"),
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/nodes/ping") {
+    const body = await readJsonBody(req);
+    const nodeId = asOptionalString(body, "nodeId", "id");
+    const result = await daemon.pingNodes(nodeId !== undefined ? { nodeId } : undefined);
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/nodes/bootstrap-script") {
+    const host = url.searchParams.get("host") ?? "";
+    const kind = url.searchParams.get("kind") ?? undefined;
+    const result = await daemon.getNodeBootstrapScript(host, kind);
+    sendJson(res, 200, result);
     return true;
   }
 
@@ -1296,8 +1330,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        const isPairCreate = method === "POST" && url.pathname === "/api/pair/create";
-        const isPairRedeem = method === "POST" && url.pathname === "/api/pair/redeem";
+        const isPairCreate = method === "POST" && (url.pathname === "/api/pair/create" || url.pathname === "/api/pairing/create");
+        const isPairRedeem = method === "POST" && (url.pathname === "/api/pair/redeem" || url.pathname === "/api/pairing/redeem");
         const isSsePath = url.pathname === "/api/events" || /^\/api\/sessions\/[^/]+\/stream$/.test(url.pathname);
         const isPublicStaticRequest =
           (method === "GET" || method === "HEAD") &&

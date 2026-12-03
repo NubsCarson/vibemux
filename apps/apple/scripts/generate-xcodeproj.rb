@@ -163,7 +163,7 @@ common_settings = {
   'SWIFT_VERSION' => '6.0',
   'MARKETING_VERSION' => '0.1.0',
   'CURRENT_PROJECT_VERSION' => '1',
-  'DEVELOPMENT_TEAM' => ENV.fetch('VIBEMUX_DEVELOPMENT_TEAM', 'K57Q6PJ395'),
+  'DEVELOPMENT_TEAM' => ENV.fetch('VIBEMUX_DEVELOPMENT_TEAM', ''),
   'CODE_SIGN_STYLE' => 'Automatic',
   'GENERATE_INFOPLIST_FILE' => 'YES',
   'INFOPLIST_KEY_CFBundleDisplayName' => 'Vibemux',
@@ -171,6 +171,42 @@ common_settings = {
   'ENABLE_PREVIEWS' => 'YES',
   'SWIFT_STRICT_CONCURRENCY' => 'complete',
 }
+
+ios_bundle_id = ENV.fetch('VIBEMUX_IOS_BUNDLE_ID', 'dev.vibemux.ios')
+
+ghostty_xcframework_path = File.join(APPLE_DIR, 'Frameworks', 'GhosttyKit.xcframework')
+has_ghosttykit = File.exist?(ghostty_xcframework_path)
+ghostty_ref = nil
+if has_ghosttykit
+  frameworks_group = project.main_group.new_group('Frameworks', 'Frameworks')
+  ghostty_ref = frameworks_group.new_file('GhosttyKit.xcframework')
+end
+
+def attach_optional_ghosttykit(target, ghostty_ref, ghostty_xcframework_path)
+  return unless ghostty_ref
+
+  target.frameworks_build_phase.add_file_reference(ghostty_ref, true)
+  embed_frameworks_phase = target.copy_files_build_phases.find { |p| p.name == 'Embed Frameworks' } ||
+                           target.new_copy_files_build_phase('Embed Frameworks')
+  embed_frameworks_phase.dst_subfolder_spec = '10' # Frameworks
+  embed_file = embed_frameworks_phase.add_file_reference(ghostty_ref, true)
+  embed_file.settings = { 'ATTRIBUTES' => ['CodeSignOnCopy', 'RemoveHeadersOnCopy'] }
+
+  target.build_configurations.each do |cfg|
+    search_paths = Array(cfg.build_settings['FRAMEWORK_SEARCH_PATHS'])
+    search_paths = ['$(inherited)'] if search_paths.empty?
+    unless search_paths.include?('$(PROJECT_DIR)/Frameworks')
+      search_paths << '$(PROJECT_DIR)/Frameworks'
+    end
+    cfg.build_settings['FRAMEWORK_SEARCH_PATHS'] = search_paths
+    if Dir.glob(File.join(ghostty_xcframework_path, '**', '*.a')).any?
+      other_ldflags = Array(cfg.build_settings['OTHER_LDFLAGS'])
+      other_ldflags = ['$(inherited)'] if other_ldflags.empty?
+      other_ldflags << '-lc++' unless other_ldflags.include?('-lc++')
+      cfg.build_settings['OTHER_LDFLAGS'] = other_ldflags
+    end
+  end
+end
 
 # Target 1: VibemuxMac (macOS 26 Liquid Glass)
 mac_target = project.new_target(:application, 'VibemuxMac', :osx, '26.0')
@@ -191,6 +227,7 @@ mac_target.build_configurations.each do |cfg|
     'ENABLE_HARDENED_RUNTIME' => 'YES'
   )
 end
+attach_optional_ghosttykit(mac_target, ghostty_ref, ghostty_xcframework_path)
 
 # Target 2: VibemuxLiveActivity (iOS 26 Dynamic Island & Lock Screen Live Activity Widget Extension)
 live_activity_target = project.new_target(:app_extension, 'VibemuxLiveActivity', :ios, '26.0')
@@ -202,7 +239,7 @@ live_activity_target.build_configurations.each do |cfg|
   cfg.build_settings.delete('ASSETCATALOG_COMPILER_APPICON_NAME')
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'VibemuxLiveActivity',
-    'PRODUCT_BUNDLE_IDENTIFIER' => 'com.nubs.vibemux.ios.LiveActivity',
+    'PRODUCT_BUNDLE_IDENTIFIER' => "#{ios_bundle_id}.LiveActivity",
     'INFOPLIST_FILE' => 'Config/VibemuxLiveActivity-Info.plist',
     'INFOPLIST_KEY_CFBundleDisplayName' => 'Vibemux Live Activity',
     'IPHONEOS_DEPLOYMENT_TARGET' => '26.0',
@@ -216,7 +253,7 @@ live_activity_target.build_configurations.each do |cfg|
   )
 end
 
-# Target 3: VibemuxIOS (iOS 26 Liquid Glass Companion for iPhone 16 Pro & Simulator)
+# Target 3: VibemuxIOS (iOS 26 Liquid Glass Companion for iPhone & Simulator)
 ios_target = project.new_target(:application, 'VibemuxIOS', :ios, '26.0')
 ios_target.add_file_references([ios_app_file])
 ios_target.resources_build_phase.add_file_reference(assets_ref)
@@ -233,7 +270,7 @@ ios_target.build_configurations.each do |cfg|
   cfg.build_settings.merge!(common_settings)
   cfg.build_settings.merge!(
     'PRODUCT_NAME' => 'Vibemux',
-    'PRODUCT_BUNDLE_IDENTIFIER' => 'com.nubs.vibemux.ios',
+    'PRODUCT_BUNDLE_IDENTIFIER' => ios_bundle_id,
     'INFOPLIST_FILE' => 'Config/VibemuxIOS-Info.plist',
     'INFOPLIST_KEY_UILaunchScreen_Generation' => 'YES',
     'IPHONEOS_DEPLOYMENT_TARGET' => '26.0',
@@ -244,6 +281,7 @@ ios_target.build_configurations.each do |cfg|
     'ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES' => 'YES'
   )
 end
+attach_optional_ghosttykit(ios_target, ghostty_ref, ghostty_xcframework_path)
 
 # Project-level settings
 project.build_configurations.each do |cfg|

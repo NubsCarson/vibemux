@@ -681,6 +681,7 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
     public let capabilities: [String]
     public let allowedCapabilities: [String]?
     public let lastSeenAt: Double
+    public let hasToken: Bool?
 
     public init(
         id: String,
@@ -690,7 +691,8 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
         online: Bool,
         capabilities: [String],
         allowedCapabilities: [String]? = nil,
-        lastSeenAt: Double
+        lastSeenAt: Double,
+        hasToken: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -700,6 +702,7 @@ public struct NodeRecord: Codable, Sendable, Hashable, Identifiable {
         self.capabilities = capabilities
         self.allowedCapabilities = allowedCapabilities
         self.lastSeenAt = lastSeenAt
+        self.hasToken = hasToken
     }
 }
 
@@ -1111,7 +1114,7 @@ public struct PairingFragmentPayload: Codable, Sendable, Equatable {
         }
 
         // Support native custom scheme deep links:
-        //   vibemux://pair?url=http://10.0.0.243:4390&code=VBM-...
+        //   vibemux://pair?url=http://10.20.30.40:4390&code=VBM-...
         //   vibemux://pair?payload=<base64url>
         //   vibemux://pair?pair=<base64url>
         //   vibemux://pair#pair=<base64url>
@@ -2670,5 +2673,213 @@ public struct CoordinatorUpdateEvent: Codable, Sendable, Hashable {
         self.brain = try c.decodeIfPresent(CoordinatorBrain.self, forKey: .brain) ?? .auto
         let rawHarness = try c.decodeIfPresent(String.self, forKey: .activeHarness)?.lowercased() ?? "shell"
         self.activeHarness = HarnessId(rawValue: rawHarness) ?? .shell
+    }
+}
+
+// MARK: - Wave D: Multi-Mac Peer Pairing, Live Node Latency Ping, Bootstrap Script & In-Chat Search
+
+public struct NodePingResult: Codable, Sendable, Hashable, Identifiable {
+    public let nodeId: String
+    public let reachable: Bool
+    public let latencyMs: Double
+    public let detectedClis: [String]
+    public let error: String?
+    public let checkedAt: Double
+
+    public var id: String { nodeId }
+
+    public var formattedLatency: String {
+        "\(max(0, Int(latencyMs.rounded()))) ms"
+    }
+
+    public init(
+        nodeId: String,
+        reachable: Bool,
+        latencyMs: Double,
+        detectedClis: [String] = [],
+        error: String? = nil,
+        checkedAt: Double = 0
+    ) {
+        self.nodeId = nodeId
+        self.reachable = reachable
+        self.latencyMs = latencyMs
+        self.detectedClis = detectedClis
+        self.error = error
+        self.checkedAt = checkedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId
+        case reachable
+        case latencyMs
+        case detectedClis
+        case error
+        case checkedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.nodeId = try c.decode(String.self, forKey: .nodeId)
+        self.reachable = try c.decode(Bool.self, forKey: .reachable)
+        self.latencyMs = try c.decodeIfPresent(Double.self, forKey: .latencyMs) ?? 0
+        self.detectedClis = try c.decodeIfPresent([String].self, forKey: .detectedClis) ?? []
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.checkedAt = try c.decodeIfPresent(Double.self, forKey: .checkedAt) ?? 0
+    }
+}
+
+public struct NodePingResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let results: [NodePingResult]
+
+    public init(ok: Bool = true, results: [NodePingResult]) {
+        self.ok = ok
+        self.results = results
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case results
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.results = try c.decodeIfPresent([NodePingResult].self, forKey: .results) ?? []
+    }
+}
+
+public struct PairPeerResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let node: NodeRecord
+    public let paired: Bool
+
+    public init(ok: Bool = true, node: NodeRecord, paired: Bool = true) {
+        self.ok = ok
+        self.node = node
+        self.paired = paired
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case node
+        case paired
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.node = try c.decode(NodeRecord.self, forKey: .node)
+        self.paired = try c.decodeIfPresent(Bool.self, forKey: .paired) ?? true
+    }
+}
+
+public struct NodeBootstrapScriptResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let host: String
+    public let kind: NodeDisplayKind
+    public let installCommand: String
+    public let serviceFileName: String
+    public let serviceContent: String
+    public let notes: [String]
+
+    public init(
+        ok: Bool = true,
+        host: String,
+        kind: NodeDisplayKind,
+        installCommand: String,
+        serviceFileName: String,
+        serviceContent: String,
+        notes: [String] = []
+    ) {
+        self.ok = ok
+        self.host = host
+        self.kind = kind
+        self.installCommand = installCommand
+        self.serviceFileName = serviceFileName
+        self.serviceContent = serviceContent
+        self.notes = notes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case host
+        case kind
+        case installCommand
+        case serviceFileName
+        case serviceContent
+        case notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.host = try c.decode(String.self, forKey: .host)
+        self.kind = try c.decode(NodeDisplayKind.self, forKey: .kind)
+        self.installCommand = try c.decode(String.self, forKey: .installCommand)
+        self.serviceFileName = try c.decode(String.self, forKey: .serviceFileName)
+        self.serviceContent = try c.decode(String.self, forKey: .serviceContent)
+        self.notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+}
+
+public struct InChatSearchMatch: Equatable, Sendable, Hashable {
+    public let targetId: String
+    public let index: Int
+    public let occurrenceCount: Int
+
+    public init(targetId: String, index: Int, occurrenceCount: Int) {
+        self.targetId = targetId
+        self.index = index
+        self.occurrenceCount = occurrenceCount
+    }
+}
+
+public enum InChatSearchMatcher {
+    /// Case- and diacritic-insensitive non-overlapping substring occurrence count.
+    public static func occurrenceCount(of query: String, in text: String) -> Int {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, !text.isEmpty else { return 0 }
+        var count = 0
+        var searchRange = text.startIndex ..< text.endIndex
+        while let range = text.range(
+            of: needle,
+            options: [.caseInsensitive, .diacriticInsensitive],
+            range: searchRange
+        ) {
+            count += 1
+            if range.upperBound >= text.endIndex {
+                break
+            }
+            searchRange = range.upperBound ..< text.endIndex
+        }
+        return count
+    }
+
+    /// Returns ordered match entries for a list of `(id, text)` targets (chat messages, clean blocks, or raw lines).
+    public static func matchItems(_ items: [(id: String, text: String)], query: String) -> [InChatSearchMatch] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return [] }
+        var matches: [InChatSearchMatch] = []
+        for (idx, item) in items.enumerated() {
+            let hits = occurrenceCount(of: needle, in: item.text)
+            if hits > 0 {
+                matches.append(InChatSearchMatch(targetId: item.id, index: idx, occurrenceCount: hits))
+            }
+        }
+        return matches
+    }
+
+    /// Cyclically steps the active match index by `delta` (`+1` next, `-1` previous).
+    public static func steppedIndex(current: Int, delta: Int, total: Int) -> Int {
+        guard total > 0 else { return 0 }
+        return ((current + delta) % total + total) % total
+    }
+
+    /// Formats a live match counter badge (`"2 / 9"` or `"0 / 0"`).
+    public static func counterLabel(activeIndex: Int, total: Int) -> String {
+        guard total > 0 else { return "0 / 0" }
+        let clamped = min(max(activeIndex, 0), total - 1)
+        return "\(clamped + 1) / \(total)"
     }
 }

@@ -107,6 +107,20 @@ public final class VibemuxStore {
     public var isHandingOffDiscoveredChat = false
     public var chatsUpdateVersion: Int = 0
 
+    // Wave D: Terminal Engine, Multi-Mac Fleet Ping/Pairing/Bootstrap & In-Chat Find (⌘F)
+    public var terminalEnginePreference: TerminalEnginePreference = .auto
+    public var showInChatFind = false
+    public var inChatFindFocusTrigger: Int = 0
+    public var nodePingResults: [String: NodePingResult] = [:]
+    public var isPingingNodes = false
+    public var isPairingPeerNode = false
+    public var isLoadingBootstrapScript = false
+    public var activeBootstrapScript: NodeBootstrapScriptResponse?
+
+    public var terminalEngineCapabilities: TerminalEngineCapabilities {
+        TerminalEngineCapabilities(preference: terminalEnginePreference)
+    }
+
     // Composer Attachments & Inline Diff Review Comments
     public var pendingAttachmentsBySession: [String: [AttachmentRecord]] = [:]
     public var isUploadingAttachment = false
@@ -196,6 +210,27 @@ public final class VibemuxStore {
         terminalMode = modes[(idx + 1) % modes.count]
     }
 
+    public func openInChatFind() {
+        withAnimation(.easeOut(duration: 0.16)) {
+            showInChatFind = true
+        }
+        inChatFindFocusTrigger &+= 1
+    }
+
+    public func toggleInChatFind() {
+        if showInChatFind {
+            closeInChatFind()
+        } else {
+            openInChatFind()
+        }
+    }
+
+    public func closeInChatFind() {
+        withAnimation(.easeIn(duration: 0.14)) {
+            showInChatFind = false
+        }
+    }
+
     // MARK: - Lifecycle
 
     public func start() {
@@ -274,6 +309,8 @@ public final class VibemuxStore {
         selectedDiscoveredChatDetail = nil
         discoveredChatError = nil
         sshHosts = []
+        nodePingResults.removeAll()
+        activeBootstrapScript = nil
         currentDiff = nil
         checkpoints = []
         activePairing = nil
@@ -1710,6 +1747,85 @@ public final class VibemuxStore {
             await refreshSnapshot()
         } catch {
             showBanner(.error, error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    public func pingNodes(nodeId: String? = nil) async -> [NodePingResult] {
+        isPingingNodes = true
+        defer { isPingingNodes = false }
+        do {
+            let response = try await client.pingNodes(nodeId: nodeId)
+            for result in response.results {
+                nodePingResults[result.nodeId] = result
+            }
+            await refreshSnapshot()
+            let total = response.results.count
+            let reachableCount = response.results.filter(\.reachable).count
+            if total == 1, let only = response.results.first {
+                if only.reachable {
+                    showBanner(.success, "\(only.nodeId) reachable in \(only.formattedLatency)")
+                } else {
+                    showBanner(.warning, "\(only.nodeId) unreachable\(only.error.map { ": \($0)" } ?? "")")
+                }
+            } else if total > 0 {
+                showBanner(
+                    reachableCount == total ? .success : .info,
+                    "Pinged \(total) node\(total == 1 ? "" : "s") · \(reachableCount) reachable"
+                )
+            } else {
+                showBanner(.info, "No registered nodes to ping")
+            }
+            return response.results
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return []
+        }
+    }
+
+    @discardableResult
+    public func pairPeerNode(
+        pairingUrl: String,
+        id: String? = nil,
+        name: String? = nil,
+        kind: NodeDisplayKind? = .mac
+    ) async -> NodeRecord? {
+        let cleaned = pairingUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        isPairingPeerNode = true
+        defer { isPairingPeerNode = false }
+        do {
+            let response = try await client.pairPeerNode(
+                pairingUrl: cleaned,
+                id: id,
+                name: name,
+                kind: kind
+            )
+            await refreshSnapshot()
+            showBanner(.success, "Paired peer \(response.node.name)")
+            return response.node
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func fetchNodeBootstrapScript(
+        host: String,
+        kind: NodeDisplayKind = .linuxVps
+    ) async -> NodeBootstrapScriptResponse? {
+        let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedHost.isEmpty else { return nil }
+        isLoadingBootstrapScript = true
+        defer { isLoadingBootstrapScript = false }
+        do {
+            let script = try await client.fetchNodeBootstrapScript(host: cleanedHost, kind: kind)
+            activeBootstrapScript = script
+            return script
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
         }
     }
 

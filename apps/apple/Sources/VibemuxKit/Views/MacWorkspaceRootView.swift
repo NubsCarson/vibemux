@@ -123,6 +123,15 @@ public struct MacWorkspaceRootView: View {
                             .help("Spawn Sub-Agent (⌘T)")
 
                             Button {
+                                store.toggleInChatFind()
+                            } label: {
+                                Label("Find", systemImage: "text.magnifyingglass")
+                            }
+                            .tint(store.showInChatFind ? .accentColor : nil)
+                            .disabled(store.selectedSession == nil && store.selectedDiscoveredChat == nil)
+                            .help("Find in Chat / Output (⌘F)")
+
+                            Button {
                                 store.showCommandPalette.toggle()
                             } label: {
                                 Label("Command Palette", systemImage: "magnifyingglass")

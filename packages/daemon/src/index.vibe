@@ -86,11 +86,29 @@ export {
 } from "./mcp.vibe"
 export { serveMcpStdio } from "./mcp-stdio.ts"
 export {
+  PeerRedeemError,
+  buildNodeBootstrapScript,
+  buildServiceUnit,
+  derivePeerNodeId,
+  parseSshPingOutput,
+  parseValidatedPeerPairingUrl,
+  probeNodeHealth,
+  probeNodesConcurrently,
+  redeemPeerPairingCode,
+  type ProbeNodeHealthInput,
+  type RedeemPeerPairingInput,
+  type ServiceUnitSpec,
+  type ServiceUnitTarget,
+} from "./fleet.ts"
+export {
   IpRateLimiter,
+  InvalidPairingUrlError,
   buildPairingFragmentUrl,
   detectPairingNetwork,
+  parsePairingUrl,
   renderPairingQr,
   validatePairingBaseUrl,
+  type ParsedPairingUrl,
 } from "./pairing.ts"
 export {
   DecReplyDecoder,
@@ -127,6 +145,7 @@ export {
   normalizePermissionMode,
   normalizeProviderId,
   normalizeSendMode,
+  parseBootstrapTargetKind,
   parseCoordinatorBrain,
   parseHarnessId,
   parsePermissionMode,
@@ -136,6 +155,7 @@ export {
   safetyPostureIdToCore,
   type AccountRecord,
   type AuditRecord,
+  type BootstrapTargetKind,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
@@ -155,8 +175,12 @@ export {
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type McpTransportKind,
+  type NodeBootstrapScriptResponse,
   type NodeDisplayKind,
+  type NodePingResponse,
+  type NodePingResult,
   type NodeRecord,
+  type PairPeerResponse,
   type PairingCreateResult,
   type PairingNetworkInfo,
   type PairingRedeemResult,

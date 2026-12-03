@@ -752,6 +752,67 @@ public actor DaemonClient {
         return response.node
     }
 
+    public func pairPeerNode(
+        pairingUrl: String,
+        id: String? = nil,
+        name: String? = nil,
+        kind: NodeDisplayKind? = nil
+    ) async throws -> PairPeerResponse {
+        struct Body: Encodable {
+            let pairingUrl: String
+            let id: String?
+            let name: String?
+            let kind: String?
+        }
+        let body = Body(
+            pairingUrl: pairingUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            id: id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            name: name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            kind: kind?.rawValue
+        )
+        return try await send(
+            method: "POST",
+            path: "/api/nodes/pair-peer",
+            body: body,
+            timeoutInterval: 15
+        )
+    }
+
+    public func pingNodes(nodeId: String? = nil) async throws -> NodePingResponse {
+        struct Body: Encodable {
+            let nodeId: String?
+        }
+        let cleaned = nodeId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        return try await send(
+            method: "POST",
+            path: "/api/nodes/ping",
+            body: Body(nodeId: cleaned),
+            timeoutInterval: 20
+        )
+    }
+
+    public func fetchNodeBootstrapScript(
+        host: String,
+        kind: NodeDisplayKind = .linuxVps
+    ) async throws -> NodeBootstrapScriptResponse {
+        let cleanedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedKind: NodeDisplayKind = switch kind {
+        case .linuxVps, .raspberryPi, .mac:
+            kind
+        case .windowsGpu, .dockerSwarm:
+            .linuxVps
+        }
+        let items = [
+            URLQueryItem(name: "host", value: cleanedHost),
+            URLQueryItem(name: "kind", value: resolvedKind.rawValue),
+        ]
+        return try await send(
+            method: "GET",
+            path: "/api/nodes/bootstrap-script",
+            queryItems: items
+        )
+    }
+
     public func dispatchBridgeTask(
         targetNodeId: String,
         targetHarness: String,

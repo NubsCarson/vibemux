@@ -108,6 +108,103 @@ export function detectPairingNetwork(port: number, overrideBaseUrl?: string): Pa
   };
 }
 
+export class InvalidPairingUrlError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidPairingUrlError";
+  }
+}
+
+export interface ParsedPairingUrl {
+  readonly baseUrl: string;
+  readonly code: string;
+}
+
+function decodePairPayload(encoded: string): { readonly url?: string; readonly code?: string } {
+  const trimmed = encoded.trim();
+  if (trimmed.length === 0 || trimmed.length > 4096) {
+    throw new InvalidPairingUrlError("Pairing payload is empty or too large");
+  }
+  let rawJson: string;
+  try {
+    rawJson = Buffer.from(trimmed, "base64url").toString("utf8");
+  } catch {
+    throw new InvalidPairingUrlError("Malformed base64url pairing payload");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson) as unknown;
+  } catch {
+    throw new InvalidPairingUrlError("Malformed JSON in pairing payload");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new InvalidPairingUrlError("Pairing payload must decode to a JSON object");
+  }
+  const record = parsed as Record<string, unknown>;
+  return {
+    ...(typeof record.url === "string" ? { url: record.url } : {}),
+    ...(typeof record.code === "string" ? { code: record.code } : {}),
+  };
+}
+
+function validatePairingCodeValue(rawCode: string | undefined): string {
+  const code = rawCode?.trim() ?? "";
+  if (code.length === 0 || code.length > 256 || /[\s\r\n\0]/.test(code)) {
+    throw new InvalidPairingUrlError("Pairing URL is missing a valid pairing code");
+  }
+  return code;
+}
+
+export function parsePairingUrl(rawUrl: string): ParsedPairingUrl {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new InvalidPairingUrlError("Pairing URL is required");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new InvalidPairingUrlError("Invalid pairing URL format");
+  }
+  const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+  const isDeepLink = parsed.protocol === "vibemux:";
+  if (!isHttp && !isDeepLink) {
+    throw new InvalidPairingUrlError(`Unsupported pairing URL protocol: ${parsed.protocol}`);
+  }
+  if (isHttp && (parsed.username.length > 0 || parsed.password.length > 0)) {
+    throw new InvalidPairingUrlError("Pairing URL must not embed credentials");
+  }
+
+  const hashBody = parsed.hash.startsWith("#") ? parsed.hash.slice(1) : parsed.hash;
+  const hashParams = new URLSearchParams(hashBody);
+  const encodedPair = hashParams.get("pair") ?? parsed.searchParams.get("pair");
+
+  let candidateUrl: string | undefined;
+  let candidateCode: string | undefined;
+
+  if (encodedPair !== null && encodedPair.trim().length > 0) {
+    const payload = decodePairPayload(encodedPair);
+    candidateUrl = payload.url ?? (isHttp ? parsed.origin : undefined);
+    candidateCode = payload.code;
+  } else {
+    candidateUrl = parsed.searchParams.get("url") ?? (isHttp ? parsed.origin : undefined);
+    candidateCode = parsed.searchParams.get("code") ?? undefined;
+  }
+
+  if (!candidateUrl || candidateUrl.trim().length === 0) {
+    throw new InvalidPairingUrlError("Pairing URL is missing peer base URL");
+  }
+  let baseUrl: string;
+  try {
+    baseUrl = validatePairingBaseUrl(candidateUrl);
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new InvalidPairingUrlError(detail);
+  }
+  const code = validatePairingCodeValue(candidateCode);
+  return { baseUrl, code };
+}
+
 /** @throws {never} */
 export function buildPairingFragmentUrl(baseUrl: string, code: string): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");

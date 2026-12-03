@@ -112,6 +112,10 @@ public struct DiscoveredChatView: View {
     @State private var continueDraft = ""
     @FocusState private var composerFocused: Bool
 
+    // Wave D: In-Chat ⌘F Find state
+    @State private var findQuery = ""
+    @State private var activeMatchIndex = 0
+
     public init(
         store: VibemuxStore,
         chat: DiscoveredChatSummary,
@@ -168,6 +172,23 @@ public struct DiscoveredChatView: View {
             VStack(spacing: 0) {
                 headerBanner
 
+                if store.showInChatFind {
+                    InChatFindBarView(
+                        query: $findQuery,
+                        focusTrigger: store.inChatFindFocusTrigger,
+                        activeMatchIndex: activeMatchIndex,
+                        totalMatches: currentMatches.count,
+                        placeholder: "Find in chat transcript…",
+                        onPrevious: { stepMatch(delta: -1) },
+                        onNext: { stepMatch(delta: 1) },
+                        onDismiss: { dismissFindBar() }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.55))
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 Divider()
                     .opacity(0.28)
 
@@ -179,14 +200,19 @@ public struct DiscoveredChatView: View {
                 bottomComposerBar
             }
         }
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: store.showInChatFind)
         .task(id: chat.compositeId) {
             autoFollow = true
             unreadCount = 0
             continueDraft = ""
+            activeMatchIndex = 0
             lastObservedMessageCount = detail?.messages.count ?? 0
             if detail == nil {
                 await loadDetailLocally(silent: false)
             }
+        }
+        .onChange(of: findQuery) { _, _ in
+            activeMatchIndex = 0
         }
         .onChange(of: store.chatsUpdateVersion) { _, _ in
             Task {
@@ -201,6 +227,33 @@ public struct DiscoveredChatView: View {
         .onChange(of: isLiveChat) { _, active in
             livePulse = active
         }
+    }
+
+    private var currentMatches: [InChatSearchMatch] {
+        guard let loaded = detail, !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+        let items = loaded.messages.enumerated().map { ("msg-\($0.offset)", $0.element.text) }
+        return InChatSearchMatcher.matchItems(items, query: findQuery)
+    }
+
+    private var activeMatchTargetId: String? {
+        let matches = currentMatches
+        guard !matches.isEmpty else { return nil }
+        let idx = min(max(activeMatchIndex, 0), matches.count - 1)
+        return matches[idx].targetId
+    }
+
+    private func stepMatch(delta: Int) {
+        let total = currentMatches.count
+        guard total > 0 else { return }
+        activeMatchIndex = InChatSearchMatcher.steppedIndex(current: activeMatchIndex, delta: delta, total: total)
+    }
+
+    private func dismissFindBar() {
+        findQuery = ""
+        activeMatchIndex = 0
+        store.closeInChatFind()
     }
 
     private func loadDetailLocally(silent: Bool) async {
@@ -285,6 +338,26 @@ public struct DiscoveredChatView: View {
             }
 
             Spacer(minLength: 8)
+
+            Button {
+                PlatformHaptics.lightImpact()
+                store.toggleInChatFind()
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(store.showInChatFind ? Color.accentColor : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        store.showInChatFind
+                            ? Color.accentColor.opacity(0.16)
+                            : VibemuxTheme.subtleFill(for: colorScheme),
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Find in Chat (⌘F)")
+            .accessibilityLabel("Find in Chat")
 
             primaryActionButton(for: summary)
         }
@@ -437,9 +510,16 @@ public struct DiscoveredChatView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 40)
                             } else {
+                                let matchedIds = Set(currentMatches.map(\.targetId))
+                                let activeId = activeMatchTargetId
                                 ForEach(Array(loaded.messages.enumerated()), id: \.offset) { idx, message in
-                                    messageBubble(message)
-                                        .id("msg-\(idx)")
+                                    let rowId = "msg-\(idx)"
+                                    messageBubble(
+                                        message,
+                                        isSearchMatch: matchedIds.contains(rowId),
+                                        isActiveSearchMatch: activeId == rowId
+                                    )
+                                    .id(rowId)
                                 }
                             }
 
@@ -501,6 +581,13 @@ public struct DiscoveredChatView: View {
                             }
                         }
                     }
+                    .onChange(of: activeMatchTargetId) { _, targetId in
+                        guard let targetId else { return }
+                        autoFollow = false
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            proxy.scrollTo(targetId, anchor: .center)
+                        }
+                    }
 
                     // Crisp floating Liquid Glass "↓ Latest" pill when reading history
                     if !autoFollow {
@@ -553,7 +640,11 @@ public struct DiscoveredChatView: View {
 
     // MARK: - Rich Markdown + Copyable Fenced Code Block Message Bubble
 
-    private func messageBubble(_ message: DiscoveredChatMessage) -> some View {
+    private func messageBubble(
+        _ message: DiscoveredChatMessage,
+        isSearchMatch: Bool = false,
+        isActiveSearchMatch: Bool = false
+    ) -> some View {
         let isUser = message.isUser
         let bubbleShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let segments = ChatMarkdownParser.parse(message.text)
@@ -583,6 +674,15 @@ public struct DiscoveredChatView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
                     }
+
+                    if isActiveSearchMatch {
+                        Text("Match")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.amber)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(VibemuxTheme.amber.opacity(0.18), in: Capsule())
+                    }
                 }
                 .padding(.horizontal, 4)
 
@@ -608,17 +708,23 @@ public struct DiscoveredChatView: View {
                 .padding(.vertical, 11)
                 .background(
                     bubbleShape.fill(
-                        isUser
-                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
-                            : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.76 : 0.92)
+                        isActiveSearchMatch
+                            ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.16 : 0.14)
+                            : (isUser
+                                ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
+                                : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.76 : 0.92))
                     )
                 )
                 .overlay(
                     bubbleShape.strokeBorder(
-                        isUser
-                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.24)
-                            : VibemuxTheme.hairline(for: colorScheme),
-                        lineWidth: 0.75
+                        isActiveSearchMatch
+                            ? VibemuxTheme.amber.opacity(0.85)
+                            : (isSearchMatch
+                                ? VibemuxTheme.amber.opacity(0.42)
+                                : (isUser
+                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.24)
+                                    : VibemuxTheme.hairline(for: colorScheme))),
+                        lineWidth: isActiveSearchMatch ? 1.6 : (isSearchMatch ? 1.1 : 0.75)
                     )
                 )
             }
@@ -933,5 +1039,165 @@ private struct CopyableCodeCardView: View {
             shape.strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
         )
         .clipShape(shape)
+    }
+}
+
+// MARK: - Shared Liquid Glass In-Chat Find Bar (⌘F on macOS + Magnifying Glass on Mac & iOS)
+
+public struct InChatFindBarView: View {
+    @Binding public var query: String
+    public let focusTrigger: Int
+    public let activeMatchIndex: Int
+    public let totalMatches: Int
+    public let placeholder: String
+    public let onPrevious: () -> Void
+    public let onNext: () -> Void
+    public let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isFieldFocused: Bool
+
+    public init(
+        query: Binding<String>,
+        focusTrigger: Int = 0,
+        activeMatchIndex: Int,
+        totalMatches: Int,
+        placeholder: String = "Find in transcript…",
+        onPrevious: @escaping () -> Void,
+        onNext: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self._query = query
+        self.focusTrigger = focusTrigger
+        self.activeMatchIndex = activeMatchIndex
+        self.totalMatches = totalMatches
+        self.placeholder = placeholder
+        self.onPrevious = onPrevious
+        self.onNext = onNext
+        self.onDismiss = onDismiss
+    }
+
+    private var hasQuery: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var countText: String {
+        guard hasQuery else { return "" }
+        if totalMatches == 0 { return "0 / 0" }
+        return InChatSearchMatcher.counterLabel(activeIndex: activeMatchIndex, total: totalMatches)
+    }
+
+    public var body: some View {
+        LiquidGlassGroup(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(hasQuery ? VibemuxTheme.amber : .secondary)
+
+                TextField(placeholder, text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($isFieldFocused)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    #endif
+                    .onSubmit {
+                        if totalMatches > 0 {
+                            onNext()
+                        }
+                    }
+
+                if hasQuery {
+                    Button {
+                        query = ""
+                        isFieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+
+                    Text(countText)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(totalMatches > 0 ? VibemuxTheme.amber : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            (totalMatches > 0 ? VibemuxTheme.amber : Color.secondary).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                }
+
+                Divider()
+                    .frame(height: 14)
+                    .opacity(0.32)
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    onPrevious()
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(totalMatches == 0)
+                .foregroundStyle(totalMatches > 0 ? .primary : .tertiary)
+                .help("Previous Match")
+                .accessibilityLabel("Previous Match")
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    onNext()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(totalMatches == 0)
+                .foregroundStyle(totalMatches > 0 ? .primary : .tertiary)
+                .help("Next Match")
+                .accessibilityLabel("Next Match")
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Close Find Bar (Esc)")
+                .accessibilityLabel("Close Find Bar")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .vibemuxSmokedGlassSurface(cornerRadius: 14, colorScheme: colorScheme, interactive: false)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.26 : 0.09), radius: 12, y: 4)
+            .frame(maxWidth: 680)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear {
+            isFieldFocused = true
+        }
+        .onChange(of: focusTrigger) { _, _ in
+            isFieldFocused = true
+        }
+        #if os(macOS)
+        .onExitCommand {
+            onDismiss()
+        }
+        #endif
     }
 }

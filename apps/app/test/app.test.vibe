@@ -8,6 +8,12 @@ import { formatDiffReviewPrompt, parseUnifiedDiffLines } from "../src/diffReview
 import { parseMarkdownBlocks, parseMarkdownInlines } from "../src/markdown.ts"
 import { buildXtermThemeFromComputedStyles } from "../src/terminalTheme.ts"
 import {
+  findMatchingIndices,
+  splitHighlightSegments,
+  textMatchesQuery,
+  wrapMatchIndex,
+} from "../src/transcriptSearch.ts"
+import {
   type ConfigResponse,
   type ConfigUpdateRequest,
   type ConnectedSnapshot,
@@ -17,16 +23,20 @@ import {
   type CoordinatorStatusResponse,
   type DiscoveredChatDetail,
   type DiscoveredChatSummary,
+  type NodeBootstrapKind,
+  type PairPeerRequest,
   type SafetyPosture,
   type StreamChunkEvent,
   VIBE_COORDINATOR_SESSION_ID,
   type VoiceSpeakRequest,
   buildComposerRouteGroups,
+  extractBootstrapHostAlias,
   formatAttachmentBytes,
   formatAttachmentPromptLines,
   formatCoordinatorBrainLabel,
   formatRelativeTime,
   hasPairFragmentParam,
+  inferBootstrapKindFromNodeKind,
   isDiscoveredChatLive,
   isSafeQrSvg,
   isWorktreeAutoMergeable,
@@ -47,7 +57,10 @@ import {
   parseDiscoveredChatHandoff,
   parseDiscoveredChatResume,
   parseDiscoveredChats,
+  parseNodeBootstrapScript,
+  parseNodePingResponse,
   parsePairFragment,
+  parsePairPeerResponse,
   parsePairingCreate,
   parsePairingRedeem,
   parsePostureResponse,
@@ -357,7 +370,7 @@ it.effect("Navigate panels, parse ANSI/diffs/pairing/snapshots, and verify store
       const ansiLines = parseAnsiLines("\u001b]7501;working\u0007\u001b[32mPASS\u001b[0m build \u001b[31mERR\u001b[0m\u001b=")
       const bracketedPasteLines = parseAnsiLines("\u001b[200~clean text\u001b[201~")
       const noisyAnsi = parseAnsiLines(
-        "\nLast login: Mon Dec 1\n[oh-my-zsh] It's time to update! You can do that by running `omz update`\nstty -echo\nnubs@mac vibemux % stty -echo\nprintf '\\033]7501;working\\007'\n^[[?2004h\nexport PATH=/usr/local/bin:$PATH\n\n\n\u001b[32mREADY\u001b[0m\n\n\nDone\nnubs@nubsmac .../vibemux \uE0B0 \uE0A0 main \uE0B0\u001b=\n\n",
+        "\nLast login: Mon Dec 1\n[oh-my-zsh] It's time to update! You can do that by running `omz update`\nstty -echo\ndev@mac vibemux % stty -echo\nprintf '\\033]7501;working\\007'\n^[[?2004h\nexport PATH=/usr/local/bin:$PATH\n\n\n\u001b[32mREADY\u001b[0m\n\n\nDone\ndev@devmac .../vibemux \uE0B0 \uE0A0 main \uE0B0\u001b=\n\n",
       )
       const cleanAnsi = filterCleanAnsiLines(noisyAnsi)
       const offlineParsed = parseSnapshot("<!doctype html><html></html>")
@@ -1275,6 +1288,257 @@ it.effect("Verify Wave C Coordinator brain machine, sticky scroll, paneCount, sa
       assert.strictEqual(waveCStoreCheck.scrollAfterBrowse, "ScrollBrowsingHistory")
       assert.strictEqual(waveCStoreCheck.scrollAfterFollow, "ScrollFollowBottom")
       assert.strictEqual(waveCStoreCheck.handoffOk, true)
+    })
+  }
+})
+
+it.effect("Verify Wave D fleet ping, peer pairing, bootstrap script parsers/store, and transcript search helpers", () => effect {
+  provide machine() {
+    try Effect.try(() => {
+      const snapWithToken = parseSnapshot({
+        ...sampleConnectedSnapshot,
+        nodes: [
+          {
+            id: "mac-studio",
+            name: "Mac Studio",
+            kind: "Mac",
+            endpoint: "http://100.64.0.25:4390",
+            online: true,
+            capabilities: ["claude", "codex"],
+            lastSeenAt: 1764684000000,
+            hasToken: true,
+          },
+        ],
+      })
+      assert.strictEqual(snapWithToken.connected, true)
+      if (snapWithToken.connected) {
+        assert.strictEqual(snapWithToken.nodes[0]?.hasToken, true)
+      }
+
+      const pairOk = parsePairPeerResponse(
+        {
+          ok: true,
+          paired: true,
+          node: {
+            id: "peer-mac-1",
+            name: "Studio Mac",
+            kind: "Mac",
+            endpoint: "http://100.64.0.44:4390",
+            online: true,
+            capabilities: ["claude", "codex"],
+            lastSeenAt: 1764684000000,
+            hasToken: true,
+          },
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(pairOk.ok, true)
+      if (pairOk.ok) {
+        assert.strictEqual(pairOk.node.id, "peer-mac-1")
+        assert.strictEqual(pairOk.node.hasToken, true)
+        assert.strictEqual(pairOk.paired, true)
+      }
+
+      const pairErr = parsePairPeerResponse(
+        { ok: false, code: "INVALID_PAIRING_URL", error: "Malformed pairing URL" },
+        false,
+        400,
+      )
+      assert.strictEqual(pairErr.ok, false)
+      assert.strictEqual(!pairErr.ok ? pairErr.code : "", "INVALID_PAIRING_URL")
+
+      const pingOk = parseNodePingResponse(
+        {
+          ok: true,
+          results: [
+            {
+              nodeId: "pi-lab",
+              reachable: true,
+              latencyMs: 14.4,
+              detectedClis: ["claude", "codex", "node", "git"],
+              checkedAt: 1764684001000,
+            },
+            {
+              nodeId: "vps-offline",
+              reachable: false,
+              latencyMs: 4000,
+              detectedClis: [],
+              error: "Connection timed out",
+              checkedAt: 1764684001000,
+            },
+          ],
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(pingOk.ok, true)
+      if (pingOk.ok) {
+        assert.strictEqual(pingOk.results.length, 2)
+        assert.strictEqual(pingOk.results[0]?.latencyMs, 14)
+        assert.deepStrictEqual(pingOk.results[0]?.detectedClis, ["claude", "codex", "node", "git"])
+        assert.strictEqual(pingOk.results[1]?.reachable, false)
+        assert.strictEqual(pingOk.results[1]?.error, "Connection timed out")
+      }
+
+      const bootstrapOk = parseNodeBootstrapScript(
+        {
+          ok: true,
+          host: "pi-lab",
+          kind: "RaspberryPi",
+          installCommand: "ssh pi-lab 'curl -fsSL https://vibemux.dev/install.sh | sh'",
+          serviceFileName: "vibemux.service",
+          serviceContent: "[Unit]\nDescription=Vibemux Daemon\n",
+          notes: ["Enable lingering with loginctl enable-linger"],
+        },
+        true,
+        200,
+      )
+      assert.strictEqual(bootstrapOk.ok, true)
+      if (bootstrapOk.ok) {
+        assert.strictEqual(bootstrapOk.script.kind, "RaspberryPi")
+        assert.strictEqual(bootstrapOk.script.serviceFileName, "vibemux.service")
+        assert.strictEqual(bootstrapOk.script.notes.length, 1)
+      }
+
+      const bootstrapErr = parseNodeBootstrapScript(
+        { ok: false, code: "INVALID_HOST", error: "Host alias rejected" },
+        false,
+        400,
+      )
+      assert.strictEqual(bootstrapErr.ok, false)
+      assert.strictEqual(!bootstrapErr.ok ? bootstrapErr.code : "", "INVALID_HOST")
+
+      assert.strictEqual(extractBootstrapHostAlias("ssh://dev@pi-lab:2222/home", "fallback"), "pi-lab")
+      assert.strictEqual(extractBootstrapHostAlias("http://100.64.0.12:4390", "pi-home"), "pi-home")
+      assert.strictEqual(inferBootstrapKindFromNodeKind("Mac"), "Mac")
+      assert.strictEqual(inferBootstrapKindFromNodeKind("RaspberryPi"), "RaspberryPi")
+      assert.strictEqual(inferBootstrapKindFromNodeKind("LinuxVps"), "LinuxVps")
+
+      const hits = findMatchingIndices(
+        ["Alpha deploy", "Checking latency on Pi", "DEPLOY complete"],
+        "deploy",
+      )
+      assert.deepStrictEqual(hits, [0, 2])
+      assert.strictEqual(textMatchesQuery("Found CLAUDE CLI", "claude"), true)
+      assert.strictEqual(textMatchesQuery("Found CLAUDE CLI", "   "), false)
+      assert.strictEqual(wrapMatchIndex(0, -1, 3), 2)
+      assert.strictEqual(wrapMatchIndex(2, 1, 3), 0)
+      assert.strictEqual(wrapMatchIndex(0, 1, 0), -1)
+
+      const segments = splitHighlightSegments("Ping 14 ms on Pi (pi-home)", "pi")
+      const matchedTexts = segments.filter((s) => s.matched).map((s) => s.text)
+      assert.deepStrictEqual(matchedTexts, ["Pi", "Pi", "pi"])
+    })
+
+    const fleetStoreCheck = try Effect.tryPromise(async () => {
+      let nodes = [
+        {
+          id: "pi-home",
+          name: "Raspberry Pi Home",
+          kind: "RaspberryPi",
+          endpoint: "ssh://pi-home",
+          online: false,
+          capabilities: ["shell"],
+          lastSeenAt: 1700000000000,
+        },
+      ]
+      const pairCalls: PairPeerRequest[] = []
+      const bootstrapCalls: { readonly host: string; readonly kind?: NodeBootstrapKind }[] = []
+
+      const store = createControlPlaneStore({
+        fetchSnapshot: () => Promise.resolve({ ...sampleConnectedSnapshot, nodes }),
+        postAction: () => Promise.resolve({ ok: true }),
+        searchArchive: () => Promise.resolve([]),
+        pairPeerNode: (req) => {
+          pairCalls.push(req)
+          const added = {
+            id: "mac-mini",
+            name: req.name || "Mac Mini",
+            kind: req.kind || "Mac",
+            endpoint: "http://100.64.0.50:4390",
+            online: true,
+            capabilities: ["claude", "codex"],
+            lastSeenAt: 1700000010000,
+            hasToken: true,
+          }
+          nodes = [...nodes, added]
+          return Promise.resolve({ ok: true, node: added, paired: true })
+        },
+        pingNodes: () => {
+          nodes = nodes.map((n) => (n.id === "pi-home" ? { ...n, online: true } : n))
+          return Promise.resolve({
+            ok: true,
+            results: [
+              {
+                nodeId: "pi-home",
+                reachable: true,
+                latencyMs: 19,
+                detectedClis: ["node", "git"],
+                checkedAt: 1700000020000,
+              },
+            ],
+          })
+        },
+        fetchNodeBootstrapScript: (host, kind) => {
+          bootstrapCalls.push({ host, ...(kind ? { kind } : {}) })
+          const resolvedKind: NodeBootstrapKind = kind ?? "LinuxVps"
+          return Promise.resolve({
+            ok: true,
+            script: {
+              host,
+              kind: resolvedKind,
+              installCommand: `ssh ${host} 'npm i -g vibemux && vibemux daemon start'`,
+              serviceFileName:
+                resolvedKind === "Mac" ? "dev.vibemux.daemon.plist" : "vibemux.service",
+              serviceContent: "[Unit]\nDescription=Vibemux\n",
+              notes: ["Run daemon on loopback + Tailscale"],
+            },
+          })
+        },
+        subscribeEvents: () => () => {},
+        subscribeSessionStream: () => () => {},
+      })
+
+      const unsub = store.subscribe(() => {})
+      await store.refresh()
+      const pairOutcome = await store.pairPeerNode({
+        pairingUrl: "vibemux://pair#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuNTA6NDM5MCIsImNvZGUiOiJhYmMifQ",
+        name: "Mac Mini",
+        kind: "Mac",
+      })
+      const pingOutcome = await store.pingNodes()
+      const scriptOutcome = await store.loadNodeBootstrapScript("pi-home", "RaspberryPi")
+      const midSnap = store.getSnapshot()
+      store.clearNodeBootstrapScript()
+      const endSnap = store.getSnapshot()
+      unsub()
+
+      return {
+        pairOk: pairOutcome.ok,
+        pairCount: pairCalls.length,
+        pingOk: pingOutcome.ok,
+        piLatency: midSnap.nodePingResultsById["pi-home"]?.latencyMs ?? -1,
+        piClis: midSnap.nodePingResultsById["pi-home"]?.detectedClis ?? [],
+        totalNodesAfterPair: midSnap.snapshot.connected ? midSnap.snapshot.nodes.length : 0,
+        scriptOk: scriptOutcome.ok,
+        scriptFileName: midSnap.bootstrapScript?.serviceFileName ?? "",
+        scriptCleared: endSnap.bootstrapScript === null,
+        bootstrapCount: bootstrapCalls.length,
+      }
+    })
+
+    try Effect.try(() => {
+      assert.strictEqual(fleetStoreCheck.pairOk, true)
+      assert.strictEqual(fleetStoreCheck.pairCount, 1)
+      assert.strictEqual(fleetStoreCheck.pingOk, true)
+      assert.strictEqual(fleetStoreCheck.piLatency, 19)
+      assert.deepStrictEqual(fleetStoreCheck.piClis, ["node", "git"])
+      assert.strictEqual(fleetStoreCheck.totalNodesAfterPair, 2)
+      assert.strictEqual(fleetStoreCheck.scriptOk, true)
+      assert.strictEqual(fleetStoreCheck.scriptFileName, "vibemux.service")
+      assert.strictEqual(fleetStoreCheck.scriptCleared, true)
+      assert.strictEqual(fleetStoreCheck.bootstrapCount, 1)
     })
   }
 })

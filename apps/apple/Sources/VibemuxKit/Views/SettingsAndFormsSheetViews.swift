@@ -258,6 +258,52 @@ public struct SettingsSheetView: View {
                             .frame(width: 196)
                         }
 
+                        // Wave D: Terminal Engine Status Badge & Preference (GhosttyKit Metal GPU / SwiftTerm VT100)
+                        VStack(alignment: .leading, spacing: 8) {
+                            let engineCaps = store.terminalEngineCapabilities
+                            let isMetal = engineCaps.usesGhosttyMetal
+                            let badgeTint = isMetal ? VibemuxTheme.emerald : VibemuxTheme.cyan
+
+                            HStack(spacing: 8) {
+                                Text("Terminal Engine")
+                                    .font(.system(size: 12, weight: .medium))
+                                Spacer()
+                                HStack(spacing: 5) {
+                                    Image(systemName: isMetal ? "sparkles" : "apple.terminal")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(engineCaps.activeEngineLabel)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(badgeTint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(badgeTint.opacity(0.14), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(badgeTint.opacity(0.32), lineWidth: 0.75)
+                                )
+                                .fixedSize()
+                            }
+
+                            Picker("Engine Preference", selection: $store.terminalEnginePreference) {
+                                ForEach(TerminalEnginePreference.allCases) { pref in
+                                    Text(pref.displayName).tag(pref)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+
+                            if !engineCaps.isGhosttyKitLinked {
+                                Text("Optional Metal GPU engine: run ./scripts/build-ghosttykit.sh to link GhosttyKit.xcframework.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(10)
+                        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(store.daemonConfig?.initLuaPath ?? "~/.vibemux/init.lua")

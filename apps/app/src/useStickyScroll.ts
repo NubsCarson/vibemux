@@ -13,6 +13,7 @@ export interface StickyBottomScrollResult {
   readonly containerRef: (node: HTMLDivElement | null) => (() => void) | void;
   readonly browsingHistory: boolean;
   readonly jumpToLatest: () => void;
+  readonly scrollTargetIntoView: (target: HTMLElement | null) => void;
 }
 
 export function isNearScrollBottom(
@@ -44,6 +45,25 @@ export function useStickyBottomScroll({
     }
     onFollowBottom?.();
   }, [onFollowBottom]);
+
+  const scrollTargetIntoView = useCallback((target: HTMLElement | null) => {
+    const container = nodeRef.current;
+    if (!container || !target) return;
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const targetTopInScroll = targetRect.top - containerRect.top + container.scrollTop;
+    const centeredTop = Math.max(
+      0,
+      targetTopInScroll - Math.max(0, (container.clientHeight - targetRect.height) / 2),
+    );
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const clampedTop = Math.min(maxScrollTop, centeredTop);
+    const nearBottom = isNearScrollBottom(container.scrollHeight, clampedTop, container.clientHeight);
+    if (!nearBottom) {
+      pinnedRef.current = false;
+    }
+    container.scrollTop = clampedTop;
+  }, []);
 
   const containerRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -115,5 +135,5 @@ export function useStickyBottomScroll({
     [resetKey, onBrowseHistory, onFollowBottom],
   );
 
-  return { containerRef, browsingHistory, jumpToLatest };
+  return { containerRef, browsingHistory, jumpToLatest, scrollTargetIntoView };
 }

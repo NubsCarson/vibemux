@@ -1,4 +1,5 @@
 import type { RegisteredCommand } from "../runner.ts";
+import { attachPtyCommand } from "./attach-pty.ts";
 import { attachCommand } from "./attach.ts";
 import { chatsCommand } from "./chats.ts";
 import { configCommand } from "./config.ts";
@@ -10,6 +11,7 @@ import { doctorCommand } from "./doctor.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
 import { postureCommand } from "./posture.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
+import { serviceCommand } from "./service.ts";
 import {
   captureCommand,
   checkpointsCommand,
@@ -33,6 +35,7 @@ export const commands: readonly RegisteredCommand[] = [
   deployCommand,
   deviceCommand,
   daemonCommand,
+  serviceCommand,
   coordinatorCommand,
   projectCommand,
   chatsCommand,
@@ -56,6 +59,7 @@ export const commands: readonly RegisteredCommand[] = [
   postureCommand,
   configCommand,
   attachCommand,
+  attachPtyCommand,
   mcpCommand,
   skillCommand,
   doctorCommand,

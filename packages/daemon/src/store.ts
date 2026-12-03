@@ -217,6 +217,7 @@ function mapWorktreeRow(row: SqlRow): WorktreeRecord {
 
 function mapNodeRow(row: SqlRow): NodeRecord {
   const allowed = asOptionalStringArray(row.allowed_capabilities_json);
+  const hasToken = asBool(row.has_token);
   const base: NodeRecord = {
     id: asString(row.id),
     name: asString(row.name),
@@ -224,6 +225,7 @@ function mapNodeRow(row: SqlRow): NodeRecord {
     endpoint: asString(row.endpoint),
     online: asBool(row.online),
     capabilities: asStringArray(row.capabilities_json),
+    ...(hasToken ? { hasToken: true } : {}),
     lastSeenAt: asNumber(row.last_seen_at),
   };
   return allowed !== undefined ? { ...base, allowedCapabilities: allowed } : base;
@@ -423,6 +425,12 @@ CREATE TABLE IF NOT EXISTS nodes (
   last_seen_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS node_secrets (
+  node_id TEXT PRIMARY KEY,
+  bearer_token TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pairing_grants (
   code_hash TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
@@ -502,6 +510,9 @@ export class DaemonStore {
   private readonly stmtGetSession: StatementSync;
   private readonly stmtGetWorktree: StatementSync;
   private readonly stmtGetNode: StatementSync;
+  private readonly stmtGetNodeSecret: StatementSync;
+  private readonly stmtSetNodeSecret: StatementSync;
+  private readonly stmtDeleteNodeSecret: StatementSync;
   private readonly stmtGetAccount: StatementSync;
   private readonly stmtGetBridgeTask: StatementSync;
   private readonly stmtChunksTailFirst: StatementSync;
@@ -548,7 +559,21 @@ export class DaemonStore {
     );
     this.stmtGetSession = this.db.prepare("SELECT * FROM sessions WHERE id = ?");
     this.stmtGetWorktree = this.db.prepare("SELECT * FROM worktrees WHERE id = ?");
-    this.stmtGetNode = this.db.prepare("SELECT * FROM nodes WHERE id = ?");
+    this.stmtGetNode = this.db.prepare(
+      `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token
+       FROM nodes n
+       LEFT JOIN node_secrets s ON s.node_id = n.id
+       WHERE n.id = ?`,
+    );
+    this.stmtGetNodeSecret = this.db.prepare("SELECT bearer_token FROM node_secrets WHERE node_id = ?");
+    this.stmtSetNodeSecret = this.db.prepare(
+      `INSERT INTO node_secrets (node_id, bearer_token, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(node_id) DO UPDATE SET
+         bearer_token = excluded.bearer_token,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtDeleteNodeSecret = this.db.prepare("DELETE FROM node_secrets WHERE node_id = ?");
     this.stmtGetAccount = this.db.prepare("SELECT * FROM accounts WHERE id = ?");
     this.stmtGetBridgeTask = this.db.prepare("SELECT * FROM bridge_tasks WHERE id = ?");
     this.stmtChunksTailFirst = this.db.prepare(
@@ -1205,13 +1230,38 @@ export class DaemonStore {
   }
 
   listNodes(): NodeRecord[] {
-    const rows = this.db.prepare("SELECT * FROM nodes ORDER BY rowid ASC").all() as SqlRow[];
+    const rows = this.db
+      .prepare(
+        `SELECT n.*, CASE WHEN s.node_id IS NOT NULL THEN 1 ELSE 0 END AS has_token
+         FROM nodes n
+         LEFT JOIN node_secrets s ON s.node_id = n.id
+         ORDER BY n.rowid ASC`,
+      )
+      .all() as SqlRow[];
     return rows.map(mapNodeRow);
   }
 
   getNode(id: string): NodeRecord | undefined {
     const row = this.stmtGetNode.get(id) as SqlRow | undefined;
     return row ? mapNodeRow(row) : undefined;
+  }
+
+  setNodeSecret(nodeId: string, bearerToken: string, now = Date.now()): void {
+    this.stmtSetNodeSecret.run(nodeId, bearerToken, now);
+  }
+
+  getNodeSecret(nodeId: string): string | undefined {
+    const row = this.stmtGetNodeSecret.get(nodeId) as SqlRow | undefined;
+    const token = row ? asString(row.bearer_token).trim() : "";
+    return token.length > 0 ? token : undefined;
+  }
+
+  hasNodeSecret(nodeId: string): boolean {
+    return this.getNodeSecret(nodeId) !== undefined;
+  }
+
+  deleteNodeSecret(nodeId: string): void {
+    this.stmtDeleteNodeSecret.run(nodeId);
   }
 
   pruneExpiredPairingGrants(now = Date.now()): void {

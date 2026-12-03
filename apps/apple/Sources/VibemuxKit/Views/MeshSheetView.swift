@@ -58,9 +58,22 @@ public struct MeshSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showRegisterNode = false
+    @State private var showPairPeerMac = false
     @State private var showDispatchForm = false
     @State private var showAttachMcp = false
     @State private var openingSshHost: String?
+
+    // Pair Peer Mac fields
+    @State private var peerPairingUrl = ""
+    @State private var peerNodeId = ""
+    @State private var peerNodeName = ""
+    @State private var selectedBonjourMac: DiscoveredBonjourMac?
+    @State private var bonjourPairCode = ""
+
+    // Setup Script sheet fields
+    @State private var showBootstrapSheet = false
+    @State private var bootstrapTargetHost = ""
+    @State private var bootstrapTargetKind: NodeDisplayKind = .linuxVps
 
     // Add Device Wizard fields
     @State private var devicePreset: DevicePreset = .mac
@@ -131,6 +144,7 @@ public struct MeshSheetView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     safetyPostureCard
 
+                    if showPairPeerMac { pairPeerMacCard }
                     if showRegisterNode { registerNodeCard }
                     if showDispatchForm { dispatchCard }
                     if showAttachMcp { attachMcpCard }
@@ -153,13 +167,55 @@ public struct MeshSheetView: View {
 
                     // Mesh Nodes / Devices
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("DEVICES & MESH NODES (\(store.nodes.count))")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .tracking(0.5)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("DEVICES & MESH NODES (\(store.nodes.count))")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.5)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    showPairPeerMac.toggle()
+                                    if showPairPeerMac {
+                                        showRegisterNode = false
+                                        showDispatchForm = false
+                                        showAttachMcp = false
+                                    }
+                                }
+                            } label: {
+                                Label("Pair Peer Mac", systemImage: "laptopcomputer.and.arrow.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+
+                            Button {
+                                PlatformHaptics.lightImpact()
+                                Task { _ = await store.pingNodes() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if store.isPingingNodes {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "antenna.radiowaves.left.and.right")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                    }
+                                    Text(store.isPingingNodes ? "Pinging…" : "Ping All")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(VibemuxTheme.emerald)
+                            .controlSize(.small)
+                            .disabled(store.isPingingNodes || store.nodes.isEmpty)
+                            .fixedSize()
+                        }
 
                         if store.nodes.isEmpty {
-                            Text("No remote devices added yet. Click Add → Add Device to connect another Mac, Windows PC, Linux VPS, or SSH box.")
+                            Text("No remote devices added yet. Pair another Mac or click Add → Add Device to connect a PC, Linux VPS, Raspberry Pi, or SSH box.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.tertiary)
                                 .padding(.vertical, 6)
@@ -259,6 +315,31 @@ public struct MeshSheetView: View {
         .task {
             await store.refreshSshHosts()
         }
+        .onAppear {
+            store.bonjour.start()
+        }
+        .onDisappear {
+            if !store.isUnpairedMobileClient {
+                store.bonjour.stop()
+            }
+        }
+        .sheet(isPresented: $showBootstrapSheet) {
+            #if os(iOS)
+            NavigationStack {
+                NodeBootstrapScriptSheetView(
+                    store: store,
+                    initialHost: bootstrapTargetHost,
+                    initialKind: bootstrapTargetKind
+                )
+            }
+            #else
+            NodeBootstrapScriptSheetView(
+                store: store,
+                initialHost: bootstrapTargetHost,
+                initialKind: bootstrapTargetKind
+            )
+            #endif
+        }
     }
 
     private var safetyPostureCard: some View {
@@ -340,8 +421,22 @@ public struct MeshSheetView: View {
         Menu {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
+                    showPairPeerMac.toggle()
+                    if showPairPeerMac {
+                        showRegisterNode = false
+                        showDispatchForm = false
+                        showAttachMcp = false
+                    }
+                }
+            } label: {
+                Label("Pair Peer Mac", systemImage: "laptopcomputer.and.arrow.down")
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
                     showRegisterNode.toggle()
                     if showRegisterNode {
+                        showPairPeerMac = false
                         showDispatchForm = false
                         showAttachMcp = false
                     }
@@ -354,6 +449,7 @@ public struct MeshSheetView: View {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     showDispatchForm.toggle()
                     if showDispatchForm {
+                        showPairPeerMac = false
                         showRegisterNode = false
                         showAttachMcp = false
                         if targetNodeId.isEmpty { targetNodeId = store.nodes.first?.id ?? "" }
@@ -367,6 +463,7 @@ public struct MeshSheetView: View {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     showAttachMcp.toggle()
                     if showAttachMcp {
+                        showPairPeerMac = false
                         showRegisterNode = false
                         showDispatchForm = false
                     }
@@ -378,6 +475,250 @@ public struct MeshSheetView: View {
             Label("Add", systemImage: "plus")
                 .font(.system(size: 11.5, weight: .medium))
         }
+    }
+
+    private func openBootstrapScript(host: String, kind: NodeDisplayKind) {
+        let resolvedKind: NodeDisplayKind = switch kind {
+        case .linuxVps, .raspberryPi, .mac: kind
+        case .windowsGpu, .dockerSwarm: .linuxVps
+        }
+        bootstrapTargetHost = host
+        bootstrapTargetKind = resolvedKind
+        showBootstrapSheet = true
+        Task {
+            _ = await store.fetchNodeBootstrapScript(host: host, kind: resolvedKind)
+        }
+    }
+
+    private static func slugifyNodeId(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mapped = lower.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar) {
+                return Character(scalar)
+            }
+            return "-"
+        }
+        let collapsed = String(mapped)
+            .split(separator: "-", omittingEmptySubsequences: true)
+            .joined(separator: "-")
+        return collapsed
+    }
+
+    private func buildBonjourPairingURL(mac: DiscoveredBonjourMac, code: String) -> String? {
+        guard let baseURL = mac.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !baseURL.isEmpty
+        else { return nil }
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCode.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "vibemux"
+        components.host = "pair"
+        components.queryItems = [
+            URLQueryItem(name: "url", value: baseURL),
+            URLQueryItem(name: "code", value: cleanCode),
+        ]
+        return components.string
+    }
+
+    private var pairPeerMacCard: some View {
+        let bonjourUrlReady = selectedBonjourMac.flatMap { buildBonjourPairingURL(mac: $0, code: bonjourPairCode) }
+        let effectivePairingUrl: String = {
+            let manual = peerPairingUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !manual.isEmpty { return manual }
+            return bonjourUrlReady ?? ""
+        }()
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "laptopcomputer.and.arrow.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.cyan)
+                Text("Pair Peer Mac")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if store.bonjour.isBrowsing {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Scanning LAN")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            // Tap a Bonjour-discovered Mac to pair it directly
+            if !store.bonjour.discoveredMacs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("NEARBY MACS ON WI-FI (TAP TO SELECT)")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(.secondary)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(store.bonjour.discoveredMacs) { mac in
+                                let isSelected = selectedBonjourMac?.id == mac.id
+                                Button {
+                                    PlatformHaptics.lightImpact()
+                                    selectedBonjourMac = mac
+                                    peerNodeName = mac.displayName
+                                    peerNodeId = Self.slugifyNodeId(mac.displayName)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "laptopcomputer")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(isSelected ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(mac.displayName)
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if let url = mac.baseURL {
+                                                Text(url)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(
+                                                isSelected
+                                                    ? VibemuxTheme.emerald.opacity(0.16)
+                                                    : VibemuxTheme.subtleFill(for: colorScheme)
+                                            )
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                isSelected ? VibemuxTheme.emerald.opacity(0.45) : VibemuxTheme.hairline(for: colorScheme),
+                                                lineWidth: 0.75
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let mac = selectedBonjourMac {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Selected: \(mac.displayName)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(mac.baseURL ?? "Resolving address…")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    TextField("Pairing Code (VBM-…)", text: $bonjourPairCode)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 170)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        #endif
+                }
+                .padding(8)
+                .background(VibemuxTheme.emerald.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Or paste Peer Mac Pairing URL")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        if let clip = PlatformClipboard.read()?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !clip.isEmpty
+                        {
+                            peerPairingUrl = clip
+                        }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                TextField("http://100.x.y.z:4390/#pair=… or vibemux://pair#pair=…", text: $peerPairingUrl)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    #endif
+            }
+
+            HStack(spacing: 8) {
+                TextField("Optional Name (e.g. Mac Studio)", text: $peerNodeName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5))
+                TextField("Optional ID (e.g. mac-studio)", text: $peerNodeId)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    showPairPeerMac = false
+                    selectedBonjourMac = nil
+                    bonjourPairCode = ""
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task {
+                        if await store.pairPeerNode(
+                            pairingUrl: effectivePairingUrl,
+                            id: peerNodeId.isEmpty ? nil : peerNodeId,
+                            name: peerNodeName.isEmpty ? nil : peerNodeName,
+                            kind: .mac
+                        ) != nil {
+                            peerPairingUrl = ""
+                            peerNodeId = ""
+                            peerNodeName = ""
+                            selectedBonjourMac = nil
+                            bonjourPairCode = ""
+                            showPairPeerMac = false
+                        }
+                    }
+                } label: {
+                    if store.isPairingPeerNode {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("Pair Peer Mac", systemImage: "link.badge.plus")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VibemuxTheme.cyan)
+                .controlSize(.small)
+                .disabled(effectivePairingUrl.isEmpty || store.isPairingPeerNode)
+            }
+        }
+        .padding(12)
+        .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(VibemuxTheme.cyan.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private func sshHostRow(_ host: SshHostRecord) -> some View {
@@ -407,6 +748,18 @@ public struct MeshSheetView: View {
 
             Spacer(minLength: 6)
 
+            Button {
+                PlatformHaptics.lightImpact()
+                openBootstrapScript(host: host.alias, kind: .linuxVps)
+            } label: {
+                Label("Setup Script", systemImage: "doc.text")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+
             if !alreadyAdded {
                 Button("Add Device") {
                     PlatformHaptics.lightImpact()
@@ -417,6 +770,7 @@ public struct MeshSheetView: View {
                         nodeEndpoint = host.endpoint
                         nodeCapabilities = DevicePreset.sshMachine.defaultCapabilities
                         showRegisterNode = true
+                        showPairPeerMac = false
                         showDispatchForm = false
                         showAttachMcp = false
                     }
@@ -463,80 +817,167 @@ public struct MeshSheetView: View {
             }
             return nil
         }()
+        let ping = store.nodePingResults[node.id]
+        let supportsBootstrap = sshTarget != nil
+            || node.kind == .linuxVps
+            || node.kind == .raspberryPi
+            || node.kind == .mac
 
-        return HStack(spacing: 10) {
-            Image(systemName: sshTarget != nil ? "apple.terminal" : node.kind.sfSymbol)
-                .font(.system(size: 14))
-                .foregroundStyle(node.online ? VibemuxTheme.emerald : .secondary)
-                .frame(width: 22)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Image(systemName: sshTarget != nil ? "apple.terminal" : node.kind.sfSymbol)
+                    .font(.system(size: 14))
+                    .foregroundStyle(node.online ? VibemuxTheme.emerald : .secondary)
+                    .frame(width: 22)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(node.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(node.id)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(sshTarget != nil ? "SSH" : node.kind.displayName)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                HStack(spacing: 6) {
-                    if !node.endpoint.isEmpty {
-                        Text(node.endpoint)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    if !node.capabilities.isEmpty {
-                        Text(node.capabilities.joined(separator: " · "))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(node.name)
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                    }
-                }
-            }
+                        Text(node.id)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text(sshTarget != nil ? "SSH" : node.kind.displayName)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
 
-            Spacer(minLength: 4)
+                        if node.hasToken == true {
+                            HStack(spacing: 3) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 8))
+                                Text("Paired")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundStyle(VibemuxTheme.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(VibemuxTheme.cyan.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                        }
 
-            if let sshTarget, !sshTarget.isEmpty {
-                Button {
-                    PlatformHaptics.lightImpact()
-                    Task {
-                        openingSshHost = sshTarget
-                        let session = await store.openSshSession(host: sshTarget)
-                        openingSshHost = nil
-                        if let session {
-                            onOpenSshSession?(session)
-                            dismiss()
+                        if let ping {
+                            if ping.reachable {
+                                Text(ping.formattedLatency)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(VibemuxTheme.emerald.opacity(0.16), in: Capsule())
+                                    .fixedSize()
+                            } else {
+                                Text("Unreachable")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.rose)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(VibemuxTheme.rose.opacity(0.14), in: Capsule())
+                                    .help(ping.error ?? "Unable to reach node")
+                                    .fixedSize()
+                            }
                         }
                     }
-                } label: {
-                    Label("SSH", systemImage: "terminal")
-                        .font(.system(size: 10.5, weight: .semibold))
+                    HStack(spacing: 6) {
+                        if !node.endpoint.isEmpty {
+                            Text(node.endpoint)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if !node.capabilities.isEmpty {
+                            Text(node.capabilities.joined(separator: " · "))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .fixedSize()
+
+                Spacer(minLength: 4)
+
+                if supportsBootstrap {
+                    let hostArg = (sshTarget?.isEmpty == false ? sshTarget! : node.id)
+                    let bootstrapKind: NodeDisplayKind = switch node.kind {
+                    case .raspberryPi: .raspberryPi
+                    case .mac: .mac
+                    default: .linuxVps
+                    }
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        openBootstrapScript(host: hostArg, kind: bootstrapKind)
+                    } label: {
+                        Label("Setup Script", systemImage: "doc.text")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+
+                if let sshTarget, !sshTarget.isEmpty {
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        Task {
+                            openingSshHost = sshTarget
+                            let session = await store.openSshSession(host: sshTarget)
+                            openingSshHost = nil
+                            if let session {
+                                onOpenSshSession?(session)
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("SSH", systemImage: "terminal")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { node.online },
+                        set: { online in Task { await store.setNodeOnline(node.id, online: online) } }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
             }
 
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { node.online },
-                    set: { online in Task { await store.setNodeOnline(node.id, online: online) } }
-                )
-            )
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            if let ping, !ping.detectedClis.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        Text("CLI:")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        ForEach(ping.detectedClis, id: \.self) { cli in
+                            Text(cli)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.emerald)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(VibemuxTheme.emerald.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                        }
+                    }
+                    .padding(.leading, 32)
+                }
+            } else if let ping, !ping.reachable, let err = ping.error, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.rose.opacity(0.9))
+                    .lineLimit(2)
+                    .padding(.leading, 32)
+            }
         }
         .padding(10)
         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -984,5 +1425,204 @@ public struct MeshSheetView: View {
         }
         .padding(12)
         .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - Read-Only Node Bootstrap Setup Script Sheet (Linux VPS / Raspberry Pi / Mac)
+
+private struct NodeBootstrapScriptSheetView: View {
+    @Bindable var store: VibemuxStore
+    let initialHost: String
+    @State private var selectedKind: NodeDisplayKind
+    @State private var copiedInstall = false
+    @State private var copiedService = false
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let supportedKinds: [NodeDisplayKind] = [.linuxVps, .raspberryPi, .mac]
+
+    init(store: VibemuxStore, initialHost: String, initialKind: NodeDisplayKind) {
+        self.store = store
+        self.initialHost = initialHost
+        let normalized: NodeDisplayKind = switch initialKind {
+        case .linuxVps, .raspberryPi, .mac: initialKind
+        default: .linuxVps
+        }
+        _selectedKind = State(initialValue: normalized)
+    }
+
+    private var script: NodeBootstrapScriptResponse? {
+        guard let active = store.activeBootstrapScript,
+              active.host == initialHost
+        else { return nil }
+        return active
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            #if os(macOS)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Setup Script · \(initialHost)")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("Read-only install command & service unit for remote node setup")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider().opacity(0.35)
+            #endif
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Picker("Target Platform", selection: $selectedKind) {
+                        ForEach(supportedKinds) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .onChange(of: selectedKind) { _, nextKind in
+                        Task {
+                            _ = await store.fetchNodeBootstrapScript(host: initialHost, kind: nextKind)
+                        }
+                    }
+
+                    if store.isLoadingBootstrapScript && script == nil {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Generating setup script for \(initialHost)…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 28)
+                    } else if let script {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("1-LINE INSTALL COMMAND")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .tracking(0.5)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    PlatformClipboard.copy(script.installCommand)
+                                    PlatformHaptics.lightImpact()
+                                    copiedInstall = true
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                        copiedInstall = false
+                                    }
+                                } label: {
+                                    Label(copiedInstall ? "Copied" : "Copy Command", systemImage: copiedInstall ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(copiedInstall ? VibemuxTheme.emerald : VibemuxTheme.cyan)
+                                .controlSize(.mini)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(script.installCommand)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(10)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(VibemuxTheme.terminalSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            )
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("SERVICE UNIT · \(script.serviceFileName)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    PlatformClipboard.copy(script.serviceContent)
+                                    PlatformHaptics.lightImpact()
+                                    copiedService = true
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                        copiedService = false
+                                    }
+                                } label: {
+                                    Label(copiedService ? "Copied" : "Copy Service", systemImage: copiedService ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+
+                            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                                Text(script.serviceContent)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                            }
+                            .frame(minHeight: 140, maxHeight: 230)
+                            .background(VibemuxTheme.terminalSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            )
+                        }
+
+                        if !script.notes.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("NOTES")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .tracking(0.5)
+                                    .foregroundStyle(.secondary)
+                                ForEach(script.notes, id: \.self) { note in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .foregroundStyle(VibemuxTheme.cyan)
+                                        Text(note)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    } else {
+                        Text("Unable to load setup script for \(initialHost).")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 16)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        #if os(macOS)
+        .frame(width: 580, height: 500)
+        #else
+        .navigationTitle("Setup \(initialHost)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+            }
+        }
+        #endif
     }
 }

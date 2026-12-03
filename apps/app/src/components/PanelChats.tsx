@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"
 import { Alert, Button, EmptyState, Input, Spinner, cn, focusRing } from "@repo/ui";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { type ControlPlaneState, type ControlPlaneStore } from "../controlPlaneStore.ts";
 import {
   type DiscoveredChatDetail,
@@ -13,9 +13,11 @@ import {
   isDiscoveredChatLive,
   makeDiscoveredChatKey,
 } from "../types.ts";
+import { findMatchingIndices, wrapMatchIndex } from "../transcriptSearch.ts";
 import { useStickyBottomScroll } from "../useStickyScroll.ts";
 import { MarkdownMessage } from "./MarkdownMessage.tsx";
 import { OfflinePanelState, StatusDot } from "./StatusPrimitives.tsx";
+import { TranscriptSearchBar } from "./TranscriptSearchBar.tsx";
 
 export interface PanelChatsProps {
   readonly state: ControlPlaneState;
@@ -140,6 +142,116 @@ function buildKeyedMessages(
   });
 }
 
+interface ChatTranscriptHeaderProps {
+  readonly summary: DiscoveredChatSummary;
+  readonly locationLabel: string;
+  readonly isLive: boolean;
+  readonly searchOpen: boolean;
+  readonly resuming: boolean;
+  readonly handingOff: boolean;
+  readonly onBack: () => void;
+  readonly onToggleSearch: () => void;
+  readonly onResume: () => void;
+  readonly onHandoff: () => void;
+}
+
+function ChatTranscriptHeader({
+  summary,
+  locationLabel,
+  isLive,
+  searchOpen,
+  resuming,
+  handingOff,
+  onBack,
+  onToggleSearch,
+  onResume,
+  onHandoff,
+}: ChatTranscriptHeaderProps) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 bg-background/70 px-4 py-3 backdrop-blur-md sm:px-6">
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="min-h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground lg:hidden sm:h-7 sm:min-h-0"
+            onClick={onBack}
+          >
+            ← Chats
+          </Button>
+          <SourceBadge source={summary.source} />
+          {isLive ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
+              <StatusDot tone="ok" label="Live chat stream" pulse />
+              <span>Live</span>
+            </span>
+          ) : null}
+          <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">{summary.title}</h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+          {locationLabel ? (
+            <span title={summary.cwd ?? locationLabel} className="truncate">
+              {locationLabel}
+            </span>
+          ) : null}
+          {summary.deviceName ? <span>{summary.deviceName}</span> : null}
+          <span className="tabular-nums">{summary.messageCount} messages</span>
+          <span className="tabular-nums">{formatRelativeTime(summary.updatedAt)}</span>
+        </div>
+      </div>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label="Search transcript"
+          aria-pressed={searchOpen}
+          title="Find in transcript (⌘F)"
+          className={cn(
+            "min-h-11 whitespace-nowrap rounded-full px-3 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-8 sm:min-h-0",
+            searchOpen && "bg-foreground/10 text-foreground",
+          )}
+          onClick={onToggleSearch}
+        >
+          Search
+        </Button>
+        {summary.resumable ? (
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            loading={resuming}
+            className="min-h-11 whitespace-nowrap rounded-full px-4 text-xs shadow-sm sm:h-8 sm:min-h-0"
+            onClick={onResume}
+          >
+            Resume in Vibemux
+          </Button>
+        ) : (
+          <span className="rounded-full border border-foreground/10 bg-foreground/5 px-3 py-1 font-mono text-xs text-muted-foreground">
+            Read-only transcript
+          </span>
+        )}
+        <Button
+          type="button"
+          variant={summary.resumable ? "outline" : "primary"}
+          size="sm"
+          loading={handingOff}
+          className={cn(
+            "min-h-11 whitespace-nowrap rounded-full px-3.5 text-xs sm:h-8 sm:min-h-0",
+            summary.resumable && "border-foreground/15 bg-card/50 hover:bg-foreground/8",
+          )}
+          onClick={onHandoff}
+        >
+          Continue in Vibe Coordinator
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function ChatTranscriptReader({
   summary,
   detail,
@@ -153,87 +265,117 @@ function ChatTranscriptReader({
   onBrowseHistory,
   onFollowBottom,
 }: ChatTranscriptReaderProps) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [rawMatchIndex, setRawMatchIndex] = useState(0);
+  const [navSeq, setNavSeq] = useState(0);
+
   const activeSummary = detail?.summary ?? summary;
   const chatKey = makeDiscoveredChatKey(activeSummary.source, activeSummary.id);
-  const { containerRef, browsingHistory, jumpToLatest } = useStickyBottomScroll({
-    resetKey: chatKey,
-    onBrowseHistory,
-    onFollowBottom,
-  });
-  const keyedMessages = buildKeyedMessages(detail?.messages ?? []);
-  const locationLabel = activeSummary.projectName || (activeSummary.cwd ? formatCompactPath(activeSummary.cwd, 3) : "");
+  const { containerRef, browsingHistory, jumpToLatest, scrollTargetIntoView } =
+    useStickyBottomScroll({
+      resetKey: chatKey,
+      onBrowseHistory,
+      onFollowBottom,
+    });
+  const keyedMessages = useMemo(() => buildKeyedMessages(detail?.messages ?? []), [detail?.messages]);
+  const effectiveQuery = searchOpen ? searchQuery : "";
+  const matchIndices = useMemo(
+    () =>
+      findMatchingIndices(
+        keyedMessages.map((entry) => entry.message.text),
+        effectiveQuery,
+      ),
+    [keyedMessages, effectiveQuery],
+  );
+  const matchedSet = useMemo(() => new Set(matchIndices), [matchIndices]);
+  const activeMatchPos =
+    matchIndices.length > 0 ? Math.min(rawMatchIndex, matchIndices.length - 1) : -1;
+  const activeMessageIndex = activeMatchPos >= 0 ? (matchIndices[activeMatchPos] ?? -1) : -1;
+
+  const activeMatchRef = useCallback(
+    (node: HTMLLIElement | null) => {
+      if (node && activeMessageIndex >= 0 && navSeq >= 0) {
+        scrollTargetIntoView(node);
+      }
+    },
+    [activeMessageIndex, navSeq, scrollTargetIntoView],
+  );
+
+  const findShortcutRef = useCallback((node: HTMLElement | null) => {
+    if (!node || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
+
+  const locationLabel =
+    activeSummary.projectName || (activeSummary.cwd ? formatCompactPath(activeSummary.cwd, 3) : "");
   const isLive = isDiscoveredChatLive(activeSummary);
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-foreground/8 bg-background/70 px-4 py-3 backdrop-blur-md sm:px-6">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="min-h-11 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground lg:hidden sm:h-7 sm:min-h-0"
-              onClick={onBack}
-            >
-              ← Chats
-            </Button>
-            <SourceBadge source={activeSummary.source} />
-            {isLive ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 font-mono text-xs font-medium text-ok">
-                <StatusDot tone="ok" label="Live chat stream" pulse />
-                <span>Live</span>
-              </span>
-            ) : null}
-            <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
-              {activeSummary.title}
-            </h2>
-          </div>
+    <section
+      ref={findShortcutRef}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+    >
+      <ChatTranscriptHeader
+        summary={activeSummary}
+        locationLabel={locationLabel}
+        isLive={isLive}
+        searchOpen={searchOpen}
+        resuming={resuming}
+        handingOff={handingOff}
+        onBack={onBack}
+        onToggleSearch={() => {
+          setSearchOpen((prev) => {
+            if (prev) {
+              setSearchQuery("");
+              setRawMatchIndex(0);
+            }
+            return !prev;
+          });
+        }}
+        onResume={onResume}
+        onHandoff={onHandoff}
+      />
 
-          <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
-            {locationLabel ? (
-              <span title={activeSummary.cwd ?? locationLabel} className="truncate">
-                {locationLabel}
-              </span>
-            ) : null}
-            {activeSummary.deviceName ? <span>{activeSummary.deviceName}</span> : null}
-            <span className="tabular-nums">{activeSummary.messageCount} messages</span>
-            <span className="tabular-nums">{formatRelativeTime(activeSummary.updatedAt)}</span>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {activeSummary.resumable ? (
-            <Button
-              type="button"
-              variant="primary"
-              size="sm"
-              loading={resuming}
-              className="min-h-11 whitespace-nowrap rounded-full px-4 text-xs shadow-sm sm:h-8 sm:min-h-0"
-              onClick={onResume}
-            >
-              Resume in Vibemux
-            </Button>
-          ) : (
-            <span className="rounded-full border border-foreground/10 bg-foreground/5 px-3 py-1 font-mono text-xs text-muted-foreground">
-              Read-only transcript
-            </span>
-          )}
-          <Button
-            type="button"
-            variant={activeSummary.resumable ? "outline" : "primary"}
-            size="sm"
-            loading={handingOff}
-            className={cn(
-              "min-h-11 whitespace-nowrap rounded-full px-3.5 text-xs sm:h-8 sm:min-h-0",
-              activeSummary.resumable && "border-foreground/15 bg-card/50 hover:bg-foreground/8",
-            )}
-            onClick={onHandoff}
-          >
-            Continue in Vibe Coordinator
-          </Button>
-        </div>
-      </div>
+      {searchOpen ? (
+        <TranscriptSearchBar
+          query={searchQuery}
+          activeMatchIndex={activeMatchPos}
+          matchCount={matchIndices.length}
+          inputAriaLabel="Find in chat transcript"
+          onQueryChange={(next) => {
+            setSearchQuery(next);
+            setRawMatchIndex(0);
+            setNavSeq((seq) => seq + 1);
+          }}
+          onPrev={() => {
+            setRawMatchIndex((prev) => wrapMatchIndex(prev, -1, matchIndices.length));
+            setNavSeq((seq) => seq + 1);
+          }}
+          onNext={() => {
+            setRawMatchIndex((prev) => wrapMatchIndex(prev, 1, matchIndices.length));
+            setNavSeq((seq) => seq + 1);
+          }}
+          onClear={() => {
+            setSearchQuery("");
+            setRawMatchIndex(0);
+          }}
+          onClose={() => {
+            setSearchOpen(false);
+            setSearchQuery("");
+            setRawMatchIndex(0);
+          }}
+        />
+      ) : null}
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
@@ -259,16 +401,22 @@ function ChatTranscriptReader({
           ) : (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
               <ol role="log" aria-label="Chat transcript" className="flex flex-col gap-3">
-                {keyedMessages.map(({ key, message }) => {
+                {keyedMessages.map(({ key, message }, idx) => {
                   const isUser = message.role === "user";
+                  const isMatched = matchedSet.has(idx);
+                  const isActive = idx === activeMessageIndex;
                   return (
                     <li
                       key={key}
+                      ref={isActive ? activeMatchRef : undefined}
+                      data-search-match={isActive ? "active" : isMatched ? "hit" : undefined}
                       className={cn(
-                        "flex max-w-[90%] flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-sm",
+                        "flex max-w-[90%] flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-sm transition-shadow",
                         isUser
                           ? "ml-auto border-primary/20 bg-primary/10 text-foreground"
                           : "mr-auto border-foreground/10 bg-card/75 text-foreground backdrop-blur-md",
+                        isActive && "border-primary/60 ring-2 ring-primary/50",
+                        !isActive && isMatched && "border-warn/45 bg-warn/8",
                       )}
                     >
                       <div className="flex items-center justify-between gap-3 font-mono text-xs text-muted-foreground">
@@ -279,7 +427,12 @@ function ChatTranscriptReader({
                           <span className="tabular-nums">{formatShortTime(message.timestamp)}</span>
                         ) : null}
                       </div>
-                      <MarkdownMessage text={message.text} />
+                      <MarkdownMessage
+                        text={message.text}
+                        {...(effectiveQuery.trim()
+                          ? { highlightQuery: effectiveQuery, isActiveMatch: isActive }
+                          : {})}
+                      />
                     </li>
                   );
                 })}

@@ -39,6 +39,13 @@ import {
   type DiscoveredChatSummary,
   EMPTY_DISCOVERED_CHAT_COUNTS,
   MAX_ATTACHMENT_BYTES,
+  type NodeBootstrapKind,
+  type NodeBootstrapScript,
+  type NodeBootstrapScriptOutcome,
+  type NodePingOutcome,
+  type NodePingResult,
+  type PairPeerOutcome,
+  type PairPeerRequest,
   type PairingCreateResult,
   type PermissionMode,
   type PostureUpdateOutcome,
@@ -62,6 +69,8 @@ import {
   makeDiscoveredChatKey,
   normalizeOscState,
   parseCoordinatorSend,
+  parseNodePingResponse,
+  parsePairPeerResponse,
   parsePairFragment,
   resolveActiveSession,
 } from "./types.ts";
@@ -188,6 +197,13 @@ export interface ControlPlaneState {
   readonly sshHosts: readonly SshHostRecord[];
   readonly sshHostsLoading: boolean;
   readonly sshHostsLoaded: boolean;
+  readonly nodePingResultsById: Readonly<Record<string, NodePingResult>>;
+  readonly nodePingLoading: boolean;
+  readonly nodePingError: string | null;
+  readonly pairPeerError: string | null;
+  readonly bootstrapScript: NodeBootstrapScript | null;
+  readonly bootstrapScriptLoading: boolean;
+  readonly bootstrapScriptError: string | null;
   readonly coordinatorStatus: CoordinatorStatusResponse | null;
   readonly coordinatorLoading: boolean;
   readonly coordinatorLoaded: boolean;
@@ -301,6 +317,13 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     host: string,
     options?: { readonly projectId?: string; readonly command?: string },
   ) => Promise<SshSessionOpenOutcome>;
+  readonly pairPeerNode: (request: PairPeerRequest) => Promise<PairPeerOutcome>;
+  readonly pingNodes: (nodeId?: string) => Promise<NodePingOutcome>;
+  readonly loadNodeBootstrapScript: (
+    host: string,
+    kind?: NodeBootstrapKind,
+  ) => Promise<NodeBootstrapScriptOutcome>;
+  readonly clearNodeBootstrapScript: () => void;
 }
 
 const MAX_STREAM_BUFFER_CHARS = 65536;
@@ -488,6 +511,13 @@ function createInitialState(paired: boolean): ControlPlaneState {
     sshHosts: [],
     sshHostsLoading: false,
     sshHostsLoaded: false,
+    nodePingResultsById: {},
+    nodePingLoading: false,
+    nodePingError: null,
+    pairPeerError: null,
+    bootstrapScript: null,
+    bootstrapScriptLoading: false,
+    bootstrapScriptError: null,
     coordinatorStatus: null,
     coordinatorLoading: false,
     coordinatorLoaded: false,
@@ -706,6 +736,7 @@ function applySnapshotToState(
   }
   const validIds = new Set(snapshot.sessions.map((s) => s.id));
   validIds.add(VIBE_COORDINATOR_SESSION_ID);
+  const validNodeIds = new Set(snapshot.nodes.map((n) => n.id));
   const nextSessionId = pickNextSessionId(snapshot, state.selectedSessionId);
   const nextSplitSessionId = state.splitOpen
     ? pickSplitSessionId(snapshot, nextSessionId, state.splitSessionId)
@@ -729,6 +760,7 @@ function applySnapshotToState(
     attachmentErrorBySession: pruneRecordByIds(state.attachmentErrorBySession, validIds),
     checkpointsBySession: pruneRecordByIds(state.checkpointsBySession, validIds),
     diffBySession: pruneRecordByIds(state.diffBySession, validIds),
+    nodePingResultsById: pruneRecordByIds(state.nodePingResultsById, validNodeIds),
   };
 }
 
@@ -2149,13 +2181,200 @@ function createCoordinatorStoreSlice(host: DiscoverySliceHost): CoordinatorStore
   };
 }
 
+type FleetStoreMethods = Pick<
+  ControlPlaneStore,
+  "pairPeerNode" | "pingNodes" | "loadNodeBootstrapScript" | "clearNodeBootstrapScript"
+>;
+
+function createFleetStoreSlice(host: DiscoverySliceHost): FleetStoreMethods {
+  let bootstrapSeq = 0;
+
+  return {
+    pairPeerNode: async (request) => {
+      const pairingUrl = request.pairingUrl.trim();
+      if (!pairingUrl) {
+        const error = "Pairing link is required";
+        host.emit({ ...host.getState(), pairPeerError: error });
+        return { ok: false, code: "INVALID_PAIRING_URL", error };
+      }
+      const token = host.getGeneration();
+      host.emit({ ...host.getState(), busyAction: "pair-peer", pairPeerError: null, feedback: null });
+      let outcome: PairPeerOutcome;
+      if (host.transport.pairPeerNode) {
+        outcome = await host.transport.pairPeerNode({ ...request, pairingUrl });
+      } else {
+        const res = await host.transport.postAction("/api/nodes/pair-peer", {
+          pairingUrl,
+          ...(request.id?.trim() ? { id: request.id.trim() } : {}),
+          ...(request.name?.trim() ? { name: request.name.trim() } : {}),
+          ...(request.kind ? { kind: request.kind } : {}),
+        });
+        outcome = parsePairPeerResponse(res.data ?? res, res.ok, res.status);
+      }
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          busyAction: null,
+          pairPeerError: message,
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        busyAction: null,
+        pairPeerError: null,
+        feedback: {
+          variant: "ok",
+          message: `Paired peer node ${outcome.node.name} (${outcome.node.id})`,
+        },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    pingNodes: async (nodeId) => {
+      const token = host.getGeneration();
+      const trimmedId = nodeId?.trim();
+      host.emit({
+        ...host.getState(),
+        nodePingLoading: true,
+        nodePingError: null,
+        busyAction: trimmedId ? `ping-node:${trimmedId}` : "ping-nodes",
+      });
+      let outcome: NodePingOutcome;
+      if (host.transport.pingNodes) {
+        outcome = await host.transport.pingNodes(trimmedId || undefined);
+      } else {
+        const res = await host.transport.postAction(
+          "/api/nodes/ping",
+          trimmedId ? { nodeId: trimmedId } : {},
+        );
+        outcome = parseNodePingResponse(res.data ?? res, res.ok, res.status);
+      }
+      if (host.getGeneration() !== token) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          nodePingLoading: false,
+          nodePingError: message,
+          busyAction: null,
+          feedback: { variant: outcome.offline ? "warn" : "destructive", message },
+        });
+        return outcome;
+      }
+      const current = host.getState();
+      const merged: Record<string, NodePingResult> = { ...current.nodePingResultsById };
+      const byId = new Map<string, NodePingResult>();
+      for (const item of outcome.results) {
+        merged[item.nodeId] = item;
+        byId.set(item.nodeId, item);
+      }
+      const nextSnapshot = current.snapshot.connected
+        ? {
+            ...current.snapshot,
+            nodes: current.snapshot.nodes.map((node) => {
+              const ping = byId.get(node.id);
+              return ping
+                ? { ...node, online: ping.reachable, lastSeenAt: ping.checkedAt || node.lastSeenAt }
+                : node;
+            }),
+          }
+        : current.snapshot;
+      const reachableCount = outcome.results.filter((r) => r.reachable).length;
+      const totalCount = outcome.results.length;
+      host.emit({
+        ...current,
+        snapshot: nextSnapshot,
+        nodePingResultsById: merged,
+        nodePingLoading: false,
+        nodePingError: null,
+        busyAction: null,
+        feedback: {
+          variant: reachableCount === totalCount ? "ok" : "warn",
+          message:
+            totalCount === 0
+              ? "No mesh nodes registered to ping"
+              : `Pinged ${totalCount} ${totalCount === 1 ? "node" : "nodes"}: ${reachableCount} reachable`,
+        },
+      });
+      await host.refresh();
+      return outcome;
+    },
+    loadNodeBootstrapScript: async (hostAlias, kind) => {
+      const trimmedHost = hostAlias.trim();
+      if (!trimmedHost) {
+        const error = "Host alias is required";
+        host.emit({
+          ...host.getState(),
+          bootstrapScriptLoading: false,
+          bootstrapScriptError: error,
+        });
+        return { ok: false, code: "INVALID_HOST", error };
+      }
+      const token = host.getGeneration();
+      const seq = ++bootstrapSeq;
+      host.emit({
+        ...host.getState(),
+        bootstrapScriptLoading: true,
+        bootstrapScriptError: null,
+      });
+      const outcome: NodeBootstrapScriptOutcome = host.transport.fetchNodeBootstrapScript
+        ? await host.transport.fetchNodeBootstrapScript(trimmedHost, kind)
+        : { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+      if (host.getGeneration() !== token || seq !== bootstrapSeq) return outcome;
+      if (!outcome.ok) {
+        await handleSliceAuthRejection(host, outcome.status);
+        const message = outcome.code ? `${outcome.code}: ${outcome.error}` : outcome.error;
+        host.emit({
+          ...host.getState(),
+          bootstrapScriptLoading: false,
+          bootstrapScriptError: message,
+        });
+        return outcome;
+      }
+      host.emit({
+        ...host.getState(),
+        bootstrapScript: outcome.script,
+        bootstrapScriptLoading: false,
+        bootstrapScriptError: null,
+      });
+      return outcome;
+    },
+    clearNodeBootstrapScript: () => {
+      bootstrapSeq += 1;
+      const current = host.getState();
+      if (
+        current.bootstrapScript !== null ||
+        current.bootstrapScriptLoading ||
+        current.bootstrapScriptError !== null
+      ) {
+        host.emit({
+          ...current,
+          bootstrapScript: null,
+          bootstrapScriptLoading: false,
+          bootstrapScriptError: null,
+        });
+      }
+    },
+  };
+}
+
 function createSuperpowersStoreSlice(
   host: DiscoverySliceHost,
-): PostureConfigStoreMethods & AttachmentsTerminalStoreMethods & CoordinatorStoreMethods {
+): PostureConfigStoreMethods &
+  AttachmentsTerminalStoreMethods &
+  CoordinatorStoreMethods &
+  FleetStoreMethods {
   return {
     ...createPostureConfigSlice(host),
     ...createAttachmentsTerminalSlice(host),
     ...createCoordinatorStoreSlice(host),
+    ...createFleetStoreSlice(host),
   };
 }
 

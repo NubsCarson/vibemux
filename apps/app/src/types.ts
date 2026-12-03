@@ -359,6 +359,9 @@ export interface DiskSummary {
   readonly totalUsedMb: number;
 }
 
+export type MeshNodeKind = "Mac" | "WindowsGpu" | "LinuxVps" | "RaspberryPi" | "DockerSwarm";
+export type NodeBootstrapKind = "LinuxVps" | "RaspberryPi" | "Mac";
+
 export interface MeshNodeRecord {
   readonly id: string;
   readonly name: string;
@@ -368,7 +371,63 @@ export interface MeshNodeRecord {
   readonly capabilities: readonly string[];
   readonly allowedCapabilities?: readonly string[];
   readonly lastSeenAt: number;
+  readonly hasToken?: boolean;
 }
+
+export interface PairPeerRequest {
+  readonly pairingUrl: string;
+  readonly id?: string;
+  readonly name?: string;
+  readonly kind?: MeshNodeKind;
+}
+
+export type PairPeerOutcome =
+  | { readonly ok: true; readonly node: MeshNodeRecord; readonly paired: boolean }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface NodePingResult {
+  readonly nodeId: string;
+  readonly reachable: boolean;
+  readonly latencyMs: number;
+  readonly detectedClis: readonly string[];
+  readonly error?: string;
+  readonly checkedAt: number;
+}
+
+export type NodePingOutcome =
+  | { readonly ok: true; readonly results: readonly NodePingResult[] }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export interface NodeBootstrapScript {
+  readonly host: string;
+  readonly kind: NodeBootstrapKind;
+  readonly installCommand: string;
+  readonly serviceFileName: string;
+  readonly serviceContent: string;
+  readonly notes: readonly string[];
+}
+
+export type NodeBootstrapScriptOutcome =
+  | { readonly ok: true; readonly script: NodeBootstrapScript }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
 
 export interface BridgeTaskRecord {
   readonly id: string;
@@ -661,6 +720,12 @@ export interface ControlPlaneTransport {
     readonly projectId?: string;
     readonly command?: string;
   }) => Promise<SshSessionOpenOutcome>;
+  readonly pairPeerNode?: (request: PairPeerRequest) => Promise<PairPeerOutcome>;
+  readonly pingNodes?: (nodeId?: string) => Promise<NodePingOutcome>;
+  readonly fetchNodeBootstrapScript?: (
+    host: string,
+    kind?: NodeBootstrapKind,
+  ) => Promise<NodeBootstrapScriptOutcome>;
   readonly fetchPosture?: () => Promise<SafetyPosture | null>;
   readonly updatePosture?: (posture: SafetyPosture) => Promise<PostureUpdateOutcome>;
   readonly fetchConfig?: () => Promise<ConfigResponse | null>;
@@ -922,6 +987,7 @@ function parseDisk(raw: unknown): DiskSummary {
 function parseNode(raw: Record<string, unknown>): MeshNodeRecord {
   const id = readString(raw, "id");
   const allowedCapabilities = readOptionalStringArray(raw, "allowedCapabilities");
+  const hasToken = typeof raw.hasToken === "boolean" ? raw.hasToken : undefined;
   return {
     id,
     name: readString(raw, "name", id),
@@ -931,6 +997,7 @@ function parseNode(raw: Record<string, unknown>): MeshNodeRecord {
     capabilities: readStringArray(raw, "capabilities"),
     ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
     lastSeenAt: readNumber(raw, "lastSeenAt"),
+    ...(hasToken !== undefined ? { hasToken } : {}),
   };
 }
 
@@ -2142,5 +2209,177 @@ export function parseDiscoveredChatHandoff(
     ok: true,
     session: parseSession(input.session),
     summary,
+  };
+}
+
+export function parseMeshNodeKind(raw: unknown): MeshNodeKind {
+  if (
+    raw === "Mac" ||
+    raw === "WindowsGpu" ||
+    raw === "LinuxVps" ||
+    raw === "RaspberryPi" ||
+    raw === "DockerSwarm"
+  ) {
+    return raw;
+  }
+  return "Mac";
+}
+
+export function parseNodeBootstrapKind(raw: unknown): NodeBootstrapKind {
+  if (raw === "LinuxVps" || raw === "RaspberryPi" || raw === "Mac") return raw;
+  return "LinuxVps";
+}
+
+export function inferBootstrapKindFromNodeKind(kind: string): NodeBootstrapKind {
+  if (kind === "Mac") return "Mac";
+  if (kind === "RaspberryPi") return "RaspberryPi";
+  return "LinuxVps";
+}
+
+export function extractBootstrapHostAlias(endpoint: string, fallbackId: string): string {
+  const trimmed = endpoint.trim();
+  if (trimmed.startsWith("ssh://")) {
+    const rest = trimmed.slice("ssh://".length).split("/")[0] ?? "";
+    const withoutUser = rest.includes("@") ? (rest.split("@").pop() ?? "") : rest;
+    const hostOnly = withoutUser.split(":")[0]?.trim() ?? "";
+    if (hostOnly.length > 0) return hostOnly;
+  }
+  return fallbackId.trim();
+}
+
+export function parsePairPeerResponse(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): PairPeerOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected peer pairing response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to pair peer node",
+    };
+  }
+  if (!isRecord(input.node)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Peer pairing response missing node record",
+    };
+  }
+  const node = parseNode(input.node);
+  if (!node.id) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Peer pairing response contained empty node id",
+    };
+  }
+  return {
+    ok: true,
+    node,
+    paired: readBoolean(input, "paired", true),
+  };
+}
+
+function parseNodePingResultItem(raw: Record<string, unknown>): NodePingResult | null {
+  const nodeId = readString(raw, "nodeId").trim();
+  if (!nodeId) return null;
+  const error = readString(raw, "error").trim();
+  return {
+    nodeId,
+    reachable: readBoolean(raw, "reachable"),
+    latencyMs: Math.max(0, Math.round(readNumber(raw, "latencyMs"))),
+    detectedClis: readStringArray(raw, "detectedClis"),
+    ...(error ? { error } : {}),
+    checkedAt: readNumber(raw, "checkedAt"),
+  };
+}
+
+export function parseNodePingResponse(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): NodePingOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected node ping response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to ping mesh nodes",
+    };
+  }
+  const results: NodePingResult[] = [];
+  if (Array.isArray(input.results)) {
+    for (const item of input.results) {
+      if (!isRecord(item)) continue;
+      const parsed = parseNodePingResultItem(item);
+      if (parsed) results.push(parsed);
+    }
+  }
+  return { ok: true, results };
+}
+
+export function parseNodeBootstrapScript(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): NodeBootstrapScriptOutcome {
+  if (!isRecord(input)) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Unexpected bootstrap script response",
+    };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) {
+    return {
+      ok: false,
+      ...(action.offline ? { offline: true } : {}),
+      ...(action.status !== undefined ? { status: action.status } : {}),
+      ...(action.code ? { code: action.code } : {}),
+      error: action.error ?? "Failed to load setup script",
+    };
+  }
+  const host = readString(input, "host").trim();
+  const installCommand = readString(input, "installCommand").trim();
+  const serviceFileName = readString(input, "serviceFileName").trim();
+  const serviceContent = readString(input, "serviceContent");
+  if (!host || !installCommand || !serviceFileName || !serviceContent.trim()) {
+    return {
+      ok: false,
+      ...(status !== undefined ? { status } : {}),
+      error: "Setup script response missing command or service definition",
+    };
+  }
+  return {
+    ok: true,
+    script: {
+      host,
+      kind: parseNodeBootstrapKind(input.kind),
+      installCommand,
+      serviceFileName,
+      serviceContent,
+      notes: readStringArray(input, "notes"),
+    },
   };
 }

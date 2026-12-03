@@ -820,3 +820,135 @@ export async function startMockWebhookServer(): Promise<MockWebhookServer> {
     },
   };
 }
+
+export interface MockPeerServer {
+  readonly port: number;
+  readonly url: string;
+  readonly expectedCode: string;
+  readonly issuedToken: string;
+  readonly healthAuthHeaders: string[];
+  readonly askAuthHeaders: string[];
+  readonly askPrompts: string[];
+  readonly close: () => Promise<void>;
+}
+
+export async function startMockPeerServer(options?: {
+  readonly expectedCode?: string;
+  readonly issuedToken?: string;
+}): Promise<MockPeerServer> {
+  const expectedCode = options?.expectedCode ?? "PAIR-CODE-WAVE-D";
+  const issuedToken = options?.issuedToken ?? "vbm_peer_secret_987654321";
+  const healthAuthHeaders: string[] = [];
+  const askAuthHeaders: string[] = [];
+  const askPrompts: string[] = [];
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+
+    if (req.method === "GET" && pathname === "/api/health") {
+      healthAuthHeaders.push(authHeader);
+      if (authHeader !== `Bearer ${issuedToken}`) {
+        res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: "vibemux-daemon",
+          detectedClis: ["claude", "node", "git"],
+        }),
+      );
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let body: Record<string, unknown> = {};
+      if (rawBody.trim().length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(rawBody);
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>;
+          }
+        } catch {
+          body = {};
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/api/pairing/redeem") {
+        if (body.code !== expectedCode) {
+          res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Invalid pairing code" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            token: issuedToken,
+            expiresAt: null,
+            label: typeof body.label === "string" ? body.label : "peer",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/ask") {
+        askAuthHeaders.push(authHeader);
+        if (authHeader !== `Bearer ${issuedToken}`) {
+          res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+          return;
+        }
+        const prompt = typeof body.prompt === "string" ? body.prompt : "";
+        askPrompts.push(prompt);
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, response: `PEER_MAC_AUTH_OK:${prompt}` }));
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "Not found" }));
+    });
+  });
+
+  await new Promise<void>((resolveReady, rejectReady) => {
+    server.once("error", rejectReady);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectReady);
+      resolveReady();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${String(port)}`,
+    expectedCode,
+    issuedToken,
+    healthAuthHeaders,
+    askAuthHeaders,
+    askPrompts,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+export function readNodeSecretFromDb(dataDir: string, nodeId: string): string | undefined {
+  const db = new DatabaseSync(join(dataDir, "vibemux.db"));
+  try {
+    const row = db.prepare("SELECT bearer_token FROM node_secrets WHERE node_id = ?").get(nodeId) as
+      | { readonly bearer_token?: unknown }
+      | undefined;
+    return typeof row?.bearer_token === "string" ? row.bearer_token : undefined;
+  } finally {
+    db.close();
+  }
+}

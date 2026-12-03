@@ -29,6 +29,7 @@ export interface ExecuteRemoteBridgeTaskInput {
   readonly sourceHarness: string;
   readonly prompt: string;
   readonly idempotencyKey: string;
+  readonly bearerToken?: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly env?: NodeJS.ProcessEnv;
@@ -456,7 +457,9 @@ async function runHttpRemoteTask(input: ExecuteRemoteBridgeTaskInput): Promise<R
   const askUrl = cleanPath.endsWith("/api/ask") ? `${parsed.origin}${cleanPath}` : `${parsed.origin}${cleanPath}/api/ask`;
   const envMap = input.env ?? process.env;
   const tokenKey = normalizeNodeTokenEnvKey(input.nodeId);
-  const token = envMap[tokenKey]?.trim();
+  const storedToken = input.bearerToken?.trim();
+  const envToken = envMap[tokenKey]?.trim();
+  const token = storedToken && storedToken.length > 0 ? storedToken : envToken;
   const timeoutMs = Math.max(500, Math.min(120_000, Math.floor(input.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS)));
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = input.signal ? AbortSignal.any([timeoutSignal, input.signal]) : timeoutSignal;

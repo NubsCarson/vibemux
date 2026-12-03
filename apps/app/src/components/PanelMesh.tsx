@@ -24,13 +24,21 @@ import {
   type ConfigUpdateRequest,
   type McpAttachmentKind,
   type McpAttachmentRecord,
+  type MeshNodeKind,
   type MeshNodeRecord,
+  type NodeBootstrapKind,
+  type NodeBootstrapScript,
+  type NodePingResult,
+  type PairPeerRequest,
   type SafetyPosture,
   type SshHostRecord,
   type TerminalViewMode,
+  extractBootstrapHostAlias,
   formatShortTime,
+  inferBootstrapKindFromNodeKind,
   isTaskPendingApproval,
   normalizeMcpAttachmentKind,
+  parseMeshNodeKind,
   parseTerminalViewMode,
 } from "../types.ts";
 import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
@@ -46,6 +54,304 @@ function parseCapabilityCsv(raw: string): string[] {
     .split(",")
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    return Promise.resolve(false);
+  }
+  return navigator.clipboard
+    .writeText(text)
+    .then(() => true)
+    .catch(() => false);
+}
+
+function supportsBootstrapScript(node: MeshNodeRecord): boolean {
+  return (
+    node.endpoint.startsWith("ssh://") ||
+    node.kind === "LinuxVps" ||
+    node.kind === "RaspberryPi"
+  );
+}
+
+interface PairPeerCollapsibleFormProps {
+  readonly busy: boolean;
+  readonly error: string | null;
+  readonly onSubmit: (request: PairPeerRequest) => Promise<boolean>;
+  readonly onClose: () => void;
+}
+
+function PairPeerCollapsibleForm({
+  busy,
+  error,
+  onSubmit,
+  onClose,
+}: PairPeerCollapsibleFormProps) {
+  const [pairingUrl, setPairingUrl] = useState("");
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<MeshNodeKind>("Mac");
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedUrl = pairingUrl.trim();
+    if (!trimmedUrl) return;
+    const trimmedName = name.trim();
+    const ok = await onSubmit({
+      pairingUrl: trimmedUrl,
+      ...(trimmedName ? { name: trimmedName } : {}),
+      kind,
+    });
+    if (ok) {
+      setPairingUrl("");
+      setName("");
+      onClose();
+    }
+  }
+
+  return (
+    <form
+      aria-label="Pair Peer Mac form"
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="flex flex-col gap-3 rounded-xl border border-primary/20 bg-card/70 p-4 shadow-sm backdrop-blur-md"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-col gap-0.5">
+          <h3 className="text-xs font-semibold text-foreground">Pair Peer Mac or Remote Daemon</h3>
+          <p className="text-xs text-muted-foreground">
+            Paste a peer daemon #pair= or vibemux://pair link to exchange and store its Bearer token locally.
+          </p>
+        </div>
+      </div>
+
+      {error ? (
+        <Alert variant="destructive" className="py-2 text-xs">
+          {error}
+        </Alert>
+      ) : null}
+
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="peer-pairing-url">Peer Pairing Link</Label>
+        <Input
+          id="peer-pairing-url"
+          value={pairingUrl}
+          onChange={(event) => setPairingUrl(event.target.value)}
+          placeholder="http://100.64.0.10:4390/#pair=... or vibemux://pair#pair=..."
+          className="font-mono text-xs"
+          required
+        />
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="peer-node-name">Name (optional)</Label>
+          <Input
+            id="peer-node-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="Mac Studio"
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="peer-node-kind">Device Kind</Label>
+          <Select
+            id="peer-node-kind"
+            value={kind}
+            onChange={(event) => setKind(parseMeshNodeKind(event.target.value))}
+          >
+            <option value="Mac">Mac</option>
+            <option value="LinuxVps">LinuxVps</option>
+            <option value="RaspberryPi">RaspberryPi</option>
+            <option value="WindowsGpu">WindowsGpu</option>
+            <option value="DockerSwarm">DockerSwarm</option>
+          </Select>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="min-h-11 rounded-full px-3 text-xs sm:h-8 sm:min-h-0"
+          onClick={onClose}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          disabled={pairingUrl.trim().length === 0}
+          loading={busy}
+          className="min-h-11 rounded-full px-4 text-xs sm:h-8 sm:min-h-0"
+        >
+          Pair Peer
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+interface BootstrapScriptDialogProps {
+  readonly open: boolean;
+  readonly host: string;
+  readonly kind: NodeBootstrapKind;
+  readonly script: NodeBootstrapScript | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly onChangeKind: (kind: NodeBootstrapKind) => void;
+  readonly onOpenChange: (open: boolean) => void;
+}
+
+const BOOTSTRAP_KIND_OPTIONS: readonly { readonly id: NodeBootstrapKind; readonly label: string }[] = [
+  { id: "LinuxVps", label: "Linux VPS" },
+  { id: "RaspberryPi", label: "Raspberry Pi" },
+  { id: "Mac", label: "macOS" },
+];
+
+function BootstrapScriptDialog({
+  open,
+  host,
+  kind,
+  script,
+  loading,
+  error,
+  onChangeKind,
+  onOpenChange,
+}: BootstrapScriptDialogProps) {
+  const [copiedTarget, setCopiedTarget] = useState<"command" | "unit" | null>(null);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl rounded-xl border-foreground/10 bg-popover/90 shadow-lg backdrop-blur-xl">
+        <div className="flex flex-col gap-1 pr-6">
+          <DialogTitle>Setup Script · {host || "Remote Host"}</DialogTitle>
+          <p className="text-xs text-muted-foreground">
+            Read-only bootstrap command and background service definition for running Vibemux on this node.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="Bootstrap target platform"
+            className="inline-flex items-center rounded-lg border border-foreground/10 bg-foreground/5 p-0.5"
+          >
+            {BOOTSTRAP_KIND_OPTIONS.map((option) => {
+              const active = kind === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setCopiedTarget(null);
+                    onChangeKind(option.id);
+                  }}
+                  className={cn(
+                    focusRing,
+                    "min-h-9 rounded-md px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-h-0",
+                    active
+                      ? "bg-card/95 text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+          {script ? (
+            <span className="font-mono text-xs text-muted-foreground">{script.serviceFileName}</span>
+          ) : null}
+        </div>
+
+        {loading ? (
+          <div className="flex items-center justify-center py-8">
+            <Spinner label="Loading bootstrap script" />
+          </div>
+        ) : error ? (
+          <Alert variant="destructive" className="text-xs">
+            {error}
+          </Alert>
+        ) : script ? (
+          <div className="flex min-w-0 flex-col gap-3.5">
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">1-Line Install Command</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label={copiedTarget === "command" ? "Copied install command" : "Copy install command"}
+                  className={cn(
+                    "min-h-9 rounded-full border-foreground/15 px-3 font-mono text-xs sm:h-7 sm:min-h-0",
+                    copiedTarget === "command" ? "text-ok" : "text-foreground",
+                  )}
+                  onClick={() => {
+                    void copyTextToClipboard(script.installCommand).then(() => {
+                      setCopiedTarget("command");
+                    });
+                  }}
+                >
+                  {copiedTarget === "command" ? "Copied" : "Copy Command"}
+                </Button>
+              </div>
+              <pre className="m-0 overflow-x-auto rounded-lg border border-foreground/10 bg-background/80 p-3 font-mono text-xs leading-relaxed text-foreground">
+                <code>{script.installCommand}</code>
+              </pre>
+            </div>
+
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  Service Unit ({script.serviceFileName})
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label={copiedTarget === "unit" ? "Copied service unit" : "Copy service unit"}
+                  className={cn(
+                    "min-h-9 rounded-full border-foreground/15 px-3 font-mono text-xs sm:h-7 sm:min-h-0",
+                    copiedTarget === "unit" ? "text-ok" : "text-foreground",
+                  )}
+                  onClick={() => {
+                    void copyTextToClipboard(script.serviceContent).then(() => {
+                      setCopiedTarget("unit");
+                    });
+                  }}
+                >
+                  {copiedTarget === "unit" ? "Copied" : "Copy Unit"}
+                </Button>
+              </div>
+              <pre className="m-0 max-h-56 overflow-auto rounded-lg border border-foreground/10 bg-background/80 p-3 font-mono text-xs leading-relaxed text-foreground">
+                <code>{script.serviceContent}</code>
+              </pre>
+            </div>
+
+            {script.notes.length > 0 ? (
+              <ul className="flex list-disc flex-col gap-1 pl-5 text-xs text-muted-foreground">
+                {script.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-end pt-1">
+          <DialogClose asChild>
+            <Button type="button" variant="secondary" size="sm" className="min-h-11 rounded-full px-4 sm:min-h-8">
+              Done
+            </Button>
+          </DialogClose>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
 }
 
 interface RegisterNodeDialogProps {
@@ -494,15 +800,18 @@ function TaskRow({ task, busyAction, onApprove, onReject }: TaskRowProps) {
 
 interface NodeRowProps {
   readonly node: MeshNodeRecord;
+  readonly pingResult?: NodePingResult;
   readonly busy: boolean;
   readonly onResetUnrestricted: () => void;
+  readonly onOpenBootstrap?: () => void;
 }
 
-function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
+function NodeRow({ node, pingResult, busy, onResetUnrestricted, onOpenBootstrap }: NodeRowProps) {
+  const showBootstrap = supportsBootstrapScript(node) && onOpenBootstrap !== undefined;
   return (
     <li className="flex flex-col gap-1.5 px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <StatusDot
             tone={node.online ? "ok" : "muted"}
             label={`Node ${node.name} ${node.online ? "Online" : "Offline"}`}
@@ -511,11 +820,48 @@ function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
           <span className="font-mono text-xs text-muted-foreground">
             {node.kind} · {node.id}
           </span>
+          {node.hasToken ? (
+            <span className="inline-flex items-center rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-xs text-primary">
+              Paired token
+            </span>
+          ) : null}
         </div>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-xs text-muted-foreground">
-            {node.online ? "Online" : "Offline"}
-          </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {pingResult ? (
+            <>
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+                  pingResult.reachable
+                    ? "border-ok/30 bg-ok/15 text-ok"
+                    : "border-destructive/30 bg-destructive/15 text-destructive",
+                )}
+              >
+                {pingResult.reachable ? "Reachable" : "Unreachable"}
+              </span>
+              {pingResult.reachable ? (
+                <span className="inline-flex items-center rounded-full border border-ok/25 bg-ok/10 px-2 py-0.5 font-mono text-xs tabular-nums text-ok">
+                  {pingResult.latencyMs} ms
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <span className="font-mono text-xs text-muted-foreground">
+              {node.online ? "Online" : "Offline"}
+            </span>
+          )}
+          {showBootstrap ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label={`Setup Script for ${node.name}`}
+              className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-2.5 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+              onClick={onOpenBootstrap}
+            >
+              Setup Script
+            </Button>
+          ) : null}
           {node.allowedCapabilities !== undefined ? (
             <Button
               type="button"
@@ -534,6 +880,10 @@ function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
       <span title={node.endpoint} className="truncate font-mono text-xs text-muted-foreground">
         {node.endpoint}
       </span>
+
+      {pingResult && !pingResult.reachable && pingResult.error ? (
+        <span className="font-mono text-xs text-destructive">{pingResult.error}</span>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-3 pt-0.5">
         {node.allowedCapabilities === undefined ? (
@@ -558,6 +908,19 @@ function NodeRow({ node, busy, onResetUnrestricted }: NodeRowProps) {
             <span className="font-mono text-xs text-muted-foreground">caps:</span>
             {node.capabilities.map((cap) => (
               <HarnessTag key={`cap:${cap}`} harness={cap} />
+            ))}
+          </div>
+        ) : null}
+        {pingResult && pingResult.detectedClis.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="font-mono text-xs text-muted-foreground">clis:</span>
+            {pingResult.detectedClis.map((cli) => (
+              <span
+                key={`cli:${cli}`}
+                className="inline-flex items-center rounded-full border border-info/25 bg-info/12 px-2 py-0.5 font-mono text-xs text-info"
+              >
+                {cli}
+              </span>
             ))}
           </div>
         ) : null}
@@ -667,6 +1030,7 @@ interface SshMachinesSectionProps {
   readonly busyAction: string | null;
   readonly onRefresh: () => void;
   readonly onRegisterDevice: (host: SshHostRecord) => void;
+  readonly onOpenBootstrap: (host: SshHostRecord) => void;
   readonly onOpenTerminal: (host: SshHostRecord) => void;
 }
 
@@ -678,6 +1042,7 @@ function SshMachinesSection({
   busyAction,
   onRefresh,
   onRegisterDevice,
+  onOpenBootstrap,
   onOpenTerminal,
 }: SshMachinesSectionProps) {
   return (
@@ -757,6 +1122,16 @@ function SshMachinesSection({
                     onClick={() => onRegisterDevice(host)}
                   >
                     {alreadyRegistered ? "Registered" : "Register Device"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={`Setup Script for ${host.alias}`}
+                    className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+                    onClick={() => onOpenBootstrap(host)}
+                  >
+                    Setup Script
                   </Button>
                   <Button
                     type="button"
@@ -1121,10 +1496,216 @@ function ConfigNotificationsSection({
   );
 }
 
+interface MeshNodesSectionProps {
+  readonly nodes: readonly MeshNodeRecord[];
+  readonly pingResultsById: Readonly<Record<string, NodePingResult>>;
+  readonly pingLoading: boolean;
+  readonly pingError: string | null;
+  readonly pairPeerOpen: boolean;
+  readonly pairPeerError: string | null;
+  readonly busyAction: string | null;
+  readonly onTogglePairPeer: () => void;
+  readonly onClosePairPeer: () => void;
+  readonly onSubmitPairPeer: (request: PairPeerRequest) => Promise<boolean>;
+  readonly onPingAll: () => void;
+  readonly onResetUnrestricted: (node: MeshNodeRecord) => void;
+  readonly onOpenBootstrap: (host: string, kind: NodeBootstrapKind) => void;
+}
+
+function MeshNodesSection({
+  nodes,
+  pingResultsById,
+  pingLoading,
+  pingError,
+  pairPeerOpen,
+  pairPeerError,
+  busyAction,
+  onTogglePairPeer,
+  onClosePairPeer,
+  onSubmitPairPeer,
+  onPingAll,
+  onResetUnrestricted,
+  onOpenBootstrap,
+}: MeshNodesSectionProps) {
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <h2 className="text-xs font-medium text-muted-foreground">Mesh Nodes</h2>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-expanded={pairPeerOpen}
+            className={cn(
+              "min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0",
+              pairPeerOpen && "border-primary/30 bg-primary/10 text-primary",
+            )}
+            onClick={onTogglePairPeer}
+          >
+            Pair Peer Mac
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={nodes.length === 0}
+            loading={pingLoading}
+            className="min-h-11 rounded-full border-foreground/15 bg-card/50 px-3 text-xs hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+            onClick={onPingAll}
+          >
+            Ping All Nodes
+          </Button>
+        </div>
+      </div>
+
+      {pairPeerOpen ? (
+        <PairPeerCollapsibleForm
+          busy={busyAction === "pair-peer"}
+          error={pairPeerError}
+          onSubmit={onSubmitPairPeer}
+          onClose={onClosePairPeer}
+        />
+      ) : null}
+
+      {pingError ? (
+        <Alert variant="destructive" className="py-2 text-xs">
+          {pingError}
+        </Alert>
+      ) : null}
+
+      {nodes.length === 0 ? (
+        <div className="rounded-xl border border-foreground/10 bg-card/60 p-6 shadow-sm backdrop-blur-md">
+          <EmptyState title="No mesh nodes registered yet" className="p-4" />
+        </div>
+      ) : (
+        <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
+          {nodes.map((node) => {
+            const pingResult = pingResultsById[node.id];
+            const bootstrapHost = extractBootstrapHostAlias(node.endpoint, node.id);
+            const bootstrapKind = inferBootstrapKindFromNodeKind(node.kind);
+            return (
+              <NodeRow
+                key={node.id}
+                node={node}
+                {...(pingResult ? { pingResult } : {})}
+                busy={busyAction === `node-unrestrict:${node.id}`}
+                onResetUnrestricted={() => onResetUnrestricted(node)}
+                onOpenBootstrap={() => onOpenBootstrap(bootstrapHost, bootstrapKind)}
+              />
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+interface PanelMeshDialogsProps {
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly nodes: readonly MeshNodeRecord[];
+  readonly registerNodeOpen: boolean;
+  readonly dispatchOpen: boolean;
+  readonly attachMcpOpen: boolean;
+  readonly bootstrapTarget: { readonly host: string; readonly kind: NodeBootstrapKind } | null;
+  readonly onRegisterNodeOpenChange: (open: boolean) => void;
+  readonly onDispatchOpenChange: (open: boolean) => void;
+  readonly onAttachMcpOpenChange: (open: boolean) => void;
+  readonly onChangeBootstrapKind: (host: string, kind: NodeBootstrapKind) => void;
+  readonly onCloseBootstrap: () => void;
+}
+
+function PanelMeshDialogs({
+  state,
+  store,
+  nodes,
+  registerNodeOpen,
+  dispatchOpen,
+  attachMcpOpen,
+  bootstrapTarget,
+  onRegisterNodeOpenChange,
+  onDispatchOpenChange,
+  onAttachMcpOpenChange,
+  onChangeBootstrapKind,
+  onCloseBootstrap,
+}: PanelMeshDialogsProps) {
+  return (
+    <>
+      <RegisterNodeDialog
+        open={registerNodeOpen}
+        onOpenChange={onRegisterNodeOpenChange}
+        busy={state.busyAction === "add-node"}
+        onSubmit={async (payload) => {
+          const res = await store.runAction(
+            "add-node",
+            "/api/nodes",
+            payload,
+            `Registered node ${String(payload.name)}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      <DispatchTaskDialog
+        open={dispatchOpen}
+        onOpenChange={onDispatchOpenChange}
+        nodes={nodes}
+        busy={state.busyAction === "bridge-dispatch"}
+        onDispatch={async (payload) => {
+          const res = await store.runAction(
+            "bridge-dispatch",
+            "/api/bridge/dispatch",
+            payload,
+            `Dispatched task to ${String(payload.targetHarness)}@${String(payload.targetNodeId)}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      <AttachMcpDialog
+        open={attachMcpOpen}
+        onOpenChange={onAttachMcpOpenChange}
+        busy={state.busyAction === "add-mcp"}
+        onAttach={async (payload) => {
+          const res = await store.runAction(
+            "add-mcp",
+            "/api/mcp/attachments",
+            payload,
+            `Attached MCP server ${String(payload.name)}`,
+          );
+          return res.ok;
+        }}
+      />
+
+      {bootstrapTarget ? (
+        <BootstrapScriptDialog
+          key={`${bootstrapTarget.host}:${bootstrapTarget.kind}`}
+          open={bootstrapTarget !== null}
+          host={bootstrapTarget.host}
+          kind={bootstrapTarget.kind}
+          script={state.bootstrapScript}
+          loading={state.bootstrapScriptLoading}
+          error={state.bootstrapScriptError}
+          onChangeKind={(nextKind) => onChangeBootstrapKind(bootstrapTarget.host, nextKind)}
+          onOpenChange={(open) => {
+            if (!open) onCloseBootstrap();
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
 export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [attachMcpOpen, setAttachMcpOpen] = useState(false);
+  const [pairPeerOpen, setPairPeerOpen] = useState(false);
+  const [bootstrapTarget, setBootstrapTarget] = useState<{
+    readonly host: string;
+    readonly kind: NodeBootstrapKind;
+  } | null>(null);
 
   if (!state.snapshot.connected) {
     return (
@@ -1137,6 +1718,11 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
         }}
       />
     );
+  }
+
+  function openBootstrapScript(host: string, kind: NodeBootstrapKind) {
+    setBootstrapTarget({ host, kind });
+    void store.loadNodeBootstrapScript(host, kind);
   }
 
   const { nodes, tasks, mcpAttachments, audit } = state.snapshot;
@@ -1254,6 +1840,9 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
               `Registered SSH device ${host.alias}`,
             );
           }}
+          onOpenBootstrap={(host) => {
+            openBootstrapScript(host.alias, "LinuxVps");
+          }}
           onOpenTerminal={(host) => {
             void (async () => {
               const outcome = await store.openSshSession(host.alias);
@@ -1264,32 +1853,33 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
           }}
         />
 
-        <section className="flex flex-col gap-2">
-          <h2 className="px-1 text-xs font-medium text-muted-foreground">Mesh Nodes</h2>
-          {nodes.length === 0 ? (
-            <div className="rounded-xl border border-foreground/10 bg-card/60 p-6 shadow-sm backdrop-blur-md">
-              <EmptyState title="No mesh nodes registered yet" className="p-4" />
-            </div>
-          ) : (
-            <ul className="divide-y divide-foreground/8 overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md">
-              {nodes.map((node) => (
-                <NodeRow
-                  key={node.id}
-                  node={node}
-                  busy={state.busyAction === `node-unrestrict:${node.id}`}
-                  onResetUnrestricted={() => {
-                    void store.runAction(
-                      `node-unrestrict:${node.id}`,
-                      `/api/nodes/${encodeURIComponent(node.id)}/policy`,
-                      { allowedCapabilities: null },
-                      `Reset ${node.name} to unrestricted capabilities`,
-                    );
-                  }}
-                />
-              ))}
-            </ul>
-          )}
-        </section>
+        <MeshNodesSection
+          nodes={nodes}
+          pingResultsById={state.nodePingResultsById}
+          pingLoading={state.nodePingLoading}
+          pingError={state.nodePingError}
+          pairPeerOpen={pairPeerOpen}
+          pairPeerError={state.pairPeerError}
+          busyAction={state.busyAction}
+          onTogglePairPeer={() => setPairPeerOpen((prev) => !prev)}
+          onClosePairPeer={() => setPairPeerOpen(false)}
+          onSubmitPairPeer={async (request) => {
+            const outcome = await store.pairPeerNode(request);
+            return outcome.ok;
+          }}
+          onPingAll={() => {
+            void store.pingNodes();
+          }}
+          onResetUnrestricted={(node) => {
+            void store.runAction(
+              `node-unrestrict:${node.id}`,
+              `/api/nodes/${encodeURIComponent(node.id)}/policy`,
+              { allowedCapabilities: null },
+              `Reset ${node.name} to unrestricted capabilities`,
+            );
+          }}
+          onOpenBootstrap={openBootstrapScript}
+        />
 
         {otherTasks.length > 0 ? (
           <section className="flex flex-col gap-2">
@@ -1321,49 +1911,21 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
         />
       </div>
 
-      <RegisterNodeDialog
-        open={registerNodeOpen}
-        onOpenChange={setRegisterNodeOpen}
-        busy={state.busyAction === "add-node"}
-        onSubmit={async (payload) => {
-          const res = await store.runAction(
-            "add-node",
-            "/api/nodes",
-            payload,
-            `Registered node ${String(payload.name)}`,
-          );
-          return res.ok;
-        }}
-      />
-
-      <DispatchTaskDialog
-        open={dispatchOpen}
-        onOpenChange={setDispatchOpen}
+      <PanelMeshDialogs
+        state={state}
+        store={store}
         nodes={nodes}
-        busy={state.busyAction === "bridge-dispatch"}
-        onDispatch={async (payload) => {
-          const res = await store.runAction(
-            "bridge-dispatch",
-            "/api/bridge/dispatch",
-            payload,
-            `Dispatched task to ${String(payload.targetHarness)}@${String(payload.targetNodeId)}`,
-          );
-          return res.ok;
-        }}
-      />
-
-      <AttachMcpDialog
-        open={attachMcpOpen}
-        onOpenChange={setAttachMcpOpen}
-        busy={state.busyAction === "add-mcp"}
-        onAttach={async (payload) => {
-          const res = await store.runAction(
-            "add-mcp",
-            "/api/mcp/attachments",
-            payload,
-            `Attached MCP server ${String(payload.name)}`,
-          );
-          return res.ok;
+        registerNodeOpen={registerNodeOpen}
+        dispatchOpen={dispatchOpen}
+        attachMcpOpen={attachMcpOpen}
+        bootstrapTarget={bootstrapTarget}
+        onRegisterNodeOpenChange={setRegisterNodeOpen}
+        onDispatchOpenChange={setDispatchOpen}
+        onAttachMcpOpenChange={setAttachMcpOpen}
+        onChangeBootstrapKind={openBootstrapScript}
+        onCloseBootstrap={() => {
+          setBootstrapTarget(null);
+          store.clearNodeBootstrapScript();
         }}
       />
     </div>

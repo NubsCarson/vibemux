@@ -2,36 +2,47 @@
 import { Button, cn } from "@repo/ui";
 import { memo, useMemo, useState } from "react";
 import { type MarkdownInline, parseMarkdownBlocks } from "../markdown.ts";
+import { HighlightedText } from "./TranscriptSearchBar.tsx";
 
 export interface MarkdownMessageProps {
   readonly text: string;
   readonly className?: string;
+  readonly highlightQuery?: string;
+  readonly isActiveMatch?: boolean;
 }
 
-function renderInlines(inlines: readonly MarkdownInline[]) {
+function renderInlines(
+  inlines: readonly MarkdownInline[],
+  highlightQuery?: string,
+  isActiveMatch = false,
+) {
   return inlines.map((token) => {
     switch (token.kind) {
       case "text":
-        return <span key={token.id}>{token.text}</span>;
+        return (
+          <span key={token.id}>
+            <HighlightedText text={token.text} query={highlightQuery} active={isActiveMatch} />
+          </span>
+        );
       case "code":
         return (
           <code
             key={token.id}
             className="rounded-md border border-foreground/10 bg-foreground/6 px-1.5 py-0.5 font-mono text-xs text-foreground"
           >
-            {token.text}
+            <HighlightedText text={token.text} query={highlightQuery} active={isActiveMatch} />
           </code>
         );
       case "strong":
         return (
           <strong key={token.id} className="font-semibold text-foreground">
-            {token.text}
+            <HighlightedText text={token.text} query={highlightQuery} active={isActiveMatch} />
           </strong>
         );
       case "em":
         return (
           <em key={token.id} className="italic text-foreground">
-            {token.text}
+            <HighlightedText text={token.text} query={highlightQuery} active={isActiveMatch} />
           </em>
         );
       case "link":
@@ -43,7 +54,7 @@ function renderInlines(inlines: readonly MarkdownInline[]) {
             rel="noopener noreferrer"
             className="underline decoration-primary/50 underline-offset-2 text-primary hover:decoration-primary"
           >
-            {token.label}
+            <HighlightedText text={token.label} query={highlightQuery} active={isActiveMatch} />
           </a>
         );
       default: {
@@ -67,6 +78,8 @@ function copyToClipboard(text: string): Promise<boolean> {
 export const MarkdownMessage = memo(function MarkdownMessage({
   text,
   className,
+  highlightQuery,
+  isActiveMatch = false,
 }: MarkdownMessageProps) {
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -74,7 +87,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   if (blocks.length === 0) {
     return (
       <p className={cn("whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground", className)}>
-        {text}
+        <HighlightedText text={text} query={highlightQuery} active={isActiveMatch} />
       </p>
     );
   }
@@ -93,20 +106,20 @@ export const MarkdownMessage = memo(function MarkdownMessage({
             if (block.level === 1) {
               return (
                 <h3 key={block.id} className={headingClass}>
-                  {renderInlines(block.inlines)}
+                  {renderInlines(block.inlines, highlightQuery, isActiveMatch)}
                 </h3>
               );
             }
             if (block.level === 2) {
               return (
                 <h4 key={block.id} className={headingClass}>
-                  {renderInlines(block.inlines)}
+                  {renderInlines(block.inlines, highlightQuery, isActiveMatch)}
                 </h4>
               );
             }
             return (
               <h5 key={block.id} className={headingClass}>
-                {renderInlines(block.inlines)}
+                {renderInlines(block.inlines, highlightQuery, isActiveMatch)}
               </h5>
             );
           }
@@ -140,7 +153,9 @@ export const MarkdownMessage = memo(function MarkdownMessage({
                   </Button>
                 </div>
                 <pre className="m-0 overflow-x-auto px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground">
-                  <code>{block.code}</code>
+                  <code>
+                    <HighlightedText text={block.code} query={highlightQuery} active={isActiveMatch} />
+                  </code>
                 </pre>
               </div>
             );
@@ -150,7 +165,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
               <ol key={block.id} className="flex list-decimal flex-col gap-1 pl-5 text-sm leading-relaxed">
                 {block.items.map((item) => (
                   <li key={item.id} className="break-words">
-                    {renderInlines(item.inlines)}
+                    {renderInlines(item.inlines, highlightQuery, isActiveMatch)}
                   </li>
                 ))}
               </ol>
@@ -158,7 +173,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
               <ul key={block.id} className="flex list-disc flex-col gap-1 pl-5 text-sm leading-relaxed">
                 {block.items.map((item) => (
                   <li key={item.id} className="break-words">
-                    {renderInlines(item.inlines)}
+                    {renderInlines(item.inlines, highlightQuery, isActiveMatch)}
                   </li>
                 ))}
               </ul>
@@ -166,7 +181,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
           case "paragraph":
             return (
               <p key={block.id} className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-                {renderInlines(block.inlines)}
+                {renderInlines(block.inlines, highlightQuery, isActiveMatch)}
               </p>
             );
           default: {

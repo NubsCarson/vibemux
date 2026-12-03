@@ -1,5 +1,32 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let ghosttyXCFrameworkPath = packageDir.appendingPathComponent("Frameworks/GhosttyKit.xcframework").path
+let hasGhosttyKit = FileManager.default.fileExists(atPath: ghosttyXCFrameworkPath)
+
+var vibemuxKitDependencies: [Target.Dependency] = [
+    "VibemuxLiveActivityKit",
+    .product(name: "SwiftTerm", package: "SwiftTerm"),
+]
+var vibemuxKitLinkerSettings: [LinkerSetting] = []
+var extraTargets: [Target] = []
+
+if hasGhosttyKit {
+    vibemuxKitDependencies.append("GhosttyKit")
+    vibemuxKitLinkerSettings.append(contentsOf: [
+        .linkedFramework("Metal"),
+        .linkedFramework("QuartzCore"),
+        .linkedLibrary("c++"),
+    ])
+    extraTargets.append(
+        .binaryTarget(
+            name: "GhosttyKit",
+            path: "Frameworks/GhosttyKit.xcframework"
+        )
+    )
+}
 
 let package = Package(
     name: "VibemuxApple",
@@ -32,11 +59,9 @@ let package = Package(
         ),
         .target(
             name: "VibemuxKit",
-            dependencies: [
-                "VibemuxLiveActivityKit",
-                .product(name: "SwiftTerm", package: "SwiftTerm"),
-            ],
-            path: "Sources/VibemuxKit"
+            dependencies: vibemuxKitDependencies,
+            path: "Sources/VibemuxKit",
+            linkerSettings: vibemuxKitLinkerSettings
         ),
         .executableTarget(
             name: "VibemuxMac",
@@ -48,5 +73,5 @@ let package = Package(
             dependencies: ["VibemuxKit"],
             path: "Tests/VibemuxKitTests"
         ),
-    ]
+    ] + extraTargets
 )

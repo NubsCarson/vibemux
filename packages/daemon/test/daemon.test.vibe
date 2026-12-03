@@ -10,11 +10,13 @@ import {
   assertSafeDockerImage,
   assertSafeGitRef,
   assertSafeGitRemote,
+  buildPairingFragmentUrl,
   buildPermissionModeArgs,
   computeLocalChatsFingerprint,
   discoverLocalChats,
   listSshConfigHosts,
   parseInitLua,
+  parsePairingUrl,
   parseSshTarget,
   probeHarnesses,
   resolveBlueboxVoiceBaseUrl,
@@ -53,6 +55,7 @@ import {
   makeTempDir,
   nodeExecPath,
   rawHttpRequest,
+  readNodeSecretFromDb,
   readSseUntil,
   readTestFile,
   removeTestPath,
@@ -61,6 +64,7 @@ import {
   startMockAntigravityLsServer,
   startMockBlueboxVoiceServer,
   startMockHealthServer,
+  startMockPeerServer,
   startMockRemoteAskServer,
   startMockWebhookServer,
   utf8ToBase64,
@@ -1255,7 +1259,7 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
             overrideBaseUrl: "https://custom.vibemux.example:8443/ignored?x=1",
             interfaces: {
               utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
-              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+              en0: [{ address: "10.20.30.40", family: "IPv4", internal: false }],
             },
           }),
         )
@@ -1265,7 +1269,7 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
             interfaces: {
               lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
               docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
-              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+              en0: [{ address: "10.20.30.40", family: "IPv4", internal: false }],
               utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
             },
           }),
@@ -1273,10 +1277,10 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
         const smartTailscaleDns = try Effect.try(() =>
           resolveSmartPairingNetwork({
             port: 4390,
-            tailscaleDnsName: "nubsmac.tail123.ts.net.",
+            tailscaleDnsName: "studio-mac.tail123.ts.net.",
             interfaces: {
               utun4: [{ address: "100.88.10.5", family: "IPv4", internal: false }],
-              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+              en0: [{ address: "10.20.30.40", family: "IPv4", internal: false }],
             },
           }),
         )
@@ -1288,7 +1292,7 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
               en5: [{ address: "169.254.12.34", family: "IPv4", internal: false }],
               docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
               utun1: [{ address: "192.168.99.1", family: "IPv4", internal: false }],
-              en0: [{ address: "10.0.0.243", family: "IPv4", internal: false }],
+              en0: [{ address: "10.20.30.40", family: "IPv4", internal: false }],
             },
           }),
         )
@@ -1337,12 +1341,12 @@ describe('Hidden git turn checkpoints, per-turn diff, isolated rollback, prompt 
           assert.strictEqual(smartExplicit.baseUrl, "https://custom.vibemux.example:8443")
           assert.strictEqual(smartTailscaleIp.preferredKind, "tailscale")
           assert.strictEqual(smartTailscaleIp.baseUrl, "http://100.88.10.5:4390")
-          assert.strictEqual(smartTailscaleIp.lanIp, "10.0.0.243")
+          assert.strictEqual(smartTailscaleIp.lanIp, "10.20.30.40")
           assert.strictEqual(smartTailscaleDns.preferredKind, "tailscale")
-          assert.strictEqual(smartTailscaleDns.baseUrl, "http://nubsmac.tail123.ts.net:4390")
+          assert.strictEqual(smartTailscaleDns.baseUrl, "http://studio-mac.tail123.ts.net:4390")
           assert.strictEqual(smartLanPrimary.preferredKind, "lan")
-          assert.strictEqual(smartLanPrimary.baseUrl, "http://10.0.0.243:4390")
-          assert.strictEqual(smartLanPrimary.lanIp, "10.0.0.243")
+          assert.strictEqual(smartLanPrimary.baseUrl, "http://10.20.30.40:4390")
+          assert.strictEqual(smartLanPrimary.lanIp, "10.20.30.40")
           assert.strictEqual(smartLoopbackFallback.preferredKind, "loopback")
           assert.strictEqual(smartLoopbackFallback.baseUrl, "http://127.0.0.1:4390")
           assert.strictEqual(smartLoopbackFallback.lanIp, undefined)
@@ -3283,6 +3287,211 @@ describe('Vibe Coordinator master session, brain failover, chat handoff, discove
         assert.notStrictEqual(fpAfter, fpBefore)
       } finally {
         await running.close()
+      }
+    })
+  })
+
+  it.live("pairs peer Macs into node_secrets without leaking tokens, forwards Bearer on remote /api/ask, pings HTTP + SSH fleet concurrently, and builds read-only bootstrap scripts", () => effect {
+    const root = try Effect.try(() => makeTempDir("vibemux-wave-d-fleet-"))
+    const dataDir = joinPath(root, "data")
+    const mockSsh = joinPath(root, "mock-ssh-ping")
+    try Effect.try(() =>
+      writeExecutableScript(
+        mockSsh,
+        `#!${nodeExecPath()}
+const args = process.argv.slice(2);
+const targetIdx = args.indexOf("--");
+const host = targetIdx >= 0 ? args[targetIdx + 1] : "";
+if (host === "pi-lab") {
+  process.stdout.write("ok,claude,node,git");
+  process.exit(0);
+}
+process.stderr.write("ssh: connect to host " + host + ": Connection refused\\n");
+process.exit(255);
+`,
+      ),
+    )
+
+    try Effect.tryPromise(async () => {
+      const peer = await startMockPeerServer()
+      const deadPort = await reserveClosedLoopbackPort()
+      const running = await startDaemonServer({
+        dataDir,
+        host: "127.0.0.1",
+        port: 0,
+        sshBinary: mockSsh,
+      })
+      try {
+        const badUrlRes = await fetchHttp(`${running.url}/api/nodes/pair-peer`, {
+          method: "POST",
+          body: { pairingUrl: "ftp://not-valid.example" },
+        })
+        assert.strictEqual(badUrlRes.status, 400)
+        assert.strictEqual((badUrlRes.json as { readonly code?: string }).code, "INVALID_PAIRING_URL")
+
+        const badCodeUrl = buildPairingFragmentUrl(peer.url, "WRONG-CODE")
+        const badRedeemRes = await fetchHttp(`${running.url}/api/nodes/pair-peer`, {
+          method: "POST",
+          body: { pairingUrl: badCodeUrl, id: "mac-bad" },
+        })
+        assert.strictEqual(badRedeemRes.status, 502)
+        assert.strictEqual((badRedeemRes.json as { readonly code?: string }).code, "PEER_REDEEM_FAILED")
+
+        const deepLinkParsed = parsePairingUrl(
+          `vibemux://pair?url=${encodeURIComponent(peer.url)}&code=${encodeURIComponent(peer.expectedCode)}`,
+        )
+        assert.strictEqual(deepLinkParsed.baseUrl, peer.url)
+        assert.strictEqual(deepLinkParsed.code, peer.expectedCode)
+
+        const validPairUrl = buildPairingFragmentUrl(peer.url, peer.expectedCode)
+        const pairRes = await fetchHttp(`${running.url}/api/nodes/pair-peer`, {
+          method: "POST",
+          body: {
+            pairingUrl: validPairUrl,
+            id: "mac-peer",
+            name: "Studio Peer Mac",
+            kind: "Mac",
+          },
+        })
+        assert.strictEqual(pairRes.status, 200)
+        const pairJson = pairRes.json as {
+          readonly ok: boolean
+          readonly paired: boolean
+          readonly node: { readonly id: string; readonly name: string; readonly online: boolean; readonly hasToken?: boolean }
+        }
+        assert.strictEqual(pairJson.ok, true)
+        assert.strictEqual(pairJson.paired, true)
+        assert.strictEqual(pairJson.node.id, "mac-peer")
+        assert.strictEqual(pairJson.node.online, true)
+        assert.strictEqual(pairJson.node.hasToken, true)
+        assert.strictEqual(pairRes.text.includes(peer.issuedToken), false)
+
+        const storedSecret = readNodeSecretFromDb(dataDir, "mac-peer")
+        assert.strictEqual(storedSecret, peer.issuedToken)
+
+        const snapRes = await fetchHttp(`${running.url}/api/snapshot`)
+        assert.strictEqual(snapRes.status, 200)
+        assert.strictEqual(snapRes.text.includes(peer.issuedToken), false)
+
+        const nodesRes = await fetchHttp(`${running.url}/api/nodes`)
+        assert.strictEqual(nodesRes.status, 200)
+        assert.strictEqual(nodesRes.text.includes(peer.issuedToken), false)
+        const nodesJson = nodesRes.json as {
+          readonly ok: boolean
+          readonly nodes: readonly { readonly id: string; readonly hasToken?: boolean }[]
+        }
+        assert.strictEqual(nodesJson.ok, true)
+        assert.strictEqual(nodesJson.nodes.find((n) => n.id === "mac-peer")?.hasToken, true)
+
+        const dispatchRes = await fetchHttp(`${running.url}/api/bridge/dispatch`, {
+          method: "POST",
+          body: {
+            targetNodeId: "mac-peer",
+            targetHarness: "claude",
+            prompt: "Run peer auth check",
+            requiresApproval: false,
+          },
+        })
+        assert.strictEqual(dispatchRes.status, 201)
+        const taskId = (dispatchRes.json as { readonly task: { readonly id: string } }).task.id
+
+        await waitForCondition(async () => {
+          const checkSnap = await fetchHttp(`${running.url}/api/snapshot`)
+          const tasks = (checkSnap.json as { readonly tasks: readonly { readonly id: string; readonly status: string; readonly response: string }[] }).tasks
+          const task = tasks.find((t) => t.id === taskId)
+          return task?.status === "completed" && task.response.includes("PEER_MAC_AUTH_OK:Run peer auth check")
+        }, 5000)
+        assert.strictEqual(peer.askAuthHeaders.includes(`Bearer ${peer.issuedToken}`), true)
+
+        await fetchHttp(`${running.url}/api/nodes`, {
+          method: "POST",
+          body: { id: "pi-lab", name: "Pi Lab", kind: "RaspberryPi", endpoint: "ssh://pi-lab" },
+        })
+        await fetchHttp(`${running.url}/api/nodes`, {
+          method: "POST",
+          body: {
+            id: "dead-box",
+            name: "Dead Box",
+            kind: "LinuxVps",
+            endpoint: `http://127.0.0.1:${String(deadPort)}`,
+          },
+        })
+
+        const pingAllRes = await fetchHttp(`${running.url}/api/nodes/ping`, {
+          method: "POST",
+          body: {},
+        })
+        assert.strictEqual(pingAllRes.status, 200)
+        const pingJson = pingAllRes.json as {
+          readonly ok: boolean
+          readonly results: readonly {
+            readonly nodeId: string
+            readonly reachable: boolean
+            readonly latencyMs: number
+            readonly detectedClis: readonly string[]
+            readonly error?: string
+            readonly checkedAt: number
+          }[]
+        }
+        assert.strictEqual(pingJson.ok, true)
+        const peerPing = pingJson.results.find((r) => r.nodeId === "mac-peer")
+        const piPing = pingJson.results.find((r) => r.nodeId === "pi-lab")
+        const deadPing = pingJson.results.find((r) => r.nodeId === "dead-box")
+        assert.strictEqual(peerPing?.reachable, true)
+        assert.deepStrictEqual(peerPing?.detectedClis, ["claude", "node", "git"])
+        assert.strictEqual(peer.healthAuthHeaders.includes(`Bearer ${peer.issuedToken}`), true)
+        assert.strictEqual(piPing?.reachable, true)
+        assert.deepStrictEqual(piPing?.detectedClis, ["claude", "node", "git"])
+        assert.strictEqual(deadPing?.reachable, false)
+        assert.strictEqual(Boolean(deadPing?.error), true)
+
+        const nodesAfterPing = await fetchHttp(`${running.url}/api/nodes`)
+        const deadNodeAfter = (
+          nodesAfterPing.json as { readonly nodes: readonly { readonly id: string; readonly online: boolean }[] }
+        ).nodes.find((n) => n.id === "dead-box")
+        assert.strictEqual(deadNodeAfter?.online, false)
+
+        const pingMissing = await fetchHttp(`${running.url}/api/nodes/ping`, {
+          method: "POST",
+          body: { nodeId: "missing-node" },
+        })
+        assert.strictEqual(pingMissing.status, 404)
+
+        const piBootstrap = await fetchHttp(`${running.url}/api/nodes/bootstrap-script?host=pi-lab&kind=RaspberryPi`)
+        assert.strictEqual(piBootstrap.status, 200)
+        const piBootJson = piBootstrap.json as {
+          readonly ok: boolean
+          readonly host: string
+          readonly kind: string
+          readonly installCommand: string
+          readonly serviceFileName: string
+          readonly serviceContent: string
+          readonly notes: readonly string[]
+        }
+        assert.strictEqual(piBootJson.ok, true)
+        assert.strictEqual(piBootJson.host, "pi-lab")
+        assert.strictEqual(piBootJson.kind, "RaspberryPi")
+        assert.strictEqual(piBootJson.serviceFileName, "vibemux.service")
+        assert.strictEqual(piBootJson.serviceContent.includes("[Unit]"), true)
+        assert.strictEqual(piBootJson.installCommand.includes("pi-lab"), true)
+        assert.strictEqual(piBootJson.notes.some((n) => n.includes("ARM64")), true)
+
+        const macBootstrap = await fetchHttp(`${running.url}/api/nodes/bootstrap-script?host=studio-mac&kind=Mac`)
+        assert.strictEqual(macBootstrap.status, 200)
+        const macBootJson = macBootstrap.json as {
+          readonly serviceFileName: string
+          readonly serviceContent: string
+        }
+        assert.strictEqual(macBootJson.serviceFileName, "dev.vibemux.daemon.plist")
+        assert.strictEqual(macBootJson.serviceContent.includes("dev.vibemux.daemon"), true)
+
+        const badHostBoot = await fetchHttp(`${running.url}/api/nodes/bootstrap-script?host=bad%3Brm`)
+        assert.strictEqual(badHostBoot.status, 400)
+        const badKindBoot = await fetchHttp(`${running.url}/api/nodes/bootstrap-script?host=pi-lab&kind=Solaris`)
+        assert.strictEqual(badKindBoot.status, 400)
+      } finally {
+        await running.close()
+        await peer.close()
       }
     })
   })

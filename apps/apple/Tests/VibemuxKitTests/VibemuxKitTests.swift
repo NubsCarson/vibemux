@@ -70,7 +70,7 @@ private let sampleSnapshotJSON = #"""
     "pid": 8412,
     "port": 4390,
     "uptimeMs": 124500,
-    "dataDir": "/Users/nubs/.vibemux",
+    "dataDir": "/Users/dev/.vibemux",
     "harnesses": [
       { "id": "claude", "available": true, "path": "/opt/homebrew/bin/claude", "version": "1.0.32" },
       { "id": "codex", "available": true, "path": "/opt/homebrew/bin/codex", "version": "0.4.1" },
@@ -82,7 +82,7 @@ private let sampleSnapshotJSON = #"""
     {
       "id": "vibemux-demo",
       "name": "vibemux-demo",
-      "rootPath": "/Users/nubs/code/vibemux-demo",
+      "rootPath": "/Users/dev/code/vibemux-demo",
       "rootSessionId": "sess-root-1",
       "defaultBranch": "develop",
       "autoMerge": false,
@@ -99,7 +99,7 @@ private let sampleSnapshotJSON = #"""
       "harness": "claude",
       "permissionMode": "supervised",
       "accountId": "claude-max-1",
-      "worktreePath": "/Users/nubs/code/vibemux-demo",
+      "worktreePath": "/Users/dev/code/vibemux-demo",
       "branch": "develop",
       "status": "working",
       "oscState": "working",
@@ -123,7 +123,7 @@ private let sampleSnapshotJSON = #"""
       "harness": "codex",
       "permissionMode": "auto-edits",
       "accountId": "codex-pro-1",
-      "worktreePath": "/Users/nubs/code/vibemux-demo/.worktrees/quota-failover",
+      "worktreePath": "/Users/dev/code/vibemux-demo/.worktrees/quota-failover",
       "branch": "feat/quota-failover",
       "status": "blocked",
       "oscState": "blocked",
@@ -143,7 +143,7 @@ private let sampleSnapshotJSON = #"""
       "id": "claude-max-1",
       "provider": "anthropic",
       "label": "Claude Max",
-      "profileDir": "/Users/nubs/.claude",
+      "profileDir": "/Users/dev/.claude",
       "used5h": 840,
       "cap5h": 1000,
       "usedWeekly": 2100,
@@ -163,8 +163,8 @@ private let sampleSnapshotJSON = #"""
     {
       "id": "wt-1",
       "projectId": "vibemux-demo",
-      "repoRoot": "/Users/nubs/code/vibemux-demo",
-      "path": "/Users/nubs/code/vibemux-demo/.worktrees/quota-failover",
+      "repoRoot": "/Users/dev/code/vibemux-demo",
+      "path": "/Users/dev/code/vibemux-demo/.worktrees/quota-failover",
       "branch": "feat/quota-failover",
       "sizeMb": 148.5,
       "dirty": true,
@@ -972,7 +972,7 @@ struct VibemuxKitTests {
               "source": "antigravity",
               "title": "Refactor Liquid Glass voice UX",
               "preview": "Split dictate mic from conversational live voice.",
-              "cwd": "/Users/nubs/.gemini/antigravity/scratch/vibemux",
+              "cwd": "/Users/dev/.gemini/antigravity/scratch/vibemux",
               "projectName": "vibemux",
               "updatedAt": 1764684000000,
               "messageCount": 24,
@@ -986,7 +986,7 @@ struct VibemuxKitTests {
               "source": "claude",
               "title": "Fix Bluebox Kokoro streaming latency",
               "preview": "Benchmarked Paradee-8M at 48ms TTFB.",
-              "cwd": "/Users/nubs/.gemini/antigravity/scratch/bluebox",
+              "cwd": "/Users/dev/.gemini/antigravity/scratch/bluebox",
               "projectName": "bluebox",
               "updatedAt": 1764683500000,
               "messageCount": 14,
@@ -1033,7 +1033,7 @@ struct VibemuxKitTests {
               "source": "claude",
               "title": "Fix Bluebox Kokoro streaming latency",
               "preview": "Benchmarked Paradee-8M at 48ms TTFB.",
-              "cwd": "/Users/nubs/.gemini/antigravity/scratch/bluebox",
+              "cwd": "/Users/dev/.gemini/antigravity/scratch/bluebox",
               "projectName": "bluebox",
               "updatedAt": 1764683500000,
               "messageCount": 2,
@@ -1419,8 +1419,8 @@ struct VibemuxKitTests {
             "keybindings": { "splitVertical": "cmd+\\" },
             "hooks": [{ "event": "osc.blocked", "messageTemplate": "Needs input" }]
           },
-          "configJsonPath": "/Users/nubs/.vibemux/config.json",
-          "initLuaPath": "/Users/nubs/.vibemux/init.lua",
+          "configJsonPath": "/Users/dev/.vibemux/config.json",
+          "initLuaPath": "/Users/dev/.vibemux/init.lua",
           "initLuaPresent": true,
           "initLuaRaw": "vibemux.setup { terminal = { defaultMode = \"terminal\" } }"
         }
@@ -1561,7 +1561,7 @@ struct VibemuxKitTests {
                 "filename": "screen.png",
                 "mimeType": "image/png",
                 "bytes": 10,
-                "path": "/Users/nubs/.vibemux/attachments/sess-root-1/att-1-screen.png",
+                "path": "/Users/dev/.vibemux/attachments/sess-root-1/att-1-screen.png",
                 "url": "/api/sessions/sess-root-1/attachments/att-1",
                 "createdAt": 1764684100000
               }
@@ -1573,7 +1573,7 @@ struct VibemuxKitTests {
         let uploaded = try await client.uploadAttachment(sessionId: "sess-root-1", filename: "screen.png", mimeType: "image/png", data: pngBytes)
         #expect(uploaded.id == "att-1")
         #expect(uploaded.isImage == true)
-        #expect(uploaded.promptTag == "[Attached image: /Users/nubs/.vibemux/attachments/sess-root-1/att-1-screen.png]")
+        #expect(uploaded.promptTag == "[Attached image: /Users/dev/.vibemux/attachments/sess-root-1/att-1-screen.png]")
 
         // 2. Raw VT100 input POST /api/sessions/:id/send with mode: "raw"
         MockURLProtocol.setHandler { request in
@@ -1713,7 +1713,7 @@ struct VibemuxKitTests {
           "harness": "claude",
           "permissionMode": "supervised",
           "accountId": "claude-max-1",
-          "worktreePath": "/Users/nubs/.vibemux",
+          "worktreePath": "/Users/dev/.vibemux",
           "branch": "coordinator",
           "status": "idle",
           "oscState": "idle",
@@ -1948,7 +1948,7 @@ struct VibemuxKitTests {
                 source: .antigravity,
                 title: "Liquid Glass Voice Polish",
                 preview: "Refining waveform animation",
-                cwd: "/Users/nubs/code/vibemux",
+                cwd: "/Users/dev/code/vibemux",
                 projectName: "vibemux",
                 updatedAt: 1764684000000,
                 messageCount: 18,
@@ -1960,7 +1960,7 @@ struct VibemuxKitTests {
                 source: .claude,
                 title: "Bluebox Kokoro Streaming Fix",
                 preview: "Reduced TTFB to 48ms",
-                cwd: "/Users/nubs/code/bluebox",
+                cwd: "/Users/dev/code/bluebox",
                 projectName: "bluebox",
                 updatedAt: 1764683500000,
                 messageCount: 9,
@@ -2009,7 +2009,7 @@ struct VibemuxKitTests {
             harness: .claude,
             permissionMode: .supervised,
             accountId: "claude-max-1",
-            worktreePath: "/Users/nubs/.vibemux",
+            worktreePath: "/Users/dev/.vibemux",
             branch: "coordinator",
             status: .idle,
             oscState: .idle,
@@ -2030,5 +2030,226 @@ struct VibemuxKitTests {
         )
         #expect(filteredSessions.contains(where: { $0.id == "vibe-coordinator" }) == false)
         #expect(filteredSessions.map(\.id) == ["sess-root-1", "sess-child-codex"])
+    }
+
+    // MARK: - Wave D: Fleet Ping, Peer Pairing, Bootstrap Script, GhosttyKit Capabilities & In-Chat Search
+
+    @Test("Decodes and round-trips Wave D NodePingResponse, PairPeerResponse, and NodeBootstrapScriptResponse")
+    func waveDFleetNetworkingContracts() async throws {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://10.20.30.40:4390", bearerToken: "vbm_test_wave_d"),
+            sessionConfiguration: sessionConfig
+        )
+
+        // 1. POST /api/nodes/pair-peer
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/nodes/pair-peer")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer vbm_test_wave_d")
+            let bodyData = try #require(readRequestBody(request))
+            let obj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(obj["pairingUrl"] as? String == "vibemux://pair?url=http://10.20.30.41:4390&code=VBM-999111")
+            #expect(obj["id"] as? String == "mac-studio")
+            #expect(obj["name"] as? String == "Mac Studio M4")
+            #expect(obj["kind"] as? String == "Mac")
+
+            let body = """
+            {
+              "ok": true,
+              "paired": true,
+              "node": {
+                "id": "mac-studio",
+                "name": "Mac Studio M4",
+                "kind": "Mac",
+                "endpoint": "http://10.20.30.41:4390",
+                "online": true,
+                "capabilities": ["claude", "codex", "shell"],
+                "lastSeenAt": 1764685000000,
+                "hasToken": true
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let paired = try await client.pairPeerNode(
+            pairingUrl: "vibemux://pair?url=http://10.20.30.41:4390&code=VBM-999111",
+            id: "mac-studio",
+            name: "Mac Studio M4",
+            kind: .mac
+        )
+        #expect(paired.ok == true)
+        #expect(paired.paired == true)
+        #expect(paired.node.id == "mac-studio")
+        #expect(paired.node.kind == .mac)
+        #expect(paired.node.online == true)
+        #expect(paired.node.hasToken == true)
+
+        // 2. POST /api/nodes/ping (ping all nodes concurrently)
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/nodes/ping")
+            let body = """
+            {
+              "ok": true,
+              "results": [
+                {
+                  "nodeId": "mac-studio",
+                  "reachable": true,
+                  "latencyMs": 14,
+                  "detectedClis": ["claude", "codex", "node", "git"],
+                  "checkedAt": 1764685010000
+                },
+                {
+                  "nodeId": "pi-garage",
+                  "reachable": false,
+                  "latencyMs": 4002,
+                  "detectedClis": [],
+                  "error": "Connection timed out",
+                  "checkedAt": 1764685014002
+                }
+              ]
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let pingResponse = try await client.pingNodes()
+        #expect(pingResponse.ok == true)
+        #expect(pingResponse.results.count == 2)
+        #expect(pingResponse.results[0].nodeId == "mac-studio")
+        #expect(pingResponse.results[0].reachable == true)
+        #expect(pingResponse.results[0].formattedLatency == "14 ms")
+        #expect(pingResponse.results[0].detectedClis == ["claude", "codex", "node", "git"])
+        #expect(pingResponse.results[1].reachable == false)
+        #expect(pingResponse.results[1].error == "Connection timed out")
+
+        // 3. GET /api/nodes/bootstrap-script?host=pi-lab&kind=RaspberryPi
+        MockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/api/nodes/bootstrap-script")
+            let comps = try #require(URLComponents(url: request.url!, resolvingAgainstBaseURL: false))
+            let items = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            #expect(items["host"] == "pi-lab")
+            #expect(items["kind"] == "RaspberryPi")
+
+            let body = """
+            {
+              "ok": true,
+              "host": "pi-lab",
+              "kind": "RaspberryPi",
+              "installCommand": "ssh pi-lab 'npm install -g vibemux && vibemux daemon start'",
+              "serviceFileName": "vibemux.service",
+              "serviceContent": "[Unit]\\nDescription=Vibemux Daemon\\n[Service]\\nExecStart=vibemux daemon start",
+              "notes": ["Enable lingering with loginctl enable-linger $USER"]
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let piBootstrap = try await client.fetchNodeBootstrapScript(host: "pi-lab", kind: .raspberryPi)
+        #expect(piBootstrap.ok == true)
+        #expect(piBootstrap.host == "pi-lab")
+        #expect(piBootstrap.kind == .raspberryPi)
+        #expect(piBootstrap.serviceFileName == "vibemux.service")
+        #expect(piBootstrap.installCommand.contains("pi-lab"))
+        #expect(piBootstrap.notes.count == 1)
+
+        // 4. GET /api/nodes/bootstrap-script?host=mac-mini&kind=Mac (launchd plist)
+        MockURLProtocol.setHandler { request in
+            let comps = try #require(URLComponents(url: request.url!, resolvingAgainstBaseURL: false))
+            let items = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            #expect(items["host"] == "mac-mini")
+            #expect(items["kind"] == "Mac")
+
+            let body = """
+            {
+              "ok": true,
+              "host": "mac-mini",
+              "kind": "Mac",
+              "installCommand": "ssh mac-mini 'npm install -g vibemux'",
+              "serviceFileName": "dev.vibemux.daemon.plist",
+              "serviceContent": "<plist version=\\"1.0\\"><dict><key>Label</key><string>dev.vibemux.daemon</string></dict></plist>",
+              "notes": ["Load via launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vibemux.daemon.plist"]
+            }
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let macBootstrap = try await client.fetchNodeBootstrapScript(host: "mac-mini", kind: .mac)
+        #expect(macBootstrap.kind == .mac)
+        #expect(macBootstrap.serviceFileName == "dev.vibemux.daemon.plist")
+        #expect(macBootstrap.serviceContent.contains("dev.vibemux.daemon"))
+    }
+
+    @Test("TerminalEngineCapabilities resolves GhosttyKit Metal GPU vs SwiftTerm VT100 fallback and safe attach-pty command")
+    func terminalEngineCapabilitiesAndLaunchCommand() {
+        // Without GhosttyKit linked, all preferences cleanly fall back to SwiftTerm · VT100
+        let unlinkedAuto = TerminalEngineCapabilities(isGhosttyKitLinked: false, preference: .auto)
+        #expect(unlinkedAuto.usesGhosttyMetal == false)
+        #expect(unlinkedAuto.activeEngineLabel == "SwiftTerm · VT100")
+
+        let unlinkedMetal = TerminalEngineCapabilities(isGhosttyKitLinked: false, preference: .ghosttyMetal)
+        #expect(unlinkedMetal.usesGhosttyMetal == false)
+        #expect(unlinkedMetal.activeEngineLabel == "SwiftTerm · VT100")
+
+        // When GhosttyKit is linked, .auto and .ghosttyMetal activate Metal GPU while .swiftTerm overrides cleanly
+        let linkedAuto = TerminalEngineCapabilities(isGhosttyKitLinked: true, preference: .auto)
+        #expect(linkedAuto.usesGhosttyMetal == true)
+        #expect(linkedAuto.activeEngineLabel == "GhosttyKit · Metal GPU")
+
+        let linkedMetal = TerminalEngineCapabilities(isGhosttyKitLinked: true, preference: .ghosttyMetal)
+        #expect(linkedMetal.usesGhosttyMetal == true)
+        #expect(linkedMetal.activeEngineLabel == "GhosttyKit · Metal GPU")
+
+        let linkedSwiftTermOverride = TerminalEngineCapabilities(isGhosttyKitLinked: true, preference: .swiftTerm)
+        #expect(linkedSwiftTermOverride.usesGhosttyMetal == false)
+        #expect(linkedSwiftTermOverride.activeEngineLabel == "SwiftTerm · VT100")
+
+        // Current build state reflects compile-time linkage cleanly
+        let current = TerminalEngineCapabilities.current
+        #expect(current.isGhosttyKitLinked == TerminalEngineCapabilities.compiledWithGhosttyKit)
+
+        // Shell-safe attach-pty launch command
+        #expect(GhosttyMetalLaunchCommand.commandLine(sessionId: "sess-root-1") == "vibemux attach-pty 'sess-root-1'")
+        #expect(GhosttyMetalLaunchCommand.commandLine(sessionId: "a'b") == "vibemux attach-pty 'a'\"'\"'b'")
+    }
+
+    @Test("InChatSearchMatcher finds case-insensitive matches, wraps navigation, and formats match counters")
+    func inChatSearchMatcherLogic() {
+        let items: [(id: String, text: String)] = [
+            ("msg-0", "Running swift test on VibemuxKit"),
+            ("msg-1", "All 29 tests passed with zero warnings."),
+            ("msg-2", "Checking GhosttyKit METAL GPU bridge and Metal shader fallback"),
+            ("msg-3", "No matches in this paragraph."),
+            ("msg-4", "Final METAL verification complete."),
+        ]
+
+        // Empty/whitespace query produces zero matches
+        #expect(InChatSearchMatcher.matchItems(items, query: "").isEmpty)
+        #expect(InChatSearchMatcher.matchItems(items, query: "   ").isEmpty)
+
+        // Case-insensitive match extraction + per-item occurrence counting
+        let metalMatches = InChatSearchMatcher.matchItems(items, query: "metal")
+        #expect(metalMatches.count == 2)
+        #expect(metalMatches[0] == InChatSearchMatch(targetId: "msg-2", index: 2, occurrenceCount: 2))
+        #expect(metalMatches[1] == InChatSearchMatch(targetId: "msg-4", index: 4, occurrenceCount: 1))
+
+        // Cyclic Previous / Next stepping
+        #expect(InChatSearchMatcher.steppedIndex(current: 0, delta: 1, total: 9) == 1)
+        #expect(InChatSearchMatcher.steppedIndex(current: 8, delta: 1, total: 9) == 0)
+        #expect(InChatSearchMatcher.steppedIndex(current: 0, delta: -1, total: 9) == 8)
+        #expect(InChatSearchMatcher.steppedIndex(current: 0, delta: 1, total: 0) == 0)
+
+        // Live counter badge formatting ("2 / 9", "0 / 0")
+        #expect(InChatSearchMatcher.counterLabel(activeIndex: 1, total: 9) == "2 / 9")
+        #expect(InChatSearchMatcher.counterLabel(activeIndex: 0, total: 0) == "0 / 0")
+        #expect(InChatSearchMatcher.counterLabel(activeIndex: 15, total: 3) == "3 / 3")
     }
 }

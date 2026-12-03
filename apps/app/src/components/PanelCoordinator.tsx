@@ -1,6 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"
 import { Alert, Button, cn, focusRing } from "@repo/ui";
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useCallback, useState } from "react";
 import { type AppState } from "../../gen/app.effect.vibe";
 import {
   type ControlPlaneState,
@@ -75,8 +75,58 @@ function resolveContextSummary(state: ControlPlaneState): CoordinatorContextSumm
   };
 }
 
+interface CoordinatorStatusStripProps {
+  readonly summary: CoordinatorContextSummary;
+}
+
+function CoordinatorStatusStrip({ summary }: CoordinatorStatusStripProps) {
+  return (
+    <div
+      aria-label="Control plane status summary"
+      className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-foreground/8 bg-card/45 px-4 py-1.5 font-mono text-xs backdrop-blur-sm sm:px-6"
+    >
+      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
+        {summary.projects} repos
+      </span>
+      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
+        {summary.onlineNodes} online devices
+      </span>
+      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
+        {summary.sshHosts} SSH hosts
+      </span>
+      <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
+        {summary.discoveredChats} chats
+      </span>
+      <span
+        className={cn(
+          "rounded-full border px-2.5 py-0.5 font-medium capitalize",
+          POSTURE_CHIP_CLASSES[summary.posture],
+        )}
+      >
+        Posture: {summary.posture}
+      </span>
+    </div>
+  );
+}
+
 export function PanelCoordinator({ appState, state, store }: PanelCoordinatorProps) {
   const [viewMode, setViewMode] = useState<TerminalViewMode>("clean");
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const findShortcutRef = useCallback((node: HTMLDivElement | null) => {
+    if (!node || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setViewMode((current) => (current === "terminal" ? "clean" : current));
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   if (!state.snapshot.connected) {
     return (
@@ -115,7 +165,7 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
   const oscState = session ? normalizeOscState(session) : "idle";
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-foreground/8 bg-background/70 px-4 py-2.5 backdrop-blur-md sm:px-6">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="flex items-center gap-2">
@@ -189,6 +239,28 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
             type="button"
             variant="ghost"
             size="sm"
+            aria-label="Search coordinator transcript"
+            aria-pressed={searchOpen}
+            title="Find in coordinator transcript (⌘F)"
+            className={cn(
+              "min-h-9 whitespace-nowrap rounded-md px-2 text-xs hover:bg-foreground/8 hover:text-foreground sm:h-6 sm:min-h-0 sm:px-2.5",
+              searchOpen && "bg-foreground/10 text-foreground",
+            )}
+            onClick={() => {
+              setSearchOpen((prev) => {
+                const next = !prev;
+                if (next && viewMode === "terminal") setViewMode("clean");
+                return next;
+              });
+            }}
+          >
+            Search
+          </Button>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
             className="min-h-9 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-6 sm:min-h-0"
             disabled={!alive}
             loading={state.busyAction === `stop:${coordSessionId}`}
@@ -206,31 +278,7 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
         </div>
       </div>
 
-      <div
-        aria-label="Control plane status summary"
-        className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-foreground/8 bg-card/45 px-4 py-1.5 font-mono text-xs backdrop-blur-sm sm:px-6"
-      >
-        <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-          {summary.projects} repos
-        </span>
-        <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-          {summary.onlineNodes} online devices
-        </span>
-        <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-          {summary.sshHosts} SSH hosts
-        </span>
-        <span className="rounded-full border border-foreground/10 bg-background/60 px-2.5 py-0.5 tabular-nums text-foreground">
-          {summary.discoveredChats} chats
-        </span>
-        <span
-          className={cn(
-            "rounded-full border px-2.5 py-0.5 font-medium capitalize",
-            POSTURE_CHIP_CLASSES[summary.posture],
-          )}
-        >
-          Posture: {summary.posture}
-        </span>
-      </div>
+      <CoordinatorStatusStrip summary={summary} />
 
       {state.coordinatorError ? (
         <div className="shrink-0 border-b border-foreground/8 bg-card/50 px-4 py-2 sm:px-6">
@@ -271,6 +319,8 @@ export function PanelCoordinator({ appState, state, store }: PanelCoordinatorPro
           lineCount={lineCount}
           alive={alive}
           viewMode={viewMode}
+          searchOpen={searchOpen}
+          onCloseSearch={() => setSearchOpen(false)}
           ariaLabel="Vibe Coordinator output"
           onChangeViewMode={setViewMode}
           onBrowseHistory={store.markBrowsingHistory}

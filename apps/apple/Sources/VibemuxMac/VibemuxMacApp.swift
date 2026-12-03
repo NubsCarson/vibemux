@@ -58,6 +58,11 @@ struct VibemuxMacApp: App {
                 }
                 .keyboardShortcut("k", modifiers: .command)
 
+                Button("Find in Chat / Output…") {
+                    store.openInChatFind()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
                 Button("Toggle Diff Inspector") {
                     store.toggleDiffInspector()
                 }

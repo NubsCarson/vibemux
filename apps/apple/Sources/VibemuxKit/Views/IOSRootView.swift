@@ -1138,6 +1138,15 @@ private struct IOSSessionDetailView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         PlatformHaptics.lightImpact()
+                        store.toggleInChatFind()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(store.showInChatFind ? VibemuxTheme.amber : .primary)
+                    }
+                    .accessibilityLabel("Find in Output")
+
+                    Button {
+                        PlatformHaptics.lightImpact()
                         store.voice.toggleLiveVoice()
                     } label: {
                         Image(systemName: store.voice.isLiveVoiceActive ? "waveform.circle.fill" : "waveform")

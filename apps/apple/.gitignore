@@ -2,6 +2,8 @@
 .swiftpm/
 build/
 DerivedData/
+Frameworks/GhosttyKit.xcframework
+Frameworks/GhosttyKit.xcframework/
 .DS_Store
 *.xcuserdata
 xcuserdata/

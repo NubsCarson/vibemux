@@ -1,13 +1,90 @@
 import Foundation
 import SwiftTerm
 import SwiftUI
+#if canImport(GhosttyKit)
+import GhosttyKit
+import QuartzCore
+#endif
 #if os(macOS)
 import AppKit
 #elseif os(iOS)
 import UIKit
 #endif
 
-// MARK: - Future-Proof Terminal Surface Protocol (SwiftTerm now, libghostty drop-in ready)
+// MARK: - Terminal Engine Preference & Capabilities (GhosttyKit Metal GPU + SwiftTerm VT100 Fallback)
+
+public enum TerminalEnginePreference: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case auto
+    case ghosttyMetal
+    case swiftTerm
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "Auto"
+        case .ghosttyMetal: "Ghostty Metal"
+        case .swiftTerm: "SwiftTerm"
+        }
+    }
+}
+
+public struct TerminalEngineCapabilities: Equatable, Sendable {
+    public let isGhosttyKitLinked: Bool
+    public let preference: TerminalEnginePreference
+
+    public var usesGhosttyMetal: Bool {
+        guard isGhosttyKitLinked else { return false }
+        switch preference {
+        case .auto, .ghosttyMetal:
+            return true
+        case .swiftTerm:
+            return false
+        }
+    }
+
+    public var activeEngineLabel: String {
+        usesGhosttyMetal ? "GhosttyKit · Metal GPU" : "SwiftTerm · VT100"
+    }
+
+    public init(
+        isGhosttyKitLinked: Bool = TerminalEngineCapabilities.compiledWithGhosttyKit,
+        preference: TerminalEnginePreference = .auto
+    ) {
+        self.isGhosttyKitLinked = isGhosttyKitLinked
+        self.preference = preference
+    }
+
+    public static var compiledWithGhosttyKit: Bool {
+        #if canImport(GhosttyKit)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    public static var current: TerminalEngineCapabilities {
+        TerminalEngineCapabilities(
+            isGhosttyKitLinked: compiledWithGhosttyKit,
+            preference: .auto
+        )
+    }
+}
+
+public enum GhosttyMetalLaunchCommand {
+    /// Builds a shell-safe `vibemux attach-pty <sessionId>` command for a GhosttyKit Metal surface.
+    public static func commandLine(sessionId: String) -> String {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let escaped = shellSingleQuoted(trimmed)
+        return "vibemux attach-pty \(escaped)"
+    }
+
+    public static func shellSingleQuoted(_ raw: String) -> String {
+        "'\(raw.replacingOccurrences(of: "'", with: "'\"'\"'"))'"
+    }
+}
+
+// MARK: - Terminal Surface Protocol (GhosttyKit Metal GPU & SwiftTerm VT100)
 
 @MainActor
 public protocol TerminalSurfaceProtocol: AnyObject {
@@ -404,7 +481,462 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
 }
 #endif
 
-// MARK: - Public Cross-Platform Interactive VT100/XTerm Terminal View
+// MARK: - Real GhosttyKit Metal GPU Surface Bridge (Compiled When Frameworks/GhosttyKit.xcframework Exists)
+
+#if canImport(GhosttyKit)
+@MainActor
+private final class GhosttyRuntimeManager {
+    static let shared = GhosttyRuntimeManager()
+
+    private(set) var app: ghostty_app_t?
+    private var config: ghostty_config_t?
+    private var initialized = false
+
+    private init() {}
+
+    func ensureApp() -> ghostty_app_t? {
+        if let app { return app }
+        if !initialized {
+            _ = ghostty_init(UInt(CommandLine.argc), CommandLine.unsafeArgv)
+            initialized = true
+        }
+        guard let cfg = ghostty_config_new() else { return nil }
+        ghostty_config_load_default_files(cfg)
+        ghostty_config_finalize(cfg)
+
+        var runtimeCfg = ghostty_runtime_config_s()
+        runtimeCfg.userdata = Unmanaged.passUnretained(self).toOpaque()
+        runtimeCfg.supports_selection_clipboard = true
+        runtimeCfg.wakeup_cb = { _ in
+            DispatchQueue.main.async {
+                if let app = GhosttyRuntimeManager.shared.app {
+                    ghostty_app_tick(app)
+                }
+            }
+        }
+        runtimeCfg.action_cb = { _, _, _ in false }
+        runtimeCfg.read_clipboard_cb = { _, _, _ in }
+        runtimeCfg.confirm_read_clipboard_cb = { _, _, _, _ in }
+        runtimeCfg.write_clipboard_cb = { _, _, content, len, _ in
+            guard let content, len > 0 else { return }
+            let ptr = content.pointee.data
+            if let ptr {
+                let text = String(cString: ptr)
+                DispatchQueue.main.async {
+                    PlatformClipboard.copy(text)
+                }
+            }
+        }
+        runtimeCfg.close_surface_cb = { _, _ in }
+
+        guard let createdApp = ghostty_app_new(&runtimeCfg, cfg) else {
+            ghostty_config_free(cfg)
+            return nil
+        }
+        self.config = cfg
+        self.app = createdApp
+        return createdApp
+    }
+}
+
+@MainActor
+private final class GhosttyMetalSurfaceAdapter: TerminalSurfaceProtocol {
+    var surface: ghostty_surface_t?
+    var sessionId: String
+    var daemonBaseURL: String
+    var daemonBearerToken: String
+    var onFocusRequest: (() -> Void)?
+
+    init(sessionId: String, daemonBaseURL: String, daemonBearerToken: String) {
+        self.sessionId = sessionId
+        self.daemonBaseURL = daemonBaseURL
+        self.daemonBearerToken = daemonBearerToken
+    }
+
+    func feedTerminalText(_ text: String) {
+        // GhosttyKit spawns `vibemux attach-pty <sessionId>` directly into its own Metal PTY surface,
+        // so live stream bytes arrive natively over the attached PTY; manual writes forward via ghostty_surface_text.
+        guard !text.isEmpty, let surface else { return }
+        text.withCString { cstr in
+            ghostty_surface_text(surface, cstr, UInt(text.utf8.count))
+        }
+    }
+
+    func resetTerminalSurface() {
+        guard let surface else { return }
+        ghostty_surface_refresh(surface)
+    }
+
+    func applyTerminalTheme(colorScheme: ColorScheme, fontSize: CGFloat) {
+        guard let surface else { return }
+        let scheme: ghostty_color_scheme_e = colorScheme == .dark
+            ? GHOSTTY_COLOR_SCHEME_DARK
+            : GHOSTTY_COLOR_SCHEME_LIGHT
+        ghostty_surface_set_color_scheme(surface, scheme)
+        ghostty_surface_refresh(surface)
+    }
+
+    func focusTerminalSurface() {
+        if let surface {
+            ghostty_surface_set_focus(surface, true)
+        }
+        onFocusRequest?()
+    }
+
+    func destroySurface() {
+        if let surface {
+            ghostty_surface_free(surface)
+            self.surface = nil
+        }
+    }
+}
+
+#if os(macOS)
+private final class GhosttyMetalHostNSView: NSView {
+    var surface: ghostty_surface_t?
+    var onResizeCallback: ((Int, Int) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer = CAMetalLayer()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        if let surface { ghostty_surface_set_focus(surface, true) }
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        if let surface { ghostty_surface_set_focus(surface, false) }
+        return super.resignFirstResponder()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncSurfaceMetrics()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncSurfaceMetrics()
+    }
+
+    func syncSurfaceMetrics() {
+        guard let surface else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.contentsScale = scale
+        }
+        ghostty_surface_set_content_scale(surface, scale, scale)
+        let widthPx = max(1, UInt32((bounds.width * scale).rounded()))
+        let heightPx = max(1, UInt32((bounds.height * scale).rounded()))
+        ghostty_surface_set_size(surface, widthPx, heightPx)
+        let size = ghostty_surface_size(surface)
+        if size.columns >= 20, size.rows >= 5 {
+            onResizeCallback?(Int(size.columns), Int(size.rows))
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let surface else {
+            super.keyDown(with: event)
+            return
+        }
+        if let chars = event.characters, !chars.isEmpty {
+            chars.withCString { cstr in
+                ghostty_surface_text(surface, cstr, UInt(chars.utf8.count))
+            }
+        }
+    }
+}
+
+@MainActor
+private final class GhosttyMetalCoordinator {
+    var sessionId: String
+    var adapter: GhosttyMetalSurfaceAdapter
+    weak var hostView: GhosttyMetalHostNSView?
+
+    init(sessionId: String, daemonBaseURL: String, daemonBearerToken: String) {
+        self.sessionId = sessionId
+        self.adapter = GhosttyMetalSurfaceAdapter(
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken
+        )
+    }
+
+    func attachSurface(
+        to view: GhosttyMetalHostNSView,
+        sessionId: String,
+        daemonBaseURL: String,
+        daemonBearerToken: String,
+        colorScheme: ColorScheme,
+        fontSize: CGFloat,
+        onResize: @escaping (Int, Int) -> Void
+    ) {
+        adapter.destroySurface()
+        self.sessionId = sessionId
+        self.hostView = view
+        view.onResizeCallback = onResize
+
+        guard let app = GhosttyRuntimeManager.shared.ensureApp() else { return }
+        var cfg = ghostty_surface_config_new()
+        cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
+        cfg.platform = ghostty_platform_u(
+            macos: ghostty_platform_macos_s(
+                nsview: Unmanaged.passUnretained(view).toOpaque()
+            )
+        )
+        cfg.userdata = Unmanaged.passUnretained(adapter).toOpaque()
+        cfg.scale_factor = Double(view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        cfg.font_size = Float(fontSize)
+
+        let command = GhosttyMetalLaunchCommand.commandLine(sessionId: sessionId)
+        var envVars: [ghostty_env_var_s] = []
+        let envPairs: [(String, String)] = [
+            ("VIBEMUX_URL", daemonBaseURL),
+            ("VIBEMUX_TOKEN", daemonBearerToken),
+        ].filter { !$0.1.isEmpty }
+        var cStrings: [UnsafeMutablePointer<CChar>] = []
+        for (key, value) in envPairs {
+            if let k = strdup(key), let v = strdup(value) {
+                cStrings.append(k)
+                cStrings.append(v)
+                envVars.append(ghostty_env_var_s(key: k, value: v))
+            }
+        }
+        defer {
+            for ptr in cStrings { free(ptr) }
+        }
+
+        command.withCString { cmdCStr in
+            cfg.command = cmdCStr
+            envVars.withUnsafeMutableBufferPointer { envBuf in
+                cfg.env_vars = envBuf.baseAddress
+                cfg.env_var_count = envBuf.count
+                if let surface = ghostty_surface_new(app, &cfg) {
+                    adapter.surface = surface
+                    view.surface = surface
+                    adapter.onFocusRequest = { [weak view] in
+                        view?.window?.makeFirstResponder(view)
+                    }
+                    adapter.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
+                    view.syncSurfaceMetrics()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let surface = adapter.surface {
+            ghostty_surface_free(surface)
+        }
+    }
+}
+
+public struct GhosttyMetalTerminalView: NSViewRepresentable {
+    public let sessionId: String
+    public let daemonBaseURL: String
+    public let daemonBearerToken: String
+    public let colorScheme: ColorScheme
+    public let fontSize: CGFloat
+    public let isFocusedPane: Bool
+    public let onResize: (Int, Int) -> Void
+
+    public func makeCoordinator() -> GhosttyMetalCoordinator {
+        GhosttyMetalCoordinator(
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken
+        )
+    }
+
+    public func makeNSView(context: Context) -> GhosttyMetalHostNSView {
+        let view = GhosttyMetalHostNSView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        context.coordinator.attachSurface(
+            to: view,
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onResize: onResize
+        )
+        return view
+    }
+
+    public func updateNSView(_ nsView: GhosttyMetalHostNSView, context: Context) {
+        if context.coordinator.sessionId != sessionId {
+            context.coordinator.attachSurface(
+                to: nsView,
+                sessionId: sessionId,
+                daemonBaseURL: daemonBaseURL,
+                daemonBearerToken: daemonBearerToken,
+                colorScheme: colorScheme,
+                fontSize: fontSize,
+                onResize: onResize
+            )
+        } else {
+            context.coordinator.adapter.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
+            nsView.syncSurfaceMetrics()
+        }
+        if isFocusedPane, nsView.window?.firstResponder == nil {
+            context.coordinator.adapter.focusTerminalSurface()
+        }
+    }
+}
+#elseif os(iOS)
+private final class GhosttyMetalHostUIView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+
+    var surface: ghostty_surface_t?
+    var onResizeCallback: ((Int, Int) -> Void)?
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        syncSurfaceMetrics()
+    }
+
+    func syncSurfaceMetrics() {
+        guard let surface else { return }
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.contentsScale = scale
+        }
+        ghostty_surface_set_content_scale(surface, scale, scale)
+        let widthPx = max(1, UInt32((bounds.width * scale).rounded()))
+        let heightPx = max(1, UInt32((bounds.height * scale).rounded()))
+        ghostty_surface_set_size(surface, widthPx, heightPx)
+        let size = ghostty_surface_size(surface)
+        if size.columns >= 20, size.rows >= 5 {
+            onResizeCallback?(Int(size.columns), Int(size.rows))
+        }
+    }
+}
+
+@MainActor
+private final class GhosttyMetalIOSCoordinator {
+    var sessionId: String
+    var adapter: GhosttyMetalSurfaceAdapter
+
+    init(sessionId: String, daemonBaseURL: String, daemonBearerToken: String) {
+        self.sessionId = sessionId
+        self.adapter = GhosttyMetalSurfaceAdapter(
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken
+        )
+    }
+
+    func attachSurface(
+        to view: GhosttyMetalHostUIView,
+        sessionId: String,
+        daemonBaseURL: String,
+        daemonBearerToken: String,
+        colorScheme: ColorScheme,
+        fontSize: CGFloat,
+        onResize: @escaping (Int, Int) -> Void
+    ) {
+        adapter.destroySurface()
+        self.sessionId = sessionId
+        view.onResizeCallback = onResize
+
+        guard let app = GhosttyRuntimeManager.shared.ensureApp() else { return }
+        var cfg = ghostty_surface_config_new()
+        cfg.platform_tag = GHOSTTY_PLATFORM_IOS
+        cfg.platform = ghostty_platform_u(
+            ios: ghostty_platform_ios_s(
+                uiview: Unmanaged.passUnretained(view).toOpaque()
+            )
+        )
+        cfg.userdata = Unmanaged.passUnretained(adapter).toOpaque()
+        cfg.scale_factor = Double(view.window?.screen.scale ?? UIScreen.main.scale)
+        cfg.font_size = Float(fontSize)
+
+        let command = GhosttyMetalLaunchCommand.commandLine(sessionId: sessionId)
+        command.withCString { cmdCStr in
+            cfg.command = cmdCStr
+            if let surface = ghostty_surface_new(app, &cfg) {
+                adapter.surface = surface
+                view.surface = surface
+                adapter.onFocusRequest = { [weak view] in
+                    _ = view?.becomeFirstResponder()
+                }
+                adapter.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
+                view.syncSurfaceMetrics()
+            }
+        }
+    }
+
+    deinit {
+        if let surface = adapter.surface {
+            ghostty_surface_free(surface)
+        }
+    }
+}
+
+public struct GhosttyMetalTerminalView: UIViewRepresentable {
+    public let sessionId: String
+    public let daemonBaseURL: String
+    public let daemonBearerToken: String
+    public let colorScheme: ColorScheme
+    public let fontSize: CGFloat
+    public let isFocusedPane: Bool
+    public let onResize: (Int, Int) -> Void
+
+    public func makeCoordinator() -> GhosttyMetalIOSCoordinator {
+        GhosttyMetalIOSCoordinator(
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken
+        )
+    }
+
+    public func makeUIView(context: Context) -> GhosttyMetalHostUIView {
+        let view = GhosttyMetalHostUIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        context.coordinator.attachSurface(
+            to: view,
+            sessionId: sessionId,
+            daemonBaseURL: daemonBaseURL,
+            daemonBearerToken: daemonBearerToken,
+            colorScheme: colorScheme,
+            fontSize: fontSize,
+            onResize: onResize
+        )
+        return view
+    }
+
+    public func updateUIView(_ uiView: GhosttyMetalHostUIView, context: Context) {
+        if context.coordinator.sessionId != sessionId {
+            context.coordinator.attachSurface(
+                to: uiView,
+                sessionId: sessionId,
+                daemonBaseURL: daemonBaseURL,
+                daemonBearerToken: daemonBearerToken,
+                colorScheme: colorScheme,
+                fontSize: fontSize,
+                onResize: onResize
+            )
+        } else {
+            context.coordinator.adapter.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
+            uiView.syncSurfaceMetrics()
+        }
+    }
+}
+#endif
+#endif
+
+// MARK: - Public Cross-Platform Interactive VT100/XTerm Terminal View (GhosttyKit Metal + SwiftTerm Fallback)
 
 public struct InteractiveTerminalView: View {
     public let sessionId: String
@@ -412,6 +944,9 @@ public struct InteractiveTerminalView: View {
     public let fullText: String
     public let fontSize: CGFloat
     public let isFocusedPane: Bool
+    public let enginePreference: TerminalEnginePreference
+    public let daemonBaseURL: String
+    public let daemonBearerToken: String
     public let onSendRaw: (String) -> Void
     public let onResize: (Int, Int) -> Void
 
@@ -423,6 +958,9 @@ public struct InteractiveTerminalView: View {
         fullText: String,
         fontSize: CGFloat = 12.5,
         isFocusedPane: Bool = true,
+        enginePreference: TerminalEnginePreference = .auto,
+        daemonBaseURL: String = DaemonConnectionConfig.defaultLoopbackURL,
+        daemonBearerToken: String = "",
         onSendRaw: @escaping (String) -> Void,
         onResize: @escaping (Int, Int) -> Void
     ) {
@@ -431,22 +969,56 @@ public struct InteractiveTerminalView: View {
         self.fullText = fullText
         self.fontSize = fontSize
         self.isFocusedPane = isFocusedPane
+        self.enginePreference = enginePreference
+        self.daemonBaseURL = daemonBaseURL
+        self.daemonBearerToken = daemonBearerToken
         self.onSendRaw = onSendRaw
         self.onResize = onResize
     }
 
+    private var capabilities: TerminalEngineCapabilities {
+        TerminalEngineCapabilities(preference: enginePreference)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            SwiftTermPlatformView(
-                sessionId: sessionId,
-                bufferEpoch: bufferEpoch,
-                fullText: fullText,
-                colorScheme: colorScheme,
-                fontSize: fontSize,
-                isFocusedPane: isFocusedPane,
-                onSendRaw: onSendRaw,
-                onResize: onResize
-            )
+            Group {
+                #if canImport(GhosttyKit)
+                if capabilities.usesGhosttyMetal {
+                    GhosttyMetalTerminalView(
+                        sessionId: sessionId,
+                        daemonBaseURL: daemonBaseURL,
+                        daemonBearerToken: daemonBearerToken,
+                        colorScheme: colorScheme,
+                        fontSize: fontSize,
+                        isFocusedPane: isFocusedPane,
+                        onResize: onResize
+                    )
+                } else {
+                    SwiftTermPlatformView(
+                        sessionId: sessionId,
+                        bufferEpoch: bufferEpoch,
+                        fullText: fullText,
+                        colorScheme: colorScheme,
+                        fontSize: fontSize,
+                        isFocusedPane: isFocusedPane,
+                        onSendRaw: onSendRaw,
+                        onResize: onResize
+                    )
+                }
+                #else
+                SwiftTermPlatformView(
+                    sessionId: sessionId,
+                    bufferEpoch: bufferEpoch,
+                    fullText: fullText,
+                    colorScheme: colorScheme,
+                    fontSize: fontSize,
+                    isFocusedPane: isFocusedPane,
+                    onSendRaw: onSendRaw,
+                    onResize: onResize
+                )
+                #endif
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 colorScheme == .dark

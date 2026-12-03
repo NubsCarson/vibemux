@@ -11,6 +11,12 @@ import { scheduler } from "node:timers/promises";
 import { startDaemonServer } from "@vibemux/daemon";
 import { describe, expect, test } from "vitest";
 import { buildAuthHeaders, isLoopbackDaemonUrl, readLoopbackAdminToken } from "../src/client.ts";
+import {
+  DETACH_KEY_BYTE,
+  parseSseChunkFrames,
+  resolveAttachTerminalSize,
+  splitInputOnDetachKey,
+} from "../src/commands/attach-pty.ts";
 import { commands, runCli, type CliIo } from "../src/index.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
@@ -1298,7 +1304,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       expect(isLoopbackDaemonUrl(loopbackUrl)).toBe(true);
       expect(isLoopbackDaemonUrl(localhostUrl)).toBe(true);
       expect(isLoopbackDaemonUrl(`http://[::1]:${String(running.port)}`)).toBe(true);
-      expect(isLoopbackDaemonUrl("http://10.0.0.243:4390")).toBe(false);
+      expect(isLoopbackDaemonUrl("http://10.20.30.40:4390")).toBe(false);
       expect(isLoopbackDaemonUrl("http://100.64.0.10:4390")).toBe(false);
       expect(isLoopbackDaemonUrl("https://mac.tail123.ts.net:4390")).toBe(false);
       expect(isLoopbackDaemonUrl(nonLoopbackZeroUrl)).toBe(false);
@@ -1314,7 +1320,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       expect(buildAuthHeaders(undefined, { baseUrl: `http://[::1]:${String(running.port)}`, dataDir })).toEqual({
         authorization: `Bearer ${adminSecret}`,
       });
-      expect(buildAuthHeaders(undefined, { baseUrl: "http://10.0.0.243:4390", dataDir })).toEqual({});
+      expect(buildAuthHeaders(undefined, { baseUrl: "http://10.20.30.40:4390", dataDir })).toEqual({});
       expect(buildAuthHeaders(undefined, { baseUrl: "http://100.64.0.10:4390", dataDir })).toEqual({});
       expect(buildAuthHeaders(undefined, { baseUrl: "https://mac.tail123.ts.net:4390", dataDir })).toEqual({});
       expect(buildAuthHeaders(undefined, { baseUrl: nonLoopbackZeroUrl, dataDir })).toEqual({});
@@ -2073,6 +2079,139 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       fs.rmSync(dataDir, { recursive: true, force: true });
       fs.rmSync(fakeHome, { recursive: true, force: true });
       fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("attach-pty parsing helpers, service print, and node ping/pair-peer/bootstrap CLI commands work end-to-end", async () => {
+    const first = parseSseChunkFrames(
+      'event: chunk\ndata: {"seq":1,"text":"\\u001b[32mhello\\u001b[0m","oscState":"working","status":"working","oscMessage":""}\n\nevent: ready\ndata: {"ts":1}\n\nevent: chunk\ndata: {"seq":2,"text":"part',
+    );
+    expect(first.events).toHaveLength(1);
+    expect(first.events[0]?.text).toBe("\u001b[32mhello\u001b[0m");
+    expect(first.rest.startsWith("event: chunk")).toBe(true);
+
+    const second = parseSseChunkFrames(`${first.rest}ial","oscState":"done","status":"done","oscMessage":""}\r\n\r\n`);
+    expect(second.events).toHaveLength(1);
+    expect(second.events[0]?.text).toBe("partial");
+    expect(second.rest).toBe("");
+
+    const noDetach = splitInputOnDetachKey(Buffer.from("ls -la\r", "utf8"));
+    expect(noDetach.detached).toBe(false);
+    expect(noDetach.before.toString("utf8")).toBe("ls -la\r");
+
+    const withDetach = splitInputOnDetachKey(Buffer.from([0x61, 0x62, DETACH_KEY_BYTE, 0x63]));
+    expect(withDetach.detached).toBe(true);
+    expect(withDetach.before.toString("utf8")).toBe("ab");
+
+    const clamped = resolveAttachTerminalSize({ columns: 999, rows: 2 });
+    expect(clamped).toEqual({ cols: 400, rows: 5 });
+    expect(resolveAttachTerminalSize(undefined)).toEqual({ cols: 120, rows: 30 });
+
+    const systemdRes = await runJson<{
+      readonly target: string;
+      readonly fileName: string;
+      readonly content: string;
+    }>(["service", "print", "--systemd", "--port", "4410"]);
+    expect(systemdRes.code).toBe(0);
+    expect(systemdRes.payload.data?.target).toBe("systemd");
+    expect(systemdRes.payload.data?.fileName).toBe("vibemux.service");
+    expect(systemdRes.payload.data?.content).toContain("--port 4410");
+
+    const launchdRes = await runJson<{
+      readonly target: string;
+      readonly fileName: string;
+      readonly content: string;
+    }>(["service", "print", "--launchd"]);
+    expect(launchdRes.code).toBe(0);
+    expect(launchdRes.payload.data?.target).toBe("launchd");
+    expect(launchdRes.payload.data?.fileName).toBe("dev.vibemux.daemon.plist");
+    expect(launchdRes.payload.data?.content).toContain("dev.vibemux.daemon");
+
+    const conflictSvc = await runJson(["service", "print", "--systemd", "--launchd"]);
+    expect(conflictSvc.code).toBe(2);
+
+    const dataDir = makeTempDir("vibemux-cli-fleet-");
+    const peerToken = "vbm_cli_peer_tok_445566";
+    const peerCode = "CLI-PAIR-CODE";
+    const peerServer = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (req.method === "GET" && pathname === "/api/health") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, service: "vibemux-daemon", detectedClis: ["claude", "node"] }));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/pairing/redeem") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ token: peerToken, expiresAt: null, label: "cli-peer" }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false }));
+    });
+    await new Promise<void>((resolveReady) => peerServer.listen(0, "127.0.0.1", () => resolveReady()));
+    const peerPort = (peerServer.address() as AddressInfo).port;
+    const peerUrl = `http://127.0.0.1:${String(peerPort)}`;
+
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    try {
+      const payload = Buffer.from(JSON.stringify({ url: peerUrl, code: peerCode }), "utf8").toString("base64url");
+      const pairRes = await runJson<{
+        readonly ok: true;
+        readonly paired: true;
+        readonly node: { readonly id: string; readonly hasToken?: boolean };
+      }>([
+        "node",
+        "pair-peer",
+        `${peerUrl}/#pair=${payload}`,
+        "--id",
+        "cli-mac-peer",
+        "--name",
+        "CLI Peer Mac",
+        "--url",
+        running.url,
+      ]);
+      expect(pairRes.code).toBe(0);
+      expect(pairRes.payload.data?.paired).toBe(true);
+      expect(pairRes.payload.data?.node.id).toBe("cli-mac-peer");
+      expect(pairRes.payload.data?.node.hasToken).toBe(true);
+      expect(JSON.stringify(pairRes.payload)).not.toContain(peerToken);
+
+      const pingRes = await runJson<{
+        readonly ok: true;
+        readonly results: readonly {
+          readonly nodeId: string;
+          readonly reachable: boolean;
+          readonly detectedClis: readonly string[];
+        }[];
+      }>(["node", "ping", "cli-mac-peer", "--url", running.url]);
+      expect(pingRes.code).toBe(0);
+      expect(pingRes.payload.data?.results).toHaveLength(1);
+      expect(pingRes.payload.data?.results[0]?.reachable).toBe(true);
+      expect(pingRes.payload.data?.results[0]?.detectedClis).toEqual(["claude", "node"]);
+
+      const bootRes = await runJson<{
+        readonly ok: true;
+        readonly host: string;
+        readonly kind: string;
+        readonly serviceFileName: string;
+        readonly installCommand: string;
+      }>(["node", "bootstrap", "pi-lab", "--kind", "RaspberryPi", "--url", running.url]);
+      expect(bootRes.code).toBe(0);
+      expect(bootRes.payload.data?.host).toBe("pi-lab");
+      expect(bootRes.payload.data?.kind).toBe("RaspberryPi");
+      expect(bootRes.payload.data?.serviceFileName).toBe("vibemux.service");
+      expect(bootRes.payload.data?.installCommand).toContain("pi-lab");
+    } finally {
+      await running.close();
+      await new Promise<void>((resolveClose) => {
+        peerServer.close(() => resolveClose());
+        peerServer.closeAllConnections();
+      });
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

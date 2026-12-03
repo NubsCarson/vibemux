@@ -19,6 +19,8 @@ import {
   type DiscoveredChatFilter,
   type DiscoveredChatMessage,
   type DiscoveredChatSummary,
+  type NodeBootstrapKind,
+  type PairPeerRequest,
   type SafetyPosture,
   type StreamChunkEvent,
   VIBE_COORDINATOR_SESSION_ID,
@@ -2025,4 +2027,286 @@ it("searches Coordinator, local chats, and SSH hosts in Cmd+K and tracks paneCou
   await expect.element(page.getByRole("log", { name: "Session terminal output" })).toHaveTextContent(
     "SSH palette terminal ready",
   );
+});
+
+it("runs Ping All Nodes with latency & CLI pills, pairs a peer Mac, and opens Setup Script drawer", async () => {
+  await page.viewport(1440, 900);
+  let snapshot = makeLiveSnapshot();
+  const pairedRequests: PairPeerRequest[] = [];
+  const bootstrapRequests: { readonly host: string; readonly kind?: NodeBootstrapKind }[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchSshHosts: () =>
+      Promise.resolve([
+        {
+          alias: "pi-cluster",
+          hostname: "10.20.30.40",
+          user: "pi",
+          port: 22,
+          endpoint: "ssh://pi-cluster",
+        },
+      ]),
+    pingNodes: () => {
+      snapshot = {
+        ...snapshot,
+        nodes: snapshot.nodes.map((node) =>
+          node.id === "locked-vps" ? { ...node, online: false } : { ...node, online: true },
+        ),
+      };
+      return Promise.resolve({
+        ok: true,
+        results: [
+          {
+            nodeId: "mac-local",
+            reachable: true,
+            latencyMs: 14,
+            detectedClis: ["claude", "codex", "node", "git"],
+            checkedAt: Date.now(),
+          },
+          {
+            nodeId: "pi-home",
+            reachable: true,
+            latencyMs: 28,
+            detectedClis: ["node", "git"],
+            checkedAt: Date.now(),
+          },
+          {
+            nodeId: "locked-vps",
+            reachable: false,
+            latencyMs: 4000,
+            detectedClis: [],
+            error: "Connection refused",
+            checkedAt: Date.now(),
+          },
+        ],
+      });
+    },
+    pairPeerNode: (req) => {
+      pairedRequests.push(req);
+      const pairedNode = {
+        id: "mac-studio-peer",
+        name: req.name || "Mac Studio Peer",
+        kind: req.kind || "Mac",
+        endpoint: "http://100.64.0.77:4390",
+        online: true,
+        capabilities: ["claude", "codex"],
+        lastSeenAt: Date.now(),
+        hasToken: true,
+      };
+      snapshot = { ...snapshot, nodes: [...snapshot.nodes, pairedNode] };
+      return Promise.resolve({ ok: true, node: pairedNode, paired: true });
+    },
+    fetchNodeBootstrapScript: (host, kind) => {
+      bootstrapRequests.push({ host, ...(kind ? { kind } : {}) });
+      const resolvedKind: NodeBootstrapKind = kind ?? "LinuxVps";
+      return Promise.resolve({
+        ok: true,
+        script: {
+          host,
+          kind: resolvedKind,
+          installCommand: `ssh ${host} 'curl -fsSL https://vibemux.dev/install.sh | sh'`,
+          serviceFileName:
+            resolvedKind === "Mac" ? "dev.vibemux.daemon.plist" : "vibemux.service",
+          serviceContent:
+            resolvedKind === "Mac"
+              ? "<plist><dict><key>Label</key><string>dev.vibemux.daemon</string></dict></plist>"
+              : "[Unit]\nDescription=Vibemux Control Plane\n[Service]\nExecStart=vibemux daemon start\n",
+          notes: ["Keep daemon bound to loopback or Tailscale interface."],
+        },
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await userEvent.click(page.getByRole("button", { name: "Mesh" }));
+  await expect.element(page.getByText("MacBook Studio")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Ping All Nodes" }));
+  await expect.element(page.getByText("14 ms")).toBeVisible();
+  await expect.element(page.getByText("28 ms")).toBeVisible();
+  await expect.element(page.getByText("Reachable").first()).toBeVisible();
+  await expect.element(page.getByText("Unreachable")).toBeVisible();
+  await expect.element(page.getByText("Connection refused")).toBeVisible();
+  await expect.element(page.getByText("node", { exact: true }).first()).toBeVisible();
+  await expect.element(page.getByText("git", { exact: true }).first()).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Pair Peer Mac" }));
+  await expect.element(page.getByRole("form", { name: "Pair Peer Mac form" })).toBeVisible();
+  await userEvent.type(
+    page.getByLabelText("Peer Pairing Link"),
+    "vibemux://pair#pair=eyJ1cmwiOiJodHRwOi8vMTAwLjY0LjAuNzc6NDM5MCIsImNvZGUiOiJzdHVkaW8ifQ",
+  );
+  await userEvent.type(page.getByLabelText("Name (optional)"), "Studio Lab Mac");
+  await userEvent.click(page.getByRole("button", { name: "Pair Peer", exact: true }));
+  await expect.poll(() => pairedRequests.length).toBe(1);
+  await expect.element(page.getByText("Studio Lab Mac")).toBeVisible();
+  await expect.element(page.getByText("Paired token")).toBeVisible();
+  await expect.element(page.getByRole("form", { name: "Pair Peer Mac form" })).not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: "Setup Script for pi-cluster" }));
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await expect.element(page.getByText("vibemux.service").first()).toBeVisible();
+  await expect
+    .element(page.getByText(/ssh pi-cluster 'curl -fsSL https:\/\/vibemux\.dev\/install\.sh \| sh'/))
+    .toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Copy install command" }));
+  await expect.element(page.getByRole("button", { name: "Copied install command" })).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "macOS", exact: true }));
+  await expect.element(page.getByText("dev.vibemux.daemon.plist").first()).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Copy service unit" }));
+  await expect.element(page.getByRole("button", { name: "Copied service unit" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Done" }));
+  expect(bootstrapRequests).toEqual([
+    { host: "pi-cluster", kind: "LinuxVps" },
+    { host: "pi-cluster", kind: "Mac" },
+  ]);
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  await expect.element(page.getByRole("button", { name: "Ping All Nodes" })).toBeVisible();
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("searches, highlights, filters, and jumps across matches in PanelChats, PanelWorkspace, and PanelCoordinator", async () => {
+  await page.viewport(1440, 900);
+  const now = Date.now();
+  const base = makeLiveSnapshot();
+  const baseSession = base.sessions[0];
+  if (!baseSession) throw new Error("Missing base session");
+
+  const workspaceOutput = [
+    "Booting control plane workspace",
+    "● Bash(pnpm test)",
+    "  ⎿ latency probe: 14 ms on pi-home",
+    "Finished first check cleanly",
+    "Verified latency probe: 28 ms on mac-studio",
+    "All workspace builds green",
+  ].join("\n");
+
+  const coordSession = {
+    ...baseSession,
+    id: VIBE_COORDINATOR_SESSION_ID,
+    projectId: VIBE_COORDINATOR_SESSION_ID,
+    parentId: null,
+    rootId: VIBE_COORDINATOR_SESSION_ID,
+    branch: "coordinator",
+    recentOutput:
+      "Coordinator fleet audit started\nPeer token verified for mac-studio\nPeer token synced across fleet\n",
+  };
+
+  const chatMessages: DiscoveredChatMessage[] = Array.from({ length: 18 }, (_, idx) => ({
+    role: idx % 2 === 0 ? "user" : "assistant",
+    text:
+      idx === 1 || idx === 16
+        ? `Turn ${idx + 1}: verified **sentinel-match** inside transcript`
+        : `Turn ${idx + 1}: routine engineering discussion without target keyword.`,
+    timestamp: now - (20 - idx) * 1000,
+  }));
+
+  const chatSummary: DiscoveredChatSummary = {
+    id: "claude-search-1",
+    source: "claude",
+    title: "Fleet Search Thread",
+    preview: "verified sentinel-match",
+    projectName: "vibemux",
+    updatedAt: now - 5000,
+    messageCount: chatMessages.length,
+    resumable: true,
+    nodeId: "local",
+    deviceName: "MacBook-Pro.local",
+  };
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () =>
+      Promise.resolve({
+        ...base,
+        coordinator: {
+          sessionId: VIBE_COORDINATOR_SESSION_ID,
+          brain: "auto",
+          activeHarness: "claude",
+          availableHarnesses: ["claude", "codex"],
+        },
+        sessions: [
+          coordSession,
+          ...base.sessions.map((s) =>
+            s.id === "vibemux" ? { ...s, lineCount: 6, recentOutput: workspaceOutput } : s,
+          ),
+        ],
+      }),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchDiscoveredChats: () =>
+      Promise.resolve({
+        chats: [chatSummary],
+        counts: { antigravity: 0, claude: 1, codex: 0, total: 1 },
+        scannedAt: now,
+      }),
+    fetchDiscoveredChatDetail: () =>
+      Promise.resolve({ summary: chatSummary, messages: chatMessages, truncated: false }),
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(
+    transport,
+    'div[aria-label="Chat transcript scroll container"] { height: 220px; overflow-y: auto; }',
+  );
+
+  await userEvent.click(page.getByRole("button", { name: "Search terminal" }));
+  const wsSearchInput = page.getByLabelText("Find in Session terminal output");
+  await expect.element(wsSearchInput).toBeVisible();
+  await userEvent.type(wsSearchInput, "latency probe");
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("1 / 2");
+  await userEvent.click(page.getByRole("button", { name: "Next match" }));
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("2 / 2");
+  await userEvent.click(page.getByRole("button", { name: "Matches only" }));
+  await expect.element(page.getByText("All workspace builds green")).not.toBeInTheDocument();
+  await expect.element(page.getByText(/28 ms on mac-studio/)).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(wsSearchInput).not.toBeInTheDocument();
+  await expect.element(page.getByText("All workspace builds green")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Vibe Coordinator" }));
+  await userEvent.click(page.getByRole("button", { name: "Search coordinator transcript" }));
+  const coordSearchInput = page.getByLabelText("Find in Vibe Coordinator output");
+  await userEvent.type(coordSearchInput, "Peer token");
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("1 / 2");
+  await userEvent.click(page.getByRole("button", { name: "Matches only" }));
+  await expect.element(page.getByText("Coordinator fleet audit started")).not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("button", { name: "Close search" }));
+  await expect.element(page.getByText("Coordinator fleet audit started")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Chats" }));
+  await userEvent.click(page.getByRole("button", { name: /Fleet Search Thread/ }));
+  await expect.element(page.getByText("Turn 18: routine engineering discussion without target keyword.")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Search transcript" }));
+  const chatSearchInput = page.getByLabelText("Find in chat transcript");
+  await userEvent.type(chatSearchInput, "sentinel-match");
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("1 / 2");
+  const scroller = document.querySelector<HTMLDivElement>(
+    'div[aria-label="Chat transcript scroll container"]',
+  );
+  await expect.poll(() => scroller?.scrollTop ?? 9999).toBeLessThan(260);
+  expect(document.querySelectorAll('ol[aria-label="Chat transcript"] mark').length).toBeGreaterThanOrEqual(2);
+
+  await userEvent.click(page.getByRole("button", { name: "Next match" }));
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("2 / 2");
+  await expect.poll(() => scroller?.scrollTop ?? 0).toBeGreaterThan(200);
+  await userEvent.click(page.getByRole("button", { name: "Previous match" }));
+  await expect.element(page.getByRole("status", { name: "Search match count" })).toHaveTextContent("1 / 2");
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await userEvent.click(page.getByRole("button", { name: "Clear search" }));
+  await expect.element(chatSearchInput).toHaveValue("");
+  await userEvent.click(page.getByRole("button", { name: "Close search" }));
+  await expect.element(chatSearchInput).not.toBeInTheDocument();
 });

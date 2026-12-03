@@ -22,6 +22,11 @@ import {
   type DiscoveredChatResumeOutcome,
   type DiscoveredChatSource,
   type DiscoveredChatsResult,
+  type NodeBootstrapKind,
+  type NodeBootstrapScriptOutcome,
+  type NodePingOutcome,
+  type PairPeerOutcome,
+  type PairPeerRequest,
   type PairingCreateOutcome,
   type PairingRedeemOutcome,
   type PermissionMode,
@@ -52,6 +57,9 @@ import {
   parseDiscoveredChatHandoff,
   parseDiscoveredChatResume,
   parseDiscoveredChats,
+  parseNodeBootstrapScript,
+  parseNodePingResponse,
+  parsePairPeerResponse,
   parsePairingCreate,
   parsePairingRedeem,
   parsePostureResponse,
@@ -960,6 +968,109 @@ async function sendCoordinatorHttp(
   }
 }
 
+async function pairPeerNodeHttp(
+  auth: HttpAuthContext,
+  request: PairPeerRequest,
+): Promise<PairPeerOutcome> {
+  const pairingUrl = request.pairingUrl.trim();
+  if (!pairingUrl) return { ok: false, code: "INVALID_PAIRING_URL", error: "Pairing URL is required" };
+  try {
+    const id = request.id?.trim();
+    const name = request.name?.trim();
+    const response = await fetch("/api/nodes/pair-peer", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({
+        pairingUrl,
+        ...(id ? { id } : {}),
+        ...(name ? { name } : {}),
+        ...(request.kind ? { kind: request.kind } : {}),
+      }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parsePairPeerResponse(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function pingNodesHttp(
+  auth: HttpAuthContext,
+  nodeId?: string,
+): Promise<NodePingOutcome> {
+  try {
+    const trimmed = nodeId?.trim();
+    const response = await fetch("/api/nodes/ping", {
+      method: "POST",
+      headers: auth.buildHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify(trimmed ? { nodeId: trimmed } : {}),
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseNodePingResponse(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
+async function fetchNodeBootstrapScriptHttp(
+  auth: HttpAuthContext,
+  host: string,
+  kind?: NodeBootstrapKind,
+): Promise<NodeBootstrapScriptOutcome> {
+  const trimmedHost = host.trim();
+  if (!trimmedHost) return { ok: false, code: "INVALID_HOST", error: "Host alias is required" };
+  const params = new URLSearchParams();
+  params.set("host", trimmedHost);
+  if (kind) params.set("kind", kind);
+  try {
+    const response = await fetch(`/api/nodes/bootstrap-script?${params.toString()}`, {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) {
+      auth.clearAuthToken();
+      return { ok: false, status: response.status, error: AUTH_REQUIRED_REASON };
+    }
+    const parsed = await readJsonSafely(response);
+    if (!parsed.isJson) {
+      return {
+        ok: false,
+        offline: response.status >= 500,
+        status: response.status,
+        error: DEFAULT_OFFLINE_REASON,
+      };
+    }
+    return parseNodeBootstrapScript(parsed.data, response.ok, response.status);
+  } catch {
+    return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
+  }
+}
+
 export function createHttpTransport(): ControlPlaneTransport {
   let authToken: string | null = readStoredToken();
 
@@ -999,6 +1110,9 @@ export function createHttpTransport(): ControlPlaneTransport {
     sendCoordinator: (request) => sendCoordinatorHttp(auth, request),
     fetchSshHosts: () => fetchSshHostsHttp(auth),
     openSshSession: (request) => openSshSessionHttp(auth, request),
+    pairPeerNode: (request) => pairPeerNodeHttp(auth, request),
+    pingNodes: (nodeId) => pingNodesHttp(auth, nodeId),
+    fetchNodeBootstrapScript: (host, kind) => fetchNodeBootstrapScriptHttp(auth, host, kind),
     fetchPosture: () => fetchPostureHttp(auth),
     updatePosture: (posture) => updatePostureHttp(auth, posture),
     fetchConfig: () => fetchConfigHttp(auth),

@@ -7,7 +7,10 @@ import {
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
   type McpAttachmentRecord,
+  type NodeBootstrapScriptResponse,
+  type NodePingResponse,
   type NodeRecord,
+  type PairPeerResponse,
   type PairingCreateResult,
   type ProjectRecord,
   type SessionRecord,
@@ -235,9 +238,9 @@ export const askCommand = defineCommand({
 
 export const nodeCommand = defineCommand({
   name: "node",
-  summary: "Manage mesh nodes, SSH hosts, capability policies, and approve or reject gated cross-machine tasks",
+  summary: "Manage mesh nodes, peer pairing, live health pings, setup scripts, SSH hosts, policies, and approvals",
   usage:
-    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
+    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind <kind>] | ping [nodeId] | bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
   flags: {
     id: { kind: "string", description: "Unique mesh node ID" },
     name: { kind: "string", description: "Human-readable node label" },
@@ -290,6 +293,87 @@ export const nodeCommand = defineCommand({
           ok: true,
           data: response,
           lines: [`Registered node ${n.id} (${n.name}, ${n.kind}) endpoint=${n.endpoint || "-"}${capsNote}`],
+        };
+      }
+      if (subcommand === "pair-peer") {
+        const pairingUrl = positionals[1]?.trim() ?? "";
+        if (pairingUrl.length === 0) {
+          return {
+            ok: false,
+            message:
+              "Usage: pnpm cli node pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--json]",
+            exitCode: 2,
+          };
+        }
+        const response = await daemonRequest<PairPeerResponse>("POST", "/api/nodes/pair-peer", {
+          baseUrl,
+          body: {
+            pairingUrl,
+            ...(flags.id ? { id: flags.id } : {}),
+            ...(flags.name ? { name: flags.name } : {}),
+            ...(flags.kind ? { kind: flags.kind } : {}),
+          },
+        });
+        const n = response.node;
+        return {
+          ok: true,
+          data: response,
+          lines: [
+            `Paired peer node ${n.id} (${n.name}, ${n.kind}) endpoint=${n.endpoint} hasToken=${String(Boolean(n.hasToken))}`,
+          ],
+        };
+      }
+      if (subcommand === "ping") {
+        const nodeId = positionals[1]?.trim();
+        const response = await daemonRequest<NodePingResponse>("POST", "/api/nodes/ping", {
+          baseUrl,
+          body: nodeId && nodeId.length > 0 ? { nodeId } : {},
+        });
+        const lines =
+          response.results.length === 0
+            ? ["No mesh nodes registered."]
+            : response.results.map((item) => {
+                const clis = item.detectedClis.length > 0 ? `  clis=[${item.detectedClis.join(",")}]` : "";
+                const err = item.error ? `  error="${item.error}"` : "";
+                return `ping ${item.nodeId}  reachable=${String(item.reachable)}  latency=${String(item.latencyMs)}ms${clis}${err}`;
+              });
+        return {
+          ok: true,
+          data: response,
+          lines,
+        };
+      }
+      if (subcommand === "bootstrap") {
+        const host = positionals[1]?.trim() ?? "";
+        if (host.length === 0) {
+          return {
+            ok: false,
+            message: "Usage: pnpm cli node bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] [--json]",
+            exitCode: 2,
+          };
+        }
+        const query = new URLSearchParams({ host });
+        if (flags.kind) {
+          query.set("kind", flags.kind);
+        }
+        const response = await daemonRequest<NodeBootstrapScriptResponse>(
+          "GET",
+          `/api/nodes/bootstrap-script?${query.toString()}`,
+          { baseUrl },
+        );
+        const lines = [
+          `# Bootstrap preview for ${response.host} (${response.kind})`,
+          `install: ${response.installCommand}`,
+          `unit:    ${response.serviceFileName}`,
+          "",
+          ...response.serviceContent.split("\n"),
+          "",
+          ...response.notes.map((note) => `- ${note}`),
+        ];
+        return {
+          ok: true,
+          data: response,
+          lines,
         };
       }
       if (subcommand === "policy") {
@@ -397,7 +481,7 @@ export const nodeCommand = defineCommand({
       }
       return {
         ok: false,
-        message: `Unknown node subcommand "${subcommand}". Expected add, policy, ls, ssh-hosts, ssh, approve, or reject.`,
+        message: `Unknown node subcommand "${subcommand}". Expected add, pair-peer, ping, bootstrap, policy, ls, ssh-hosts, ssh, approve, or reject.`,
         exitCode: 2,
       };
     } catch (error: unknown) {

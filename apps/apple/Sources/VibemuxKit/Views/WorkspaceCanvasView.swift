@@ -97,6 +97,8 @@ public struct WorkspaceCanvasView: View {
     @State private var autoFollow = true
     @State private var dictatePulse = false
     @State private var isDropTargeted = false
+    @State private var findQuery = ""
+    @State private var activeMatchIndex = 0
     #if os(iOS)
     @State private var selectedPhotoItem: PhotosPickerItem?
     #endif
@@ -188,6 +190,7 @@ public struct WorkspaceCanvasView: View {
         )
         .onChange(of: resolvedSession?.id) { _, _ in
             selectedRoute = .direct
+            activeMatchIndex = 0
             if isActivePane {
                 store.voice.activeRoute = .direct
             }
@@ -197,6 +200,12 @@ public struct WorkspaceCanvasView: View {
                 composerFocused = true
             }
             #endif
+        }
+        .onChange(of: findQuery) { _, _ in
+            activeMatchIndex = 0
+        }
+        .onChange(of: resolvedTerminalMode) { _, _ in
+            activeMatchIndex = 0
         }
         .onChange(of: selectedRoute) { _, newRoute in
             if isActivePane {
@@ -357,10 +366,73 @@ public struct WorkspaceCanvasView: View {
         let voiceOverlayClearance: CGFloat = 0
         #endif
         let composerClearance: CGFloat = baseClearance + voiceOverlayClearance
+        let palette = AnsiTerminalPalette.palette(for: colorScheme)
+        let isFindVisible = isActivePane && store.showInChatFind
+        let cleanItems = resolvedTerminalMode == .clean
+            ? AnsiParser.parseCleanItems(rawText, palette: palette, fontSize: 13)
+            : []
+        let rawLines = resolvedTerminalMode != .clean
+            ? AnsiParser.parseLines(rawText, palette: palette, fontSize: 12)
+            : []
+        let findMatches = computeFindMatches(
+            mode: resolvedTerminalMode,
+            cleanItems: cleanItems,
+            rawLines: rawLines
+        )
+        let activeMatchTargetId: String? = {
+            guard isFindVisible, !findMatches.isEmpty else { return nil }
+            let clamped = min(max(activeMatchIndex, 0), findMatches.count - 1)
+            return findMatches[clamped].targetId
+        }()
+        let matchedTargetIds = isFindVisible ? Set(findMatches.map(\.targetId)) : Set<String>()
 
         return VStack(spacing: 0) {
             if session.isCoordinator {
                 coordinatorHeaderStrip(status: status)
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            }
+
+            if isFindVisible {
+                InChatFindBarView(
+                    query: $findQuery,
+                    focusTrigger: store.inChatFindFocusTrigger,
+                    activeMatchIndex: activeMatchIndex,
+                    totalMatches: findMatches.count,
+                    placeholder: resolvedTerminalMode == .terminal
+                        ? "Find in session output (jumps to Raw)…"
+                        : "Find in session output…",
+                    onPrevious: {
+                        guard !findMatches.isEmpty else { return }
+                        if resolvedTerminalMode == .terminal {
+                            updateTerminalMode(.raw)
+                        }
+                        activeMatchIndex = InChatSearchMatcher.steppedIndex(
+                            current: activeMatchIndex,
+                            delta: -1,
+                            total: findMatches.count
+                        )
+                    },
+                    onNext: {
+                        guard !findMatches.isEmpty else { return }
+                        if resolvedTerminalMode == .terminal {
+                            updateTerminalMode(.raw)
+                        }
+                        activeMatchIndex = InChatSearchMatcher.steppedIndex(
+                            current: activeMatchIndex,
+                            delta: 1,
+                            total: findMatches.count
+                        )
+                    },
+                    onDismiss: {
+                        findQuery = ""
+                        activeMatchIndex = 0
+                        store.closeInChatFind()
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(VibemuxTheme.elevatedSurface(for: colorScheme).opacity(0.55))
+                .transition(.move(edge: .top).combined(with: .opacity))
                 Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
             }
 
@@ -372,6 +444,9 @@ public struct WorkspaceCanvasView: View {
                         fullText: rawText,
                         fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
                         isFocusedPane: isActivePane,
+                        enginePreference: store.terminalEnginePreference,
+                        daemonBaseURL: store.config.baseURL,
+                        daemonBearerToken: store.config.bearerToken,
                         onSendRaw: { raw in
                             store.sendRawInput(sessionId: session.id, text: raw)
                         },
@@ -396,6 +471,10 @@ public struct WorkspaceCanvasView: View {
                     outputStreamView(
                         session: session,
                         rawText: rawText,
+                        cleanItems: cleanItems,
+                        rawLines: rawLines,
+                        matchedTargetIds: matchedTargetIds,
+                        activeMatchTargetId: activeMatchTargetId,
                         composerClearance: composerClearance
                     )
                     .overlay(alignment: .top) {
@@ -435,6 +514,7 @@ public struct WorkspaceCanvasView: View {
                 }
             }
         }
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isFindVisible)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: status)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: oscState)
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: store.voice.isLiveVoiceActive)
@@ -651,12 +731,43 @@ public struct WorkspaceCanvasView: View {
 
     // MARK: - Clean vs Raw Stream View
 
+    private func computeFindMatches(
+        mode: TerminalRenderMode,
+        cleanItems: [AnsiCleanItem],
+        rawLines: [AnsiTerminalLine]
+    ) -> [InChatSearchMatch] {
+        guard !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+        if mode == .clean {
+            let entries: [(id: String, text: String)] = cleanItems.map { item in
+                switch item {
+                case .block(let block):
+                    return (item.id, block.lines.map(\.plainText).joined(separator: "\n"))
+                case .card(let card):
+                    var parts: [String] = [card.title]
+                    if let badge = card.badge { parts.append(badge) }
+                    if let subtitle = card.subtitle { parts.append(subtitle) }
+                    parts.append(contentsOf: card.lines.map(\.plainText))
+                    return (item.id, parts.joined(separator: "\n"))
+                }
+            }
+            return InChatSearchMatcher.matchItems(entries, query: findQuery)
+        } else {
+            let entries = rawLines.map { ("raw-\($0.id)", $0.plainText) }
+            return InChatSearchMatcher.matchItems(entries, query: findQuery)
+        }
+    }
+
     private func outputStreamView(
         session: SessionRecord,
         rawText: String,
+        cleanItems: [AnsiCleanItem],
+        rawLines: [AnsiTerminalLine],
+        matchedTargetIds: Set<String>,
+        activeMatchTargetId: String?,
         composerClearance: CGFloat
     ) -> some View {
-        let palette = AnsiTerminalPalette.palette(for: colorScheme)
         let isFloatingBadgeVisible = {
             let st = store.effectiveStatus(for: session)
             let osc = store.effectiveOscState(for: session)
@@ -673,14 +784,17 @@ public struct WorkspaceCanvasView: View {
                             cleanBlocksCanvas(
                                 session: session,
                                 rawText: rawText,
-                                palette: palette,
+                                items: cleanItems,
+                                matchedTargetIds: matchedTargetIds,
+                                activeMatchTargetId: activeMatchTargetId,
                                 topClearance: topClearance,
                                 composerClearance: composerClearance
                             )
                         case .raw, .terminal:
                             rawLinesCanvas(
-                                rawText: rawText,
-                                palette: palette,
+                                lines: rawLines,
+                                matchedTargetIds: matchedTargetIds,
+                                activeMatchTargetId: activeMatchTargetId,
                                 topClearance: topClearance,
                                 composerClearance: composerClearance
                             )
@@ -714,12 +828,29 @@ public struct WorkspaceCanvasView: View {
                     proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
                 }
                 .onChange(of: resolvedTerminalMode) { _, _ in
-                    autoFollow = true
-                    proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
+                    if let targetId = activeMatchTargetId {
+                        autoFollow = false
+                        proxy.scrollTo(targetId, anchor: .center)
+                    } else {
+                        autoFollow = true
+                        proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
+                    }
+                }
+                .onChange(of: activeMatchTargetId) { _, targetId in
+                    guard let targetId else { return }
+                    autoFollow = false
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        proxy.scrollTo(targetId, anchor: .center)
+                    }
                 }
                 .onAppear {
-                    autoFollow = true
-                    proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
+                    if let targetId = activeMatchTargetId {
+                        autoFollow = false
+                        proxy.scrollTo(targetId, anchor: .center)
+                    } else {
+                        autoFollow = true
+                        proxy.scrollTo("__terminal_bottom__", anchor: .bottom)
+                    }
                 }
 
                 if !autoFollow && !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -764,13 +895,13 @@ public struct WorkspaceCanvasView: View {
     private func cleanBlocksCanvas(
         session: SessionRecord,
         rawText: String,
-        palette: AnsiTerminalPalette,
+        items: [AnsiCleanItem],
+        matchedTargetIds: Set<String>,
+        activeMatchTargetId: String?,
         topClearance: CGFloat,
         composerClearance: CGFloat
     ) -> some View {
-        let items = AnsiParser.parseCleanItems(rawText, palette: palette, fontSize: 13)
-
-        return LazyVStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             if items.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(
@@ -800,13 +931,35 @@ public struct WorkspaceCanvasView: View {
                 .padding(.top, 28)
             } else {
                 ForEach(items) { item in
+                    let isMatch = matchedTargetIds.contains(item.id)
+                    let isActive = activeMatchTargetId == item.id
                     switch item {
                     case .block(let block):
                         cleanBlockRow(block)
+                            .padding(isMatch ? 6 : 0)
+                            .background(
+                                isMatch
+                                    ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(VibemuxTheme.amber.opacity(isActive ? 0.16 : 0.08))
+                                    : nil
+                            )
+                            .overlay(
+                                isMatch
+                                    ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(
+                                            VibemuxTheme.amber.opacity(isActive ? 0.85 : 0.38),
+                                            lineWidth: isActive ? 1.5 : 1
+                                        )
+                                    : nil
+                            )
                             .id(item.id)
                     case .card(let card):
-                        CleanCollapsibleCardView(card: card)
-                            .id(item.id)
+                        CleanCollapsibleCardView(
+                            card: card,
+                            isSearchMatch: isMatch,
+                            isActiveSearchMatch: isActive
+                        )
+                        .id(item.id)
                     }
                 }
             }
@@ -882,14 +1035,13 @@ public struct WorkspaceCanvasView: View {
     // MARK: - Raw Mode (Full Faithful Line-Numbered ANSI Stream)
 
     private func rawLinesCanvas(
-        rawText: String,
-        palette: AnsiTerminalPalette,
+        lines: [AnsiTerminalLine],
+        matchedTargetIds: Set<String>,
+        activeMatchTargetId: String?,
         topClearance: CGFloat,
         composerClearance: CGFloat
     ) -> some View {
-        let lines = AnsiParser.parseLines(rawText, palette: palette, fontSize: 12)
-
-        return LazyVStack(alignment: .leading, spacing: 3) {
+        LazyVStack(alignment: .leading, spacing: 3) {
             if lines.isEmpty {
                 Text("Waiting for raw PTY stream…")
                     .font(.system(size: 12, design: .monospaced))
@@ -898,10 +1050,13 @@ public struct WorkspaceCanvasView: View {
                     .padding(.horizontal, 20)
             } else {
                 ForEach(lines) { line in
+                    let rowId = "raw-\(line.id)"
+                    let isMatch = matchedTargetIds.contains(rowId)
+                    let isActive = activeMatchTargetId == rowId
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text("\(line.lineNumber)")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary.opacity(0.35))
+                            .foregroundStyle(isActive ? VibemuxTheme.amber : .secondary.opacity(0.35))
                             .frame(width: 36, alignment: .trailing)
                             .accessibilityHidden(true)
 
@@ -911,7 +1066,20 @@ public struct WorkspaceCanvasView: View {
                             .textSelection(.enabled)
                     }
                     .padding(.horizontal, 16)
-                    .id("raw-\(line.id)")
+                    .padding(.vertical, isMatch ? 2 : 0)
+                    .background(
+                        isMatch
+                            ? VibemuxTheme.amber.opacity(isActive ? 0.22 : 0.10)
+                            : Color.clear
+                    )
+                    .overlay(alignment: .leading) {
+                        if isActive {
+                            Rectangle()
+                                .fill(VibemuxTheme.amber)
+                                .frame(width: 3)
+                        }
+                    }
+                    .id(rowId)
                 }
             }
 
@@ -1833,12 +2001,20 @@ public struct WorkspaceCanvasView: View {
 
 public struct CleanCollapsibleCardView: View {
     public let card: AnsiCleanCard
+    public let isSearchMatch: Bool
+    public let isActiveSearchMatch: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var isExpanded: Bool
 
-    public init(card: AnsiCleanCard) {
+    public init(
+        card: AnsiCleanCard,
+        isSearchMatch: Bool = false,
+        isActiveSearchMatch: Bool = false
+    ) {
         self.card = card
-        _isExpanded = State(initialValue: card.defaultExpanded)
+        self.isSearchMatch = isSearchMatch
+        self.isActiveSearchMatch = isActiveSearchMatch
+        _isExpanded = State(initialValue: card.defaultExpanded || isActiveSearchMatch)
     }
 
     private var accentColor: Color {
@@ -1928,18 +2104,31 @@ public struct CleanCollapsibleCardView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(VibemuxTheme.subtleFill(for: colorScheme))
+                .fill(
+                    isActiveSearchMatch
+                        ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.16 : 0.14)
+                        : VibemuxTheme.subtleFill(for: colorScheme)
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    isExpanded
-                        ? accentColor.opacity(colorScheme == .dark ? 0.28 : 0.24)
-                        : VibemuxTheme.hairline(for: colorScheme),
-                    lineWidth: 0.75
+                    isActiveSearchMatch
+                        ? VibemuxTheme.amber.opacity(0.85)
+                        : (isSearchMatch
+                            ? VibemuxTheme.amber.opacity(0.42)
+                            : (isExpanded
+                                ? accentColor.opacity(colorScheme == .dark ? 0.28 : 0.24)
+                                : VibemuxTheme.hairline(for: colorScheme))),
+                    lineWidth: isActiveSearchMatch ? 1.5 : (isSearchMatch ? 1.1 : 0.75)
                 )
                 .allowsHitTesting(false)
         )
+        .onChange(of: isActiveSearchMatch) { _, active in
+            if active && !isExpanded {
+                isExpanded = true
+            }
+        }
     }
 }
 

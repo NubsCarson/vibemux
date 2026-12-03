@@ -86,6 +86,7 @@ vibemux daemon start [--port 4390] [--host 127.0.0.1] [--data-dir ~/.vibemux] [-
 vibemux daemon status [--url <url>] --json
 vibemux daemon health [--url <url>] --json
 vibemux daemon stop [--data-dir ~/.vibemux] --json
+vibemux service print [--systemd|--launchd] [--host 127.0.0.1] [--port 4390] --json
 ```
 
 ### Projects, Sessions, `run --wait`, `send`, `send-key`, `capture`, `wait` & `search`
@@ -118,6 +119,9 @@ vibemux send <sessionId> "q" --mode raw --json
 
 # Upload an image/PDF/text attachment (<=12 MB) into a session for prompt context
 vibemux attach <sessionId> /path/to/screenshot.png [--mime image/png] [--filename shot.png] --json
+
+# Attach an interactive raw TTY (Ghostty, iTerm2, macOS/Linux/Windows terminal; Ctrl-] detaches cleanly)
+vibemux attach-pty <sessionId> [--url http://127.0.0.1:4390] [--token <tok>]
 
 # Send raw terminal control or navigation keys:
 # Enter | Escape | Tab | C-c | C-d | C-z | Up | Down | Left | Right | Backspace | Space
@@ -185,15 +189,18 @@ vibemux worktree prune <worktreeId> --json   # 409 MACHINE_REJECTED if dirty/unm
 
 ### Any-Agent-Through-Any-Agent Mesh, Approvals, Pairing, MCP & Skill
 ```bash
-# Mesh nodes, ~/.ssh/config discovery, interactive SSH PTYs & capability policies (deny-by-default 403 CAPABILITY_DENIED; --capabilities '*' resets unrestricted)
+# Mesh nodes, multi-Mac peer pairing (stores peer token in node_secrets; never returned in snapshots), live health ping, read-only Pi/VPS/Mac bootstrap scripts, ~/.ssh/config discovery, interactive SSH PTYs & capability policies (deny-by-default 403 CAPABILITY_DENIED; --capabilities '*' resets unrestricted)
 vibemux node add --id win-gpu --name "Windows GPU" --kind WindowsGpu \
   --endpoint https://win-gpu.tailnet.ts.net:4390 --capabilities claude,codex --json
-vibemux node add --id elizavps --name "Eliza VPS" --kind LinuxVps \
-  --endpoint ssh://elizavps --capabilities shell,claude --json
+vibemux node add --id vps-box --name "Linux VPS" --kind LinuxVps \
+  --endpoint ssh://vps-box --capabilities shell,claude --json
+vibemux node pair-peer "http://100.64.0.12:4390/#pair=<b64url>" [--id mac-studio] [--name "Mac Studio"] [--kind Mac] --json
+vibemux node ping [nodeId] --json
+vibemux node bootstrap pi-lab --kind RaspberryPi --json
 vibemux node policy win-gpu --online true --capabilities claude,codex --json
 vibemux node ls --json
 vibemux node ssh-hosts --json
-vibemux node ssh elizavps [--project <id>] [--command "uname -a"] --json
+vibemux node ssh vps-box [--project <id>] [--command "uname -a"] --json
 
 # Cross-agent / cross-machine dispatch (also supports @<nodeId>:<harness> e.g. @macbook-pro:claude in session send)
 vibemux ask "Audit auth middleware" --target codex --project myapp --json
@@ -287,6 +294,6 @@ Feature query `\x1b]7501;?\x1b\\` (or BEL `\x07`) receives `\x1b]7501;ok\x1b\\` 
 - **Pinned Vibe Coordinator Master Session:** `GET /api/coordinator`, `PUT /api/coordinator/brain` (`{ brain: "auto" | "claude" | "codex" }`, emits `coordinator.update` SSE), `POST /api/coordinator/send` (`{ text, mode?: "steer" | "queue" | "raw" }`)
 - **Real Local Chats Discovery, Live Tailing, Resume & Handoff:** `GET /api/chats/discovered?limit=40&source=all|antigravity|claude|codex`, `GET /api/chats/discovered/:source/:id`, `POST /api/chats/discovered/:source/:id/resume`, `POST /api/chats/discovered/:source/:id/handoff`
 - **Sessions & Attachments:** `POST /api/projects`, `POST /api/sessions`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff,attachments}`, `POST /api/sessions/:id/attachments` (raw `image/png|image/jpeg|image/webp|image/gif|application/pdf|text/plain` ≤12 MB or JSON `{ filename?, mimeType, dataBase64 }` ≤16 MB), `GET /api/sessions/:id/attachments/:attachmentId` (`nosniff`, `private, no-store`), `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback}` (`send` supports `mode: "raw"` direct VT100 stdin; `resize` clamps `20..400` × `5..200` and returns `{ ok, cols, rows }`), `POST /api/sessions/:id/queue/:queueId/steer`, `DELETE /api/sessions/:id/queue/:queueId`
-- **Devices, SSH & Mesh Dispatch (with Bonjour `_vibemux._tcp` LAN discovery on non-loopback macOS listeners):** `GET /api/devices/ssh-hosts`, `POST /api/devices/ssh-session`, `POST /api/ask`, `POST /api/nodes`, `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`
+- **Devices, Multi-Mac / Pi / VPS Fleet & Mesh Dispatch (with Bonjour `_vibemux._tcp` LAN discovery on non-loopback macOS listeners):** `GET /api/devices/ssh-hosts`, `POST /api/devices/ssh-session`, `POST /api/ask`, `GET /api/nodes`, `POST /api/nodes`, `POST /api/nodes/pair-peer` (redeems peer pairing URL, stores Bearer token in SQLite `node_secrets`, exposes only optional `hasToken: true`), `POST /api/nodes/ping` (concurrent bounded health & remote CLI probe updating node `online`/`lastSeenAt`), `GET /api/nodes/bootstrap-script?host=<alias>&kind=<LinuxVps|RaspberryPi|Mac>` (read-only systemd/launchd setup preview), `POST /api/nodes/:id/policy`, `POST /api/bridge/dispatch`, `POST /api/bridge/tasks/:id/{approve,reject}`
 - **Quotas, Worktrees, Pairing & MCP Attachments:** `POST /api/accounts`, `POST /api/accounts/policy`, `POST /api/accounts/:id/{rate-limit,usage}`, `POST /api/worktrees`, `POST /api/worktrees/scan`, `POST /api/worktrees/:id/{verify,merge,backup,prune}`, `POST /api/pair/{create,redeem}`, `POST /api/mcp/attachments`
 - **Bluebox Voice Relay (Authenticated, Loopback-Only Bluebox, Airgap-Protected):** `GET /api/voice/health` (`200` graceful degradation when offline; `403 BLUEBOX_LOOPBACK_ONLY` on non-loopback target), `GET /api/voice/voices`, `POST /api/voice/speak` (`audio/wav` + `X-Vibemux-Voice-{Engine,Id,Latency-Ms}`, or JSON via `?format=json` / `Accept: application/json`), `POST /api/voice/transcribe` (raw `audio/*` ≤12 MB or JSON `{ audioBase64, mimeType?, model?, language? }` ≤16 MB JSON / ≤12 MB decoded)

@@ -47,7 +47,15 @@ import {
   type DiscoveredChatDetail,
   type DiscoveredChatSummary,
 } from "./discovery.ts"
-import { buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
+import {
+  PeerRedeemError,
+  buildNodeBootstrapScript,
+  derivePeerNodeId,
+  parseValidatedPeerPairingUrl,
+  probeNodesConcurrently,
+  redeemPeerPairingCode,
+} from "./fleet.ts"
+import { InvalidPairingUrlError, buildPairingFragmentUrl, detectPairingNetwork, renderPairingQr } from "./pairing.ts"
 import {
   InvalidMcpUrlError,
   canonicalRealpath,
@@ -98,12 +106,14 @@ import {
   harnessIdToCoreKind,
   harnessIdToProviderId,
   normalizeNodeKind,
+  parseBootstrapTargetKind,
   parseCoordinatorBrain,
   parseSafetyPostureId,
   providerIdToCore,
   providerIdToHarnessId,
   safetyPostureIdToCore,
   type AccountRecord,
+  type BootstrapTargetKind,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
@@ -121,7 +131,11 @@ import {
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type McpTransportKind,
+  type NodeBootstrapScriptResponse,
+  type NodePingResponse,
+  type NodePingResult,
   type NodeRecord,
+  type PairPeerResponse,
   type PairingCreateResult,
   type PairingRedeemResult,
   type PermissionMode,
@@ -3437,6 +3451,7 @@ export class VibemuxDaemon {
       endpoint: existing.endpoint,
       online: nextOnline,
       capabilities: existing.capabilities,
+      ...(existing.hasToken ? { hasToken: true } : {}),
       lastSeenAt: Date.now(),
     }
     const updated: NodeRecord = nextAllowed !== undefined ? { ...base, allowedCapabilities: nextAllowed } : base
@@ -3455,6 +3470,196 @@ export class VibemuxDaemon {
     input: { readonly online?: boolean; readonly allowedCapabilities?: readonly string[] | null },
   ): Promise<NodeRecord> {
     return runDaemonPromise(this.setNodePolicyEffect(nodeId, input))
+  }
+
+  effect listNodesEffect(): readonly NodeRecord[]!DaemonError {
+    return try runSyncStep(() => this.store.listNodes())
+  }
+
+  async listNodes(): Promise<readonly NodeRecord[]> {
+    return runDaemonPromise(this.listNodesEffect())
+  }
+
+  effect pairPeerNodeEffect(input: {
+    readonly pairingUrl: string
+    readonly id?: string
+    readonly name?: string
+    readonly kind?: string
+  }): PairPeerResponse!DaemonError {
+    const parsed = try Effect.try({
+      try: () => parseValidatedPeerPairingUrl(input.pairingUrl),
+      catch: (error) =>
+        new DaemonError({
+          status: 400,
+          code: "INVALID_PAIRING_URL",
+          message: error instanceof InvalidPairingUrlError ? error.message : safeMessage(error),
+        }),
+    })
+    const explicitId = input.id?.trim()
+    const nodeId = explicitId && explicitId.length > 0 ? explicitId : derivePeerNodeId(parsed.hostname, input.name)
+    if (!isValidEntityId(nodeId)) {
+      throw new DaemonError({ status: 400, code: "INVALID_NODE_ID", message: `Invalid node ID: ${JSON.stringify(nodeId)}` })
+    }
+    const label = input.name?.trim() || parsed.hostname || nodeId
+    const coreKind = normalizeNodeKind(input.kind ?? "Mac")
+    const redeemed = try Effect.tryPromise({
+      try: () =>
+        redeemPeerPairingCode({
+          baseUrl: parsed.baseUrl,
+          code: parsed.code,
+          label: `peer-${this.localNodeId}`,
+          timeoutMs: 5_000,
+        }),
+      catch: (error) =>
+        new DaemonError({
+          status: 502,
+          code: "PEER_REDEEM_FAILED",
+          message: error instanceof PeerRedeemError ? error.message : safeMessage(error),
+        }),
+    })
+    const record = try this.bridgeLock.withPermits(1)(
+      effect {
+        const existing = try runSyncStep(() => this.store.getNode(nodeId))
+        if (!existing) {
+          try sendMachine(
+            this.bridgeMachine.send({ type: "registerNode", nodeId, label, kind: coreKind }, authenticateHumanBridgeActor()),
+            `Cannot register peer node "${nodeId}"`,
+          )
+        } else {
+          try sendMachine(
+            this.bridgeMachine.send({ type: "setNodeOnline", nodeId, online: true }, authenticateHumanBridgeActor()),
+            `Cannot update peer node "${nodeId}"`,
+          )
+        }
+        const now = Date.now()
+        const capabilities = existing && existing.capabilities.length > 0 ? existing.capabilities : ["claude", "codex", "shell"]
+        const nextNode: NodeRecord = {
+          id: nodeId,
+          name: label,
+          kind: coreNodeKindToDisplay(coreKind),
+          endpoint: parsed.baseUrl,
+          online: true,
+          capabilities,
+          ...(existing?.allowedCapabilities !== undefined ? { allowedCapabilities: existing.allowedCapabilities } : {}),
+          hasToken: true,
+          lastSeenAt: now,
+        }
+        try runSyncStep(() => {
+          this.store.runInTransaction(() => {
+            this.store.upsertNode(nextNode)
+            this.store.setNodeSecret(nodeId, redeemed.token, now)
+            this.store.appendAudit("node.register", `Paired peer mesh node ${nodeId} (${nextNode.kind}) at ${parsed.baseUrl}`)
+          })
+        })
+        return nextNode
+      },
+    )
+    this.emitChange("node.register")
+    return { ok: true, node: record, paired: true }
+  }
+
+  async pairPeerNode(input: {
+    readonly pairingUrl: string
+    readonly id?: string
+    readonly name?: string
+    readonly kind?: string
+  }): Promise<PairPeerResponse> {
+    return runDaemonPromise(this.pairPeerNodeEffect(input))
+  }
+
+  effect pingNodesEffect(input?: { readonly nodeId?: string }): NodePingResponse!DaemonError {
+    const requestedId = input?.nodeId?.trim()
+    let targetNodes: readonly NodeRecord[]
+    if (requestedId && requestedId.length > 0) {
+      const found = try runSyncStep(() => this.store.getNode(requestedId))
+      if (!found) {
+        throw new DaemonError({ status: 404, code: "NODE_NOT_FOUND", message: `Node "${requestedId}" not found` })
+      }
+      targetNodes = [found]
+    } else {
+      targetNodes = try runSyncStep(() => this.store.listNodes())
+    }
+
+    const localClis: string[] = []
+    for (const h of this.harnessesCache) {
+      if (h.available && (h.id === "claude" || h.id === "codex" || h.id === "agy")) {
+        localClis.push(h.id)
+      }
+    }
+    if (findExecutable("node")) localClis.push("node")
+    if (findExecutable("git")) localClis.push("git")
+
+    const probeInputs: {
+      readonly nodeId: string
+      readonly endpoint: string
+      readonly bearerToken?: string
+      readonly localNodeId: string
+      readonly localDetectedClis: readonly string[]
+      readonly sshBinary?: string
+    }[] = []
+    for (const node of targetNodes) {
+      const secret = Effect.try(() => this.store.getNodeSecret(node.id)) catch () => undefined
+      probeInputs.push({
+        nodeId: node.id,
+        endpoint: node.endpoint,
+        ...(secret !== undefined ? { bearerToken: secret } : {}),
+        localNodeId: this.localNodeId,
+        localDetectedClis: localClis,
+        ...(this.sshBinary !== undefined ? { sshBinary: this.sshBinary } : {}),
+      })
+    }
+
+    const results: readonly NodePingResult[] = try Effect.tryPromise({
+      try: () => probeNodesConcurrently(probeInputs, 4),
+      catch: (error) =>
+        new DaemonError({
+          status: 500,
+          code: "PING_FAILED",
+          message: safeMessage(error),
+        }),
+    })
+
+    for (const item of results) {
+      try this.setNodePolicyEffect(item.nodeId, { online: item.reachable })
+    }
+
+    return { ok: true, results }
+  }
+
+  async pingNodes(input?: { readonly nodeId?: string }): Promise<NodePingResponse> {
+    return runDaemonPromise(this.pingNodesEffect(input))
+  }
+
+  effect getNodeBootstrapScriptEffect(host: string, rawKind?: string): NodeBootstrapScriptResponse!DaemonError {
+    const trimmedHost = host.trim()
+    if (trimmedHost.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_HOST", message: "Query parameter 'host' is required" })
+    }
+    let kind: BootstrapTargetKind = "LinuxVps"
+    if (rawKind !== undefined && rawKind.trim().length > 0) {
+      const parsedKind = parseBootstrapTargetKind(rawKind)
+      if (!parsedKind) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_NODE_KIND",
+          message: `Unsupported bootstrap kind ${JSON.stringify(rawKind)}. Expected LinuxVps, RaspberryPi, or Mac.`,
+        })
+      }
+      kind = parsedKind
+    }
+    return try Effect.try({
+      try: () => buildNodeBootstrapScript(trimmedHost, kind),
+      catch: (error) =>
+        new DaemonError({
+          status: 400,
+          code: "INVALID_HOST",
+          message: error instanceof InvalidSshTargetError ? error.message : safeMessage(error),
+        }),
+    })
+  }
+
+  async getNodeBootstrapScript(host: string, rawKind?: string): Promise<NodeBootstrapScriptResponse> {
+    return runDaemonPromise(this.getNodeBootstrapScriptEffect(host, rawKind))
   }
 
   private effect assertNodeAllowsTaskEffect(targetNodeId: string, targetHarness: HarnessId): NodeRecord!DaemonError {
@@ -3972,6 +4177,7 @@ export class VibemuxDaemon {
           if (targetHarness === undefined) {
             result = { ok: false, summary: `Unsupported target harness: ${task.targetHarness}` }
           } else {
+            const storedBearerToken = Effect.try(() => this.store.getNodeSecret(task.targetNodeId)) catch () => undefined
             result = Effect.tryPromise(() =>
               executeRemoteBridgeTask({
                 nodeId: task.targetNodeId,
@@ -3980,6 +4186,7 @@ export class VibemuxDaemon {
                 sourceHarness: task.sourceHarness,
                 prompt: task.prompt,
                 idempotencyKey: task.idempotencyKey,
+                ...(storedBearerToken !== undefined ? { bearerToken: storedBearerToken } : {}),
                 ...(this.remoteTaskTimeoutMs !== undefined ? { timeoutMs: this.remoteTaskTimeoutMs } : {}),
                 signal: controller.signal,
                 ...(this.sshBinary !== undefined ? { sshBinary: this.sshBinary } : {}),

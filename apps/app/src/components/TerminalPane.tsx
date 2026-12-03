@@ -1,16 +1,19 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Sticky-bottom scroll follow pauses while browsing history and snaps back on jump or switch"
 import { Button, cn } from "@repo/ui";
-import { memo, useMemo } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import {
   type AnsiLine,
   type CleanCardKind,
   type CleanCardStatus,
+  type CleanOutputBlock,
   filterCleanAnsiLines,
   groupCleanAnsiBlocks,
   parseAnsiLines,
 } from "../ansi.ts";
+import { textMatchesQuery, wrapMatchIndex } from "../transcriptSearch.ts";
 import { type TerminalViewMode } from "../types.ts";
 import { useStickyBottomScroll } from "../useStickyScroll.ts";
+import { HighlightedText, TranscriptSearchBar } from "./TranscriptSearchBar.tsx";
 
 export type { TerminalViewMode };
 
@@ -21,6 +24,8 @@ export interface TerminalPaneProps {
   readonly resetKey?: string;
   readonly viewMode?: Exclude<TerminalViewMode, "terminal">;
   readonly ariaLabel?: string;
+  readonly searchOpen?: boolean;
+  readonly onCloseSearch?: () => void;
   readonly onChangeViewMode?: (mode: TerminalViewMode) => void;
   readonly onBrowseHistory?: () => void;
   readonly onFollowBottom?: () => void;
@@ -40,17 +45,218 @@ const CARD_STATUS_BADGE_CLASS: Readonly<Record<CleanCardStatus, string>> = {
   info: "border-info/25 bg-info/15 text-info",
 };
 
-function AnsiLineRow({ line }: { readonly line: AnsiLine }) {
+function ansiLinePlainText(line: AnsiLine): string {
+  let out = "";
+  for (const segment of line.segments) {
+    out += segment.text;
+  }
+  return out;
+}
+
+interface AnsiLineRowProps {
+  readonly line: AnsiLine;
+  readonly highlightQuery?: string;
+  readonly isMatched?: boolean;
+  readonly isActiveMatch?: boolean;
+  readonly activeRef?: (node: HTMLDivElement | null) => void;
+}
+
+function AnsiLineRow({
+  line,
+  highlightQuery,
+  isMatched = false,
+  isActiveMatch = false,
+  activeRef,
+}: AnsiLineRowProps) {
   return (
-    <div className="min-h-5">
+    <div
+      ref={isActiveMatch ? activeRef : undefined}
+      data-search-match={isActiveMatch ? "active" : isMatched ? "hit" : undefined}
+      className={cn(
+        "min-h-5 rounded-sm",
+        isActiveMatch && "bg-primary/15 ring-1 ring-primary/45",
+        !isActiveMatch && isMatched && "bg-warn/12",
+      )}
+    >
       {line.segments.length === 0
         ? "\u00a0"
         : line.segments.map((segment) => (
             <span key={segment.id} className={cn(segment.className)}>
-              {segment.text}
+              <HighlightedText text={segment.text} query={highlightQuery} active={isActiveMatch} />
             </span>
           ))}
     </div>
+  );
+}
+
+function filterVisibleCleanBlocks(
+  blocks: readonly CleanOutputBlock[],
+  matchingLineSet: ReadonlySet<number>,
+  filterActive: boolean,
+): readonly CleanOutputBlock[] {
+  if (!filterActive) return blocks;
+  const filtered: CleanOutputBlock[] = [];
+  for (const block of blocks) {
+    const matchedLines = block.lines.filter((line) => matchingLineSet.has(line.number));
+    if (matchedLines.length === 0) continue;
+    filtered.push({ ...block, lines: matchedLines });
+  }
+  return filtered;
+}
+
+interface TerminalCleanBlocksListProps {
+  readonly blocks: readonly CleanOutputBlock[];
+  readonly trimmedQuery: string;
+  readonly matchingLineSet: ReadonlySet<number>;
+  readonly activeLineNumber: number;
+  readonly activeMatchRef: (node: HTMLDivElement | null) => void;
+}
+
+function TerminalCleanBlocksList({
+  blocks,
+  trimmedQuery,
+  matchingLineSet,
+  activeLineNumber,
+  activeMatchRef,
+}: TerminalCleanBlocksListProps) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      {blocks.map((block) =>
+        block.kind === "text" ? (
+          <pre
+            key={block.id}
+            className="m-0 whitespace-pre-wrap break-words font-mono leading-6"
+          >
+            {block.lines.map((line) => (
+              <AnsiLineRow
+                key={line.number}
+                line={line}
+                {...(trimmedQuery ? { highlightQuery: trimmedQuery } : {})}
+                isMatched={matchingLineSet.has(line.number)}
+                isActiveMatch={line.number === activeLineNumber}
+                activeRef={activeMatchRef}
+              />
+            ))}
+          </pre>
+        ) : (
+          <details
+            key={block.id}
+            open={
+              trimmedQuery.length > 0 &&
+              block.lines.some((line) => matchingLineSet.has(line.number))
+                ? true
+                : undefined
+            }
+            className="group overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-sm"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 select-none hover:bg-foreground/5">
+              <div className="flex min-w-0 items-center gap-2">
+                <svg
+                  aria-hidden
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-3 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+                >
+                  <path d="m6 4 4 4-4 4" />
+                </svg>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
+                    CARD_STATUS_BADGE_CLASS[block.status],
+                  )}
+                >
+                  {CARD_KIND_LABEL[block.cardKind]}
+                </span>
+                <span className="truncate font-mono text-xs font-medium text-foreground">
+                  <HighlightedText
+                    text={block.title}
+                    {...(trimmedQuery ? { query: trimmedQuery } : {})}
+                  />
+                </span>
+              </div>
+              <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                {block.subtitle}
+              </span>
+            </summary>
+            <pre className="m-0 overflow-x-auto border-t border-foreground/8 bg-background/50 px-3 py-2 whitespace-pre-wrap break-words font-mono text-xs leading-6">
+              {block.lines.map((line) => (
+                <AnsiLineRow
+                  key={line.number}
+                  line={line}
+                  {...(trimmedQuery ? { highlightQuery: trimmedQuery } : {})}
+                  isMatched={matchingLineSet.has(line.number)}
+                  isActiveMatch={line.number === activeLineNumber}
+                  activeRef={activeMatchRef}
+                />
+              ))}
+            </pre>
+          </details>
+        ),
+      )}
+    </div>
+  );
+}
+
+interface TerminalRawLinesListProps {
+  readonly lines: readonly AnsiLine[];
+  readonly trimmedQuery: string;
+  readonly matchingLineSet: ReadonlySet<number>;
+  readonly activeLineNumber: number;
+  readonly activeMatchRef: (node: HTMLDivElement | null) => void;
+}
+
+function TerminalRawLinesList({
+  lines,
+  trimmedQuery,
+  matchingLineSet,
+  activeLineNumber,
+  activeMatchRef,
+}: TerminalRawLinesListProps) {
+  return (
+    <pre className="m-0 whitespace-pre-wrap break-words font-mono">
+      {lines.map((line) => {
+        const isMatched = matchingLineSet.has(line.number);
+        const isActiveMatch = line.number === activeLineNumber;
+        return (
+          <div
+            key={line.number}
+            ref={isActiveMatch ? activeMatchRef : undefined}
+            data-search-match={isActiveMatch ? "active" : isMatched ? "hit" : undefined}
+            className={cn(
+              "flex gap-3 rounded-sm",
+              isActiveMatch && "bg-primary/15 ring-1 ring-primary/45",
+              !isActiveMatch && isMatched && "bg-warn/12",
+            )}
+          >
+            <span
+              aria-hidden
+              className="w-8 shrink-0 select-none text-right tabular-nums text-muted-foreground/40"
+            >
+              {line.number}
+            </span>
+            <span className="min-w-0 flex-1">
+              {line.segments.length === 0
+                ? "\u00a0"
+                : line.segments.map((segment) => (
+                    <span key={segment.id} className={cn(segment.className)}>
+                      <HighlightedText
+                        text={segment.text}
+                        {...(trimmedQuery ? { query: trimmedQuery } : {})}
+                        active={isActiveMatch}
+                      />
+                    </span>
+                  ))}
+            </span>
+          </div>
+        );
+      })}
+    </pre>
   );
 }
 
@@ -61,15 +267,23 @@ export const TerminalPane = memo(function TerminalPane({
   resetKey,
   viewMode = "clean",
   ariaLabel = "Session terminal output",
+  searchOpen = false,
+  onCloseSearch,
   onChangeViewMode,
   onBrowseHistory,
   onFollowBottom,
 }: TerminalPaneProps) {
-  const { containerRef, browsingHistory, jumpToLatest } = useStickyBottomScroll({
-    resetKey: `${resetKey ?? ariaLabel}:${viewMode}`,
-    ...(onBrowseHistory ? { onBrowseHistory } : {}),
-    ...(onFollowBottom ? { onFollowBottom } : {}),
-  });
+  const [searchQuery, setSearchQuery] = useState("");
+  const [rawMatchIndex, setRawMatchIndex] = useState(0);
+  const [filterOnly, setFilterOnly] = useState(false);
+  const [navSeq, setNavSeq] = useState(0);
+
+  const { containerRef, browsingHistory, jumpToLatest, scrollTargetIntoView } =
+    useStickyBottomScroll({
+      resetKey: `${resetKey ?? ariaLabel}:${viewMode}`,
+      ...(onBrowseHistory ? { onBrowseHistory } : {}),
+      ...(onFollowBottom ? { onFollowBottom } : {}),
+    });
   const rawLines = useMemo(() => parseAnsiLines(output), [output]);
   const lines = useMemo(
     () => (viewMode === "clean" ? filterCleanAnsiLines(rawLines) : rawLines),
@@ -79,6 +293,42 @@ export const TerminalPane = memo(function TerminalPane({
     () => (viewMode === "clean" ? groupCleanAnsiBlocks(lines) : []),
     [lines, viewMode],
   );
+  const effectiveQuery = searchOpen ? searchQuery : "";
+  const trimmedQuery = effectiveQuery.trim();
+  const matchingLineNumbers = useMemo(() => {
+    if (!trimmedQuery) return [];
+    const matched: number[] = [];
+    for (const line of lines) {
+      if (textMatchesQuery(ansiLinePlainText(line), trimmedQuery)) {
+        matched.push(line.number);
+      }
+    }
+    return matched;
+  }, [lines, trimmedQuery]);
+  const matchingLineSet = useMemo(() => new Set(matchingLineNumbers), [matchingLineNumbers]);
+  const activeMatchPos =
+    matchingLineNumbers.length > 0 ? Math.min(rawMatchIndex, matchingLineNumbers.length - 1) : -1;
+  const activeLineNumber =
+    activeMatchPos >= 0 ? (matchingLineNumbers[activeMatchPos] ?? -1) : -1;
+  const filterActive = searchOpen && filterOnly && trimmedQuery.length > 0;
+  const visibleCleanBlocks = useMemo(
+    () => filterVisibleCleanBlocks(cleanBlocks, matchingLineSet, filterActive),
+    [cleanBlocks, matchingLineSet, filterActive],
+  );
+  const visibleRawLines = useMemo(
+    () => (filterActive ? lines.filter((line) => matchingLineSet.has(line.number)) : lines),
+    [lines, matchingLineSet, filterActive],
+  );
+
+  const activeMatchRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (node && activeLineNumber >= 0 && navSeq >= 0) {
+        scrollTargetIntoView(node);
+      }
+    },
+    [activeLineNumber, navSeq, scrollTargetIntoView],
+  );
+
   const totalLines = Math.max(lineCount, rawLines.length);
   const hasRawContent = useMemo(
     () => rawLines.some((line) => line.segments.some((segment) => segment.text.trim().length > 0)),
@@ -87,6 +337,43 @@ export const TerminalPane = memo(function TerminalPane({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {searchOpen ? (
+        <TranscriptSearchBar
+          query={searchQuery}
+          activeMatchIndex={activeMatchPos}
+          matchCount={matchingLineNumbers.length}
+          filterOnly={filterOnly}
+          inputAriaLabel={`Find in ${ariaLabel}`}
+          onQueryChange={(next) => {
+            setSearchQuery(next);
+            setRawMatchIndex(0);
+            setNavSeq((seq) => seq + 1);
+          }}
+          onPrev={() => {
+            setRawMatchIndex((prev) => wrapMatchIndex(prev, -1, matchingLineNumbers.length));
+            setNavSeq((seq) => seq + 1);
+          }}
+          onNext={() => {
+            setRawMatchIndex((prev) => wrapMatchIndex(prev, 1, matchingLineNumbers.length));
+            setNavSeq((seq) => seq + 1);
+          }}
+          onToggleFilterOnly={() => {
+            setFilterOnly((prev) => !prev);
+            setNavSeq((seq) => seq + 1);
+          }}
+          onClear={() => {
+            setSearchQuery("");
+            setRawMatchIndex(0);
+          }}
+          onClose={() => {
+            setSearchQuery("");
+            setRawMatchIndex(0);
+            setFilterOnly(false);
+            onCloseSearch?.();
+          }}
+        />
+      ) : null}
+
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div
           ref={containerRef}
@@ -114,86 +401,26 @@ export const TerminalPane = memo(function TerminalPane({
             ) : (
               <p className="py-6 text-muted-foreground/70">Waiting for PTY output...</p>
             )
+          ) : filterActive && matchingLineNumbers.length === 0 ? (
+            <p className="py-6 text-muted-foreground/80">
+              No matching terminal lines for &ldquo;{trimmedQuery}&rdquo;.
+            </p>
           ) : viewMode === "clean" ? (
-            <div className="flex flex-col gap-1.5">
-              {cleanBlocks.map((block) =>
-                block.kind === "text" ? (
-                  <pre
-                    key={block.id}
-                    className="m-0 whitespace-pre-wrap break-words font-mono leading-6"
-                  >
-                    {block.lines.map((line) => (
-                      <AnsiLineRow key={line.number} line={line} />
-                    ))}
-                  </pre>
-                ) : (
-                  <details
-                    key={block.id}
-                    className="group overflow-hidden rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-sm"
-                  >
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 select-none hover:bg-foreground/5">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <svg
-                          aria-hidden
-                          width="12"
-                          height="12"
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          className="size-3 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
-                        >
-                          <path d="m6 4 4 4-4 4" />
-                        </svg>
-                        <span
-                          className={cn(
-                            "shrink-0 rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
-                            CARD_STATUS_BADGE_CLASS[block.status],
-                          )}
-                        >
-                          {CARD_KIND_LABEL[block.cardKind]}
-                        </span>
-                        <span className="truncate font-mono text-xs font-medium text-foreground">
-                          {block.title}
-                        </span>
-                      </div>
-                      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                        {block.subtitle}
-                      </span>
-                    </summary>
-                    <pre className="m-0 overflow-x-auto border-t border-foreground/8 bg-background/50 px-3 py-2 whitespace-pre-wrap break-words font-mono text-xs leading-6">
-                      {block.lines.map((line) => (
-                        <AnsiLineRow key={line.number} line={line} />
-                      ))}
-                    </pre>
-                  </details>
-                ),
-              )}
-            </div>
+            <TerminalCleanBlocksList
+              blocks={visibleCleanBlocks}
+              trimmedQuery={trimmedQuery}
+              matchingLineSet={matchingLineSet}
+              activeLineNumber={activeLineNumber}
+              activeMatchRef={activeMatchRef}
+            />
           ) : (
-            <pre className="m-0 whitespace-pre-wrap break-words font-mono">
-              {lines.map((line) => (
-                <div key={line.number} className="flex gap-3">
-                  <span
-                    aria-hidden
-                    className="w-8 shrink-0 select-none text-right tabular-nums text-muted-foreground/40"
-                  >
-                    {line.number}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    {line.segments.length === 0
-                      ? "\u00a0"
-                      : line.segments.map((segment) => (
-                          <span key={segment.id} className={cn(segment.className)}>
-                            {segment.text}
-                          </span>
-                        ))}
-                  </span>
-                </div>
-              ))}
-            </pre>
+            <TerminalRawLinesList
+              lines={visibleRawLines}
+              trimmedQuery={trimmedQuery}
+              matchingLineSet={matchingLineSet}
+              activeLineNumber={activeLineNumber}
+              activeMatchRef={activeMatchRef}
+            />
           )}
         </div>
         </div>
