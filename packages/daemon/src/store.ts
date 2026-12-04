@@ -28,12 +28,16 @@ import {
 import { FusionAdapterError, type FusionReviewRun, type FusionReviewStartResponse } from "./fusions.ts";
 import {
   VIBE_COORDINATOR_ID,
+  parseInteractionMode,
+  parseReasoningEffort,
+  parseRunnerMode,
   parseSafetyPostureId,
   type AccountRecord,
   type AuditRecord,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
   type HarnessId,
+  type InteractionMode,
   type McpAttachmentKind,
   type McpAttachmentRecord,
   type McpTransportKind,
@@ -41,15 +45,20 @@ import {
   type NodeRecord,
   type PermissionMode,
   type ProjectRecord,
+  type ProjectScript,
   type ProviderId,
   type QueuedPromptRecord,
   type QuotaEventRecord,
+  type ReasoningEffort,
+  type RunnerMode,
   type SafetyPostureId,
   type SearchHit,
   type SessionCheckpointRecord,
   type SessionChunkRecord,
   type SessionDisplayStatus,
   type SessionRecord,
+  type StructuredItem,
+  type StructuredTurn,
   type WorktreeRecord,
 } from "./types.vibe";
 
@@ -177,6 +186,11 @@ function mapProjectRow(row: SqlRow): ProjectRecord {
 function mapSessionRow(row: SqlRow): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> {
   const harness: HarnessId = parseHarnessId(row.harness) ?? "shell";
   const permissionMode: PermissionMode = normalizePermissionMode(row.permission_mode);
+  const runnerMode: RunnerMode = parseRunnerMode(row.runner_mode) ?? "pty";
+  const interactionMode: InteractionMode = parseInteractionMode(row.interaction_mode) ?? "build";
+  const modelId = asNullableString(row.model_id);
+  const reasoningEffort = parseReasoningEffort(row.reasoning_effort);
+  const nativeThreadId = asNullableString(row.native_thread_id);
   return {
     id: asString(row.id),
     projectId: asString(row.project_id),
@@ -196,6 +210,11 @@ function mapSessionRow(row: SqlRow): Omit<SessionRecord, "alive" | "recentOutput
     createdAt: asNumber(row.created_at),
     updatedAt: asNumber(row.updated_at),
     lineCount: asNumber(row.line_count),
+    runnerMode,
+    interactionMode,
+    ...(modelId !== null ? { modelId } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(nativeThreadId !== null ? { nativeThreadId } : {}),
   };
 }
 
@@ -643,6 +662,36 @@ INSERT OR IGNORE INTO fusion_review_requests (idempotency_key, run_id)
 SELECT idempotency_key, id FROM fusion_reviews;
 CREATE INDEX IF NOT EXISTS idx_fusion_reviews_project_created ON fusion_reviews(project_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS session_turns (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
+CREATE TABLE IF NOT EXISTS session_turn_items (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
+CREATE TABLE IF NOT EXISTS project_scripts (
+  project_id TEXT NOT NULL,
+  script_id TEXT NOT NULL,
+  json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, script_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id)
+);
+
 DROP INDEX IF EXISTS idx_checkpoints_session_turn;
 DROP INDEX IF EXISTS idx_audit_ts;
 DROP INDEX IF EXISTS idx_sessions_project;
@@ -654,6 +703,8 @@ CREATE INDEX IF NOT EXISTS idx_quota_events_acct_kind_ts ON quota_events(account
 CREATE INDEX IF NOT EXISTS idx_attachments_session_created ON session_attachments(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_device_grants_device_created ON device_grants(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pending_enrollments_status_created ON pending_device_enrollments(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_turns_session_ordinal ON session_turns(session_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_session_turn_items_session_turn_ordinal ON session_turn_items(session_id, turn_id, ordinal);
 `;
 
 export class DaemonStore {
@@ -686,6 +737,11 @@ export class DaemonStore {
     this.ensureColumn("projects", "pinned_account_id", "TEXT");
     this.ensureColumn("sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'supervised'");
     this.ensureColumn("sessions", "model_connection_id", "TEXT");
+    this.ensureColumn("sessions", "runner_mode", "TEXT NOT NULL DEFAULT 'pty'");
+    this.ensureColumn("sessions", "interaction_mode", "TEXT NOT NULL DEFAULT 'build'");
+    this.ensureColumn("sessions", "model_id", "TEXT");
+    this.ensureColumn("sessions", "reasoning_effort", "TEXT");
+    this.ensureColumn("sessions", "native_thread_id", "TEXT");
     this.ensureColumn("nodes", "allowed_capabilities_json", "TEXT");
     this.ensureColumn("bridge_tasks", "decided_by", "TEXT NOT NULL DEFAULT 'ActorAgent'");
     this.db
@@ -847,6 +903,12 @@ export class DaemonStore {
       const sessionRows = this.prepareCached("SELECT id FROM sessions WHERE project_id = ?").all(projectId) as SqlRow[];
       const sessionIds = sessionRows.map((row) => asString(row.id)).filter((id) => id.length > 0);
       this.prepareCached(
+        "DELETE FROM session_turn_items WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached(
+        "DELETE FROM session_turns WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
+      ).run(projectId);
+      this.prepareCached(
         "DELETE FROM session_checkpoints WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?)",
       ).run(projectId);
       this.prepareCached(
@@ -860,6 +922,7 @@ export class DaemonStore {
       ).run(projectId, projectId);
       const sessionRes = this.prepareCached("DELETE FROM sessions WHERE project_id = ?").run(projectId);
       const wtRes = this.prepareCached("DELETE FROM worktrees WHERE project_id = ?").run(projectId);
+      this.prepareCached("DELETE FROM project_scripts WHERE project_id = ?").run(projectId);
       this.prepareCached(
         "DELETE FROM fusion_review_requests WHERE run_id IN (SELECT id FROM fusion_reviews WHERE project_id = ?)",
       ).run(projectId);
@@ -880,8 +943,9 @@ export class DaemonStore {
     this.prepareCached(
       `INSERT INTO sessions (
          id, project_id, parent_id, root_id, harness, permission_mode, model_connection_id, account_id, worktree_path, branch,
-         status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count,
+         runner_mode, interaction_mode, model_id, reasoning_effort, native_thread_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          harness = excluded.harness,
          permission_mode = excluded.permission_mode,
@@ -895,7 +959,12 @@ export class DaemonStore {
          pid = excluded.pid,
          archived = excluded.archived,
          updated_at = excluded.updated_at,
-         line_count = excluded.line_count`,
+         line_count = excluded.line_count,
+         runner_mode = excluded.runner_mode,
+         interaction_mode = excluded.interaction_mode,
+         model_id = excluded.model_id,
+         reasoning_effort = excluded.reasoning_effort,
+         native_thread_id = excluded.native_thread_id`,
     ).run(
       session.id,
       session.projectId,
@@ -915,7 +984,67 @@ export class DaemonStore {
       session.createdAt,
       session.updatedAt,
       session.lineCount,
+      session.runnerMode ?? "pty",
+      session.interactionMode ?? "build",
+      session.modelId ?? null,
+      session.reasoningEffort ?? null,
+      session.nativeThreadId ?? null,
     );
+  }
+
+  updateSessionStructuredFields(
+    sessionId: string,
+    patch: {
+      readonly harness?: HarnessId;
+      readonly permissionMode?: PermissionMode;
+      readonly accountId?: string;
+      readonly branch?: string;
+      readonly runnerMode?: RunnerMode;
+      readonly interactionMode?: InteractionMode;
+      readonly modelId?: string | null;
+      readonly reasoningEffort?: ReasoningEffort | null;
+      readonly nativeThreadId?: string | null;
+    },
+  ): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> | undefined {
+    const existing = this.getSession(sessionId);
+    if (!existing) return undefined;
+    const nextHarness = patch.harness ?? existing.harness;
+    const nextPermissionMode = patch.permissionMode ?? existing.permissionMode;
+    const nextAccountId = patch.accountId ?? existing.accountId;
+    const nextBranch = patch.branch ?? existing.branch;
+    const nextRunnerMode = patch.runnerMode ?? existing.runnerMode ?? "pty";
+    const nextInteractionMode = patch.interactionMode ?? existing.interactionMode ?? "build";
+    const nextModelId =
+      patch.modelId === undefined ? (existing.modelId ?? null) : patch.modelId;
+    const nextReasoningEffort =
+      patch.reasoningEffort === undefined
+        ? (existing.reasoningEffort ?? null)
+        : patch.reasoningEffort;
+    const nextNativeThreadId =
+      patch.nativeThreadId === undefined
+        ? (existing.nativeThreadId ?? null)
+        : patch.nativeThreadId;
+
+    this.prepareCached(
+      `UPDATE sessions
+       SET harness = ?, permission_mode = ?, account_id = ?, branch = ?,
+           runner_mode = ?, interaction_mode = ?, model_id = ?,
+           reasoning_effort = ?, native_thread_id = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextHarness,
+      nextPermissionMode,
+      nextAccountId,
+      nextBranch,
+      nextRunnerMode,
+      nextInteractionMode,
+      nextModelId,
+      nextReasoningEffort,
+      nextNativeThreadId,
+      Date.now(),
+      sessionId,
+    );
+    return this.getSession(sessionId);
   }
 
   listSessions(): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">[] {
@@ -926,6 +1055,184 @@ export class DaemonStore {
   getSession(id: string): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> | undefined {
     const row = this.prepareCached("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | undefined;
     return row ? mapSessionRow(row) : undefined;
+  }
+
+  private parseStructuredTurnRow(row: SqlRow | undefined): StructuredTurn | undefined {
+    if (!row) return undefined;
+    const raw = asString(row.json);
+    if (raw.length === 0) return undefined;
+    try {
+      return JSON.parse(raw) as StructuredTurn;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private parseStructuredItemRow(row: SqlRow | undefined): StructuredItem | undefined {
+    if (!row) return undefined;
+    const raw = asString(row.json);
+    if (raw.length === 0) return undefined;
+    try {
+      return JSON.parse(raw) as StructuredItem;
+    } catch {
+      return undefined;
+    }
+  }
+
+  upsertSessionTurn(turn: StructuredTurn): void {
+    this.prepareCached(
+      `INSERT INTO session_turns (id, session_id, ordinal, json, started_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         ordinal = excluded.ordinal,
+         json = excluded.json,
+         started_at = excluded.started_at,
+         completed_at = excluded.completed_at`,
+    ).run(
+      turn.id,
+      turn.sessionId,
+      turn.ordinal,
+      JSON.stringify(turn),
+      turn.startedAt,
+      turn.completedAt ?? null,
+    );
+  }
+
+  getSessionTurn(sessionId: string, turnId: string): StructuredTurn | undefined {
+    const row = this.prepareCached(
+      "SELECT json FROM session_turns WHERE session_id = ? AND id = ?",
+    ).get(sessionId, turnId) as SqlRow | undefined;
+    return this.parseStructuredTurnRow(row);
+  }
+
+  getNextTurnOrdinal(sessionId: string): number {
+    const row = this.prepareCached(
+      "SELECT COALESCE(MAX(ordinal), 0) AS max_ordinal FROM session_turns WHERE session_id = ?",
+    ).get(sessionId) as SqlRow | undefined;
+    return asNumber(row?.max_ordinal, 0) + 1;
+  }
+
+  listSessionTurns(sessionId: string, limit?: number): StructuredTurn[] {
+    let rows: SqlRow[];
+    if (limit !== undefined) {
+      const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+      rows = (
+        this.prepareCached(
+          "SELECT json FROM session_turns WHERE session_id = ? ORDER BY ordinal DESC LIMIT ?",
+        ).all(sessionId, safeLimit) as SqlRow[]
+      ).reverse();
+    } else {
+      rows = this.prepareCached(
+        "SELECT json FROM session_turns WHERE session_id = ? ORDER BY ordinal ASC",
+      ).all(sessionId);
+    }
+    const out: StructuredTurn[] = [];
+    for (const row of rows) {
+      const parsed = this.parseStructuredTurnRow(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  upsertSessionTurnItem(item: StructuredItem): void {
+    this.prepareCached(
+      `INSERT INTO session_turn_items (id, session_id, turn_id, ordinal, json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         turn_id = excluded.turn_id,
+         ordinal = excluded.ordinal,
+         json = excluded.json,
+         updated_at = excluded.updated_at`,
+    ).run(
+      item.id,
+      item.sessionId,
+      item.turnId,
+      item.ordinal,
+      JSON.stringify(item),
+      item.createdAt,
+      item.updatedAt,
+    );
+  }
+
+  getSessionTurnItem(sessionId: string, itemId: string): StructuredItem | undefined {
+    const row = this.prepareCached(
+      "SELECT json FROM session_turn_items WHERE session_id = ? AND id = ?",
+    ).get(sessionId, itemId) as SqlRow | undefined;
+    return this.parseStructuredItemRow(row);
+  }
+
+  listSessionTurnItems(sessionId: string, turnIds?: readonly string[]): StructuredItem[] {
+    const rows = this.prepareCached(
+      `SELECT i.json
+       FROM session_turn_items i
+       LEFT JOIN session_turns t ON t.id = i.turn_id
+       WHERE i.session_id = ?
+       ORDER BY COALESCE(t.ordinal, 0) ASC, i.ordinal ASC, i.created_at ASC`,
+    ).all(sessionId) as SqlRow[];
+    const filterSet = turnIds !== undefined ? new Set(turnIds) : null;
+    const out: StructuredItem[] = [];
+    for (const row of rows) {
+      const parsed = this.parseStructuredItemRow(row);
+      if (!parsed) continue;
+      if (filterSet !== null && !filterSet.has(parsed.turnId)) continue;
+      out.push(parsed);
+    }
+    return out;
+  }
+
+  deleteTurnsAfterOrdinal(
+    sessionId: string,
+    maxOrdinal: number,
+  ): { readonly deletedTurns: number; readonly deletedItems: number } {
+    return this.runInTransaction(() => {
+      const itemRes = this.prepareCached(
+        `DELETE FROM session_turn_items
+         WHERE session_id = ?
+           AND turn_id IN (SELECT id FROM session_turns WHERE session_id = ? AND ordinal > ?)`,
+      ).run(sessionId, sessionId, maxOrdinal);
+      const turnRes = this.prepareCached(
+        "DELETE FROM session_turns WHERE session_id = ? AND ordinal > ?",
+      ).run(sessionId, maxOrdinal);
+      return {
+        deletedTurns: Number(turnRes.changes),
+        deletedItems: Number(itemRes.changes),
+      };
+    });
+  }
+
+  listProjectScripts(projectId: string): ProjectScript[] {
+    const rows = this.prepareCached(
+      "SELECT json FROM project_scripts WHERE project_id = ? ORDER BY rowid ASC",
+    ).all(projectId) as SqlRow[];
+    const out: ProjectScript[] = [];
+    for (const row of rows) {
+      const raw = asString(row.json);
+      if (raw.length === 0) continue;
+      try {
+        out.push(JSON.parse(raw) as ProjectScript);
+      } catch {
+        continue;
+      }
+    }
+    return out;
+  }
+
+  replaceProjectScripts(projectId: string, scripts: readonly ProjectScript[]): ProjectScript[] {
+    const now = Date.now();
+    return this.runInTransaction(() => {
+      this.prepareCached("DELETE FROM project_scripts WHERE project_id = ?").run(projectId);
+      const insertStmt = this.prepareCached(
+        `INSERT INTO project_scripts (project_id, script_id, json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id, script_id) DO UPDATE SET
+           json = excluded.json,
+           updated_at = excluded.updated_at`,
+      );
+      for (const script of scripts) {
+        insertStmt.run(projectId, script.id, JSON.stringify(script), now);
+      }
+      return this.listProjectScripts(projectId);
+    });
   }
 
   insertCheckpoint(checkpoint: SessionCheckpointRecord): void {

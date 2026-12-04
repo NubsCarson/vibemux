@@ -36,6 +36,17 @@ public enum HarnessId: String, Codable, Sendable, CaseIterable, Hashable, Identi
     public var mentionTag: String {
         "@\(rawValue)"
     }
+
+    public var supportsStructuredMode: Bool {
+        switch self {
+        case .claude, .codex, .opencode:
+            true
+        case .agy, .shell, .docker:
+            false
+        }
+    }
+
+    public static let structuredHarnesses: [HarnessId] = [.claude, .codex, .opencode]
 }
 
 public enum ProviderId: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
@@ -448,6 +459,11 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public let recentOutput: String
     public let queuedPrompts: [QueuedPromptRecord]
     public let control: SessionControlState?
+    public let runnerMode: RunnerMode?
+    public let interactionMode: InteractionMode?
+    public let modelId: String?
+    public let reasoningEffort: ReasoningEffort?
+    public let nativeThreadId: String?
 
     public static let coordinatorSessionId = "vibe-coordinator"
 
@@ -462,6 +478,14 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public var effectiveState: SessionDisplayStatus {
         if archived { return .archived }
         return status
+    }
+
+    public var isStructuredMode: Bool {
+        runnerMode == .structured
+    }
+
+    public var effectiveInteractionMode: InteractionMode {
+        interactionMode ?? .build
     }
 
     public init(
@@ -486,7 +510,12 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         recentOutput: String,
         queuedPrompts: [QueuedPromptRecord],
         control: SessionControlState? = nil,
-        modelConnectionId: String? = nil
+        modelConnectionId: String? = nil,
+        runnerMode: RunnerMode? = nil,
+        interactionMode: InteractionMode? = nil,
+        modelId: String? = nil,
+        reasoningEffort: ReasoningEffort? = nil,
+        nativeThreadId: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -510,6 +539,11 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         self.recentOutput = recentOutput
         self.queuedPrompts = queuedPrompts
         self.control = control
+        self.runnerMode = runnerMode
+        self.interactionMode = interactionMode
+        self.modelId = modelId
+        self.reasoningEffort = reasoningEffort
+        self.nativeThreadId = nativeThreadId
     }
 }
 
@@ -955,6 +989,7 @@ public struct DiffFileStat: Codable, Sendable, Hashable, Identifiable {
 
 public struct SessionDiffResult: Codable, Sendable, Hashable {
     public let sessionId: String
+    public let scope: GitDiffScope?
     public let fromTurn: Int?
     public let toTurn: Int?
     public let files: [DiffFileStat]
@@ -963,6 +998,7 @@ public struct SessionDiffResult: Codable, Sendable, Hashable {
 
     public init(
         sessionId: String,
+        scope: GitDiffScope? = nil,
         fromTurn: Int?,
         toTurn: Int?,
         files: [DiffFileStat],
@@ -970,6 +1006,7 @@ public struct SessionDiffResult: Codable, Sendable, Hashable {
         truncated: Bool
     ) {
         self.sessionId = sessionId
+        self.scope = scope
         self.fromTurn = fromTurn
         self.toTurn = toTurn
         self.files = files
@@ -977,6 +1014,8 @@ public struct SessionDiffResult: Codable, Sendable, Hashable {
         self.truncated = truncated
     }
 }
+
+public typealias SessionDiffResponse = SessionDiffResult
 
 public struct SessionStreamEvent: Codable, Sendable, Hashable {
     public let seq: Int
@@ -1368,12 +1407,32 @@ public struct SessionWrapperResponse: Codable, Sendable {
     public let session: SessionRecord
 }
 
-public struct SendToSessionResponse: Codable, Sendable {
+public struct SendToSessionResponse: Codable, Sendable, Hashable {
     public let routedToSessionId: String?
     public let dispatchedTask: BridgeTaskRecord?
     public let queuedPrompt: QueuedPromptRecord?
     public let queued: Bool?
     public let sent: Bool
+    public let turnId: String?
+    public let turn: StructuredTurn?
+
+    public init(
+        routedToSessionId: String? = nil,
+        dispatchedTask: BridgeTaskRecord? = nil,
+        queuedPrompt: QueuedPromptRecord? = nil,
+        queued: Bool? = nil,
+        sent: Bool,
+        turnId: String? = nil,
+        turn: StructuredTurn? = nil
+    ) {
+        self.routedToSessionId = routedToSessionId
+        self.dispatchedTask = dispatchedTask
+        self.queuedPrompt = queuedPrompt
+        self.queued = queued
+        self.sent = sent
+        self.turnId = turnId
+        self.turn = turn
+    }
 }
 
 public struct SendKeyResponse: Codable, Sendable {
@@ -1393,10 +1452,29 @@ public struct SteerQueuedPromptResponse: Codable, Sendable {
     public let result: SendToSessionResponse
 }
 
-public struct RollbackSessionResponse: Codable, Sendable {
+public struct RollbackSessionResponse: Codable, Sendable, Hashable {
     public let sessionId: String
     public let rolledBackToTurn: Int
     public let checkpoint: SessionCheckpointRecord?
+    public let conversationRolledBack: Bool?
+    public let prunedTurns: Int?
+    public let prunedItems: Int?
+
+    public init(
+        sessionId: String,
+        rolledBackToTurn: Int,
+        checkpoint: SessionCheckpointRecord? = nil,
+        conversationRolledBack: Bool? = nil,
+        prunedTurns: Int? = nil,
+        prunedItems: Int? = nil
+    ) {
+        self.sessionId = sessionId
+        self.rolledBackToTurn = rolledBackToTurn
+        self.checkpoint = checkpoint
+        self.conversationRolledBack = conversationRolledBack
+        self.prunedTurns = prunedTurns
+        self.prunedItems = prunedItems
+    }
 }
 
 public struct AccountWrapperResponse: Codable, Sendable {
@@ -4350,6 +4428,7 @@ public struct ControlUpdateEvent: Codable, Sendable, Hashable {
 public enum SessionStreamEnvelope: Sendable, Equatable {
     case chunk(SessionStreamEvent)
     case controlUpdate(ControlUpdateEvent)
+    case structured(StructuredStreamEvent)
 }
 
 public enum TerminalDimensionsCalculator {
@@ -4932,6 +5011,1738 @@ public struct AutomationRunNowTracker: Equatable, Sendable {
         inFlightTriggerKeys.remove(k)
         if succeeded {
             pendingOccurrenceByTriggerKey.removeValue(forKey: k)
+        }
+    }
+}
+
+
+// MARK: - T3-Grade Structured Turns, Plan Mode, Provider Hot-Swap, Git Ship & Project Scripts DTOs
+
+public enum RunnerMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case pty
+    case structured
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .pty: "PTY"
+        case .structured: "Structured"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = RunnerMode(rawValue: raw) ?? .pty
+    }
+}
+
+public enum InteractionMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case build
+    case plan
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .build: "Build"
+        case .plan: "Plan"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .build: "hammer"
+        case .plan: "list.bullet.clipboard"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = InteractionMode(rawValue: raw) ?? .build
+    }
+}
+
+public enum ReasoningEffort: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        case .xhigh: "XHigh"
+        case .max: "Max"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = ReasoningEffort(rawValue: raw) ?? .medium
+    }
+}
+
+public enum StructuredTurnStatus: String, Codable, Sendable, CaseIterable, Hashable {
+    case running
+    case waiting
+    case completed
+    case interrupted
+    case failed
+    case rolledBack = "rolled_back"
+
+    public var isActive: Bool {
+        self == .running || self == .waiting
+    }
+
+    public var displayName: String {
+        switch self {
+        case .running: "Running"
+        case .waiting: "Waiting"
+        case .completed: "Completed"
+        case .interrupted: "Interrupted"
+        case .failed: "Failed"
+        case .rolledBack: "Rolled Back"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredTurnStatus(rawValue: raw) ?? .completed
+    }
+}
+
+public enum StructuredItemStatus: String, Codable, Sendable, CaseIterable, Hashable {
+    case pending
+    case running
+    case waiting
+    case completed
+    case failed
+    case declined
+    case cancelled
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredItemStatus(rawValue: raw) ?? .completed
+    }
+}
+
+public enum StructuredFailureClass: String, Codable, Sendable, CaseIterable, Hashable {
+    case usageLimit = "usage_limit"
+    case providerError = "provider_error"
+    case transportError = "transport_error"
+    case unknown
+
+    public var displayName: String {
+        switch self {
+        case .usageLimit: "Usage Limit"
+        case .providerError: "Provider Error"
+        case .transportError: "Transport Error"
+        case .unknown: "Error"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredFailureClass(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum StructuredApprovalDecision: String, Codable, Sendable, CaseIterable, Hashable {
+    case accept
+    case acceptForSession
+    case decline
+    case cancel
+
+    public var displayName: String {
+        switch self {
+        case .accept: "Accept"
+        case .acceptForSession: "Allow for Session"
+        case .decline: "Decline"
+        case .cancel: "Cancel"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = StructuredApprovalDecision(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased() {
+        case "accept": self = .accept
+        case "acceptforsession", "accept_for_session": self = .acceptForSession
+        case "decline": self = .decline
+        case "cancel": self = .cancel
+        default: self = .decline
+        }
+    }
+}
+
+public enum StructuredApprovalKind: String, Codable, Sendable, CaseIterable, Hashable {
+    case command
+    case fileChange = "file_change"
+    case permission
+    case userInput = "user_input"
+
+    public var displayName: String {
+        switch self {
+        case .command: "Command"
+        case .fileChange: "File Change"
+        case .permission: "Permission"
+        case .userInput: "Question"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredApprovalKind(rawValue: raw) ?? .permission
+    }
+}
+
+public enum StructuredAssistantPhase: String, Codable, Sendable, Hashable {
+    case commentary
+    case finalAnswer = "final_answer"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredAssistantPhase(rawValue: raw) ?? .finalAnswer
+    }
+}
+
+public enum StructuredFileOperation: String, Codable, Sendable, CaseIterable, Hashable {
+    case create
+    case modify
+    case delete
+    case rename
+
+    public var shortTag: String {
+        switch self {
+        case .create: "A"
+        case .modify: "M"
+        case .delete: "D"
+        case .rename: "R"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredFileOperation(rawValue: raw) ?? .modify
+    }
+}
+
+public enum StructuredPlanStatus: String, Codable, Sendable, CaseIterable, Hashable {
+    case active
+    case implemented
+    case superseded
+
+    public var displayName: String {
+        switch self {
+        case .active: "Proposed"
+        case .implemented: "Implemented"
+        case .superseded: "Superseded"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredPlanStatus(rawValue: raw) ?? .active
+    }
+}
+
+public enum StructuredTodoStepStatus: String, Codable, Sendable, CaseIterable, Hashable {
+    case pending
+    case inProgress = "in_progress"
+    case completed
+    case cancelled
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredTodoStepStatus(rawValue: raw) ?? .pending
+    }
+}
+
+public enum StructuredDeltaField: String, Codable, Sendable, CaseIterable, Hashable {
+    case text
+    case output
+    case markdown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = StructuredDeltaField(rawValue: raw) ?? .text
+    }
+}
+
+public struct StructuredTokenUsage: Codable, Sendable, Hashable {
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let totalTokens: Int
+    public let cachedInputTokens: Int?
+    public let cacheCreationInputTokens: Int?
+    public let reasoningTokens: Int?
+    public let modelContextWindow: Int?
+    public let costUsd: Double?
+
+    public init(
+        inputTokens: Int,
+        outputTokens: Int,
+        totalTokens: Int,
+        cachedInputTokens: Int? = nil,
+        cacheCreationInputTokens: Int? = nil,
+        reasoningTokens: Int? = nil,
+        modelContextWindow: Int? = nil,
+        costUsd: Double? = nil
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.totalTokens = totalTokens
+        self.cachedInputTokens = cachedInputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
+        self.reasoningTokens = reasoningTokens
+        self.modelContextWindow = modelContextWindow
+        self.costUsd = costUsd
+    }
+
+    public var compactLabel: String {
+        let count = totalTokens > 0 ? totalTokens : (inputTokens + outputTokens)
+        if count >= 1_000_000 {
+            return String(format: "%.1fM tok", Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk tok", Double(count) / 1_000.0)
+        }
+        return "\(count) tok"
+    }
+}
+
+public struct StructuredTurn: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let sessionId: String
+    public let ordinal: Int
+    public let harness: HarnessId
+    public let modelId: String?
+    public let reasoningEffort: ReasoningEffort?
+    public let interactionMode: InteractionMode
+    public let status: StructuredTurnStatus
+    public let nativeTurnId: String?
+    public let nativeThreadId: String?
+    public let checkpointTurn: Int?
+    public let tokenUsage: StructuredTokenUsage?
+    public let startedAt: Double
+    public let completedAt: Double?
+
+    public init(
+        id: String,
+        sessionId: String,
+        ordinal: Int,
+        harness: HarnessId,
+        modelId: String? = nil,
+        reasoningEffort: ReasoningEffort? = nil,
+        interactionMode: InteractionMode = .build,
+        status: StructuredTurnStatus = .running,
+        nativeTurnId: String? = nil,
+        nativeThreadId: String? = nil,
+        checkpointTurn: Int? = nil,
+        tokenUsage: StructuredTokenUsage? = nil,
+        startedAt: Double,
+        completedAt: Double? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.ordinal = ordinal
+        self.harness = harness
+        self.modelId = modelId
+        self.reasoningEffort = reasoningEffort
+        self.interactionMode = interactionMode
+        self.status = status
+        self.nativeTurnId = nativeTurnId
+        self.nativeThreadId = nativeThreadId
+        self.checkpointTurn = checkpointTurn
+        self.tokenUsage = tokenUsage
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+    }
+
+    public func withTokenUsage(_ usage: StructuredTokenUsage) -> StructuredTurn {
+        StructuredTurn(
+            id: id,
+            sessionId: sessionId,
+            ordinal: ordinal,
+            harness: harness,
+            modelId: modelId,
+            reasoningEffort: reasoningEffort,
+            interactionMode: interactionMode,
+            status: status,
+            nativeTurnId: nativeTurnId,
+            nativeThreadId: nativeThreadId,
+            checkpointTurn: checkpointTurn,
+            tokenUsage: usage,
+            startedAt: startedAt,
+            completedAt: completedAt
+        )
+    }
+}
+
+public struct StructuredTodoStep: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let text: String
+    public let status: StructuredTodoStepStatus
+
+    public init(id: String, text: String, status: StructuredTodoStepStatus) {
+        self.id = id
+        self.text = text
+        self.status = status
+    }
+}
+
+public struct StructuredApprovalOption: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let label: String
+    public let decision: StructuredApprovalDecision
+
+    public init(id: String, label: String, decision: StructuredApprovalDecision) {
+        self.id = id
+        self.label = label
+        self.decision = decision
+    }
+}
+
+public struct StructuredUserInputOption: Codable, Sendable, Hashable, Identifiable {
+    public let label: String
+    public let description: String?
+
+    public var id: String { label }
+
+    public init(label: String, description: String? = nil) {
+        self.label = label
+        self.description = description
+    }
+}
+
+public struct StructuredUserInputQuestion: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let header: String?
+    public let question: String
+    public let isOther: Bool?
+    public let isSecret: Bool?
+    public let multiSelect: Bool?
+    public let options: [StructuredUserInputOption]?
+
+    public init(
+        id: String,
+        header: String? = nil,
+        question: String,
+        isOther: Bool? = nil,
+        isSecret: Bool? = nil,
+        multiSelect: Bool? = nil,
+        options: [StructuredUserInputOption]? = nil
+    ) {
+        self.id = id
+        self.header = header
+        self.question = question
+        self.isOther = isOther
+        self.isSecret = isSecret
+        self.multiSelect = multiSelect
+        self.options = options
+    }
+}
+
+public struct StructuredItem: Codable, Sendable, Hashable, Identifiable {
+    public enum Kind: Sendable, Hashable {
+        case userMessage(text: String)
+        case assistantMessage(text: String, phase: StructuredAssistantPhase?, streaming: Bool)
+        case reasoning(text: String, streaming: Bool)
+        case commandExecution(command: String, output: String?, exitCode: Int?, truncated: Bool?)
+        case fileChange(
+            path: String,
+            operation: StructuredFileOperation,
+            additions: Int?,
+            deletions: Int?,
+            diff: String?,
+            paths: [String]?
+        )
+        case toolCall(toolName: String, inputSummary: String?, outputSummary: String?)
+        case todoList(steps: [StructuredTodoStep], explanation: String?)
+        case proposedPlan(planId: String, markdown: String, streaming: Bool, planStatus: StructuredPlanStatus)
+        case approvalRequest(
+            requestId: String,
+            approvalKind: StructuredApprovalKind,
+            prompt: String,
+            reason: String?,
+            command: String?,
+            path: String?,
+            options: [StructuredApprovalOption],
+            decision: StructuredApprovalDecision?
+        )
+        case userInputRequest(
+            requestId: String,
+            questions: [StructuredUserInputQuestion],
+            answers: [String: [String]]?
+        )
+        case handoff(
+            fromHarness: HarnessId,
+            toHarness: HarnessId,
+            fromModel: String?,
+            toModel: String?,
+            summary: String
+        )
+        case error(message: String, failureClass: StructuredFailureClass, resetAt: Double?)
+        case unknown(rawType: String, summary: String?)
+
+        public var rawType: String {
+            switch self {
+            case .userMessage: "user_message"
+            case .assistantMessage: "assistant_message"
+            case .reasoning: "reasoning"
+            case .commandExecution: "command_execution"
+            case .fileChange: "file_change"
+            case .toolCall: "tool_call"
+            case .todoList: "todo_list"
+            case .proposedPlan: "proposed_plan"
+            case .approvalRequest: "approval_request"
+            case .userInputRequest: "user_input_request"
+            case .handoff: "handoff"
+            case .error: "error"
+            case .unknown(let rawType, _): rawType
+            }
+        }
+    }
+
+    public let id: String
+    public let sessionId: String
+    public let turnId: String
+    public let ordinal: Int
+    public let status: StructuredItemStatus
+    public let title: String?
+    public let createdAt: Double
+    public let updatedAt: Double
+    public let kind: Kind
+
+    public init(
+        id: String,
+        sessionId: String,
+        turnId: String,
+        ordinal: Int,
+        status: StructuredItemStatus,
+        title: String? = nil,
+        createdAt: Double,
+        updatedAt: Double,
+        kind: Kind
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.ordinal = ordinal
+        self.status = status
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sessionId
+        case turnId
+        case ordinal
+        case status
+        case title
+        case createdAt
+        case updatedAt
+        case type
+        case text
+        case phase
+        case streaming
+        case command
+        case output
+        case exitCode
+        case truncated
+        case path
+        case operation
+        case additions
+        case deletions
+        case diff
+        case paths
+        case toolName
+        case inputSummary
+        case outputSummary
+        case steps
+        case explanation
+        case planId
+        case markdown
+        case planStatus
+        case requestId
+        case kind
+        case prompt
+        case reason
+        case options
+        case decision
+        case questions
+        case answers
+        case fromHarness
+        case toHarness
+        case fromModel
+        case toModel
+        case summary
+        case message
+        case failureClass
+        case resetAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.turnId = try c.decodeIfPresent(String.self, forKey: .turnId) ?? ""
+        self.ordinal = try c.decodeIfPresent(Int.self, forKey: .ordinal) ?? 0
+        self.status = try c.decodeIfPresent(StructuredItemStatus.self, forKey: .status) ?? .completed
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? self.createdAt
+
+        let rawType = (try c.decodeIfPresent(String.self, forKey: .type) ?? "unknown")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch rawType {
+        case "user_message":
+            let text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+            self.kind = .userMessage(text: text)
+        case "assistant_message":
+            let text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+            let phase = try c.decodeIfPresent(StructuredAssistantPhase.self, forKey: .phase)
+            let streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+            self.kind = .assistantMessage(text: text, phase: phase, streaming: streaming)
+        case "reasoning":
+            let text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+            let streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+            self.kind = .reasoning(text: text, streaming: streaming)
+        case "command_execution":
+            let command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
+            let output = try c.decodeIfPresent(String.self, forKey: .output)
+            let exitCode = try c.decodeIfPresent(Int.self, forKey: .exitCode)
+            let truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+            self.kind = .commandExecution(
+                command: command,
+                output: output,
+                exitCode: exitCode,
+                truncated: truncated
+            )
+        case "file_change":
+            let path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+            let operation = try c.decodeIfPresent(StructuredFileOperation.self, forKey: .operation) ?? .modify
+            let additions = try c.decodeIfPresent(Int.self, forKey: .additions)
+            let deletions = try c.decodeIfPresent(Int.self, forKey: .deletions)
+            let diff = try c.decodeIfPresent(String.self, forKey: .diff)
+            let paths = try c.decodeIfPresent([String].self, forKey: .paths)
+            self.kind = .fileChange(
+                path: path,
+                operation: operation,
+                additions: additions,
+                deletions: deletions,
+                diff: diff,
+                paths: paths
+            )
+        case "tool_call":
+            let toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? "tool"
+            let inputSummary = try c.decodeIfPresent(String.self, forKey: .inputSummary)
+            let outputSummary = try c.decodeIfPresent(String.self, forKey: .outputSummary)
+            self.kind = .toolCall(toolName: toolName, inputSummary: inputSummary, outputSummary: outputSummary)
+        case "todo_list":
+            let steps = try c.decodeIfPresent([StructuredTodoStep].self, forKey: .steps) ?? []
+            let explanation = try c.decodeIfPresent(String.self, forKey: .explanation)
+            self.kind = .todoList(steps: steps, explanation: explanation)
+        case "proposed_plan":
+            let planId = try c.decodeIfPresent(String.self, forKey: .planId) ?? self.id
+            let markdown = try c.decodeIfPresent(String.self, forKey: .markdown) ?? ""
+            let streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+            let planStatus = try c.decodeIfPresent(StructuredPlanStatus.self, forKey: .planStatus) ?? .active
+            self.kind = .proposedPlan(
+                planId: planId,
+                markdown: markdown,
+                streaming: streaming,
+                planStatus: planStatus
+            )
+        case "approval_request":
+            let requestId = try c.decodeIfPresent(String.self, forKey: .requestId) ?? self.id
+            let approvalKind = try c.decodeIfPresent(StructuredApprovalKind.self, forKey: .kind) ?? .permission
+            let prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+            let reason = try c.decodeIfPresent(String.self, forKey: .reason)
+            let command = try c.decodeIfPresent(String.self, forKey: .command)
+            let path = try c.decodeIfPresent(String.self, forKey: .path)
+            let options = try c.decodeIfPresent([StructuredApprovalOption].self, forKey: .options) ?? []
+            let decision = try c.decodeIfPresent(StructuredApprovalDecision.self, forKey: .decision)
+            self.kind = .approvalRequest(
+                requestId: requestId,
+                approvalKind: approvalKind,
+                prompt: prompt,
+                reason: reason,
+                command: command,
+                path: path,
+                options: options,
+                decision: decision
+            )
+        case "user_input_request":
+            let requestId = try c.decodeIfPresent(String.self, forKey: .requestId) ?? self.id
+            let questions = try c.decodeIfPresent([StructuredUserInputQuestion].self, forKey: .questions) ?? []
+            let answers = try c.decodeIfPresent([String: [String]].self, forKey: .answers)
+            self.kind = .userInputRequest(requestId: requestId, questions: questions, answers: answers)
+        case "handoff":
+            let fromRaw = try c.decodeIfPresent(String.self, forKey: .fromHarness) ?? "claude"
+            let toRaw = try c.decodeIfPresent(String.self, forKey: .toHarness) ?? "codex"
+            let fromHarness = HarnessId(rawValue: fromRaw.lowercased()) ?? .claude
+            let toHarness = HarnessId(rawValue: toRaw.lowercased()) ?? .codex
+            let fromModel = try c.decodeIfPresent(String.self, forKey: .fromModel)
+            let toModel = try c.decodeIfPresent(String.self, forKey: .toModel)
+            let summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+            self.kind = .handoff(
+                fromHarness: fromHarness,
+                toHarness: toHarness,
+                fromModel: fromModel,
+                toModel: toModel,
+                summary: summary
+            )
+        case "error":
+            let message = try c.decodeIfPresent(String.self, forKey: .message) ?? "Unknown error"
+            let failureClass = try c.decodeIfPresent(StructuredFailureClass.self, forKey: .failureClass) ?? .unknown
+            let resetAt = try c.decodeIfPresent(Double.self, forKey: .resetAt)
+            self.kind = .error(message: message, failureClass: failureClass, resetAt: resetAt)
+        default:
+            let fallbackSummary = (try? c.decodeIfPresent(String.self, forKey: .text))
+                ?? (try? c.decodeIfPresent(String.self, forKey: .summary))
+                ?? (try? c.decodeIfPresent(String.self, forKey: .message))
+                ?? self.title
+            self.kind = .unknown(rawType: rawType, summary: fallbackSummary)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(turnId, forKey: .turnId)
+        try c.encode(ordinal, forKey: .ordinal)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(kind.rawType, forKey: .type)
+
+        switch kind {
+        case .userMessage(let text):
+            try c.encode(text, forKey: .text)
+        case .assistantMessage(let text, let phase, let streaming):
+            try c.encode(text, forKey: .text)
+            try c.encodeIfPresent(phase, forKey: .phase)
+            try c.encode(streaming, forKey: .streaming)
+        case .reasoning(let text, let streaming):
+            try c.encode(text, forKey: .text)
+            try c.encode(streaming, forKey: .streaming)
+        case .commandExecution(let command, let output, let exitCode, let truncated):
+            try c.encode(command, forKey: .command)
+            try c.encodeIfPresent(output, forKey: .output)
+            try c.encodeIfPresent(exitCode, forKey: .exitCode)
+            try c.encodeIfPresent(truncated, forKey: .truncated)
+        case .fileChange(let path, let operation, let additions, let deletions, let diff, let paths):
+            try c.encode(path, forKey: .path)
+            try c.encode(operation, forKey: .operation)
+            try c.encodeIfPresent(additions, forKey: .additions)
+            try c.encodeIfPresent(deletions, forKey: .deletions)
+            try c.encodeIfPresent(diff, forKey: .diff)
+            try c.encodeIfPresent(paths, forKey: .paths)
+        case .toolCall(let toolName, let inputSummary, let outputSummary):
+            try c.encode(toolName, forKey: .toolName)
+            try c.encodeIfPresent(inputSummary, forKey: .inputSummary)
+            try c.encodeIfPresent(outputSummary, forKey: .outputSummary)
+        case .todoList(let steps, let explanation):
+            try c.encode(steps, forKey: .steps)
+            try c.encodeIfPresent(explanation, forKey: .explanation)
+        case .proposedPlan(let planId, let markdown, let streaming, let planStatus):
+            try c.encode(planId, forKey: .planId)
+            try c.encode(markdown, forKey: .markdown)
+            try c.encode(streaming, forKey: .streaming)
+            try c.encode(planStatus, forKey: .planStatus)
+        case .approvalRequest(let requestId, let approvalKind, let prompt, let reason, let command, let path, let options, let decision):
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(approvalKind, forKey: .kind)
+            try c.encode(prompt, forKey: .prompt)
+            try c.encodeIfPresent(reason, forKey: .reason)
+            try c.encodeIfPresent(command, forKey: .command)
+            try c.encodeIfPresent(path, forKey: .path)
+            try c.encode(options, forKey: .options)
+            try c.encodeIfPresent(decision, forKey: .decision)
+        case .userInputRequest(let requestId, let questions, let answers):
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(questions, forKey: .questions)
+            try c.encodeIfPresent(answers, forKey: .answers)
+        case .handoff(let fromHarness, let toHarness, let fromModel, let toModel, let summary):
+            try c.encode(fromHarness, forKey: .fromHarness)
+            try c.encode(toHarness, forKey: .toHarness)
+            try c.encodeIfPresent(fromModel, forKey: .fromModel)
+            try c.encodeIfPresent(toModel, forKey: .toModel)
+            try c.encode(summary, forKey: .summary)
+        case .error(let message, let failureClass, let resetAt):
+            try c.encode(message, forKey: .message)
+            try c.encode(failureClass, forKey: .failureClass)
+            try c.encodeIfPresent(resetAt, forKey: .resetAt)
+        case .unknown(_, let summary):
+            try c.encodeIfPresent(summary, forKey: .summary)
+        }
+    }
+
+    public func applyingDelta(
+        field: StructuredDeltaField,
+        delta: String,
+        updatedAt nextUpdatedAt: Double
+    ) -> StructuredItem {
+        let nextKind: Kind
+        switch (kind, field) {
+        case (.assistantMessage(let text, let phase, _), .text):
+            nextKind = .assistantMessage(text: text + delta, phase: phase, streaming: true)
+        case (.reasoning(let text, _), .text):
+            nextKind = .reasoning(text: text + delta, streaming: true)
+        case (.userMessage(let text), .text):
+            nextKind = .userMessage(text: text + delta)
+        case (.commandExecution(let command, let output, let exitCode, let truncated), .output):
+            nextKind = .commandExecution(
+                command: command,
+                output: (output ?? "") + delta,
+                exitCode: exitCode,
+                truncated: truncated
+            )
+        case (.proposedPlan(let planId, let markdown, _, let planStatus), .markdown),
+             (.proposedPlan(let planId, let markdown, _, let planStatus), .text):
+            nextKind = .proposedPlan(
+                planId: planId,
+                markdown: markdown + delta,
+                streaming: true,
+                planStatus: planStatus
+            )
+        default:
+            nextKind = kind
+        }
+        return StructuredItem(
+            id: id,
+            sessionId: sessionId,
+            turnId: turnId,
+            ordinal: ordinal,
+            status: status,
+            title: title,
+            createdAt: createdAt,
+            updatedAt: max(updatedAt, nextUpdatedAt),
+            kind: nextKind
+        )
+    }
+
+    public func applyingApprovalResolution(
+        decision: StructuredApprovalDecision?,
+        answers: [String: [String]]?,
+        updatedAt nextUpdatedAt: Double
+    ) -> StructuredItem {
+        let nextStatus: StructuredItemStatus = switch decision {
+        case .decline: .declined
+        case .cancel: .cancelled
+        case .accept, .acceptForSession, nil: .completed
+        }
+        let nextKind: Kind
+        switch kind {
+        case .approvalRequest(let requestId, let approvalKind, let prompt, let reason, let command, let path, let options, _):
+            nextKind = .approvalRequest(
+                requestId: requestId,
+                approvalKind: approvalKind,
+                prompt: prompt,
+                reason: reason,
+                command: command,
+                path: path,
+                options: options,
+                decision: decision
+            )
+        case .userInputRequest(let requestId, let questions, _):
+            nextKind = .userInputRequest(requestId: requestId, questions: questions, answers: answers)
+        default:
+            nextKind = kind
+        }
+        return StructuredItem(
+            id: id,
+            sessionId: sessionId,
+            turnId: turnId,
+            ordinal: ordinal,
+            status: nextStatus,
+            title: title,
+            createdAt: createdAt,
+            updatedAt: max(updatedAt, nextUpdatedAt),
+            kind: nextKind
+        )
+    }
+}
+
+public struct StructuredTurnsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let turns: [StructuredTurn]
+    public let items: [StructuredItem]
+
+    public init(ok: Bool = true, sessionId: String, turns: [StructuredTurn], items: [StructuredItem]) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.turns = turns
+        self.items = items
+    }
+}
+
+public struct SessionInterruptResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let interrupted: Bool
+
+    public init(ok: Bool = true, sessionId: String, interrupted: Bool) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.interrupted = interrupted
+    }
+}
+
+public struct SessionApprovalResolveResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let requestId: String
+    public let resolved: Bool
+
+    public init(ok: Bool = true, sessionId: String, requestId: String, resolved: Bool) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.requestId = requestId
+        self.resolved = resolved
+    }
+}
+
+public struct SessionSettingsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let session: SessionRecord
+
+    public init(ok: Bool = true, session: SessionRecord) {
+        self.ok = ok
+        self.session = session
+    }
+}
+
+public struct SessionHandoffSummary: Codable, Sendable, Hashable {
+    public let summaryMarkdown: String
+    public let includedTurns: [Int]
+    public let truncated: Bool
+    public let byteLength: Int
+    public let omittedItemCount: Int
+
+    public init(
+        summaryMarkdown: String,
+        includedTurns: [Int],
+        truncated: Bool,
+        byteLength: Int,
+        omittedItemCount: Int
+    ) {
+        self.summaryMarkdown = summaryMarkdown
+        self.includedTurns = includedTurns
+        self.truncated = truncated
+        self.byteLength = byteLength
+        self.omittedItemCount = omittedItemCount
+    }
+}
+
+public struct SessionSwitchProviderResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let session: SessionRecord
+    public let handoffItem: StructuredItem
+    public let handoff: SessionHandoffSummary
+
+    public init(
+        ok: Bool = true,
+        session: SessionRecord,
+        handoffItem: StructuredItem,
+        handoff: SessionHandoffSummary
+    ) {
+        self.ok = ok
+        self.session = session
+        self.handoffItem = handoffItem
+        self.handoff = handoff
+    }
+}
+
+public enum PlanImplementTarget: String, Codable, Sendable, CaseIterable, Hashable {
+    case sameSession = "same_session"
+    case newSession = "new_session"
+}
+
+public struct SessionImplementPlanResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let target: PlanImplementTarget
+    public let session: SessionRecord
+    public let planItem: StructuredItem
+    public let sendResult: SendToSessionResponse
+
+    public init(
+        ok: Bool = true,
+        target: PlanImplementTarget,
+        session: SessionRecord,
+        planItem: StructuredItem,
+        sendResult: SendToSessionResponse
+    ) {
+        self.ok = ok
+        self.target = target
+        self.session = session
+        self.planItem = planItem
+        self.sendResult = sendResult
+    }
+}
+
+// MARK: - Multi-Scope Git Diff & 1-Click Git Ship DTOs
+
+public enum GitDiffScope: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case unstaged
+    case turn
+    case branch
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .unstaged: "Unstaged"
+        case .turn: "Turn"
+        case .branch: "Branch"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitDiffScope(rawValue: raw) ?? .unstaged
+    }
+}
+
+public enum GitQuickAction: String, Codable, Sendable, CaseIterable, Hashable {
+    case commitPushPr = "commit_push_pr"
+    case commitPush = "commit_push"
+    case createPr = "create_pr"
+    case push
+    case pull
+    case commit
+    case none
+
+    public var displayTitle: String {
+        switch self {
+        case .commitPushPr: "Commit, Push & PR"
+        case .commitPush: "Commit & Push"
+        case .createPr: "Create PR"
+        case .push: "Push"
+        case .pull: "Pull"
+        case .commit: "Commit"
+        case .none: "Up to Date"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .commitPushPr: "arrow.triangle.pull"
+        case .commitPush: "arrow.up.circle.fill"
+        case .createPr: "arrow.triangle.pull"
+        case .push: "arrow.up.circle"
+        case .pull: "arrow.down.circle"
+        case .commit: "checkmark.circle"
+        case .none: "checkmark.circle"
+        }
+    }
+
+    public var shipActionKind: GitShipActionKind? {
+        switch self {
+        case .commitPushPr: .commitPushPr
+        case .commitPush: .commitPush
+        case .createPr: .createPr
+        case .push: .push
+        case .pull: .pull
+        case .commit: .commit
+        case .none: nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitQuickAction(rawValue: raw) ?? .none
+    }
+}
+
+public enum GitShipActionKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case commit
+    case push
+    case commitPush = "commit_push"
+    case createPr = "create_pr"
+    case commitPushPr = "commit_push_pr"
+    case pull
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .commit: "Commit"
+        case .push: "Push"
+        case .commitPush: "Commit & Push"
+        case .createPr: "Create PR"
+        case .commitPushPr: "Commit, Push & PR"
+        case .pull: "Pull"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .commit: "Commit"
+        case .push: "Push"
+        case .commitPush: "Commit+Push"
+        case .createPr: "PR"
+        case .commitPushPr: "Ship PR"
+        case .pull: "Pull"
+        }
+    }
+
+    public var includesCommit: Bool {
+        self == .commit || self == .commitPush || self == .commitPushPr
+    }
+
+    public var includesPr: Bool {
+        self == .createPr || self == .commitPushPr
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .commit: "checkmark.circle"
+        case .push: "arrow.up.circle"
+        case .commitPush: "arrow.up.circle.fill"
+        case .createPr: "arrow.triangle.pull"
+        case .commitPushPr: "arrow.triangle.pull"
+        case .pull: "arrow.down.circle"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitShipActionKind(rawValue: raw) ?? .commit
+    }
+}
+
+public enum GitPullRequestState: String, Codable, Sendable, Hashable {
+    case open
+    case closed
+    case merged
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitPullRequestState(rawValue: raw) ?? .open
+    }
+}
+
+public struct GitShipFileStatus: Codable, Sendable, Hashable, Identifiable {
+    public let path: String
+    public let status: String
+    public let staged: Bool
+    public let unstaged: Bool
+    public let untracked: Bool
+
+    public var id: String { path }
+
+    public init(path: String, status: String, staged: Bool, unstaged: Bool, untracked: Bool) {
+        self.path = path
+        self.status = status
+        self.staged = staged
+        self.unstaged = unstaged
+        self.untracked = untracked
+    }
+}
+
+public struct GitPullRequestInfo: Codable, Sendable, Hashable {
+    public let number: Int
+    public let url: String
+    public let title: String
+    public let state: GitPullRequestState
+    public let isDraft: Bool
+
+    public init(number: Int, url: String, title: String, state: GitPullRequestState, isDraft: Bool) {
+        self.number = number
+        self.url = url
+        self.title = title
+        self.state = state
+        self.isDraft = isDraft
+    }
+}
+
+public struct GitShipStatus: Codable, Sendable, Hashable {
+    public let isRepo: Bool
+    public let branch: String?
+    public let defaultBranch: String
+    public let isDefaultBranch: Bool
+    public let hasUpstream: Bool
+    public let upstreamRef: String?
+    public let hasPrimaryRemote: Bool
+    public let primaryRemote: String?
+    public let dirty: Bool
+    public let aheadCount: Int
+    public let behindCount: Int
+    public let aheadOfDefaultCount: Int
+    public let files: [GitShipFileStatus]
+    public let pr: GitPullRequestInfo?
+    public let prTemplatePath: String?
+    public let prTemplate: String?
+    public let quickAction: GitQuickAction
+    public let quickActionHint: String?
+
+    public init(
+        isRepo: Bool,
+        branch: String?,
+        defaultBranch: String,
+        isDefaultBranch: Bool,
+        hasUpstream: Bool,
+        upstreamRef: String?,
+        hasPrimaryRemote: Bool,
+        primaryRemote: String?,
+        dirty: Bool,
+        aheadCount: Int,
+        behindCount: Int,
+        aheadOfDefaultCount: Int,
+        files: [GitShipFileStatus],
+        pr: GitPullRequestInfo?,
+        prTemplatePath: String?,
+        prTemplate: String?,
+        quickAction: GitQuickAction,
+        quickActionHint: String? = nil
+    ) {
+        self.isRepo = isRepo
+        self.branch = branch
+        self.defaultBranch = defaultBranch
+        self.isDefaultBranch = isDefaultBranch
+        self.hasUpstream = hasUpstream
+        self.upstreamRef = upstreamRef
+        self.hasPrimaryRemote = hasPrimaryRemote
+        self.primaryRemote = primaryRemote
+        self.dirty = dirty
+        self.aheadCount = aheadCount
+        self.behindCount = behindCount
+        self.aheadOfDefaultCount = aheadOfDefaultCount
+        self.files = files
+        self.pr = pr
+        self.prTemplatePath = prTemplatePath
+        self.prTemplate = prTemplate
+        self.quickAction = quickAction
+        self.quickActionHint = quickActionHint
+    }
+}
+
+public struct GitShipActionInput: Codable, Sendable, Hashable {
+    public let action: GitShipActionKind
+    public let expectedBranch: String?
+    public let remote: String?
+    public let createFeatureBranch: String?
+    public let commitMessage: String?
+    public let prTitle: String?
+    public let prBody: String?
+    public let prDraft: Bool?
+    public let prBaseBranch: String?
+    public let stageAll: Bool?
+
+    public init(
+        action: GitShipActionKind,
+        expectedBranch: String? = nil,
+        remote: String? = nil,
+        createFeatureBranch: String? = nil,
+        commitMessage: String? = nil,
+        prTitle: String? = nil,
+        prBody: String? = nil,
+        prDraft: Bool? = nil,
+        prBaseBranch: String? = nil,
+        stageAll: Bool? = nil
+    ) {
+        self.action = action
+        self.expectedBranch = expectedBranch
+        self.remote = remote
+        self.createFeatureBranch = createFeatureBranch
+        self.commitMessage = commitMessage
+        self.prTitle = prTitle
+        self.prBody = prBody
+        self.prDraft = prDraft
+        self.prBaseBranch = prBaseBranch
+        self.stageAll = stageAll
+    }
+}
+
+public enum GitShipProgressPhase: String, Codable, Sendable, CaseIterable, Hashable {
+    case branch
+    case commit
+    case push
+    case pr
+    case pull
+
+    public var displayName: String {
+        switch self {
+        case .branch: "Branch"
+        case .commit: "Commit"
+        case .push: "Push"
+        case .pr: "Pull Request"
+        case .pull: "Pull"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitShipProgressPhase(rawValue: raw) ?? .commit
+    }
+}
+
+public enum GitShipProgressStatus: String, Codable, Sendable, Hashable {
+    case started
+    case completed
+    case failed
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitShipProgressStatus(rawValue: raw) ?? .started
+    }
+}
+
+public struct GitShipProgressEvent: Codable, Sendable, Hashable {
+    public let phase: GitShipProgressPhase
+    public let status: GitShipProgressStatus
+    public let message: String
+    public let ts: Double
+
+    public init(phase: GitShipProgressPhase, status: GitShipProgressStatus, message: String, ts: Double) {
+        self.phase = phase
+        self.status = status
+        self.message = message
+        self.ts = ts
+    }
+}
+
+public struct GitShipActionResult: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let action: GitShipActionKind
+    public let branch: String
+    public let createdBranch: String?
+    public let commitSha: String?
+    public let pushed: Bool?
+    public let pulled: Bool?
+    public let pr: GitPullRequestInfo?
+    public let phases: [GitShipProgressEvent]
+
+    public init(
+        ok: Bool,
+        action: GitShipActionKind,
+        branch: String,
+        createdBranch: String? = nil,
+        commitSha: String? = nil,
+        pushed: Bool? = nil,
+        pulled: Bool? = nil,
+        pr: GitPullRequestInfo? = nil,
+        phases: [GitShipProgressEvent] = []
+    ) {
+        self.ok = ok
+        self.action = action
+        self.branch = branch
+        self.createdBranch = createdBranch
+        self.commitSha = commitSha
+        self.pushed = pushed
+        self.pulled = pulled
+        self.pr = pr
+        self.phases = phases
+    }
+}
+
+public enum GitGeneratedMessageKind: String, Codable, Sendable, Hashable {
+    case commit
+    case pr
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = GitGeneratedMessageKind(rawValue: raw) ?? .commit
+    }
+}
+
+public struct GitGeneratedMessageResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let kind: GitGeneratedMessageKind
+    public let title: String
+    public let body: String
+    public let message: String
+
+    public init(
+        ok: Bool = true,
+        sessionId: String,
+        kind: GitGeneratedMessageKind,
+        title: String,
+        body: String,
+        message: String
+    ) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.kind = kind
+        self.title = title
+        self.body = body
+        self.message = message
+    }
+}
+
+public struct SessionGitStatusResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let status: GitShipStatus
+
+    public init(ok: Bool = true, sessionId: String, status: GitShipStatus) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.status = status
+    }
+}
+
+public struct SessionGitShipResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let result: GitShipActionResult
+
+    public init(ok: Bool = true, sessionId: String, result: GitShipActionResult) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.result = result
+    }
+}
+
+// MARK: - Per-Project Quick Scripts DTOs
+
+public enum ProjectScriptIcon: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case play
+    case test
+    case lint
+    case configure
+    case build
+    case debug
+
+    public var id: String { rawValue }
+
+    public var sfSymbol: String {
+        switch self {
+        case .play: "play.fill"
+        case .test: "checkmark.shield"
+        case .lint: "checklist"
+        case .configure: "wrench.and.screwdriver"
+        case .build: "hammer"
+        case .debug: "ant"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = ProjectScriptIcon(rawValue: raw) ?? .play
+    }
+}
+
+public enum ProjectScriptSource: String, Codable, Sendable, Hashable {
+    case vibemuxJson = "vibemux_json"
+    case t3Json = "t3_json"
+    case packageJson = "package_json"
+    case override
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = ProjectScriptSource(rawValue: raw) ?? .override
+    }
+}
+
+public struct ProjectScript: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let command: String
+    public let icon: ProjectScriptIcon
+    public let source: ProjectScriptSource?
+    public let runOnWorktreeCreate: Bool?
+    public let async: Bool?
+    public let stopOnSettle: Bool?
+    public let previewUrl: String?
+    public let autoOpenPreview: Bool?
+
+    public init(
+        id: String,
+        name: String,
+        command: String,
+        icon: ProjectScriptIcon = .play,
+        source: ProjectScriptSource? = nil,
+        runOnWorktreeCreate: Bool? = nil,
+        async: Bool? = nil,
+        stopOnSettle: Bool? = nil,
+        previewUrl: String? = nil,
+        autoOpenPreview: Bool? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.icon = icon
+        self.source = source
+        self.runOnWorktreeCreate = runOnWorktreeCreate
+        self.async = async
+        self.stopOnSettle = stopOnSettle
+        self.previewUrl = previewUrl
+        self.autoOpenPreview = autoOpenPreview
+    }
+}
+
+public struct ProjectScriptsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let projectId: String
+    public let scripts: [ProjectScript]
+
+    public init(ok: Bool = true, projectId: String, scripts: [ProjectScript]) {
+        self.ok = ok
+        self.projectId = projectId
+        self.scripts = scripts
+    }
+}
+
+public struct ProjectScriptRunResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let projectId: String
+    public let session: SessionRecord
+    public let script: ProjectScript
+    public let previewUrl: String?
+
+    public init(
+        ok: Bool = true,
+        projectId: String,
+        session: SessionRecord,
+        script: ProjectScript,
+        previewUrl: String? = nil
+    ) {
+        self.ok = ok
+        self.projectId = projectId
+        self.session = session
+        self.script = script
+        self.previewUrl = previewUrl
+    }
+}
+
+// MARK: - Structured & Git Action SSE Stream Events
+
+public struct ApprovalRequestedStreamEvent: Codable, Sendable, Hashable {
+    public let sessionId: String
+    public let turnId: String
+    public let itemId: String
+    public let requestId: String
+    public let kind: StructuredApprovalKind
+    public let prompt: String
+    public let reason: String?
+    public let options: [StructuredApprovalOption]?
+    public let questions: [StructuredUserInputQuestion]?
+    public let ts: Double
+
+    public init(
+        sessionId: String,
+        turnId: String,
+        itemId: String,
+        requestId: String,
+        kind: StructuredApprovalKind,
+        prompt: String,
+        reason: String? = nil,
+        options: [StructuredApprovalOption]? = nil,
+        questions: [StructuredUserInputQuestion]? = nil,
+        ts: Double
+    ) {
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.itemId = itemId
+        self.requestId = requestId
+        self.kind = kind
+        self.prompt = prompt
+        self.reason = reason
+        self.options = options
+        self.questions = questions
+        self.ts = ts
+    }
+}
+
+public struct ApprovalResolvedStreamEvent: Codable, Sendable, Hashable {
+    public let sessionId: String
+    public let turnId: String
+    public let itemId: String
+    public let requestId: String
+    public let decision: StructuredApprovalDecision?
+    public let answers: [String: [String]]?
+    public let ts: Double
+
+    public init(
+        sessionId: String,
+        turnId: String,
+        itemId: String,
+        requestId: String,
+        decision: StructuredApprovalDecision? = nil,
+        answers: [String: [String]]? = nil,
+        ts: Double
+    ) {
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.itemId = itemId
+        self.requestId = requestId
+        self.decision = decision
+        self.answers = answers
+        self.ts = ts
+    }
+}
+
+public struct GitActionProgressStreamEvent: Codable, Sendable, Hashable {
+    public let sessionId: String
+    public let action: GitShipActionKind
+    public let phase: GitShipProgressPhase
+    public let status: GitShipProgressStatus
+    public let message: String
+    public let ts: Double
+
+    public init(
+        sessionId: String,
+        action: GitShipActionKind,
+        phase: GitShipProgressPhase,
+        status: GitShipProgressStatus,
+        message: String,
+        ts: Double
+    ) {
+        self.sessionId = sessionId
+        self.action = action
+        self.phase = phase
+        self.status = status
+        self.message = message
+        self.ts = ts
+    }
+}
+
+public enum StructuredStreamEvent: Codable, Sendable, Equatable, Hashable {
+    case turnUpsert(sessionId: String, turn: StructuredTurn, ts: Double)
+    case itemUpsert(sessionId: String, item: StructuredItem, ts: Double)
+    case itemDelta(sessionId: String, turnId: String, itemId: String, field: StructuredDeltaField, delta: String, ts: Double)
+    case approvalRequested(ApprovalRequestedStreamEvent)
+    case approvalResolved(ApprovalResolvedStreamEvent)
+    case usageUpdated(sessionId: String, turnId: String, tokenUsage: StructuredTokenUsage, ts: Double)
+    case gitActionProgress(GitActionProgressStreamEvent)
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case sessionId
+        case turn
+        case item
+        case turnId
+        case itemId
+        case field
+        case delta
+        case tokenUsage
+        case ts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawType = try c.decode(String.self, forKey: .type).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch rawType {
+        case "turn.upsert":
+            let sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+            let turn = try c.decode(StructuredTurn.self, forKey: .turn)
+            let ts = try c.decodeIfPresent(Double.self, forKey: .ts) ?? 0
+            self = .turnUpsert(sessionId: sessionId, turn: turn, ts: ts)
+        case "item.upsert":
+            let sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+            let item = try c.decode(StructuredItem.self, forKey: .item)
+            let ts = try c.decodeIfPresent(Double.self, forKey: .ts) ?? 0
+            self = .itemUpsert(sessionId: sessionId, item: item, ts: ts)
+        case "item.delta":
+            let sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+            let turnId = try c.decodeIfPresent(String.self, forKey: .turnId) ?? ""
+            let itemId = try c.decode(String.self, forKey: .itemId)
+            let field = try c.decodeIfPresent(StructuredDeltaField.self, forKey: .field) ?? .text
+            let delta = try c.decodeIfPresent(String.self, forKey: .delta) ?? ""
+            let ts = try c.decodeIfPresent(Double.self, forKey: .ts) ?? 0
+            self = .itemDelta(sessionId: sessionId, turnId: turnId, itemId: itemId, field: field, delta: delta, ts: ts)
+        case "approval.requested":
+            let payload = try ApprovalRequestedStreamEvent(from: decoder)
+            self = .approvalRequested(payload)
+        case "approval.resolved":
+            let payload = try ApprovalResolvedStreamEvent(from: decoder)
+            self = .approvalResolved(payload)
+        case "usage.updated":
+            let sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+            let turnId = try c.decode(String.self, forKey: .turnId)
+            let tokenUsage = try c.decode(StructuredTokenUsage.self, forKey: .tokenUsage)
+            let ts = try c.decodeIfPresent(Double.self, forKey: .ts) ?? 0
+            self = .usageUpdated(sessionId: sessionId, turnId: turnId, tokenUsage: tokenUsage, ts: ts)
+        case "git.action.progress":
+            let payload = try GitActionProgressStreamEvent(from: decoder)
+            self = .gitActionProgress(payload)
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: c,
+                debugDescription: "Unknown structured stream event type: \(rawType)"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .turnUpsert(let sessionId, let turn, let ts):
+            try c.encode("turn.upsert", forKey: .type)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(turn, forKey: .turn)
+            try c.encode(ts, forKey: .ts)
+        case .itemUpsert(let sessionId, let item, let ts):
+            try c.encode("item.upsert", forKey: .type)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(item, forKey: .item)
+            try c.encode(ts, forKey: .ts)
+        case .itemDelta(let sessionId, let turnId, let itemId, let field, let delta, let ts):
+            try c.encode("item.delta", forKey: .type)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(turnId, forKey: .turnId)
+            try c.encode(itemId, forKey: .itemId)
+            try c.encode(field, forKey: .field)
+            try c.encode(delta, forKey: .delta)
+            try c.encode(ts, forKey: .ts)
+        case .approvalRequested(let payload):
+            try c.encode("approval.requested", forKey: .type)
+            try payload.encode(to: encoder)
+        case .approvalResolved(let payload):
+            try c.encode("approval.resolved", forKey: .type)
+            try payload.encode(to: encoder)
+        case .usageUpdated(let sessionId, let turnId, let tokenUsage, let ts):
+            try c.encode("usage.updated", forKey: .type)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(turnId, forKey: .turnId)
+            try c.encode(tokenUsage, forKey: .tokenUsage)
+            try c.encode(ts, forKey: .ts)
+        case .gitActionProgress(let payload):
+            try c.encode("git.action.progress", forKey: .type)
+            try payload.encode(to: encoder)
         }
     }
 }

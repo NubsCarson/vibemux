@@ -7,7 +7,11 @@ import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   type AttachmentRecord,
   type ComposerRouteGroup,
+  type InteractionMode,
   type PendingVaultChip,
+  type ReasoningEffort,
+  type SessionRecord,
+  type StructuredHarness,
   type TerminalViewMode,
   type VaultItemRecord,
   type VaultSearchKindFilter,
@@ -15,6 +19,7 @@ import {
   extractVaultMentionTrigger,
   formatAttachmentPromptLines,
   formatVaultContextPromptLines,
+  isStructuredHarness,
   resolveAttachmentMediaSrc,
   stripVaultMentionTrigger,
 } from "../types.ts";
@@ -40,6 +45,172 @@ const VIEW_MODES: readonly { readonly id: TerminalViewMode; readonly label: stri
 ];
 const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
 const EMPTY_VAULT_CHIPS: readonly PendingVaultChip[] = [];
+
+const INTERACTION_MODES: readonly { readonly id: InteractionMode; readonly label: string }[] = [
+  { id: "build", label: "Build" },
+  { id: "plan", label: "Plan" },
+];
+
+const REASONING_EFFORTS: readonly { readonly value: "" | ReasoningEffort; readonly label: string }[] = [
+  { value: "", label: "Effort: Auto" },
+  { value: "low", label: "Effort: Low" },
+  { value: "medium", label: "Effort: Medium" },
+  { value: "high", label: "Effort: High" },
+  { value: "xhigh", label: "Effort: XHigh" },
+  { value: "max", label: "Effort: Max" },
+];
+
+const STRUCTURED_PROVIDERS: readonly { readonly id: StructuredHarness; readonly label: string }[] = [
+  { id: "claude", label: "Claude" },
+  { id: "codex", label: "Codex" },
+  { id: "opencode", label: "OpenCode" },
+];
+
+interface ComposerSessionControlsBarProps {
+  readonly session: SessionRecord;
+  readonly isConnLive: boolean;
+  readonly activeTurnRunning: boolean;
+  readonly settingsBusy: boolean;
+  readonly switchingProvider: boolean;
+  readonly onToggleStructuredMode: () => void;
+  readonly onChangeInteractionMode: (mode: InteractionMode) => void;
+  readonly onChangeReasoningEffort: (effort: ReasoningEffort | null) => void;
+  readonly onSwitchProvider: (harness: StructuredHarness) => void;
+}
+
+function ComposerSessionControlsBar({
+  session,
+  isConnLive,
+  activeTurnRunning,
+  settingsBusy,
+  switchingProvider,
+  onToggleStructuredMode,
+  onChangeInteractionMode,
+  onChangeReasoningEffort,
+  onSwitchProvider,
+}: ComposerSessionControlsBarProps) {
+  if (!isStructuredHarness(session.harness)) return null;
+  const isStructured = session.runnerMode === "structured";
+  const interactionMode: InteractionMode = session.interactionMode ?? "build";
+  const currentEffort = session.reasoningEffort ?? "";
+  const controlsDisabled = !isConnLive || settingsBusy || switchingProvider;
+
+  return (
+    <div
+      aria-label="Structured session controls"
+      className="flex flex-wrap items-center justify-between gap-1.5 border-b border-foreground/8 pb-2"
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          aria-pressed={isStructured}
+          disabled={controlsDisabled}
+          title={
+            isStructured
+              ? "Structured timeline mode enabled (click to switch to PTY mode)"
+              : "Switch to Structured timeline mode"
+          }
+          onClick={onToggleStructuredMode}
+          className={cn(
+            focusRing,
+            "inline-flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 font-mono text-xs font-medium transition-colors disabled:opacity-45 sm:h-6 sm:min-h-0",
+            isStructured
+              ? "border-foreground/20 bg-foreground/12 text-foreground"
+              : "border-foreground/10 bg-foreground/5 text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+          )}
+        >
+          <span
+            aria-hidden
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              isStructured ? "bg-ok" : "bg-muted-foreground/45",
+            )}
+          />
+          <span>Structured</span>
+        </button>
+
+        <div
+          role="group"
+          aria-label="Interaction mode"
+          className="inline-flex h-9 items-center rounded-full border border-foreground/10 bg-foreground/5 p-0.5 sm:h-6"
+        >
+          {INTERACTION_MODES.map((mode) => {
+            const active = interactionMode === mode.id;
+            return (
+              <button
+                key={mode.id}
+                type="button"
+                aria-pressed={active}
+                disabled={controlsDisabled}
+                onClick={() => {
+                  if (!active) onChangeInteractionMode(mode.id);
+                }}
+                className={cn(
+                  focusRing,
+                  "inline-flex h-full items-center whitespace-nowrap rounded-full px-2.5 text-xs font-medium transition-colors disabled:opacity-45",
+                  active
+                    ? "bg-card/95 text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {mode.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <select
+          aria-label="Reasoning effort"
+          value={currentEffort}
+          disabled={controlsDisabled}
+          onChange={(event) => {
+            const next = event.target.value as "" | ReasoningEffort;
+            onChangeReasoningEffort(next === "" ? null : next);
+          }}
+          className={cn(
+            focusRing,
+            "h-9 max-w-36 rounded-full border border-foreground/10 bg-foreground/5 px-2.5 font-mono text-xs text-foreground transition-colors hover:bg-foreground/8 disabled:opacity-45 sm:h-6",
+          )}
+        >
+          {REASONING_EFFORTS.map((opt) => (
+            <option key={opt.value || "auto"} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Switch provider"
+          value={session.harness}
+          disabled={controlsDisabled || activeTurnRunning}
+          title={
+            activeTurnRunning
+              ? "Wait for active turn to finish or stop it before hot-swapping provider"
+              : "Hot-swap provider mid-thread with portable context handoff"
+          }
+          onChange={(event) => {
+            const next = event.target.value as StructuredHarness;
+            if (next !== session.harness) {
+              onSwitchProvider(next);
+            }
+          }}
+          className={cn(
+            focusRing,
+            "h-9 max-w-32 rounded-full border border-foreground/10 bg-foreground/5 px-2.5 font-mono text-xs text-foreground transition-colors hover:bg-foreground/8 disabled:opacity-45 sm:h-6",
+          )}
+        >
+          {STRUCTURED_PROVIDERS.map((provider) => (
+            <option key={provider.id} value={provider.id}>
+              {provider.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
+  );
+}
 
 export interface ViewModeToggleProps {
   readonly viewMode: TerminalViewMode;
@@ -203,6 +374,8 @@ interface ComposerToolbarProps {
   readonly uploadingAttachment: boolean;
   readonly canSubmit: boolean;
   readonly busy: boolean;
+  readonly activeTurnRunning: boolean;
+  readonly interruptBusy: boolean;
   readonly defaultTargetLabel: string;
   readonly onChangeTarget: (target: string) => void;
   readonly onAttachClick: () => void;
@@ -210,6 +383,58 @@ interface ComposerToolbarProps {
   readonly onDictateClick: () => void;
   readonly onToggleLiveVoice: () => void;
   readonly onToggleSteer: () => void;
+  readonly onInterruptTurn?: () => void;
+}
+
+function ComposerTargetSelect({
+  routeGroups,
+  resolvedTarget,
+  defaultTargetLabel,
+  onChangeTarget,
+}: {
+  readonly routeGroups: readonly ComposerRouteGroup[];
+  readonly resolvedTarget: string;
+  readonly defaultTargetLabel: string;
+  readonly onChangeTarget: (target: string) => void;
+}) {
+  return (
+    <div className="relative inline-flex min-w-0 flex-1 items-center sm:flex-none">
+      <select
+        aria-label="Mention target"
+        value={resolvedTarget}
+        onChange={(event) => onChangeTarget(event.target.value)}
+        className={cn(
+          focusRing,
+          "h-11 w-full max-w-28 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-5 pl-2.5 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:w-auto sm:max-w-52 sm:pr-7 sm:pl-3",
+        )}
+      >
+        <option value="">{defaultTargetLabel}</option>
+        {routeGroups.map((group) => (
+          <optgroup key={group.id} label={group.label}>
+            {group.options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+      <svg
+        aria-hidden
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="pointer-events-none absolute right-2 size-3 text-muted-foreground sm:right-2.5"
+      >
+        <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
+      </svg>
+    </div>
+  );
 }
 
 function ComposerToolbar({
@@ -225,6 +450,8 @@ function ComposerToolbar({
   uploadingAttachment,
   canSubmit,
   busy,
+  activeTurnRunning,
+  interruptBusy,
   defaultTargetLabel,
   onChangeTarget,
   onAttachClick,
@@ -232,45 +459,16 @@ function ComposerToolbar({
   onDictateClick,
   onToggleLiveVoice,
   onToggleSteer,
+  onInterruptTurn,
 }: ComposerToolbarProps) {
   return (
     <div className="flex flex-nowrap items-center justify-between gap-1 border-t border-foreground/8 pt-2 sm:gap-2">
-      <div className="relative inline-flex min-w-0 flex-1 items-center sm:flex-none">
-        <select
-          aria-label="Mention target"
-          value={resolvedTarget}
-          onChange={(event) => onChangeTarget(event.target.value)}
-          className={cn(
-            focusRing,
-            "h-11 w-full max-w-28 appearance-none truncate rounded-full border border-foreground/10 bg-foreground/5 py-0 pr-5 pl-2.5 font-mono text-xs leading-none text-foreground transition-colors hover:bg-foreground/8 sm:h-7 sm:w-auto sm:max-w-52 sm:pr-7 sm:pl-3",
-          )}
-        >
-          <option value="">{defaultTargetLabel}</option>
-          {routeGroups.map((group) => (
-            <optgroup key={group.id} label={group.label}>
-              {group.options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-        <svg
-          aria-hidden
-          width="12"
-          height="12"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="pointer-events-none absolute right-2 size-3 text-muted-foreground sm:right-2.5"
-        >
-          <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
-        </svg>
-      </div>
+      <ComposerTargetSelect
+        routeGroups={routeGroups}
+        resolvedTarget={resolvedTarget}
+        defaultTargetLabel={defaultTargetLabel}
+        onChangeTarget={onChangeTarget}
+      />
 
       <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
         <button
@@ -433,6 +631,20 @@ function ComposerToolbar({
           />
           <span>Steer</span>
         </button>
+
+        {activeTurnRunning && onInterruptTurn ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="Stop active turn"
+            loading={interruptBusy}
+            className="h-11 shrink-0 whitespace-nowrap rounded-full border-destructive/35 bg-destructive/10 px-2.5 text-xs leading-none text-destructive hover:bg-destructive/15 sm:h-7 sm:px-3"
+            onClick={onInterruptTurn}
+          >
+            Stop Turn
+          </Button>
+        ) : null}
 
         <Button
           type="submit"
@@ -750,8 +962,136 @@ function collectSelectedVaultIds(chips: readonly PendingVaultChip[]) {
   return { itemIds, secretIds };
 }
 
+function ComposerControlsConnector({
+  session,
+  isConnLive,
+  activeTurnRunning,
+  busyAction,
+  store,
+}: {
+  readonly session: SessionRecord | undefined;
+  readonly isConnLive: boolean;
+  readonly activeTurnRunning: boolean;
+  readonly busyAction: string | null;
+  readonly store: ControlPlaneStore;
+}) {
+  if (!session) return null;
+  return (
+    <ComposerSessionControlsBar
+      session={session}
+      isConnLive={isConnLive}
+      activeTurnRunning={activeTurnRunning}
+      settingsBusy={busyAction === `settings:${session.id}`}
+      switchingProvider={busyAction === `switch-provider:${session.id}`}
+      onToggleStructuredMode={() => {
+        const nextMode = session.runnerMode === "structured" ? "pty" : "structured";
+        void store.updateSessionSettings(session.id, { runnerMode: nextMode });
+      }}
+      onChangeInteractionMode={(mode) => {
+        void store.updateSessionSettings(session.id, { interactionMode: mode });
+      }}
+      onChangeReasoningEffort={(effort) => {
+        void store.updateSessionSettings(session.id, { reasoningEffort: effort });
+      }}
+      onSwitchProvider={(harness) => {
+        void store.switchSessionProvider(session.id, { harness });
+      }}
+    />
+  );
+}
+
+function ComposerAuxPanels({
+  sessionId,
+  resolvedTarget,
+  steerMode,
+  showLiveVoicePanel,
+  appState,
+  state,
+  store,
+  attachmentError,
+  vaultOpen,
+  vaultQuery,
+  vaultFilterTab,
+  selectedVaultItemIds,
+  selectedVaultSecretIds,
+  lightboxAttachment,
+  onAppendTranscript,
+  onVaultQueryChange,
+  onVaultFilterTabChange,
+  onApplyVaultSelection,
+  onCloseVault,
+  onCloseLightbox,
+}: {
+  readonly sessionId: string;
+  readonly resolvedTarget: string;
+  readonly steerMode: boolean;
+  readonly showLiveVoicePanel: boolean;
+  readonly appState: AppState;
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly attachmentError: string | null;
+  readonly vaultOpen: boolean;
+  readonly vaultQuery: string;
+  readonly vaultFilterTab: VaultPickerFilterTab;
+  readonly selectedVaultItemIds: ReadonlySet<string>;
+  readonly selectedVaultSecretIds: ReadonlySet<string>;
+  readonly lightboxAttachment: AttachmentRecord | null;
+  readonly onAppendTranscript: (transcript: string) => void;
+  readonly onVaultQueryChange: (next: string) => void;
+  readonly onVaultFilterTabChange: (tab: VaultPickerFilterTab) => void;
+  readonly onApplyVaultSelection: (attach: () => void) => void;
+  readonly onCloseVault: () => void;
+  readonly onCloseLightbox: () => void;
+}) {
+  return (
+    <>
+      <ComposerVoiceSection
+        sessionId={sessionId}
+        resolvedTarget={resolvedTarget}
+        steerMode={steerMode}
+        showLiveVoicePanel={showLiveVoicePanel}
+        appState={appState}
+        state={state}
+        store={store}
+        onAppendTranscript={onAppendTranscript}
+      />
+      <ComposerErrorAlerts
+        dictateError={state.dictateError}
+        attachmentError={attachmentError}
+        onDismissDictate={() => store.clearDictateError()}
+        onDismissAttachment={() => store.clearAttachmentError(sessionId)}
+      />
+      <ComposerVaultSection
+        open={vaultOpen}
+        sessionId={sessionId}
+        query={vaultQuery}
+        filterTab={vaultFilterTab}
+        state={state}
+        store={store}
+        selectedItemIds={selectedVaultItemIds}
+        selectedSecretIds={selectedVaultSecretIds}
+        onQueryChange={onVaultQueryChange}
+        onFilterTabChange={onVaultFilterTabChange}
+        onApplySelection={onApplyVaultSelection}
+        onClose={onCloseVault}
+      />
+      <AttachmentLightboxDialog
+        attachment={lightboxAttachment}
+        mediaSrc={
+          lightboxAttachment
+            ? resolveAttachmentMediaSrc(lightboxAttachment, state.attachmentBlobUrlById)
+            : ""
+        }
+        onClose={onCloseLightbox}
+      />
+    </>
+  );
+}
+
 export interface SessionComposerAreaProps {
   readonly sessionId: string;
+  readonly session?: SessionRecord;
+  readonly activeTurnRunning?: boolean;
   readonly routeGroups: readonly ComposerRouteGroup[];
   readonly busy: boolean;
   readonly appState: AppState;
@@ -759,11 +1099,16 @@ export interface SessionComposerAreaProps {
   readonly store: ControlPlaneStore;
   readonly defaultTargetLabel?: string;
   readonly placeholderSessionLabel?: string;
+  readonly promptValue?: string;
+  readonly onPromptValueChange?: (next: string) => void;
+  readonly onInterruptTurn?: () => void;
   readonly onSend: (text: string, steerMode: boolean) => Promise<boolean>;
 }
 
 export function SessionComposerArea({
   sessionId,
+  session,
+  activeTurnRunning = false,
   routeGroups,
   busy,
   appState,
@@ -771,9 +1116,19 @@ export function SessionComposerArea({
   store,
   defaultTargetLabel = "Session",
   placeholderSessionLabel,
+  promptValue,
+  onPromptValueChange,
+  onInterruptTurn,
   onSend,
 }: SessionComposerAreaProps) {
-  const [prompt, setPrompt] = useState("");
+  const [internalPrompt, setInternalPrompt] = useState("");
+  const prompt = promptValue ?? internalPrompt;
+  const setPrompt = (nextOrUpdater: string | ((prev: string) => string)) => {
+    const resolved =
+      typeof nextOrUpdater === "function" ? nextOrUpdater(prompt) : nextOrUpdater;
+    if (onPromptValueChange) onPromptValueChange(resolved);
+    else setInternalPrompt(resolved);
+  };
   const [target, setTarget] = useState("");
   const [steerMode, setSteerMode] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -887,7 +1242,7 @@ export function SessionComposerArea({
 
   return (
     <>
-      <ComposerVoiceSection
+      <ComposerAuxPanels
         sessionId={sessionId}
         resolvedTarget={resolvedTarget}
         steerMode={steerMode}
@@ -895,39 +1250,21 @@ export function SessionComposerArea({
         appState={appState}
         state={state}
         store={store}
-        onAppendTranscript={(transcript) => setPrompt((prev) => appendComposerTranscript(prev, transcript))}
-      />
-
-      <ComposerErrorAlerts
-        dictateError={state.dictateError}
         attachmentError={attachmentError}
-        onDismissDictate={() => store.clearDictateError()}
-        onDismissAttachment={() => store.clearAttachmentError(sessionId)}
-      />
-
-      <ComposerVaultSection
-        open={vaultOpen}
-        sessionId={sessionId}
-        query={vaultQuery}
-        filterTab={vaultFilterTab}
-        state={state}
-        store={store}
-        selectedItemIds={selectedVaultItemIds}
-        selectedSecretIds={selectedVaultSecretIds}
-        onQueryChange={setVaultQuery}
-        onFilterTabChange={setVaultFilterTab}
-        onApplySelection={applyVaultSelection}
-        onClose={handleCloseVault}
-      />
-
-      <AttachmentLightboxDialog
-        attachment={lightboxAttachment}
-        mediaSrc={
-          lightboxAttachment
-            ? resolveAttachmentMediaSrc(lightboxAttachment, state.attachmentBlobUrlById)
-            : ""
+        vaultOpen={vaultOpen}
+        vaultQuery={vaultQuery}
+        vaultFilterTab={vaultFilterTab}
+        selectedVaultItemIds={selectedVaultItemIds}
+        selectedVaultSecretIds={selectedVaultSecretIds}
+        lightboxAttachment={lightboxAttachment}
+        onAppendTranscript={(transcript) =>
+          setPrompt((prev) => appendComposerTranscript(prev, transcript))
         }
-        onClose={() => setLightboxAttachment(null)}
+        onVaultQueryChange={setVaultQuery}
+        onVaultFilterTabChange={setVaultFilterTab}
+        onApplyVaultSelection={applyVaultSelection}
+        onCloseVault={handleCloseVault}
+        onCloseLightbox={() => setLightboxAttachment(null)}
       />
 
       <form
@@ -960,6 +1297,14 @@ export function SessionComposerArea({
             event.target.value = "";
             if (files.length > 0) void uploadComposerFiles(store, sessionId, files);
           }}
+        />
+
+        <ComposerControlsConnector
+          session={session}
+          isConnLive={isConnLive}
+          activeTurnRunning={activeTurnRunning}
+          busyAction={state.busyAction}
+          store={store}
         />
 
         <ComposerAttachmentStrip
@@ -1009,6 +1354,8 @@ export function SessionComposerArea({
           uploadingAttachment={uploadingAttachment}
           canSubmit={prompt.trim().length > 0 || attachments.length > 0 || vaultChips.length > 0}
           busy={busy}
+          activeTurnRunning={activeTurnRunning}
+          interruptBusy={state.busyAction === `interrupt:${sessionId}`}
           defaultTargetLabel={defaultTargetLabel}
           onChangeTarget={setTarget}
           onAttachClick={() => fileInputRef.current?.click()}
@@ -1016,6 +1363,7 @@ export function SessionComposerArea({
           onDictateClick={handleDictateClick}
           onToggleLiveVoice={() => store.toggleLiveVoiceMode()}
           onToggleSteer={() => setSteerMode((prev) => !prev)}
+          {...(onInterruptTurn ? { onInterruptTurn } : {})}
         />
       </form>
     </>

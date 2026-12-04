@@ -1,5 +1,19 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import {
+  fetchGitShipStatusHttp,
+  fetchProjectScriptsHttp,
+  fetchSessionTurnsHttp,
+  generateGitShipMessageHttp,
+  implementSessionPlanHttp,
+  interruptSessionHttp,
+  resolveSessionApprovalHttp,
+  runGitShipHttp,
+  runProjectScriptHttp,
+  saveProjectScriptsHttp,
+  switchSessionProviderHttp,
+  updateSessionSettingsHttp,
+} from "./structuredTransport.ts";
+import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
   type AntigravityConversationOutcome,
@@ -26,6 +40,7 @@ import {
   type DiscoveredChatResumeOutcome,
   type DiscoveredChatSource,
   type DiscoveredChatsResult,
+  type GitDiffScope,
   type ModelConnectionChoice,
   type NodeBootstrapKind,
   type NodeBootstrapScriptOutcome,
@@ -39,11 +54,13 @@ import {
   type PostureUpdateOutcome,
   type PreviewSessionOutcome,
   type PreviewUrlsResponse,
+  STRUCTURED_STREAM_EVENT_TYPES,
   type SafetyPosture,
   type SearchHit,
   type SessionCheckpointRecord,
   type SessionDiffResult,
   type SessionResizeOutcome,
+  type SessionStructuredStreamEvent,
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
@@ -87,6 +104,7 @@ import {
   parseSnapshot,
   parseSshHosts,
   parseSshSessionOpen,
+  parseStructuredStreamEvent,
   parseVaultItemDetail,
   parseVaultSearch,
   parseVaultStatus,
@@ -322,9 +340,11 @@ async function fetchDiffHttp(
   sessionId: string,
   fromTurn?: number,
   toTurn?: number,
+  scope?: GitDiffScope,
 ): Promise<SessionDiffResult | null> {
   if (!sessionId) return null;
   const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
   if (fromTurn !== undefined) params.set("from", String(fromTurn));
   if (toTurn !== undefined) params.set("to", String(toTurn));
   const qs = params.toString();
@@ -1415,7 +1435,22 @@ export function createHttpTransport(): ControlPlaneTransport {
     deleteAction: (path) => sendActionHttp(auth, "DELETE", path),
     searchArchive: (query) => searchArchiveHttp(auth, query),
     fetchCheckpoints: (sessionId) => fetchCheckpointsHttp(auth, sessionId),
-    fetchDiff: (sessionId, fromTurn, toTurn) => fetchDiffHttp(auth, sessionId, fromTurn, toTurn),
+    fetchDiff: (sessionId, fromTurn, toTurn, scope) => fetchDiffHttp(auth, sessionId, fromTurn, toTurn, scope),
+    fetchSessionTurns: (sessionId, limit) => fetchSessionTurnsHttp(auth, sessionId, limit),
+    interruptSession: (sessionId) => interruptSessionHttp(auth, sessionId),
+    resolveSessionApproval: (sessionId, requestId, request) =>
+      resolveSessionApprovalHttp(auth, sessionId, requestId, request),
+    updateSessionSettings: (sessionId, patch) => updateSessionSettingsHttp(auth, sessionId, patch),
+    switchSessionProvider: (sessionId, request) => switchSessionProviderHttp(auth, sessionId, request),
+    implementSessionPlan: (sessionId, planId, target) =>
+      implementSessionPlanHttp(auth, sessionId, planId, target),
+    fetchGitShipStatus: (sessionId) => fetchGitShipStatusHttp(auth, sessionId),
+    generateGitShipMessage: (sessionId, kind) => generateGitShipMessageHttp(auth, sessionId, kind),
+    runGitShip: (sessionId, request) => runGitShipHttp(auth, sessionId, request),
+    fetchProjectScripts: (projectId) => fetchProjectScriptsHttp(auth, projectId),
+    saveProjectScripts: (projectId, scripts) => saveProjectScriptsHttp(auth, projectId, scripts),
+    runProjectScript: (projectId, scriptId, sessionId) =>
+      runProjectScriptHttp(auth, projectId, scriptId, sessionId),
     createPairing: (baseUrl) => createPairingHttp(auth, baseUrl),
     redeemPairing: (code) => redeemPairingHttp(code),
     fetchVoiceHealth: () => fetchVoiceHealthHttp(auth),
@@ -1487,15 +1522,25 @@ export function createHttpTransport(): ControlPlaneTransport {
       sessionId: string,
       onChunk: (chunk: StreamChunkEvent) => void,
       onError?: (status?: number) => void,
+      onStructuredEvent?: (event: SessionStructuredStreamEvent) => void,
     ): () => void {
       if (!sessionId) return () => {};
       return openFetchSseStream(
         `/api/sessions/${encodeURIComponent(sessionId)}/stream`,
         auth.buildHeaders({}),
         (event, data) => {
-          if (event !== "chunk" && event !== "message") return;
-          const chunk = parseChunkEvent(safeJsonParse(data));
-          if (chunk) onChunk(chunk);
+          if (event === "chunk" || event === "message") {
+            const chunk = parseChunkEvent(safeJsonParse(data));
+            if (chunk) onChunk(chunk);
+            return;
+          }
+          if (
+            onStructuredEvent &&
+            STRUCTURED_STREAM_EVENT_TYPES.has(event as SessionStructuredStreamEvent["type"])
+          ) {
+            const structured = parseStructuredStreamEvent(event, safeJsonParse(data));
+            if (structured) onStructuredEvent(structured);
+          }
         },
         onError,
       );

@@ -74,6 +74,49 @@ public struct MacWorkspaceRootView: View {
 
                     ToolbarItemGroup(placement: .primaryAction) {
                         if !store.showAutomations && store.selectedSession != nil && store.selectedDiscoveredChat == nil {
+                            if let project = store.selectedProject,
+                               store.selectedSession?.isCoordinator != true
+                            {
+                                let scripts = store.projectScripts(for: project.id)
+                                if !scripts.isEmpty {
+                                    Menu {
+                                        ForEach(scripts) { script in
+                                            Button {
+                                                Task {
+                                                    _ = await store.runProjectScript(
+                                                        projectId: project.id,
+                                                        scriptId: script.id,
+                                                        sessionId: store.selectedSessionId
+                                                    )
+                                                }
+                                            } label: {
+                                                Label(
+                                                    store.isRunningProjectScriptId == script.id
+                                                        ? "\(script.name) (Running…)"
+                                                        : script.name,
+                                                    systemImage: script.icon.sfSymbol
+                                                )
+                                            }
+                                            .disabled(store.isRunningProjectScriptId == script.id)
+                                        }
+
+                                        Divider()
+
+                                        Button {
+                                            Task { _ = await store.refreshProjectScripts(projectId: project.id) }
+                                        } label: {
+                                            Label("Reload Project Scripts", systemImage: "arrow.clockwise")
+                                        }
+                                    } label: {
+                                        Label(
+                                            scripts.count == 1 ? scripts[0].name : "Scripts",
+                                            systemImage: "play.fill"
+                                        )
+                                    }
+                                    .help("Run project quick scripts (vibemux.json / t3.json / package.json)")
+                                }
+                            }
+
                             Menu {
                                 Button {
                                     _ = store.splitActivePane(axis: .horizontal)
@@ -293,6 +336,13 @@ public struct MacWorkspaceRootView: View {
         }
         .onAppear {
             store.start()
+        }
+        .task(id: store.selectedProject?.id) {
+            if let projectId = store.selectedProject?.id,
+               store.selectedSession?.isCoordinator != true
+            {
+                _ = await store.refreshProjectScripts(projectId: projectId, silent: true)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {

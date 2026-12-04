@@ -1545,7 +1545,14 @@ private struct IOSSessionDetailView: View {
             }
             .background(VibemuxTheme.sidebarFooterBackground(for: colorScheme))
 
-            WorkspaceCanvasView(store: store, showInlineHeader: false)
+            WorkspaceCanvasView(
+                store: store,
+                showInlineHeader: false,
+                onOpenDiff: { _ in
+                    showDiffSheet = true
+                    Task { await store.loadDiffAndCheckpoints() }
+                }
+            )
                 .clipped()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1609,6 +1616,60 @@ private struct IOSSessionDetailView: View {
 
                     Menu {
                         let isControlling = store.isControllingSession(sessionId)
+                        if let active = store.session(for: sessionId), !active.isCoordinator, !active.archived {
+                            let isPlan = active.effectiveInteractionMode == .plan
+                            Button {
+                                Task {
+                                    _ = await store.setSessionInteractionMode(
+                                        sessionId: sessionId,
+                                        mode: isPlan ? .build : .plan
+                                    )
+                                }
+                            } label: {
+                                Label(
+                                    isPlan ? "Switch to Build Mode" : "Switch to Plan Mode",
+                                    systemImage: isPlan ? "hammer" : "list.bullet.clipboard"
+                                )
+                            }
+
+                            if active.harness.supportsStructuredMode {
+                                Button {
+                                    Task {
+                                        _ = await store.setSessionRunnerMode(
+                                            sessionId: sessionId,
+                                            mode: active.isStructuredMode ? .pty : .structured
+                                        )
+                                    }
+                                } label: {
+                                    Label(
+                                        active.isStructuredMode ? "Switch to PTY Mode" : "Switch to Structured Mode",
+                                        systemImage: active.isStructuredMode ? "apple.terminal" : "rectangle.stack"
+                                    )
+                                }
+                            }
+
+                            let scripts = store.projectScripts(for: active.projectId)
+                            if !scripts.isEmpty {
+                                Section("Project Scripts") {
+                                    ForEach(scripts) { script in
+                                        Button {
+                                            Task {
+                                                _ = await store.runProjectScript(
+                                                    projectId: active.projectId,
+                                                    scriptId: script.id,
+                                                    sessionId: sessionId
+                                                )
+                                            }
+                                        } label: {
+                                            Label(script.name, systemImage: script.icon.sfSymbol)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Divider()
+                        }
+
                         Button {
                             Task { await store.sendKey(.enter, sessionId: sessionId) }
                         } label: {
@@ -1661,6 +1722,7 @@ private struct IOSSessionDetailView: View {
                             }
                         }
                 }
+                .preferredColorScheme(store.appAppearance.colorScheme)
             }
             .onAppear {
                 if sessionId == SessionRecord.coordinatorSessionId {
@@ -1668,7 +1730,17 @@ private struct IOSSessionDetailView: View {
                 } else {
                     store.selectSession(sessionId)
                 }
-                Task { _ = await store.refreshSessionControl(sessionId: sessionId) }
+                Task {
+                    _ = await store.refreshSessionControl(sessionId: sessionId)
+                    if let sess = store.session(for: sessionId) {
+                        if sess.isStructuredMode {
+                            _ = await store.refreshSessionTurns(sessionId: sessionId, silent: true)
+                        }
+                        if !sess.isCoordinator {
+                            _ = await store.refreshProjectScripts(projectId: sess.projectId, silent: true)
+                        }
+                    }
+                }
             }
             .onDisappear {
                 if store.isControllingSession(sessionId) {

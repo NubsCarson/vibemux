@@ -186,6 +186,7 @@ public struct WorkspaceCanvasView: View {
     public let paneSessionId: String?
     public let paneTerminalMode: TerminalRenderMode?
     public let isActivePane: Bool
+    public let onOpenDiff: ((String?) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var draft: String
@@ -193,6 +194,11 @@ public struct WorkspaceCanvasView: View {
     @State private var showRoutePicker = false
     @State private var isRoutePillHovered = false
     @State private var hoveredPopoverRoute: ComposerRoute?
+    @State private var showProviderSwapPopover = false
+    @State private var showReasoningPopover = false
+    @State private var customModelDraft = ""
+    @State private var isSwitchingProvider = false
+    @State private var isInterruptingTurn = false
     @State private var showAttachPopover = false
     @State private var hoveredAttachAction: String?
     @State private var showPaneSessionPopover = false
@@ -225,7 +231,8 @@ public struct WorkspaceCanvasView: View {
         paneId: UUID? = nil,
         paneSessionId: String? = nil,
         paneTerminalMode: TerminalRenderMode? = nil,
-        isActivePane: Bool = true
+        isActivePane: Bool = true,
+        onOpenDiff: ((String?) -> Void)? = nil
     ) {
         self.store = store
         self.showInlineHeader = showInlineHeader
@@ -233,6 +240,7 @@ public struct WorkspaceCanvasView: View {
         self.paneSessionId = paneSessionId
         self.paneTerminalMode = paneTerminalMode
         self.isActivePane = isActivePane
+        self.onOpenDiff = onOpenDiff
         _draft = State(initialValue: initialDraft)
     }
 
@@ -612,7 +620,9 @@ public struct WorkspaceCanvasView: View {
             ? 0
             : CGFloat(min(session.queuedPrompts.count, 3)) * 38 + 14
         let attachmentClearance: CGFloat = (attachments.isEmpty && vaultAttachments.isEmpty && !store.isUploadingAttachment) ? 0 : 56
-        let baseClearance: CGFloat = 124 + queueClearance + attachmentClearance
+        let hasStructuredControls = !session.isCoordinator && !session.archived && (session.isStructuredMode || session.harness.supportsStructuredMode)
+        let structuredStripClearance: CGFloat = hasStructuredControls ? 38 : 0
+        let baseClearance: CGFloat = 124 + queueClearance + attachmentClearance + structuredStripClearance
         #if os(macOS)
         let voiceOverlayClearance: CGFloat = (isActivePane && store.voice.isLiveVoiceActive) ? 164 : 0
         #else
@@ -752,15 +762,47 @@ public struct WorkspaceCanvasView: View {
                         }
                     }
                 } else {
-                    outputStreamView(
-                        session: session,
-                        rawText: rawText,
-                        cleanItems: cleanItems,
-                        rawLines: rawLines,
-                        matchedTargetIds: matchedTargetIds,
-                        activeMatchTargetId: activeMatchTargetId,
-                        composerClearance: isWatchMode ? 96 : composerClearance
-                    )
+                    let useStructuredTimeline = session.isStructuredMode && resolvedTerminalMode == .clean
+                    let isFloatingBadgeVisible = status == .blocked || oscState == .blocked || status == .working || oscState == .working
+                    let topClearance: CGFloat = isFloatingBadgeVisible ? 54 : 18
+
+                    Group {
+                        if useStructuredTimeline {
+                            StructuredTimelineView(
+                                store: store,
+                                session: session,
+                                topClearance: topClearance,
+                                composerClearance: isWatchMode ? 96 : composerClearance,
+                                onOpenDiff: { _ in
+                                    if let onOpenDiff {
+                                        onOpenDiff(nil)
+                                    } else {
+                                        if !store.showDiffInspector {
+                                            store.toggleDiffInspector()
+                                        } else {
+                                            Task { await store.loadDiffAndCheckpoints() }
+                                        }
+                                    }
+                                },
+                                onRevisePlan: { _ in
+                                    Task {
+                                        _ = await store.setSessionInteractionMode(sessionId: session.id, mode: .plan)
+                                        composerFocused = true
+                                    }
+                                }
+                            )
+                        } else {
+                            outputStreamView(
+                                session: session,
+                                rawText: rawText,
+                                cleanItems: cleanItems,
+                                rawLines: rawLines,
+                                matchedTargetIds: matchedTargetIds,
+                                activeMatchTargetId: activeMatchTargetId,
+                                composerClearance: isWatchMode ? 96 : composerClearance
+                            )
+                        }
+                    }
                     .overlay(alignment: .top) {
                         if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
                             floatingOscStatusCapsule(
@@ -812,6 +854,11 @@ public struct WorkspaceCanvasView: View {
         .animation(VibemuxMotion.panelSpring, value: status)
         .animation(VibemuxMotion.panelSpring, value: oscState)
         .animation(VibemuxMotion.panelSpring, value: store.voice.isLiveVoiceActive)
+        .onChange(of: store.composerFocusTrigger) { _, _ in
+            if isActivePane {
+                composerFocused = true
+            }
+        }
         #if os(iOS)
         .sheet(
             isPresented: Binding(
@@ -1845,6 +1892,11 @@ public struct WorkspaceCanvasView: View {
                     }
                 }
 
+                // Compact T3-grade Structured Mode / Plan Mode / Provider Hot-Swap / Reasoning Effort / Interrupt Strip
+                if !session.isCoordinator && !session.archived && (session.isStructuredMode || session.harness.supportsStructuredMode) {
+                    structuredComposerControlStrip(session: session)
+                }
+
                 // Main floating smoked Obsidian Liquid Glass capsule (pixel-aligned 28pt centerline; stacks cleanly in narrow split panes)
                 let isCompactPane: Bool = {
                     #if os(macOS)
@@ -1853,6 +1905,13 @@ public struct WorkspaceCanvasView: View {
                     return false
                     #endif
                 }()
+                let isStructuredRunning = session.isStructuredMode && store.isStructuredTurnRunning(for: session.id)
+                let placeholderText: String = {
+                    if session.archived { return "Session archived" }
+                    if session.isCoordinator { return "Ask Vibe Coordinator across all repos & devices…" }
+                    if session.effectiveInteractionMode == .plan { return "Plan changes in \(projectName)…" }
+                    return "Message \(projectName)…"
+                }()
 
                 Group {
                     if isCompactPane {
@@ -1860,7 +1919,7 @@ public struct WorkspaceCanvasView: View {
                             TextField(
                                 session.archived
                                     ? "Session archived"
-                                    : (session.isCoordinator ? "Ask Vibe Coordinator…" : "Message \(projectName)…"),
+                                    : (session.isCoordinator ? "Ask Vibe Coordinator…" : (session.effectiveInteractionMode == .plan ? "Plan in \(projectName)…" : "Message \(projectName)…")),
                                 text: $draft,
                                 axis: .vertical
                             )
@@ -1886,6 +1945,10 @@ public struct WorkspaceCanvasView: View {
                                 #endif
 
                                 Spacer(minLength: 4)
+
+                                if isStructuredRunning {
+                                    structuredStopButton(sessionId: session.id)
+                                }
 
                                 if canSend && status == .working {
                                     Button {
@@ -1944,9 +2007,7 @@ public struct WorkspaceCanvasView: View {
                             #endif
 
                             TextField(
-                                session.archived
-                                    ? "Session archived"
-                                    : (session.isCoordinator ? "Ask Vibe Coordinator across all repos & devices…" : "Message \(projectName)…"),
+                                placeholderText,
                                 text: $draft,
                                 axis: .vertical
                             )
@@ -1960,6 +2021,10 @@ public struct WorkspaceCanvasView: View {
                             .frame(minHeight: 28, alignment: .center)
                             .onSubmit {
                                 submitDraft(mode: .auto, sessionId: session.id)
+                            }
+
+                            if isStructuredRunning {
+                                structuredStopButton(sessionId: session.id)
                             }
 
                             if canSend && status == .working {
@@ -2059,6 +2124,456 @@ public struct WorkspaceCanvasView: View {
             }
         }
         .frame(maxWidth: 780)
+    }
+
+    // MARK: - T3-Grade Structured Composer Control Strip (Plan/Build, Provider Hot-Swap, Reasoning, Interrupt)
+
+    private func structuredComposerControlStrip(session: SessionRecord) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                interactionModePill(session: session)
+
+                if session.isStructuredMode {
+                    providerHotSwapPill(session: session)
+                }
+
+                reasoningEffortPill(session: session)
+
+                if !session.isStructuredMode && session.harness.supportsStructuredMode && resolvedTerminalMode == .clean {
+                    structuredRunnerTogglePill(session: session)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func interactionModePill(session: SessionRecord) -> some View {
+        let mode = session.effectiveInteractionMode
+        let isPlan = mode == .plan
+        return Button {
+            PlatformHaptics.lightImpact()
+            let next: InteractionMode = isPlan ? .build : .plan
+            Task { _ = await store.setSessionInteractionMode(sessionId: session.id, mode: next) }
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: mode.sfSymbol)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(mode.displayName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isPlan ? VibemuxTheme.amber : VibemuxTheme.primaryInk(for: colorScheme))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(
+                        isPlan
+                            ? VibemuxTheme.amber.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                            : VibemuxTheme.smokedGlassFill(for: colorScheme)
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isPlan
+                            ? VibemuxTheme.amber.opacity(0.48)
+                            : VibemuxTheme.hairline(for: colorScheme),
+                        lineWidth: 0.85
+                    )
+                    .allowsHitTesting(false)
+            )
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(isPlan ? "Plan Mode active — click to switch to Build Mode" : "Build Mode active — click to switch to Plan Mode")
+    }
+
+    @ViewBuilder
+    private func providerHotSwapPill(session: SessionRecord) -> some View {
+        let isTurnRunning = store.isStructuredTurnRunning(for: session.id)
+        let pillLabel = Group {
+            HStack(spacing: 4.5) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(session.modelId.map { "\(session.harness.displayName) · \($0)" } ?? session.harness.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+            }
+            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(Capsule().fill(VibemuxTheme.smokedGlassFill(for: colorScheme)))
+            .overlay(
+                Capsule()
+                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+        }
+
+        #if os(macOS)
+        Button {
+            PlatformHaptics.lightImpact()
+            customModelDraft = session.modelId ?? ""
+            showProviderSwapPopover.toggle()
+        } label: {
+            pillLabel
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .popover(isPresented: $showProviderSwapPopover, arrowEdge: .top) {
+            providerHotSwapPopoverContent(session: session, isTurnRunning: isTurnRunning)
+                .preferredColorScheme(store.appAppearance.colorScheme)
+        }
+        .help(isTurnRunning ? "Wait for active turn to complete before hot-swapping provider" : "Hot-swap provider or model mid-thread")
+        #else
+        Menu {
+            Section(isTurnRunning ? "Turn In Progress" : "Hot-Swap Provider Mid-Thread") {
+                ForEach(HarnessId.structuredHarnesses) { target in
+                    Button {
+                        PlatformHaptics.lightImpact()
+                        Task {
+                            _ = await store.switchSessionProvider(sessionId: session.id, harness: target)
+                        }
+                    } label: {
+                        if target == session.harness {
+                            Label(target.displayName, systemImage: "checkmark")
+                        } else {
+                            Label(target.displayName, systemImage: routeHarnessSymbol(for: target))
+                        }
+                    }
+                    .disabled(isTurnRunning || target == session.harness)
+                }
+            }
+
+            Divider()
+
+            Button {
+                PlatformHaptics.lightImpact()
+                Task { _ = await store.setSessionRunnerMode(sessionId: session.id, mode: .pty) }
+            } label: {
+                Label("Switch to PTY Mode", systemImage: "apple.terminal")
+            }
+        } label: {
+            pillLabel
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    private func providerHotSwapPopoverContent(session: SessionRecord, isTurnRunning: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("PROVIDER & MODEL")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                Spacer()
+                if isTurnRunning {
+                    VibemuxGlassBadge("Turn Active", dotColor: VibemuxTheme.amber, tint: VibemuxTheme.amber, monospaced: false)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(HarnessId.structuredHarnesses) { target in
+                    let isCurrent = target == session.harness
+                    Button {
+                        guard !isCurrent, !isTurnRunning else { return }
+                        isSwitchingProvider = true
+                        let trimmedModel = customModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            _ = await store.switchSessionProvider(
+                                sessionId: session.id,
+                                harness: target,
+                                modelId: trimmedModel.isEmpty ? nil : trimmedModel,
+                                reasoningEffort: session.reasoningEffort
+                            )
+                            isSwitchingProvider = false
+                            showProviderSwapPopover = false
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: routeHarnessSymbol(for: target))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .frame(width: 16)
+                            Text(target.displayName)
+                                .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Spacer()
+                            if isCurrent {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                            } else {
+                                Text("Hand off")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isCurrent ? VibemuxTheme.selectionFill(for: colorScheme) : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isTurnRunning || isSwitchingProvider)
+                }
+            }
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("MODEL OVERRIDE")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+
+                VibemuxGlassTextField(
+                    "Default model (optional)",
+                    text: $customModelDraft,
+                    monospaced: true,
+                    compact: true,
+                    onSubmit: {
+                        Task {
+                            _ = await store.setSessionModelId(sessionId: session.id, modelId: customModelDraft)
+                            showProviderSwapPopover = false
+                        }
+                    }
+                )
+
+                HStack(spacing: 6) {
+                    VibemuxGlassButton("Default", compact: true) {
+                        customModelDraft = ""
+                        Task {
+                            _ = await store.setSessionModelId(sessionId: session.id, modelId: nil)
+                            showProviderSwapPopover = false
+                        }
+                    }
+
+                    Spacer()
+
+                    VibemuxGlassButton("Apply Model", prominent: true, compact: true) {
+                        Task {
+                            _ = await store.setSessionModelId(sessionId: session.id, modelId: customModelDraft)
+                            showProviderSwapPopover = false
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            Button {
+                showProviderSwapPopover = false
+                Task { _ = await store.setSessionRunnerMode(sessionId: session.id, mode: .pty) }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "apple.terminal")
+                        .font(.system(size: 11))
+                    Text("Switch to PTY Runner")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .frame(width: 264)
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+    }
+    #endif
+
+    @ViewBuilder
+    private func reasoningEffortPill(session: SessionRecord) -> some View {
+        let effort = session.reasoningEffort
+        let pillLabel = Group {
+            HStack(spacing: 4) {
+                Image(systemName: "dial.medium")
+                    .font(.system(size: 10, weight: .medium))
+                Text(effort?.displayName ?? "Effort")
+                    .font(.system(size: 11, weight: effort != nil ? .semibold : .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+            }
+            .foregroundStyle(
+                effort != nil
+                    ? VibemuxTheme.primaryInk(for: colorScheme)
+                    : VibemuxTheme.secondaryInk(for: colorScheme)
+            )
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
+            .background(Capsule().fill(VibemuxTheme.smokedGlassFill(for: colorScheme)))
+            .overlay(
+                Capsule()
+                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+        }
+
+        #if os(macOS)
+        Button {
+            PlatformHaptics.lightImpact()
+            showReasoningPopover.toggle()
+        } label: {
+            pillLabel
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .popover(isPresented: $showReasoningPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("REASONING EFFORT")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
+                reasoningOptionRow(title: "Default", isSelected: effort == nil) {
+                    showReasoningPopover = false
+                    Task { _ = await store.setSessionReasoningEffort(sessionId: session.id, effort: nil) }
+                }
+
+                ForEach(ReasoningEffort.allCases) { level in
+                    reasoningOptionRow(title: level.displayName, isSelected: effort == level) {
+                        showReasoningPopover = false
+                        Task { _ = await store.setSessionReasoningEffort(sessionId: session.id, effort: level) }
+                    }
+                }
+            }
+            .padding(8)
+            .frame(width: 176)
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
+            .preferredColorScheme(store.appAppearance.colorScheme)
+        }
+        .help("Select reasoning effort")
+        #else
+        Menu {
+            Button {
+                PlatformHaptics.lightImpact()
+                Task { _ = await store.setSessionReasoningEffort(sessionId: session.id, effort: nil) }
+            } label: {
+                if effort == nil {
+                    Label("Default", systemImage: "checkmark")
+                } else {
+                    Text("Default")
+                }
+            }
+
+            ForEach(ReasoningEffort.allCases) { level in
+                Button {
+                    PlatformHaptics.lightImpact()
+                    Task { _ = await store.setSessionReasoningEffort(sessionId: session.id, effort: level) }
+                } label: {
+                    if effort == level {
+                        Label(level.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(level.displayName)
+                    }
+                }
+            }
+        } label: {
+            pillLabel
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    private func reasoningOptionRow(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Spacer()
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(VibemuxTheme.emerald)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? VibemuxTheme.selectionFill(for: colorScheme) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
+
+    private func structuredRunnerTogglePill(session: SessionRecord) -> some View {
+        Button {
+            PlatformHaptics.lightImpact()
+            Task { _ = await store.setSessionRunnerMode(sessionId: session.id, mode: .structured) }
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: "rectangle.stack")
+                    .font(.system(size: 10, weight: .medium))
+                Text("Structured")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
+            .background(Capsule().fill(VibemuxTheme.smokedGlassFill(for: colorScheme)))
+            .overlay(
+                Capsule()
+                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("Switch to Structured Turn Timeline mode")
+    }
+
+    private func structuredStopButton(sessionId: String) -> some View {
+        Button {
+            PlatformHaptics.warning()
+            isInterruptingTurn = true
+            Task {
+                _ = await store.interruptSession(sessionId: sessionId)
+                isInterruptingTurn = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(isInterruptingTurn ? "Stopping…" : "Stop")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(VibemuxTheme.rose)
+            .padding(.horizontal, 9.5)
+            .frame(height: 28)
+            .background(VibemuxTheme.rose.opacity(0.16), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(VibemuxTheme.rose.opacity(0.36), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(isInterruptingTurn)
+        .fixedSize()
+        .help("Interrupt active turn")
     }
 
     #if os(iOS)

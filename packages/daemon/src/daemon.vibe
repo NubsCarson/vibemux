@@ -24,7 +24,9 @@ import {
 import {
   AccountAuthError,
   AccountReauthManager,
+  buildIsolatedAccountEnv,
   parseAccountReauthMethod,
+  validateProfileDirPath,
   type AccountAuthProfileStatus,
   type AccountAuthStatusProbe,
   type AccountReauthRunPublic,
@@ -157,6 +159,28 @@ import {
   type SmithersAdapterOptions,
 } from "./smithers.ts"
 import {
+  generateShipMessage,
+  getGitShipStatus,
+  runGitShipAction,
+  type GitShipOptions,
+} from "./gitShip.ts"
+import { buildPortableHandoff, type PortableHandoffResult } from "./handoff.ts"
+import {
+  inferProjectScriptIcon,
+  loadProjectScripts,
+  normalizeProjectScriptId,
+} from "./projectScripts.ts"
+import {
+  ClaudeStructuredRunner,
+  CodexAppServerRunner,
+  OpenCodeStructuredRunner,
+  StructuredRunnerManager,
+  type StructuredApprovalResponse,
+  type StructuredRunnerManagerOptions,
+  type StructuredTurnCompletion,
+  type StructuredTurnStartInput,
+} from "./structuredRunner.ts"
+import {
   DaemonError,
   VIBE_COORDINATOR_ID,
   coreBridgeStatusToDisplay,
@@ -167,11 +191,17 @@ import {
   displayStatusToOscState,
   harnessIdToCoreKind,
   harnessIdToProviderId,
+  isStructuredHarness,
   normalizeNodeKind,
   parseAntigravityModelTier,
   parseBootstrapTargetKind,
   parseControlClientKind,
   parseCoordinatorBrain,
+  parseGitDiffScope,
+  parseInteractionMode,
+  parseProjectScriptIcon,
+  parseReasoningEffort,
+  parseRunnerMode,
   parseSafetyPostureId,
   providerIdToCore,
   providerIdToHarnessId,
@@ -192,8 +222,14 @@ import {
   type CoordinatorStatusResponse,
   type CoordinatorUpdateEvent,
   type DaemonChangeEvent,
+  type DaemonStructuredStreamEvent,
+  type ErrorItem,
+  type GitDiffScope,
+  type GitShipActionKind,
+  type HandoffItem,
   type HarnessId,
   type HarnessInfo,
+  type InteractionMode,
   type LocalChatsUpdateEvent,
   type McpAttachmentKind,
   type McpAttachmentRecord,
@@ -208,10 +244,17 @@ import {
   type PairingRedeemResult,
   type PermissionMode,
   type ProjectRecord,
+  type ProjectScript,
+  type ProjectScriptsResponse,
+  type ProposedPlanItem,
   type ProviderId,
   type QueuedPromptRecord,
+  type ReasoningEffort,
+  type RunProjectScriptResponse,
+  type RunnerMode,
   type SafetyPostureId,
   type SearchHit,
+  type SessionApprovalResolveResponse,
   type SessionCheckpointRecord,
   type SessionControlFenceInput,
   type SessionControlResponse,
@@ -219,8 +262,24 @@ import {
   type SessionControlUpdateEvent,
   type SessionDiffResult,
   type SessionDisplayStatus,
+  type SessionGitGenerateMessageResponse,
+  type SessionGitShipResponse,
+  type SessionGitStatusResponse,
+  type SessionImplementPlanResponse,
+  type SessionInterruptResponse,
   type SessionRecord,
+  type SessionRollbackResponse,
+  type SessionSettingsResponse,
   type SessionStreamEvent,
+  type SessionSwitchProviderResponse,
+  type SessionTurnsResponse,
+  type StructuredApprovalDecision,
+  type StructuredDeltaField,
+  type StructuredHarness,
+  type StructuredItem,
+  type StructuredStreamEvent,
+  type StructuredTurn,
+  type UserMessageItem,
   type WorktreeRecord,
 } from "./types.vibe"
 import {
@@ -289,6 +348,9 @@ export interface VibemuxDaemonOptions {
   readonly accountReauthSpawner?: AccountReauthSpawner
   readonly accountAuthProbeTimeoutMs?: number
   readonly accountReauthTimeoutMs?: number
+  readonly structuredRunnerManager?: StructuredRunnerManager
+  readonly structuredRunnerOptions?: StructuredRunnerManagerOptions
+  readonly gitShipOptions?: GitShipOptions
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -573,6 +635,279 @@ function makeSlug(raw: string, fallbackPrefix: string): string {
 
 function makeId(prefix: string): string {
   return `${prefix}-${randomHex(4)}`
+}
+
+const VALID_APPROVAL_DECISIONS = new Set<StructuredApprovalDecision>([
+  "accept",
+  "acceptForSession",
+  "decline",
+  "cancel",
+])
+
+const VALID_GIT_SHIP_ACTIONS = new Set<GitShipActionKind>([
+  "commit",
+  "push",
+  "commit_push",
+  "create_pr",
+  "commit_push_pr",
+  "pull",
+])
+
+function createDaemonStructuredRunnerManager(options: VibemuxDaemonOptions): StructuredRunnerManager {
+  if (options.structuredRunnerManager) return options.structuredRunnerManager
+  const baseOpts = options.structuredRunnerOptions
+  const shared = {
+    ...(baseOpts?.spawn ? { spawn: baseOpts.spawn } : {}),
+    ...(baseOpts?.now ? { now: baseOpts.now } : {}),
+  }
+  return new StructuredRunnerManager({
+    ...(baseOpts ?? {}),
+    ...(baseOpts?.claude === undefined && options.claudeBinary !== undefined
+      ? { claude: new ClaudeStructuredRunner({ bin: options.claudeBinary, ...shared }) }
+      : {}),
+    ...(baseOpts?.codex === undefined && options.codexBinary !== undefined
+      ? { codex: new CodexAppServerRunner({ bin: options.codexBinary, ...shared }) }
+      : {}),
+    ...(baseOpts?.opencode === undefined && options.openCodeBinary !== undefined
+      ? { opencode: new OpenCodeStructuredRunner({ bin: options.openCodeBinary, ...shared }) }
+      : {}),
+  })
+}
+
+effect function validateModelIdEffect(raw: string): string!DaemonError {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > 160) {
+    throw new DaemonError({ status: 400, code: "INVALID_MODEL_ID", message: "modelId must be 1 to 160 characters" })
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      throw new DaemonError({ status: 400, code: "INVALID_MODEL_ID", message: "modelId contains control characters" })
+    }
+  }
+  return trimmed
+}
+
+function resolveAccountRunnerEnv(
+  account: AccountRecord | undefined,
+  sessionId: string,
+  projectId: string,
+): Record<string, string> {
+  let env: Record<string, string> = {}
+  if (account && account.profileDir.trim().length > 0) {
+    let validation = validateProfileDirPath(account.profileDir)
+    if (!validation.ok && pathExists(account.profileDir)) {
+      const canonical = canonicalRealpath(account.profileDir)
+      validation = validateProfileDirPath(canonical)
+    }
+    if (validation.ok) {
+      env = buildIsolatedAccountEnv(account, validation.normalizedPath)
+    }
+  }
+  return {
+    ...env,
+    VIBEMUX_SESSION: sessionId,
+    VIBEMUX_PROJECT: projectId,
+    VIBEMUX_SESSION_ID: sessionId,
+    VIBEMUX_PROJECT_ID: projectId,
+  }
+}
+
+function applyStructuredDeltaToItem(
+  item: StructuredItem,
+  field: StructuredDeltaField,
+  delta: string,
+  ts: number,
+): StructuredItem | undefined {
+  if (item.type === "assistant_message" && field === "text") {
+    return { ...item, text: item.text + delta, updatedAt: ts }
+  }
+  if (item.type === "reasoning" && field === "text") {
+    return { ...item, text: item.text + delta, updatedAt: ts }
+  }
+  if (item.type === "command_execution" && field === "output") {
+    return { ...item, output: (item.output ?? "") + delta, updatedAt: ts }
+  }
+  if (item.type === "proposed_plan" && field === "markdown") {
+    return { ...item, markdown: item.markdown + delta, updatedAt: ts }
+  }
+  return undefined
+}
+
+function applyApprovalResolutionToItem(
+  item: StructuredItem,
+  decision: StructuredApprovalDecision | undefined,
+  answers: Readonly<Record<string, readonly string[]>> | undefined,
+  ts: number,
+): StructuredItem | undefined {
+  if (item.type === "approval_request") {
+    const status =
+      decision === "decline"
+        ? "declined"
+        : decision === "cancel"
+          ? "cancelled"
+          : "completed"
+    return {
+      ...item,
+      status,
+      ...(decision !== undefined ? { decision } : {}),
+      updatedAt: ts,
+    }
+  }
+  if (item.type === "user_input_request") {
+    return {
+      ...item,
+      status: "completed",
+      ...(answers !== undefined ? { answers } : {}),
+      updatedAt: ts,
+    }
+  }
+  return undefined
+}
+
+effect function parseApprovalResponseEffect(raw: {
+  readonly decision?: unknown
+  readonly feedback?: unknown
+  readonly answers?: unknown
+}): StructuredApprovalResponse!DaemonError {
+  let decision: StructuredApprovalDecision | undefined
+  if (raw.decision !== undefined) {
+    if (typeof raw.decision !== "string" || !VALID_APPROVAL_DECISIONS.has(raw.decision as StructuredApprovalDecision)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_APPROVAL_RESPONSE",
+        message: `Unsupported approval decision: ${JSON.stringify(raw.decision)}`,
+      })
+    }
+    decision = raw.decision as StructuredApprovalDecision
+  }
+  let feedback: string | undefined
+  if (raw.feedback !== undefined) {
+    if (typeof raw.feedback !== "string") {
+      throw new DaemonError({ status: 400, code: "INVALID_APPROVAL_RESPONSE", message: "feedback must be a string" })
+    }
+    feedback = raw.feedback
+  }
+  let answers: Record<string, readonly string[]> | undefined
+  if (raw.answers !== undefined) {
+    if (typeof raw.answers !== "object" || raw.answers === null || Array.isArray(raw.answers)) {
+      throw new DaemonError({ status: 400, code: "INVALID_APPROVAL_RESPONSE", message: "answers must be an object" })
+    }
+    const parsed: Record<string, readonly string[]> = {}
+    for (const [k, v] of Object.entries(raw.answers as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        parsed[k] = [v]
+      } else if (Array.isArray(v) && v.every((entry) => typeof entry === "string")) {
+        parsed[k] = v
+      } else {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_APPROVAL_RESPONSE",
+          message: `Invalid answers entry for "${k}"`,
+        })
+      }
+    }
+    answers = parsed
+  }
+  if (decision === undefined && answers === undefined) {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_APPROVAL_RESPONSE",
+      message: "Either decision or answers is required",
+    })
+  }
+  return {
+    ...(decision !== undefined ? { decision } : {}),
+    ...(feedback !== undefined ? { feedback } : {}),
+    ...(answers !== undefined ? { answers } : {}),
+  }
+}
+
+effect function parseSafeScriptPreviewUrlEffect(raw: unknown): (string | undefined)!DaemonError {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "string") {
+    throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "previewUrl must be a string" })
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.length > 512) {
+    throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "previewUrl exceeds 512 characters" })
+  }
+  const parsed = try Effect.try({
+    try: () => new URL(trimmed),
+    catch: () => new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: `Invalid previewUrl: ${trimmed}` }),
+  })
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "previewUrl must use http:// or https://" })
+  }
+  return parsed.toString()
+}
+
+effect function validateProjectScriptsEffect(raw: unknown): ProjectScript[]!DaemonError {
+  if (!Array.isArray(raw)) {
+    throw new DaemonError({ status: 400, code: "INVALID_SCRIPTS", message: "scripts must be an array" })
+  }
+  if (raw.length > 64) {
+    throw new DaemonError({ status: 400, code: "TOO_MANY_SCRIPTS", message: "At most 64 project scripts are allowed" })
+  }
+  const usedIds = new Set<string>()
+  const out: ProjectScript[] = []
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "Each script entry must be an object" })
+    }
+    const rec = entry as Record<string, unknown>
+    const name = typeof rec.name === "string" ? rec.name.trim() : ""
+    const command = typeof rec.command === "string" ? rec.command.trim() : ""
+    if (name.length === 0 || name.length > 80) {
+      throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "Script name must be 1 to 80 characters" })
+    }
+    if (command.length === 0 || command.length > 4096 || command.includes("\u0000")) {
+      throw new DaemonError({ status: 400, code: "INVALID_SCRIPT", message: "Script command must be 1 to 4096 characters" })
+    }
+    const rawId = typeof rec.id === "string" && rec.id.trim().length > 0 ? rec.id : name
+    const baseId = normalizeProjectScriptId(rawId)
+    let id = baseId
+    let suffix = 2
+    while (usedIds.has(id)) {
+      id = `${baseId.slice(0, 44)}-${String(suffix)}`
+      suffix += 1
+    }
+    usedIds.add(id)
+    const icon = parseProjectScriptIcon(rec.icon) ?? inferProjectScriptIcon(name, command)
+    const previewUrl = try parseSafeScriptPreviewUrlEffect(rec.previewUrl)
+    out.push({
+      id,
+      name,
+      command,
+      icon,
+      source: "override",
+      ...(rec.runOnWorktreeCreate === true ? { runOnWorktreeCreate: true } : {}),
+      ...(rec.async === true ? { async: true } : {}),
+      ...(rec.stopOnSettle === true ? { stopOnSettle: true } : {}),
+      ...(previewUrl !== undefined ? { previewUrl } : {}),
+      ...(rec.autoOpenPreview === true ? { autoOpenPreview: true } : {}),
+    })
+  }
+  return out
+}
+
+function toGitShipDaemonError(error: unknown): DaemonError {
+  if (error instanceof DaemonError) return error
+  const message = safeMessage(error)
+  if (message.includes("Branch mismatch")) {
+    return new DaemonError({ status: 409, code: "BRANCH_MISMATCH", message })
+  }
+  if (message.includes("Secret detected") || message.includes("secret-scan cap")) {
+    return new DaemonError({ status: 400, code: "SECRET_DETECTED", message })
+  }
+  if (message.includes("Unsafe git") || message.includes("Invalid git")) {
+    return new DaemonError({ status: 400, code: "INVALID_GIT_REF", message })
+  }
+  if (message.includes("No changes to commit")) {
+    return new DaemonError({ status: 400, code: "NOTHING_TO_COMMIT", message })
+  }
+  return new DaemonError({ status: 400, code: "GIT_SHIP_FAILED", message })
 }
 
 function extractMention(text: string): { readonly target: string; readonly harness?: string; readonly rest: string } | undefined {
@@ -918,6 +1253,18 @@ export class VibemuxDaemon {
   private readonly coordinatorUpdateListeners = new Set<(event: CoordinatorUpdateEvent) => void>()
   private readonly controlUpdateListeners = new Set<(event: SessionControlUpdateEvent) => void>()
   private readonly streamListeners = new Map<string, Set<(event: SessionStreamEvent) => void>>()
+  private readonly structuredEventListeners = new Map<string, Set<(event: DaemonStructuredStreamEvent) => void>>()
+  private readonly activeStructuredTurns = new Map<string, { readonly turnId: string; readonly harness: StructuredHarness }>()
+  private readonly activeStructuredTurnsData = new Map<string, StructuredTurn>()
+  private readonly activeStructuredItems = new Map<string, StructuredItem>()
+  private readonly structuredRequestSessions = new Map<
+    string,
+    { readonly sessionId: string; readonly turnId: string; readonly itemId: string }
+  >()
+  private readonly pendingHandoffs = new Map<string, PortableHandoffResult>()
+  private readonly structuredTurnFibers = new Set<Fiber.Fiber<void, never>>()
+  private readonly structuredRunnerManager: StructuredRunnerManager
+  private readonly gitShipOptions: GitShipOptions | undefined
   private readonly sessionControls = new Map<string, SessionControlState>()
   private readonly sessionStreamClients = new Map<string, Map<string, number>>()
   private readonly antigravityContinueInFlight = new Map<
@@ -989,6 +1336,8 @@ export class VibemuxDaemon {
     this.fusionTimeoutMs = options.fusionTimeoutMs
     this.fusionProviderAuthOverride = options.fusionProviderAuthOverride
     this.fusionSkipCapabilityCache = options.fusionSkipCapabilityCache
+    this.structuredRunnerManager = createDaemonStructuredRunnerManager(options)
+    this.gitShipOptions = options.gitShipOptions
     this.accountReauthManager = new AccountReauthManager({
       ...(options.accountAuthStatusProbe !== undefined ? { statusProbe: options.accountAuthStatusProbe } : {}),
       ...(options.accountReauthSpawner !== undefined ? { spawner: options.accountReauthSpawner } : {}),
@@ -1656,6 +2005,36 @@ export class VibemuxDaemon {
     }
   }
 
+  subscribeStructuredEvents(
+    sessionId: string,
+    listener: (event: DaemonStructuredStreamEvent) => void,
+  ): () => void {
+    let listeners = this.structuredEventListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.structuredEventListeners.set(sessionId, listeners)
+    }
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) {
+        this.structuredEventListeners.delete(sessionId)
+      }
+    }
+  }
+
+  private emitStructuredEvent(sessionId: string, event: DaemonStructuredStreamEvent): void {
+    const listeners = this.structuredEventListeners.get(sessionId)
+    if (!listeners) return
+    for (const listener of [...listeners]) {
+      try {
+        listener(event)
+      } catch {
+        continue
+      }
+    }
+  }
+
   private emitChange(kind: string, sessionId?: string): void {
     const event: DaemonChangeEvent = sessionId !== undefined ? { kind, ts: Date.now(), sessionId } : { kind, ts: Date.now() }
     for (const listener of this.changeListeners) {
@@ -1748,7 +2127,7 @@ export class VibemuxDaemon {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) return undefined
     const live = this.ptys.get(session.id)
-    const alive = live ? live.isAlive() : false
+    const alive = live ? live.isAlive() : this.activeStructuredTurns.has(session.id)
     const recentOutput = live
       ? live.getRecentOutput(8192)
       : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
@@ -1762,7 +2141,7 @@ export class VibemuxDaemon {
     const out: SessionRecord[] = []
     for (const session of storedSessions) {
       const live = this.ptys.get(session.id)
-      const alive = live ? live.isAlive() : false
+      const alive = live ? live.isAlive() : this.activeStructuredTurns.has(session.id)
       const recentOutput = live
         ? live.getRecentOutput(8192)
         : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
@@ -2263,6 +2642,12 @@ export class VibemuxDaemon {
       } else {
         Effect.try(() => releaseModelSession(this.store.dataDir, session.id)) catch () => undefined
       }
+      if (this.activeStructuredTurns.has(session.id)) {
+        Effect.tryPromise(() => this.structuredRunnerManager.interrupt(session.id)) catch () => undefined
+      }
+      this.activeStructuredTurns.delete(session.id)
+      this.pendingHandoffs.delete(session.id)
+      this.structuredEventListeners.delete(session.id)
       this.spawnSpecs.delete(session.id)
       this.failoverInFlight.delete(session.id)
       this.restartingSessions.delete(session.id)
@@ -2371,6 +2756,10 @@ export class VibemuxDaemon {
     readonly args?: readonly string[]
     readonly dockerImage?: string
     readonly usePty?: boolean
+    readonly runnerMode?: string
+    readonly interactionMode?: string
+    readonly modelId?: string
+    readonly reasoningEffort?: string
   }): SessionRecord!DaemonError {
     const project = try runSyncStep(() => this.store.getProject(input.projectId))
     if (!project) {
@@ -2392,6 +2781,53 @@ export class VibemuxDaemon {
       }
       permissionMode = parsedPerm
     }
+    let runnerMode: RunnerMode = "pty"
+    if (input.runnerMode !== undefined && input.runnerMode.trim().length > 0) {
+      const parsedRunner = parseRunnerMode(input.runnerMode)
+      if (parsedRunner === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_RUNNER_MODE",
+          message: `Unsupported runnerMode: ${JSON.stringify(input.runnerMode)}`,
+        })
+      }
+      runnerMode = parsedRunner
+    }
+    if (runnerMode === "structured" && !isStructuredHarness(harness)) {
+      throw new DaemonError({
+        status: 400,
+        code: "UNSUPPORTED_STRUCTURED_HARNESS",
+        message: `Structured runnerMode is only supported for claude, codex, and opencode (got "${harness}")`,
+      })
+    }
+    let interactionMode: InteractionMode = "build"
+    if (input.interactionMode !== undefined && input.interactionMode.trim().length > 0) {
+      const parsedInteraction = parseInteractionMode(input.interactionMode)
+      if (parsedInteraction === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_INTERACTION_MODE",
+          message: `Unsupported interactionMode: ${JSON.stringify(input.interactionMode)}`,
+        })
+      }
+      interactionMode = parsedInteraction
+    }
+    let reasoningEffort: ReasoningEffort | undefined
+    if (input.reasoningEffort !== undefined && input.reasoningEffort.trim().length > 0) {
+      const parsedEffort = parseReasoningEffort(input.reasoningEffort)
+      if (parsedEffort === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_REASONING_EFFORT",
+          message: `Unsupported reasoningEffort: ${JSON.stringify(input.reasoningEffort)}`,
+        })
+      }
+      reasoningEffort = parsedEffort
+    }
+    const modelId =
+      input.modelId !== undefined && input.modelId.trim().length > 0
+        ? try validateModelIdEffect(input.modelId)
+        : undefined
     const explicitId = input.id?.trim()
     const sessionId = explicitId && explicitId.length > 0 ? explicitId : makeId(harness)
     if (!isValidEntityId(sessionId)) {
@@ -2445,7 +2881,14 @@ export class VibemuxDaemon {
       `Cannot spawn session "${sessionId}" under project "${project.id}"`,
     )
 
+    const isStructured = runnerMode === "structured" && isStructuredHarness(harness)
+    if (isStructured) {
+      try this.tryReportSessionStatusEffect(sessionId, "SessionIdle", "")
+    }
+
     const now = Date.now()
+    const initialStatus: SessionDisplayStatus = isStructured ? "idle" : "working"
+    const initialOsc: Osc7501State = isStructured ? "idle" : "working"
     try runSyncStep(() => {
       this.store.runInTransaction(() => {
         this.store.upsertSession({
@@ -2459,16 +2902,20 @@ export class VibemuxDaemon {
           accountId: account?.id ?? "",
           worktreePath,
           branch: input.branch?.trim() || project.defaultBranch,
-          status: "working",
-          oscState: "working",
+          status: initialStatus,
+          oscState: initialOsc,
           oscMessage: "",
           pid: null,
           archived: false,
           createdAt: now,
           updatedAt: now,
           lineCount: 0,
+          runnerMode,
+          interactionMode,
+          ...(modelId !== undefined ? { modelId } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         })
-        this.store.appendAudit("session.spawn", `Spawned ${harness} session ${sessionId} in ${project.id}`)
+        this.store.appendAudit("session.spawn", `Spawned ${harness} session ${sessionId} (${runnerMode}) in ${project.id}`)
       })
     })
 
@@ -2496,7 +2943,9 @@ export class VibemuxDaemon {
       lastHeartbeatAt: null,
       leaseTtlMs: this.controlLeaseTtlMs,
     })
-    try this.attachLivePtyEffect(sessionId, project.id, harness, worktreePath, account, spec)
+    if (!isStructured) {
+      try this.attachLivePtyEffect(sessionId, project.id, harness, worktreePath, account, spec)
+    }
     this.emitChange("session.spawn", sessionId)
 
     const created = try this.buildSessionRecordEffect(sessionId)
@@ -2522,6 +2971,10 @@ export class VibemuxDaemon {
     readonly args?: readonly string[]
     readonly dockerImage?: string
     readonly usePty?: boolean
+    readonly runnerMode?: string
+    readonly interactionMode?: string
+    readonly modelId?: string
+    readonly reasoningEffort?: string
   }): Promise<SessionRecord> {
     return runDaemonPromise(this.spawnSessionEffect(input))
   }
@@ -2802,6 +3255,8 @@ export class VibemuxDaemon {
     readonly queuedPrompt?: QueuedPromptRecord
     readonly queued?: boolean
     readonly sent: boolean
+    readonly turnId?: string
+    readonly turn?: StructuredTurn
   }!DaemonError {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) {
@@ -2826,7 +3281,7 @@ export class VibemuxDaemon {
     const shouldAutoQueue =
       mode === "auto" &&
       session.status === "working" &&
-      (this.activeOscWorkingSessions.has(sessionId) || queuedCount > 0)
+      (this.activeOscWorkingSessions.has(sessionId) || this.activeStructuredTurns.has(sessionId) || queuedCount > 0)
     if (mode === "queue" || shouldAutoQueue) {
       const queuedPrompt = try runSyncStep(() =>
         this.store.runInTransaction(() => {
@@ -2949,6 +3404,10 @@ export class VibemuxDaemon {
       }
     }
 
+    if (session.runnerMode === "structured" && isStructuredHarness(session.harness)) {
+      return try this.startStructuredTurnEffect(session, session.harness, input.text)
+    }
+
     const liveHandle = try this.ensureLivePtyForSessionEffect(session)
     try this.captureSessionCheckpointEffect(sessionId, "pre-prompt")
     try runAsyncStep(() => liveHandle.sendText(input.text, input.submit ?? true, input.paste))
@@ -2974,6 +3433,8 @@ export class VibemuxDaemon {
     readonly queuedPrompt?: QueuedPromptRecord
     readonly queued?: boolean
     readonly sent: boolean
+    readonly turnId?: string
+    readonly turn?: StructuredTurn
   }> {
     return runDaemonPromise(this.sendToSessionEffect(sessionId, input))
   }
@@ -3095,14 +3556,58 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.listSessionCheckpointsEffect(sessionId))
   }
 
-  effect getSessionDiffEffect(sessionId: string, fromTurn?: number, toTurn?: number): SessionDiffResult!DaemonError {
+  effect getSessionDiffEffect(
+    sessionId: string,
+    fromTurn?: number,
+    toTurn?: number,
+    scopeRaw?: string,
+  ): SessionDiffResult!DaemonError {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) {
       throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
     }
+    let scope: GitDiffScope
+    if (scopeRaw !== undefined && scopeRaw.trim().length > 0) {
+      const parsed = parseGitDiffScope(scopeRaw)
+      if (parsed === undefined) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_DIFF_SCOPE",
+          message: `Unsupported diff scope: ${JSON.stringify(scopeRaw)}; expected unstaged, turn, or branch`,
+        })
+      }
+      scope = parsed
+    } else {
+      scope = fromTurn !== undefined || toTurn !== undefined ? "turn" : "unstaged"
+    }
+
+    const project = try runSyncStep(() => this.store.getProject(session.projectId))
+    if (scope === "unstaged" || scope === "branch") {
+      const diff = try runSyncStep(() =>
+        computeSessionGitDiff({
+          worktreePath: session.worktreePath,
+          scope,
+          defaultBranch: project?.defaultBranch,
+          tempDir: this.checkpointsDir,
+        }),
+      )
+      return {
+        sessionId,
+        scope: diff.scope,
+        fromTurn: null,
+        toTurn: null,
+        files: diff.files,
+        patch: diff.patch,
+        truncated: diff.truncated,
+      }
+    }
+
     const checkpoints = try runSyncStep(() => this.store.listCheckpoints(sessionId))
     let fromCommit = "HEAD"
     let resolvedFromTurn: number | null = null
+    let toCommit: string | undefined
+    let resolvedToTurn: number | null = null
+
     if (fromTurn !== undefined) {
       const cp = try runSyncStep(() => this.store.getCheckpoint(sessionId, fromTurn))
       if (!cp) {
@@ -3114,16 +3619,7 @@ export class VibemuxDaemon {
       }
       fromCommit = cp.commitSha
       resolvedFromTurn = cp.turn
-    } else if (checkpoints.length > 0) {
-      const latest = checkpoints[checkpoints.length - 1]
-      if (latest) {
-        fromCommit = latest.commitSha
-        resolvedFromTurn = latest.turn
-      }
     }
-
-    let toCommit: string | undefined
-    let resolvedToTurn: number | null = null
     if (toTurn !== undefined) {
       const cp = try runSyncStep(() => this.store.getCheckpoint(sessionId, toTurn))
       if (!cp) {
@@ -3135,11 +3631,30 @@ export class VibemuxDaemon {
       }
       toCommit = cp.commitSha
       resolvedToTurn = cp.turn
+      if (fromTurn === undefined) {
+        const prevCp = [...checkpoints].reverse().find((c) => c.turn < cp.turn)
+        if (prevCp) {
+          fromCommit = prevCp.commitSha
+          resolvedFromTurn = prevCp.turn
+        }
+      }
+    } else if (fromTurn === undefined && checkpoints.length > 0) {
+      const latest = checkpoints[checkpoints.length - 1]
+      const prev = checkpoints.length >= 2 ? checkpoints[checkpoints.length - 2] : undefined
+      if (latest) {
+        toCommit = latest.commitSha
+        resolvedToTurn = latest.turn
+        if (prev) {
+          fromCommit = prev.commitSha
+          resolvedFromTurn = prev.turn
+        }
+      }
     }
 
     const diff = try runSyncStep(() =>
       computeSessionGitDiff({
         worktreePath: session.worktreePath,
+        scope: "turn",
         fromCommit,
         toCommit,
         tempDir: this.checkpointsDir,
@@ -3147,6 +3662,7 @@ export class VibemuxDaemon {
     )
     return {
       sessionId,
+      scope: diff.scope,
       fromTurn: resolvedFromTurn,
       toTurn: resolvedToTurn,
       files: diff.files,
@@ -3155,18 +3671,20 @@ export class VibemuxDaemon {
     }
   }
 
-  async getSessionDiff(sessionId: string, fromTurn?: number, toTurn?: number): Promise<SessionDiffResult> {
-    return runDaemonPromise(this.getSessionDiffEffect(sessionId, fromTurn, toTurn))
+  async getSessionDiff(
+    sessionId: string,
+    fromTurn?: number,
+    toTurn?: number,
+    scope?: string,
+  ): Promise<SessionDiffResult> {
+    return runDaemonPromise(this.getSessionDiffEffect(sessionId, fromTurn, toTurn, scope))
   }
 
   effect rollbackSessionEffect(
     sessionId: string,
     turn: number,
-  ): ({
-    readonly sessionId: string
-    readonly rolledBackToTurn: number
-    readonly checkpoint: SessionCheckpointRecord | undefined
-  })!DaemonError {
+    options?: { readonly rollbackConversation?: boolean },
+  ): SessionRollbackResponse!DaemonError {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) {
       throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
@@ -3186,7 +3704,7 @@ export class VibemuxDaemon {
     const allSessions = try runSyncStep(() => this.store.listSessions())
     for (const other of allSessions) {
       if (other.id === sessionId || other.archived) continue
-      if (!this.ptys.get(other.id)?.isAlive()) continue
+      if (!this.ptys.get(other.id)?.isAlive() && !this.activeStructuredTurns.has(other.id)) continue
       if (!pathExists(other.worktreePath)) continue
       const otherCanonical = try runSyncStep(() => canonicalRealpath(other.worktreePath))
       if (otherCanonical === canonicalWorktree) {
@@ -3198,8 +3716,64 @@ export class VibemuxDaemon {
       }
     }
 
+    let keepOrdinal: number | undefined
+    if (options?.rollbackConversation === true) {
+      if (this.activeStructuredTurns.has(sessionId)) {
+        throw new DaemonError({
+          status: 409,
+          code: "TURN_IN_PROGRESS",
+          message: `Cannot roll back conversation while a turn is running on session "${sessionId}"`,
+        })
+      }
+      const turns = try runSyncStep(() => this.store.listSessionTurns(sessionId))
+      const withCheckpoint = turns.filter((t) => t.checkpointTurn !== undefined)
+      const keptTurns =
+        withCheckpoint.length > 0
+          ? turns.filter((t) => t.checkpointTurn !== undefined && t.checkpointTurn <= turn)
+          : turns.filter((t) => t.ordinal <= turn)
+      keepOrdinal = keptTurns.reduce((max, t) => Math.max(max, t.ordinal), 0)
+      const firstDropped = turns.find((t) => t.ordinal > keepOrdinal!)
+      if (
+        session.runnerMode === "structured" &&
+        session.harness === "codex" &&
+        session.nativeThreadId &&
+        firstDropped !== undefined
+      ) {
+        const account = session.accountId
+          ? try this.getAccountByIdEffect(session.accountId)
+          : try this.pickAccountForHarnessEffect("codex", session.projectId)
+        const runnerEnv = resolveAccountRunnerEnv(account, sessionId, session.projectId)
+        try runAsyncStep(
+          () =>
+            this.structuredRunnerManager.revertThread("codex", {
+              sessionId,
+              nativeThreadId: session.nativeThreadId!,
+              beforeTurnId: firstDropped.nativeTurnId ?? firstDropped.id,
+              cwd: canonicalWorktree,
+              env: runnerEnv,
+            }),
+          500,
+          "THREAD_REVERT_FAILED",
+        )
+      }
+    }
+
     try runSyncStep(() => rollbackWorktreeToCommit({ worktreePath: canonicalWorktree, commitSha: checkpoint.commitSha }))
     const postCheckpoint = try this.captureSessionCheckpointEffect(sessionId, `rollback-to-turn-${String(turn)}`)
+
+    let prunedTurns: number | undefined
+    let prunedItems: number | undefined
+    if (keepOrdinal !== undefined) {
+      const pruned = try runSyncStep(() => this.store.deleteTurnsAfterOrdinal(sessionId, keepOrdinal!))
+      prunedTurns = pruned.deletedTurns
+      prunedItems = pruned.deletedItems
+      for (const [itemId, item] of this.activeStructuredItems) {
+        if (item.sessionId === sessionId) {
+          this.activeStructuredItems.delete(itemId)
+        }
+      }
+    }
+
     try runSyncStep(() => {
       this.store.appendAudit("session.rollback", `Rolled back session ${sessionId} to turn ${String(turn)} (${checkpoint.commitSha.slice(0, 8)})`)
     })
@@ -3208,18 +3782,22 @@ export class VibemuxDaemon {
       sessionId,
       rolledBackToTurn: turn,
       checkpoint: postCheckpoint,
+      ...(options?.rollbackConversation === true
+        ? {
+            conversationRolledBack: true,
+            prunedTurns: prunedTurns ?? 0,
+            prunedItems: prunedItems ?? 0,
+          }
+        : {}),
     }
   }
 
   async rollbackSession(
     sessionId: string,
     turn: number,
-  ): Promise<{
-    readonly sessionId: string
-    readonly rolledBackToTurn: number
-    readonly checkpoint: SessionCheckpointRecord | undefined
-  }> {
-    return runDaemonPromise(this.rollbackSessionEffect(sessionId, turn))
+    options?: { readonly rollbackConversation?: boolean },
+  ): Promise<SessionRollbackResponse> {
+    return runDaemonPromise(this.rollbackSessionEffect(sessionId, turn, options))
   }
 
   effect resizeSessionEffect(
@@ -3559,6 +4137,9 @@ export class VibemuxDaemon {
       try runAsyncStep(() => handle.stop())
       this.detachPty(sessionId)
     }
+    if (this.activeStructuredTurns.has(sessionId)) {
+      Effect.tryPromise(() => this.structuredRunnerManager.interrupt(sessionId)) catch () => undefined
+    }
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
     }
@@ -3611,6 +4192,9 @@ export class VibemuxDaemon {
     if (handle) {
       try runAsyncStep(() => handle.stop())
       this.detachPty(sessionId)
+    }
+    if (this.activeStructuredTurns.has(sessionId)) {
+      Effect.tryPromise(() => this.structuredRunnerManager.interrupt(sessionId)) catch () => undefined
     }
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
@@ -7008,6 +7592,1131 @@ export class VibemuxDaemon {
     return runDaemonPromise(this.handoffDiscoveredChatEffect(source, id, extraPrompt))
   }
 
+  private effect transitionStructuredSessionStatusEffect(
+    sessionId: string,
+    nextCore: Session.SessionStatus,
+    blockReason: string,
+    nativeThreadId?: string,
+  ): void!DaemonError {
+    if (this.store.isClosed()) return
+    const current = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!current || current.archived) return
+    const prevStatus = current.status
+    const safeReason = nextCore === "SessionBlocked" ? (scrubSecrets(blockReason).trim() || "Approval requested") : ""
+    const accepted = try this.tryReportSessionStatusEffect(sessionId, nextCore, safeReason)
+    const nextDisplay: SessionDisplayStatus = accepted ? coreSessionStatusToDisplay(nextCore) : current.status
+    const nextOsc: Osc7501State = accepted ? displayStatusToOscState(nextDisplay) : current.oscState
+    try runSyncStep(() => {
+      this.store.upsertSession({
+        ...current,
+        status: nextDisplay,
+        oscState: nextOsc,
+        oscMessage: nextCore === "SessionBlocked" ? safeReason : "",
+        ...(nativeThreadId !== undefined ? { nativeThreadId } : {}),
+        updatedAt: Date.now(),
+      })
+    })
+    if (accepted && nextDisplay !== prevStatus) {
+      this.emitChange("session.status", sessionId)
+      if (nextDisplay === "blocked") {
+        this.triggerNotification({
+          event: "osc.blocked",
+          title: `Session awaiting approval: ${sessionId}`,
+          message: safeReason,
+          sessionId,
+          projectId: current.projectId,
+        })
+      } else if (nextDisplay === "done") {
+        this.triggerNotification({
+          event: "session.done",
+          title: `Session finished: ${sessionId}`,
+          message: "Structured turn completed",
+          sessionId,
+          projectId: current.projectId,
+        })
+      }
+    }
+  }
+
+  private handleStructuredRunnerEvent(
+    sessionId: string,
+    turnId: string,
+    event: StructuredStreamEvent,
+  ): void {
+    if (this.shuttingDown || this.store.isClosed()) return
+    if (event.type === "turn.upsert") {
+      const existing = this.activeStructuredTurnsData.get(event.turn.id)
+      const merged: StructuredTurn = {
+        ...event.turn,
+        ...(event.turn.checkpointTurn === undefined && existing?.checkpointTurn !== undefined
+          ? { checkpointTurn: existing.checkpointTurn }
+          : {}),
+      }
+      this.activeStructuredTurnsData.set(merged.id, merged)
+      this.store.upsertSessionTurn(merged)
+      if (merged.nativeThreadId) {
+        this.store.updateSessionStructuredFields(sessionId, { nativeThreadId: merged.nativeThreadId })
+      }
+      this.emitStructuredEvent(sessionId, { ...event, turn: merged })
+      return
+    }
+    if (event.type === "item.upsert") {
+      const defaultUserId = `${turnId}:user:0`
+      if (event.item.type === "user_message" && event.item.id !== defaultUserId) {
+        const existingUser = this.activeStructuredItems.get(defaultUserId)
+        if (existingUser && existingUser.type === "user_message" && existingUser.text === event.item.text) {
+          return
+        }
+      }
+      this.activeStructuredItems.set(event.item.id, event.item)
+      this.store.upsertSessionTurnItem(event.item)
+      this.emitStructuredEvent(sessionId, event)
+      return
+    }
+    if (event.type === "item.delta") {
+      const existing =
+        this.activeStructuredItems.get(event.itemId) ?? this.store.getSessionTurnItem(sessionId, event.itemId)
+      if (existing) {
+        const updated = applyStructuredDeltaToItem(existing, event.field, event.delta, event.ts)
+        if (updated) {
+          this.activeStructuredItems.set(updated.id, updated)
+          this.store.upsertSessionTurnItem(updated)
+        }
+      }
+      this.emitStructuredEvent(sessionId, event)
+      return
+    }
+    if (event.type === "approval.requested") {
+      this.structuredRequestSessions.set(event.requestId, {
+        sessionId,
+        turnId: event.turnId,
+        itemId: event.itemId,
+      })
+      const activeTurn = this.activeStructuredTurnsData.get(event.turnId)
+      if (activeTurn && activeTurn.status !== "waiting") {
+        const waitingTurn: StructuredTurn = { ...activeTurn, status: "waiting" }
+        this.activeStructuredTurnsData.set(waitingTurn.id, waitingTurn)
+        this.store.upsertSessionTurn(waitingTurn)
+        this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: waitingTurn, ts: event.ts })
+      }
+      this.emitStructuredEvent(sessionId, event)
+      const reason = scrubSecrets(event.prompt).trim() || "Approval requested"
+      this.scheduleSessionEvent(sessionId, this.transitionStructuredSessionStatusEffect(sessionId, "SessionBlocked", reason))
+      return
+    }
+    if (event.type === "approval.resolved") {
+      this.structuredRequestSessions.delete(event.requestId)
+      const existingItem =
+        this.activeStructuredItems.get(event.itemId) ?? this.store.getSessionTurnItem(sessionId, event.itemId)
+      if (existingItem && existingItem.status === "waiting") {
+        const updatedItem = applyApprovalResolutionToItem(existingItem, event.decision, event.answers, event.ts)
+        if (updatedItem) {
+          this.activeStructuredItems.set(updatedItem.id, updatedItem)
+          this.store.upsertSessionTurnItem(updatedItem)
+        }
+      }
+      const activeTurn = this.activeStructuredTurnsData.get(event.turnId)
+      if (activeTurn && activeTurn.status === "waiting") {
+        const resumedTurn: StructuredTurn = { ...activeTurn, status: "running" }
+        this.activeStructuredTurnsData.set(resumedTurn.id, resumedTurn)
+        this.store.upsertSessionTurn(resumedTurn)
+        this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: resumedTurn, ts: event.ts })
+      }
+      this.emitStructuredEvent(sessionId, event)
+      this.scheduleSessionEvent(sessionId, this.transitionStructuredSessionStatusEffect(sessionId, "SessionWorking", ""))
+      return
+    }
+    const existingTurn =
+      this.activeStructuredTurnsData.get(event.turnId) ?? this.store.getSessionTurn(sessionId, event.turnId)
+    if (existingTurn) {
+      const updatedTurn: StructuredTurn = { ...existingTurn, tokenUsage: event.tokenUsage }
+      this.activeStructuredTurnsData.set(updatedTurn.id, updatedTurn)
+      this.store.upsertSessionTurn(updatedTurn)
+    }
+    this.emitStructuredEvent(sessionId, event)
+  }
+
+  private effect finalizeStructuredTurnEffect(
+    sessionId: string,
+    turnId: string,
+    preCheckpointTurn: number | undefined,
+    outcome:
+      | { readonly ok: true; readonly completion: StructuredTurnCompletion }
+      | { readonly ok: false; readonly errorMessage: string },
+  ): void!DaemonError {
+    if (this.store.isClosed()) return
+    const currentActive = this.activeStructuredTurns.get(sessionId)
+    if (currentActive?.turnId === turnId) {
+      this.activeStructuredTurns.delete(sessionId)
+    }
+    for (const [reqId, meta] of this.structuredRequestSessions) {
+      if (meta.sessionId === sessionId && meta.turnId === turnId) {
+        this.structuredRequestSessions.delete(reqId)
+      }
+    }
+    const postCheckpoint = this.captureSessionCheckpointEffect(sessionId, "turn-complete") catch () => undefined
+    const cachedTurn = this.activeStructuredTurnsData.get(turnId) ?? try runSyncStep(() => this.store.getSessionTurn(sessionId, turnId))
+    this.activeStructuredTurnsData.delete(turnId)
+    const now = Date.now()
+
+    let finalTurn: StructuredTurn | undefined
+    let discoveredThreadId: string | undefined
+    if (outcome.ok) {
+      const completion = outcome.completion
+      discoveredThreadId = completion.nativeThreadId ?? completion.turn.nativeThreadId ?? cachedTurn?.nativeThreadId
+      const nativeTurnId = completion.nativeTurnId ?? completion.turn.nativeTurnId ?? cachedTurn?.nativeTurnId
+      const tokenUsage = completion.tokenUsage ?? completion.turn.tokenUsage ?? cachedTurn?.tokenUsage
+      const checkpointTurn = postCheckpoint?.turn ?? preCheckpointTurn ?? cachedTurn?.checkpointTurn
+      finalTurn = {
+        ...completion.turn,
+        ...(discoveredThreadId !== undefined ? { nativeThreadId: discoveredThreadId } : {}),
+        ...(nativeTurnId !== undefined ? { nativeTurnId } : {}),
+        ...(tokenUsage !== undefined ? { tokenUsage } : {}),
+        ...(checkpointTurn !== undefined ? { checkpointTurn } : {}),
+        completedAt: completion.turn.completedAt ?? now,
+      }
+    } else if (cachedTurn) {
+      const errorItem: ErrorItem = {
+        id: `${turnId}:runtime-error`,
+        type: "error",
+        sessionId,
+        turnId,
+        ordinal: 999,
+        status: "failed",
+        message: scrubSecrets(outcome.errorMessage),
+        failureClass: "transport_error",
+        createdAt: now,
+        updatedAt: now,
+      }
+      try runSyncStep(() => this.store.upsertSessionTurnItem(errorItem))
+      this.emitStructuredEvent(sessionId, { type: "item.upsert", sessionId, item: errorItem, ts: now })
+      finalTurn = {
+        ...cachedTurn,
+        status: "failed",
+        ...(postCheckpoint ? { checkpointTurn: postCheckpoint.turn } : {}),
+        completedAt: now,
+      }
+    }
+
+    if (finalTurn) {
+      try runSyncStep(() => this.store.upsertSessionTurn(finalTurn!))
+      this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: finalTurn, ts: now })
+    }
+
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) return
+    if (discoveredThreadId !== undefined) {
+      try runSyncStep(() => {
+        this.store.updateSessionStructuredFields(sessionId, { nativeThreadId: discoveredThreadId! })
+      })
+    }
+    const isRoot = session.parentId === ""
+    const targetCore: Session.SessionStatus =
+      isRoot || finalTurn?.status === "interrupted" ? "SessionIdle" : "SessionDone"
+    try this.transitionStructuredSessionStatusEffect(sessionId, targetCore, "", discoveredThreadId)
+    if (!this.shuttingDown && finalTurn?.status !== "interrupted") {
+      this.drainNextQueuedPromptEffect(sessionId) catch () => undefined
+    }
+  }
+
+  private spawnStructuredTurnFiber(
+    sessionId: string,
+    harness: StructuredHarness,
+    turnId: string,
+    startInput: StructuredTurnStartInput,
+    preCheckpointTurn: number | undefined,
+    releaseOpenCodeModel: boolean,
+  ): void {
+    let trackedFiber: Fiber.Fiber<void, never> | null = null
+    let finished = false
+    const lock = this.getSessionLock(sessionId)
+    const fiber = runFork(
+      Effect.ensuring(
+        effect {
+          const outcome = Effect.tryPromise({
+            try: async (): Promise<
+              | { readonly ok: true; readonly completion: StructuredTurnCompletion }
+              | { readonly ok: false; readonly errorMessage: string }
+            > => {
+              const completion = await this.structuredRunnerManager.startTurn(harness, startInput, (event) => {
+                this.handleStructuredRunnerEvent(sessionId, turnId, event)
+              })
+              return { ok: true, completion }
+            },
+            catch: (err) => safeMessage(err),
+          }) catch (errMsg) => ({ ok: false as const, errorMessage: errMsg })
+          lock.withPermits(1)(this.finalizeStructuredTurnEffect(sessionId, turnId, preCheckpointTurn, outcome)) catch () => undefined
+        },
+        Effect.sync(() => {
+          finished = true
+          if (releaseOpenCodeModel) {
+            Effect.runSync(Effect.try(() => releaseModelSession(this.store.dataDir, sessionId)).pipe(Effect.orElseSucceed(() => undefined)))
+          }
+          if (trackedFiber !== null) {
+            this.structuredTurnFibers.delete(trackedFiber)
+          }
+        }),
+      ),
+    )
+    trackedFiber = fiber
+    if (!finished) {
+      this.structuredTurnFibers.add(fiber)
+    }
+  }
+
+  private effect startStructuredTurnEffect(
+    session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">,
+    harness: StructuredHarness,
+    promptText: string,
+  ): {
+    readonly routedToSessionId: string
+    readonly sent: true
+    readonly turnId: string
+    readonly turn: StructuredTurn
+  }!DaemonError {
+    const sessionId = session.id
+    if (this.activeStructuredTurns.has(sessionId)) {
+      throw new DaemonError({
+        status: 409,
+        code: "TURN_IN_PROGRESS",
+        message: `Session "${sessionId}" already has a structured turn running; interrupt it or queue the prompt`,
+      })
+    }
+    const preCheckpoint = try this.captureSessionCheckpointEffect(sessionId, "pre-prompt")
+    const turnId = makeId("turn")
+    const ordinal = try runSyncStep(() => this.store.getNextTurnOrdinal(sessionId))
+    const startedAt = Date.now()
+    const interactionMode: InteractionMode = session.interactionMode ?? "build"
+    const initialTurn: StructuredTurn = {
+      id: turnId,
+      sessionId,
+      ordinal,
+      harness,
+      ...(session.modelId ? { modelId: session.modelId } : {}),
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+      interactionMode,
+      status: "running",
+      ...(session.nativeThreadId ? { nativeThreadId: session.nativeThreadId } : {}),
+      ...(preCheckpoint ? { checkpointTurn: preCheckpoint.turn } : {}),
+      startedAt,
+    }
+    const userItem: UserMessageItem = {
+      id: `${turnId}:user:0`,
+      type: "user_message",
+      sessionId,
+      turnId,
+      ordinal: 0,
+      status: "completed",
+      text: promptText,
+      createdAt: startedAt,
+      updatedAt: startedAt,
+    }
+
+    const account = session.accountId
+      ? try this.getAccountByIdEffect(session.accountId)
+      : try this.pickAccountForHarnessEffect(harness, session.projectId)
+    let runnerEnv = resolveAccountRunnerEnv(account, sessionId, session.projectId)
+    let releaseOpenCodeModel = false
+    if (harness === "opencode" && session.modelConnectionId) {
+      const prepared = try runSyncStep(() =>
+        prepareOpenCodeConnection(this.store.dataDir, session.modelConnectionId!, sessionId),
+      )
+      runnerEnv = { ...runnerEnv, ...prepared.env }
+      releaseOpenCodeModel = true
+    }
+
+    const handoffContext = this.pendingHandoffs.get(sessionId)
+    if (handoffContext !== undefined) {
+      this.pendingHandoffs.delete(sessionId)
+    }
+
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSessionTurn(initialTurn)
+        this.store.upsertSessionTurnItem(userItem)
+      })
+    })
+    this.activeStructuredTurns.set(sessionId, { turnId, harness })
+    this.activeStructuredTurnsData.set(turnId, initialTurn)
+    this.activeStructuredItems.set(userItem.id, userItem)
+
+    try this.transitionStructuredSessionStatusEffect(sessionId, "SessionWorking", "")
+    this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: initialTurn, ts: startedAt })
+    this.emitStructuredEvent(sessionId, { type: "item.upsert", sessionId, item: userItem, ts: startedAt })
+    this.emitChange("session.send", sessionId)
+
+    const startInput: StructuredTurnStartInput = {
+      sessionId,
+      turnId,
+      ordinal,
+      cwd: session.worktreePath,
+      prompt: promptText,
+      interactionMode,
+      permissionMode: session.permissionMode,
+      ...(session.modelId ? { modelId: session.modelId } : {}),
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+      ...(session.nativeThreadId ? { nativeThreadId: session.nativeThreadId } : {}),
+      env: runnerEnv,
+      ...(handoffContext !== undefined ? { handoffContext } : {}),
+    }
+    this.spawnStructuredTurnFiber(sessionId, harness, turnId, startInput, preCheckpoint?.turn, releaseOpenCodeModel)
+    return { routedToSessionId: sessionId, sent: true, turnId, turn: initialTurn }
+  }
+
+  effect getSessionTurnsEffect(sessionId: string, limit?: number): SessionTurnsResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const safeLimit = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 50
+    const turns = try runSyncStep(() => this.store.listSessionTurns(sessionId, safeLimit))
+    const items = try runSyncStep(() => this.store.listSessionTurnItems(sessionId, turns.map((t) => t.id)))
+    return { ok: true, sessionId, turns, items }
+  }
+
+  async getSessionTurns(sessionId: string, limit?: number): Promise<SessionTurnsResponse> {
+    return runDaemonPromise(this.getSessionTurnsEffect(sessionId, limit))
+  }
+
+  effect interruptSessionEffect(sessionId: string): SessionInterruptResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    let interrupted = false
+    if (session.runnerMode === "structured" && isStructuredHarness(session.harness)) {
+      interrupted = try runAsyncStep(() => this.structuredRunnerManager.interrupt(sessionId))
+    } else {
+      const handle = this.ptys.get(sessionId)
+      if (handle && handle.isAlive()) {
+        handle.writeRawText("\u0003")
+        interrupted = true
+      }
+    }
+    try runSyncStep(() => {
+      this.store.appendAudit("session.interrupt", `Interrupted session ${sessionId} (interrupted=${String(interrupted)})`)
+    })
+    this.emitChange("session.interrupt", sessionId)
+    return { ok: true, sessionId, interrupted }
+  }
+
+  async interruptSession(sessionId: string): Promise<SessionInterruptResponse> {
+    return runDaemonPromise(this.interruptSessionEffect(sessionId))
+  }
+
+  effect resolveSessionApprovalEffect(
+    sessionId: string,
+    requestIdRaw: string,
+    rawResponse: { readonly decision?: unknown; readonly feedback?: unknown; readonly answers?: unknown },
+  ): SessionApprovalResolveResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const requestId = requestIdRaw.trim()
+    if (requestId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST_ID", message: "Approval requestId is required" })
+    }
+    const response = try parseApprovalResponseEffect(rawResponse)
+    const pendingMeta = this.structuredRequestSessions.get(requestId)
+    if (pendingMeta && pendingMeta.sessionId !== sessionId) {
+      throw new DaemonError({
+        status: 404,
+        code: "APPROVAL_NOT_FOUND",
+        message: `Approval request "${requestId}" not found on session "${sessionId}"`,
+      })
+    }
+    const resolved = try runAsyncStep(() => this.structuredRunnerManager.resolveApproval(requestId, response))
+    if (!resolved) {
+      throw new DaemonError({
+        status: 404,
+        code: "APPROVAL_NOT_FOUND",
+        message: `No pending approval request "${requestId}" on session "${sessionId}"`,
+      })
+    }
+    if (pendingMeta && this.structuredRequestSessions.has(requestId)) {
+      this.handleStructuredRunnerEvent(sessionId, pendingMeta.turnId, {
+        type: "approval.resolved",
+        sessionId,
+        turnId: pendingMeta.turnId,
+        itemId: pendingMeta.itemId,
+        requestId,
+        ...(response.decision !== undefined ? { decision: response.decision } : {}),
+        ...(response.answers !== undefined ? { answers: response.answers } : {}),
+        ts: Date.now(),
+      })
+    }
+    try runSyncStep(() => {
+      this.store.appendAudit("session.approval.resolve", `Resolved approval ${requestId} on session ${sessionId}`)
+    })
+    this.emitChange("session.approval.resolve", sessionId)
+    return { ok: true, sessionId, requestId, resolved: true }
+  }
+
+  async resolveSessionApproval(
+    sessionId: string,
+    requestId: string,
+    response: { readonly decision?: unknown; readonly feedback?: unknown; readonly answers?: unknown },
+  ): Promise<SessionApprovalResolveResponse> {
+    return runDaemonPromise(this.resolveSessionApprovalEffect(sessionId, requestId, response))
+  }
+
+  effect updateSessionSettingsEffect(
+    sessionId: string,
+    patch: {
+      readonly runnerMode?: unknown
+      readonly interactionMode?: unknown
+      readonly permissionMode?: unknown
+      readonly modelId?: unknown
+      readonly reasoningEffort?: unknown
+    },
+  ): SessionSettingsResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (existing.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
+    }
+    let runnerMode: RunnerMode | undefined
+    if (patch.runnerMode !== undefined) {
+      const parsed = parseRunnerMode(patch.runnerMode)
+      if (parsed === undefined) {
+        throw new DaemonError({ status: 400, code: "INVALID_RUNNER_MODE", message: `Unsupported runnerMode: ${JSON.stringify(patch.runnerMode)}` })
+      }
+      if (parsed === "structured" && !isStructuredHarness(existing.harness)) {
+        throw new DaemonError({
+          status: 400,
+          code: "UNSUPPORTED_STRUCTURED_HARNESS",
+          message: `Structured runnerMode is only supported for claude, codex, and opencode (got "${existing.harness}")`,
+        })
+      }
+      runnerMode = parsed
+    }
+    let interactionMode: InteractionMode | undefined
+    if (patch.interactionMode !== undefined) {
+      const parsed = parseInteractionMode(patch.interactionMode)
+      if (parsed === undefined) {
+        throw new DaemonError({ status: 400, code: "INVALID_INTERACTION_MODE", message: `Unsupported interactionMode: ${JSON.stringify(patch.interactionMode)}` })
+      }
+      interactionMode = parsed
+    }
+    let permissionMode: PermissionMode | undefined
+    if (patch.permissionMode !== undefined) {
+      const parsed = parsePermissionMode(patch.permissionMode)
+      if (parsed === undefined) {
+        throw new DaemonError({ status: 400, code: "INVALID_PERMISSION_MODE", message: `Unsupported permissionMode: ${JSON.stringify(patch.permissionMode)}` })
+      }
+      permissionMode = parsed
+    }
+    let modelId: string | null | undefined
+    if (patch.modelId !== undefined) {
+      if (patch.modelId === null || (typeof patch.modelId === "string" && patch.modelId.trim().length === 0)) {
+        modelId = null
+      } else if (typeof patch.modelId === "string") {
+        modelId = try validateModelIdEffect(patch.modelId)
+      } else {
+        throw new DaemonError({ status: 400, code: "INVALID_MODEL_ID", message: "modelId must be a string or null" })
+      }
+    }
+    let reasoningEffort: ReasoningEffort | null | undefined
+    if (patch.reasoningEffort !== undefined) {
+      if (patch.reasoningEffort === null || (typeof patch.reasoningEffort === "string" && patch.reasoningEffort.trim().length === 0)) {
+        reasoningEffort = null
+      } else {
+        const parsed = parseReasoningEffort(patch.reasoningEffort)
+        if (parsed === undefined) {
+          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${JSON.stringify(patch.reasoningEffort)}` })
+        }
+        reasoningEffort = parsed
+      }
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.updateSessionStructuredFields(sessionId, {
+          ...(runnerMode !== undefined ? { runnerMode } : {}),
+          ...(interactionMode !== undefined ? { interactionMode } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
+          ...(modelId !== undefined ? { modelId } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        })
+        this.store.appendAudit("session.settings", `Updated settings on session ${sessionId}`)
+      })
+    })
+    this.emitChange("session.settings", sessionId)
+    const updated = try this.buildSessionRecordEffect(sessionId)
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return { ok: true, session: updated }
+  }
+
+  async updateSessionSettings(
+    sessionId: string,
+    patch: {
+      readonly runnerMode?: unknown
+      readonly interactionMode?: unknown
+      readonly permissionMode?: unknown
+      readonly modelId?: unknown
+      readonly reasoningEffort?: unknown
+    },
+  ): Promise<SessionSettingsResponse> {
+    return runDaemonPromise(this.updateSessionSettingsEffect(sessionId, patch))
+  }
+
+  effect switchSessionProviderEffect(
+    sessionId: string,
+    input: {
+      readonly harness: unknown
+      readonly modelId?: unknown
+      readonly reasoningEffort?: unknown
+      readonly accountId?: unknown
+    },
+  ): SessionSwitchProviderResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (existing.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
+    }
+    if (this.activeStructuredTurns.has(sessionId)) {
+      throw new DaemonError({
+        status: 409,
+        code: "TURN_IN_PROGRESS",
+        message: `Cannot switch provider while a turn is running on session "${sessionId}"`,
+      })
+    }
+    const targetHarness = parseHarnessId(input.harness)
+    if (targetHarness === undefined || !isStructuredHarness(targetHarness)) {
+      throw new DaemonError({
+        status: 400,
+        code: "UNSUPPORTED_STRUCTURED_HARNESS",
+        message: `Target harness must be claude, codex, or opencode (got ${JSON.stringify(input.harness)})`,
+      })
+    }
+    let nextModelId: string | null = null
+    if (input.modelId !== undefined && input.modelId !== null) {
+      if (typeof input.modelId !== "string") {
+        throw new DaemonError({ status: 400, code: "INVALID_MODEL_ID", message: "modelId must be a string or null" })
+      }
+      nextModelId =
+        input.modelId.trim().length > 0
+          ? try validateModelIdEffect(input.modelId)
+          : null
+    }
+    let nextEffort: ReasoningEffort | null = existing.reasoningEffort ?? null
+    if (input.reasoningEffort !== undefined) {
+      if (input.reasoningEffort === null || (typeof input.reasoningEffort === "string" && input.reasoningEffort.trim().length === 0)) {
+        nextEffort = null
+      } else {
+        const parsed = parseReasoningEffort(input.reasoningEffort)
+        if (parsed === undefined) {
+          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${JSON.stringify(input.reasoningEffort)}` })
+        }
+        nextEffort = parsed
+      }
+    }
+    const rawAccountId = typeof input.accountId === "string" ? input.accountId.trim() : undefined
+    if (targetHarness === "opencode" && rawAccountId && rawAccountId.length > 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_ACCOUNT", message: "OpenCode sessions do not use provider accounts" })
+    }
+    const account = rawAccountId && rawAccountId.length > 0
+      ? try this.getAccountByIdEffect(rawAccountId)
+      : try this.pickAccountForHarnessEffect(targetHarness, existing.projectId)
+
+    const turns = try runSyncStep(() => this.store.listSessionTurns(sessionId))
+    const items = try runSyncStep(() => this.store.listSessionTurnItems(sessionId))
+    const handoff = try runSyncStep(() => buildPortableHandoff(turns, items))
+    const now = Date.now()
+    let targetTurnId = turns[turns.length - 1]?.id
+    let syntheticTurn: StructuredTurn | undefined
+    if (!targetTurnId) {
+      targetTurnId = makeId("turn")
+      syntheticTurn = {
+        id: targetTurnId,
+        sessionId,
+        ordinal: 1,
+        harness: targetHarness,
+        ...(nextModelId !== null ? { modelId: nextModelId } : {}),
+        ...(nextEffort !== null ? { reasoningEffort: nextEffort } : {}),
+        interactionMode: existing.interactionMode ?? "build",
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      }
+    }
+    const maxItemOrdinal = items
+      .filter((item) => item.turnId === targetTurnId)
+      .reduce((max, item) => Math.max(max, item.ordinal), -1)
+    const handoffItem: HandoffItem = {
+      id: `${targetTurnId}:handoff:${randomHex(4)}`,
+      type: "handoff",
+      sessionId,
+      turnId: targetTurnId,
+      ordinal: maxItemOrdinal + 1,
+      status: "completed",
+      title: `Switched from ${existing.harness} to ${targetHarness}`,
+      fromHarness: existing.harness,
+      toHarness: targetHarness,
+      ...(existing.modelId ? { fromModel: existing.modelId } : {}),
+      ...(nextModelId !== null ? { toModel: nextModelId } : {}),
+      summary: handoff.summaryMarkdown,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        if (syntheticTurn) {
+          this.store.upsertSessionTurn(syntheticTurn)
+        }
+        this.store.upsertSessionTurnItem(handoffItem)
+        this.store.updateSessionStructuredFields(sessionId, {
+          harness: targetHarness,
+          runnerMode: "structured",
+          accountId: account?.id ?? "",
+          modelId: nextModelId,
+          reasoningEffort: nextEffort,
+          nativeThreadId: null,
+        })
+        this.store.appendAudit(
+          "session.switch-provider",
+          `Switched session ${sessionId} from ${existing.harness} to ${targetHarness} (${String(handoff.includedTurns.length)} turns handed off)`,
+        )
+      })
+    })
+
+    this.pendingHandoffs.set(sessionId, handoff)
+    if (syntheticTurn) {
+      this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: syntheticTurn, ts: now })
+    }
+    this.emitStructuredEvent(sessionId, { type: "item.upsert", sessionId, item: handoffItem, ts: now })
+    this.emitChange("session.switch-provider", sessionId)
+
+    const updated = try this.buildSessionRecordEffect(sessionId)
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return {
+      ok: true,
+      session: updated,
+      handoffItem,
+      handoff: {
+        summaryMarkdown: handoff.summaryMarkdown,
+        includedTurns: handoff.includedTurns,
+        truncated: handoff.truncated,
+        byteLength: handoff.byteLength,
+        omittedItemCount: handoff.omittedItemCount,
+      },
+    }
+  }
+
+  async switchSessionProvider(
+    sessionId: string,
+    input: {
+      readonly harness: unknown
+      readonly modelId?: unknown
+      readonly reasoningEffort?: unknown
+      readonly accountId?: unknown
+    },
+  ): Promise<SessionSwitchProviderResponse> {
+    return runDaemonPromise(this.switchSessionProviderEffect(sessionId, input))
+  }
+
+  effect implementSessionPlanEffect(
+    sessionId: string,
+    planIdRaw: string,
+    options?: { readonly target?: unknown },
+  ): SessionImplementPlanResponse!DaemonError {
+    const existing = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!existing) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (existing.archived) {
+      throw new DaemonError({ status: 409, code: "SESSION_ARCHIVED", message: `Session "${sessionId}" is archived` })
+    }
+    const planId = planIdRaw.trim()
+    if (planId.length === 0) {
+      throw new DaemonError({ status: 400, code: "INVALID_PLAN_ID", message: "planId is required" })
+    }
+    const rawTarget = options?.target ?? "same_session"
+    if (rawTarget !== "same_session" && rawTarget !== "new_session") {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_PLAN_TARGET",
+        message: `Unsupported target: ${JSON.stringify(rawTarget)}; expected same_session or new_session`,
+      })
+    }
+    const target: "same_session" | "new_session" = rawTarget
+    if (target === "same_session" && this.activeStructuredTurns.has(sessionId)) {
+      throw new DaemonError({
+        status: 409,
+        code: "TURN_IN_PROGRESS",
+        message: `Cannot implement plan in same session while a turn is running on "${sessionId}"`,
+      })
+    }
+    const items = try runSyncStep(() => this.store.listSessionTurnItems(sessionId))
+    const planItem = items.find(
+      (item): item is ProposedPlanItem =>
+        item.type === "proposed_plan" && (item.planId === planId || item.id === planId),
+    )
+    if (!planItem) {
+      throw new DaemonError({
+        status: 404,
+        code: "PLAN_NOT_FOUND",
+        message: `Proposed plan "${planId}" not found on session "${sessionId}"`,
+      })
+    }
+
+    const now = Date.now()
+    const updatedPlan: ProposedPlanItem = {
+      ...planItem,
+      planStatus: "implemented",
+      status: "completed",
+      streaming: false,
+      updatedAt: now,
+    }
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        this.store.upsertSessionTurnItem(updatedPlan)
+        if (target === "same_session") {
+          this.store.updateSessionStructuredFields(sessionId, { interactionMode: "build" })
+        }
+        this.store.appendAudit("session.plan.implement", `Implemented plan ${planItem.planId} from session ${sessionId} (target=${target})`)
+      })
+    })
+    this.activeStructuredItems.set(updatedPlan.id, updatedPlan)
+    this.emitStructuredEvent(sessionId, { type: "item.upsert", sessionId, item: updatedPlan, ts: now })
+
+    const promptText = `PLEASE IMPLEMENT THIS PLAN:\n\n${planItem.markdown}`
+    if (target === "new_session") {
+      const sibling = try this.spawnSessionEffect({
+        projectId: existing.projectId,
+        parentId: existing.rootId,
+        harness: existing.harness,
+        modelConnectionId: existing.modelConnectionId,
+        permissionMode: existing.permissionMode,
+        ...(existing.accountId.length > 0 && existing.harness !== "opencode" ? { accountId: existing.accountId } : {}),
+        worktreePath: existing.worktreePath,
+        branch: existing.branch,
+        runnerMode: isStructuredHarness(existing.harness) ? "structured" : "pty",
+        interactionMode: "build",
+        ...(existing.modelId ? { modelId: existing.modelId } : {}),
+        ...(existing.reasoningEffort ? { reasoningEffort: existing.reasoningEffort } : {}),
+      })
+      const sendResult = try this.sendToSessionEffect(sibling.id, {
+        text: promptText,
+        submit: true,
+        mode: "immediate",
+        bypassControlFence: true,
+      })
+      const refreshedSibling = (try this.buildSessionRecordEffect(sibling.id)) ?? sibling
+      this.emitChange("session.plan.implement", sibling.id)
+      return { ok: true, target: "new_session", session: refreshedSibling, planItem: updatedPlan, sendResult }
+    }
+
+    const sendResult = try this.sendToSessionEffect(sessionId, {
+      text: promptText,
+      submit: true,
+      mode: "immediate",
+      bypassControlFence: true,
+    })
+    const updatedSession = try this.buildSessionRecordEffect(sessionId)
+    if (!updatedSession) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    this.emitChange("session.plan.implement", sessionId)
+    return { ok: true, target: "same_session", session: updatedSession, planItem: updatedPlan, sendResult }
+  }
+
+  async implementSessionPlan(
+    sessionId: string,
+    planId: string,
+    options?: { readonly target?: unknown },
+  ): Promise<SessionImplementPlanResponse> {
+    return runDaemonPromise(this.implementSessionPlanEffect(sessionId, planId, options))
+  }
+
+  effect getSessionGitStatusEffect(sessionId: string): SessionGitStatusResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const project = try runSyncStep(() => this.store.getProject(session.projectId))
+    const status = try runSyncStep(() =>
+      getGitShipStatus(session.worktreePath, project?.defaultBranch, this.gitShipOptions),
+    )
+    return { ok: true, sessionId, status }
+  }
+
+  async getSessionGitStatus(sessionId: string): Promise<SessionGitStatusResponse> {
+    return runDaemonPromise(this.getSessionGitStatusEffect(sessionId))
+  }
+
+  effect generateSessionGitMessageEffect(
+    sessionId: string,
+    input: { readonly kind?: unknown },
+  ): SessionGitGenerateMessageResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    const rawKind = input.kind ?? "commit"
+    if (rawKind !== "commit" && rawKind !== "pr") {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_MESSAGE_KIND",
+        message: `Unsupported kind: ${JSON.stringify(rawKind)}; expected commit or pr`,
+      })
+    }
+    const project = try runSyncStep(() => this.store.getProject(session.projectId))
+    const generated = try runSyncStep(() =>
+      generateShipMessage(session.worktreePath, rawKind, { defaultBranch: project?.defaultBranch }),
+    )
+    return { ok: true, sessionId, kind: rawKind, ...generated }
+  }
+
+  async generateSessionGitMessage(
+    sessionId: string,
+    input: { readonly kind?: unknown },
+  ): Promise<SessionGitGenerateMessageResponse> {
+    return runDaemonPromise(this.generateSessionGitMessageEffect(sessionId, input))
+  }
+
+  effect runSessionGitShipEffect(
+    sessionId: string,
+    input: {
+      readonly action: unknown
+      readonly expectedBranch?: string
+      readonly remote?: string
+      readonly createFeatureBranch?: string
+      readonly commitMessage?: string
+      readonly prTitle?: string
+      readonly prBody?: string
+      readonly prDraft?: boolean
+      readonly prBaseBranch?: string
+      readonly stageAll?: boolean
+    },
+  ): SessionGitShipResponse!DaemonError {
+    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${sessionId}" not found` })
+    }
+    if (typeof input.action !== "string" || !VALID_GIT_SHIP_ACTIONS.has(input.action as GitShipActionKind)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_GIT_ACTION",
+        message: `Unsupported git ship action: ${JSON.stringify(input.action)}`,
+      })
+    }
+    const action = input.action as GitShipActionKind
+    const project = try runSyncStep(() => this.store.getProject(session.projectId))
+    let expectedBranch = input.expectedBranch?.trim()
+    if (!expectedBranch) {
+      const liveStatus = try runSyncStep(() =>
+        getGitShipStatus(session.worktreePath, project?.defaultBranch, {
+          ...(this.gitShipOptions ?? {}),
+          skipGh: true,
+        }),
+      )
+      expectedBranch = liveStatus.branch ?? undefined
+    }
+    if (!expectedBranch) {
+      throw new DaemonError({
+        status: 409,
+        code: "DETACHED_HEAD",
+        message: `Cannot run git ship action "${action}" on a detached HEAD`,
+      })
+    }
+    const result = try Effect.tryPromise({
+      try: () =>
+        runGitShipAction(
+          {
+            cwd: session.worktreePath,
+            action,
+            expectedBranch: expectedBranch!,
+            ...(project?.defaultBranch ? { defaultBranch: project.defaultBranch } : {}),
+            ...(input.remote ? { remote: input.remote } : {}),
+            ...(input.createFeatureBranch ? { createFeatureBranch: input.createFeatureBranch } : {}),
+            ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
+            ...(input.prTitle ? { prTitle: input.prTitle } : {}),
+            ...(input.prBody ? { prBody: input.prBody } : {}),
+            ...(input.prDraft !== undefined ? { prDraft: input.prDraft } : {}),
+            ...(input.prBaseBranch ? { prBaseBranch: input.prBaseBranch } : {}),
+            ...(input.stageAll !== undefined ? { stageAll: input.stageAll } : {}),
+          },
+          (progress) => {
+            this.emitStructuredEvent(sessionId, {
+              type: "git.action.progress",
+              sessionId,
+              action,
+              phase: progress.phase,
+              status: progress.status,
+              message: progress.message,
+              ts: progress.ts,
+            })
+          },
+          this.gitShipOptions,
+        ),
+      catch: (error) => toGitShipDaemonError(error),
+    })
+
+    try runSyncStep(() => {
+      this.store.runInTransaction(() => {
+        if (result.createdBranch) {
+          this.store.updateSessionStructuredFields(sessionId, { branch: result.createdBranch })
+        }
+        this.store.appendAudit("session.git.ship", `Ran git ship action "${action}" on session ${sessionId} (${result.branch})`)
+      })
+    })
+    this.emitChange("session.git.ship", sessionId)
+    return { ok: true, sessionId, result }
+  }
+
+  async runSessionGitShip(
+    sessionId: string,
+    input: {
+      readonly action: unknown
+      readonly expectedBranch?: string
+      readonly remote?: string
+      readonly createFeatureBranch?: string
+      readonly commitMessage?: string
+      readonly prTitle?: string
+      readonly prBody?: string
+      readonly prDraft?: boolean
+      readonly prBaseBranch?: string
+      readonly stageAll?: boolean
+    },
+  ): Promise<SessionGitShipResponse> {
+    return runDaemonPromise(this.runSessionGitShipEffect(sessionId, input))
+  }
+
+  effect getProjectScriptsEffect(projectId: string): ProjectScriptsResponse!DaemonError {
+    const project = try runSyncStep(() => this.store.getProject(projectId))
+    if (!project) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${projectId}" not found` })
+    }
+    const overrides = try runSyncStep(() => this.store.listProjectScripts(projectId))
+    const scripts = try runSyncStep(() => loadProjectScripts(project.rootPath, overrides))
+    return { ok: true, projectId, scripts }
+  }
+
+  async getProjectScripts(projectId: string): Promise<ProjectScriptsResponse> {
+    return runDaemonPromise(this.getProjectScriptsEffect(projectId))
+  }
+
+  effect saveProjectScriptsEffect(projectId: string, rawScripts: unknown): ProjectScriptsResponse!DaemonError {
+    const project = try runSyncStep(() => this.store.getProject(projectId))
+    if (!project) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${projectId}" not found` })
+    }
+    const cleanScripts = try validateProjectScriptsEffect(rawScripts)
+    const saved = try runSyncStep(() =>
+      this.store.runInTransaction(() => {
+        const stored = this.store.replaceProjectScripts(projectId, cleanScripts)
+        this.store.appendAudit("project.scripts.save", `Saved ${String(stored.length)} script override(s) for project ${projectId}`)
+        return stored
+      }),
+    )
+    const scripts = try runSyncStep(() => loadProjectScripts(project.rootPath, saved))
+    this.emitChange("project.scripts.update")
+    return { ok: true, projectId, scripts }
+  }
+
+  async saveProjectScripts(projectId: string, rawScripts: unknown): Promise<ProjectScriptsResponse> {
+    return runDaemonPromise(this.saveProjectScriptsEffect(projectId, rawScripts))
+  }
+
+  effect runProjectScriptEffect(
+    projectId: string,
+    scriptIdRaw: string,
+    options?: { readonly sessionId?: string },
+  ): RunProjectScriptResponse!DaemonError {
+    const project = try runSyncStep(() => this.store.getProject(projectId))
+    if (!project) {
+      throw new DaemonError({ status: 404, code: "PROJECT_NOT_FOUND", message: `Project "${projectId}" not found` })
+    }
+    const overrides = try runSyncStep(() => this.store.listProjectScripts(projectId))
+    const scripts = try runSyncStep(() => loadProjectScripts(project.rootPath, overrides))
+    const normalizedTarget = normalizeProjectScriptId(scriptIdRaw)
+    const script = scripts.find((s) => s.id === scriptIdRaw || s.id === normalizedTarget)
+    if (!script) {
+      throw new DaemonError({
+        status: 404,
+        code: "SCRIPT_NOT_FOUND",
+        message: `Project script "${scriptIdRaw}" not found in project "${projectId}"`,
+      })
+    }
+
+    let targetCwd = project.rootPath
+    let targetBranch = project.defaultBranch
+    if (options?.sessionId && options.sessionId.trim().length > 0) {
+      const targetSession = try runSyncStep(() => this.store.getSession(options.sessionId!.trim()))
+      if (!targetSession) {
+        throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${options.sessionId}" not found` })
+      }
+      if (targetSession.projectId !== projectId) {
+        throw new DaemonError({
+          status: 400,
+          code: "SESSION_PROJECT_MISMATCH",
+          message: `Session "${targetSession.id}" does not belong to project "${projectId}"`,
+        })
+      }
+      targetCwd = targetSession.worktreePath
+      targetBranch = targetSession.branch
+    }
+
+    const cwdHashSuffix = targetCwd === project.rootPath ? "" : `-${sha256Hex(targetCwd).slice(0, 6)}`
+    const scriptSessionId = makeSlug(`script-${projectId.slice(0, 16)}-${script.id.slice(0, 20)}${cwdHashSuffix}`, "script")
+    let existingShell = try runSyncStep(() => this.store.getSession(scriptSessionId))
+    if (existingShell && existingShell.archived) {
+      try this.reopenSessionEffect(scriptSessionId)
+      existingShell = try runSyncStep(() => this.store.getSession(scriptSessionId))
+    }
+
+    if (!existingShell) {
+      try this.spawnSessionEffect({
+        id: scriptSessionId,
+        projectId,
+        parentId: project.rootSessionId,
+        harness: "shell",
+        worktreePath: targetCwd,
+        branch: targetBranch,
+      })
+      existingShell = try runSyncStep(() => this.store.getSession(scriptSessionId))
+    }
+    if (!existingShell) {
+      throw new DaemonError({ status: 500, code: "INTERNAL", message: "Failed to prepare script shell session" })
+    }
+
+    const liveHandle = try this.ensureLivePtyForSessionEffect(existingShell)
+    try runAsyncStep(() => liveHandle.sendText(script.command, true))
+    try runSyncStep(() => {
+      this.store.appendAudit("project.scripts.run", `Ran script "${script.id}" (${script.name}) in session ${existingShell!.id}`)
+    })
+    this.emitChange("project.scripts.run", existingShell.id)
+    const session = try this.buildSessionRecordEffect(existingShell.id)
+    if (!session) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: existingShell.id })
+    }
+    return {
+      ok: true,
+      projectId,
+      session,
+      script,
+      previewUrl: script.previewUrl ?? null,
+    }
+  }
+
+  async runProjectScript(
+    projectId: string,
+    scriptId: string,
+    options?: { readonly sessionId?: string },
+  ): Promise<RunProjectScriptResponse> {
+    return runDaemonPromise(this.runProjectScriptEffect(projectId, scriptId, options))
+  }
+
   effect shutdownEffect(): void!! {
     this.shuttingDown = true
     this.lastChatsFingerprint = null
@@ -7049,6 +8758,17 @@ export class VibemuxDaemon {
     for (const sessionId of [...this.coalesceBuffers.keys()]) {
       this.flushCoalescedStream(sessionId)
     }
+    for (const fiber of [...this.structuredTurnFibers]) {
+      this.structuredTurnFibers.delete(fiber)
+      try Fiber.interrupt(fiber)
+    }
+    Effect.tryPromise(() => this.structuredRunnerManager.dispose()) catch () => undefined
+    this.activeStructuredTurns.clear()
+    this.activeStructuredTurnsData.clear()
+    this.activeStructuredItems.clear()
+    this.structuredRequestSessions.clear()
+    this.pendingHandoffs.clear()
+    this.structuredEventListeners.clear()
     Effect.try(() => this.accountReauthManager.shutdown()) catch () => undefined
     for (const [sessionId, handle] of this.ptys) {
       Effect.tryPromise(() => handle.stop(800)) catch () => undefined

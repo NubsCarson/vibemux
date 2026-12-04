@@ -523,6 +523,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         );
         if (target) {
           void store.loadDiffAndCheckpoints(target.id);
+          void store.loadGitShipStatus(target.id);
         }
       }
     }
@@ -596,6 +597,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       store.selectSession(sessionId);
       if (showDiff) {
         void store.loadDiffAndCheckpoints(sessionId);
+        void store.loadGitShipStatus(sessionId);
       }
     }
   }
@@ -637,6 +639,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     setShowDiff(next);
     if (next) {
       void store.loadDiffAndCheckpoints(activeSession.id);
+      void store.loadGitShipStatus(activeSession.id);
     }
   }
 

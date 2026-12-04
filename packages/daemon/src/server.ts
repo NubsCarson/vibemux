@@ -93,12 +93,20 @@ const DISCOVERED_HANDOFF_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\
 const DISCOVERED_DETAIL_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/;
 const SESSION_QUEUE_DELETE_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/;
 const SESSION_QUEUE_STEER_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/;
+const SESSION_TURNS_PATH_RE = /^\/api\/sessions\/([^/]+)\/turns$/;
+const SESSION_APPROVAL_PATH_RE = /^\/api\/sessions\/([^/]+)\/approvals\/([^/]+)$/;
+const SESSION_PLAN_IMPLEMENT_PATH_RE = /^\/api\/sessions\/([^/]+)\/plan\/([^/]+)\/implement$/;
+const SESSION_GIT_PATH_RE = /^\/api\/sessions\/([^/]+)\/git\/(status|generate-message|ship)$/;
+const SESSION_STRUCTURED_ACTION_PATH_RE =
+  /^\/api\/sessions\/([^/]+)\/(interrupt|settings|switch-provider)$/;
 const SESSION_ACTION_PATH_RE =
   /^\/api\/sessions\/([^/]+)\/(capture|stream|send|send-key|resize|archive|reopen|stop|checkpoints|diff|rollback|preview-urls)$/;
 const ACCOUNT_AUTH_STATUS_PATH_RE = /^\/api\/accounts\/([^/]+)\/auth-status$/;
 const ACCOUNT_REAUTH_PATH_RE = /^\/api\/accounts\/([^/]+)\/reauth\/(start|status|cancel|verify)$/;
 const PROJECT_ITEM_PATH_RE = /^\/api\/projects\/([^/]+)$/;
 const PROJECT_ACCOUNT_PATH_RE = /^\/api\/projects\/([^/]+)\/account$/;
+const PROJECT_SCRIPTS_PATH_RE = /^\/api\/projects\/([^/]+)\/scripts$/;
+const PROJECT_SCRIPT_RUN_PATH_RE = /^\/api\/projects\/([^/]+)\/scripts\/([^/]+)\/run$/;
 const ACCOUNT_QUOTA_ACTION_PATH_RE = /^\/api\/accounts\/([^/]+)\/(rate-limit|usage)$/;
 const WORKTREE_ACTION_PATH_RE = /^\/api\/worktrees\/([^/]+)\/(verify|merge|backup|prune)$/;
 const NODE_SCREEN_PATH_RE = /^\/api\/nodes\/([^/]+)\/screen$/;
@@ -1506,6 +1514,10 @@ async function routeApiRequest(
       args: asOptionalStringArray(body, "args"),
       dockerImage: asOptionalString(body, "dockerImage"),
       usePty: asOptionalBoolean(body, "usePty"),
+      runnerMode: asOptionalString(body, "runnerMode"),
+      interactionMode: asOptionalString(body, "interactionMode"),
+      modelId: asOptionalString(body, "modelId"),
+      reasoningEffort: asOptionalString(body, "reasoningEffort"),
     });
     sendJson(res, 201, { session });
     return true;
@@ -1526,6 +1538,14 @@ async function routeApiRequest(
       const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
       await readJsonBody(req);
       sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
+      return true;
+    }
+
+    if (await routeSessionStructuredRequest(daemon, req, res, url, path, caller)) {
+      return true;
+    }
+
+    if (await routeSessionGitRequest(daemon, req, res, path, caller)) {
       return true;
     }
 
@@ -1557,6 +1577,137 @@ async function routeApiRequest(
   }
 
   return routeControlSubsystems(daemon, req, res, url, method, path);
+}
+
+async function routeSessionStructuredRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  path: string,
+  caller: ApiCallerIdentity,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const turnsMatch = SESSION_TURNS_PATH_RE.exec(path);
+  if (method === "GET" && turnsMatch) {
+    const sessionId = safeDecodeParam(turnsMatch[1] ?? "");
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
+    sendJson(res, 200, await daemon.getSessionTurns(sessionId, limit !== undefined && Number.isFinite(limit) ? limit : undefined));
+    return true;
+  }
+  const approvalMatch = SESSION_APPROVAL_PATH_RE.exec(path);
+  if (method === "POST" && approvalMatch) {
+    const sessionId = safeDecodeParam(approvalMatch[1] ?? "");
+    const requestId = safeDecodeParam(approvalMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      await daemon.resolveSessionApproval(sessionId, requestId, {
+        decision: body.decision,
+        feedback: body.feedback,
+        answers: body.answers,
+      }),
+    );
+    return true;
+  }
+  const planMatch = SESSION_PLAN_IMPLEMENT_PATH_RE.exec(path);
+  if (method === "POST" && planMatch) {
+    const sessionId = safeDecodeParam(planMatch[1] ?? "");
+    const planId = safeDecodeParam(planMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.implementSessionPlan(sessionId, planId, { target: body.target });
+    sendJson(res, 200, {
+      ...result,
+      session: caller.kind === "device_grant" ? redactSessionForScopedGrant(result.session) : result.session,
+    });
+    return true;
+  }
+  const actionMatch = SESSION_STRUCTURED_ACTION_PATH_RE.exec(path);
+  if (!actionMatch) return false;
+  const sessionId = safeDecodeParam(actionMatch[1] ?? "");
+  const action = actionMatch[2] ?? "";
+  if (method === "POST" && action === "interrupt") {
+    await readJsonBody(req);
+    sendJson(res, 200, await daemon.interruptSession(sessionId));
+    return true;
+  }
+  if (method === "PATCH" && action === "settings") {
+    const body = await readJsonBody(req);
+    const result = await daemon.updateSessionSettings(sessionId, {
+      ...(Object.hasOwn(body, "runnerMode") ? { runnerMode: body.runnerMode } : {}),
+      ...(Object.hasOwn(body, "interactionMode") ? { interactionMode: body.interactionMode } : {}),
+      ...(Object.hasOwn(body, "permissionMode") ? { permissionMode: body.permissionMode } : {}),
+      ...(Object.hasOwn(body, "modelId") ? { modelId: body.modelId } : {}),
+      ...(Object.hasOwn(body, "reasoningEffort") ? { reasoningEffort: body.reasoningEffort } : {}),
+    });
+    sendJson(res, 200, {
+      ...result,
+      session: caller.kind === "device_grant" ? redactSessionForScopedGrant(result.session) : result.session,
+    });
+    return true;
+  }
+  if (method === "POST" && action === "switch-provider") {
+    const body = await readJsonBody(req);
+    const result = await daemon.switchSessionProvider(sessionId, {
+      harness: body.harness,
+      ...(Object.hasOwn(body, "modelId") ? { modelId: body.modelId } : {}),
+      ...(Object.hasOwn(body, "reasoningEffort") ? { reasoningEffort: body.reasoningEffort } : {}),
+      ...(Object.hasOwn(body, "accountId") ? { accountId: body.accountId } : {}),
+    });
+    sendJson(res, 200, {
+      ...result,
+      session: caller.kind === "device_grant" ? redactSessionForScopedGrant(result.session) : result.session,
+    });
+    return true;
+  }
+  return false;
+}
+
+async function routeSessionGitRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+  caller: ApiCallerIdentity,
+): Promise<boolean> {
+  const match = SESSION_GIT_PATH_RE.exec(path);
+  if (!match) return false;
+  const method = req.method ?? "GET";
+  const sessionId = safeDecodeParam(match[1] ?? "");
+  const action = match[2] ?? "";
+  if (method === "GET" && action === "status") {
+    sendJson(res, 200, await daemon.getSessionGitStatus(sessionId));
+    return true;
+  }
+  if (method === "POST" && action === "generate-message") {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, await daemon.generateSessionGitMessage(sessionId, { kind: body.kind }));
+    return true;
+  }
+  if (method === "POST" && action === "ship") {
+    requireAdminCaller(caller, "Host admin is required to run git ship actions");
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      await daemon.runSessionGitShip(sessionId, {
+        action: body.action,
+        expectedBranch: asOptionalString(body, "expectedBranch"),
+        remote: asOptionalString(body, "remote"),
+        createFeatureBranch: asOptionalString(body, "createFeatureBranch"),
+        commitMessage: asOptionalString(body, "commitMessage"),
+        prTitle: asOptionalString(body, "prTitle"),
+        prBody: asOptionalString(body, "prBody"),
+        prDraft: asOptionalBoolean(body, "prDraft"),
+        prBaseBranch: asOptionalString(body, "prBaseBranch"),
+        stageAll: asOptionalBoolean(body, "stageAll"),
+      }),
+    );
+    return true;
+  }
+  return false;
 }
 
 async function routeSessionAction(
@@ -1593,6 +1744,7 @@ async function routeSessionAction(
         });
         const unsubClient = daemon.registerSessionStreamClient(sessionId, streamClientId);
         const unsubStream = daemon.subscribeSessionStream(sessionId, (event) => writeEvent("chunk", event));
+        const unsubStructured = daemon.subscribeStructuredEvents(sessionId, (event) => writeEvent(event.type, event));
         const unsubControl = daemon.subscribeControlUpdates((event) => {
           if (event.sessionId === sessionId) {
             writeEvent("control.update", event);
@@ -1600,6 +1752,7 @@ async function routeSessionAction(
         });
         return () => {
           unsubControl();
+          unsubStructured();
           unsubStream();
           unsubClient();
         };
@@ -1615,6 +1768,7 @@ async function routeSessionAction(
   if (method === "GET" && action === "diff") {
     const rawFrom = url.searchParams.get("from");
     const rawTo = url.searchParams.get("to");
+    const rawScope = url.searchParams.get("scope") ?? undefined;
     const fromTurn = rawFrom !== null && rawFrom.trim().length > 0 ? Number(rawFrom) : undefined;
     const toTurn = rawTo !== null && rawTo.trim().length > 0 ? Number(rawTo) : undefined;
     sendJson(
@@ -1624,6 +1778,7 @@ async function routeSessionAction(
         sessionId,
         fromTurn !== undefined && Number.isFinite(fromTurn) ? fromTurn : undefined,
         toTurn !== undefined && Number.isFinite(toTurn) ? toTurn : undefined,
+        rawScope,
       ),
     );
     return true;
@@ -1634,7 +1789,16 @@ async function routeSessionAction(
     if (turn === undefined) {
       throw new DaemonError({ status: 400, code: "INVALID_TURN", message: "Checkpoint turn number is required" });
     }
-    sendJson(res, 200, await daemon.rollbackSession(sessionId, turn));
+    const rollbackConversation = asOptionalBoolean(body, "rollbackConversation");
+    sendJson(
+      res,
+      200,
+      await daemon.rollbackSession(
+        sessionId,
+        turn,
+        rollbackConversation !== undefined ? { rollbackConversation } : undefined,
+      ),
+    );
     return true;
   }
   if (method === "POST" && action === "send") {
@@ -1785,6 +1949,46 @@ async function routeAccountAuthRequest(
   return false;
 }
 
+async function routeProjectScriptsRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+  caller: ApiCallerIdentity,
+): Promise<boolean> {
+  const scriptsMatch = PROJECT_SCRIPTS_PATH_RE.exec(path);
+  if (scriptsMatch) {
+    const projectId = safeDecodeParam(scriptsMatch[1] ?? "");
+    if (method === "GET") {
+      sendJson(res, 200, await daemon.getProjectScripts(projectId));
+      return true;
+    }
+    if (method === "PUT") {
+      requireAdminCaller(caller, "Host admin is required to save project scripts");
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await daemon.saveProjectScripts(projectId, body.scripts));
+      return true;
+    }
+  }
+  const runMatch = PROJECT_SCRIPT_RUN_PATH_RE.exec(path);
+  if (method === "POST" && runMatch) {
+    requireAdminCaller(caller, "Host admin is required to run project scripts");
+    const projectId = safeDecodeParam(runMatch[1] ?? "");
+    const scriptId = safeDecodeParam(runMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      await daemon.runProjectScript(projectId, scriptId, {
+        sessionId: asOptionalString(body, "sessionId"),
+      }),
+    );
+    return true;
+  }
+  return false;
+}
+
 async function routeProjectRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -1849,7 +2053,7 @@ async function routeProjectRequest(
     return true;
   }
 
-  return false;
+  return routeProjectScriptsRequest(daemon, req, res, method, path, caller);
 }
 
 async function routeControlSubsystems(

@@ -184,6 +184,13 @@ public struct CommandPaletteView: View {
                             }
                         }
 
+                        if !filteredProjectScripts.isEmpty {
+                            sectionHeader("Project Scripts")
+                            ForEach(filteredProjectScripts) { script in
+                                projectScriptRow(script)
+                            }
+                        }
+
                         if !filteredCommands.isEmpty {
                             sectionHeader("Commands")
                             ForEach(filteredCommands) { cmd in
@@ -202,6 +209,7 @@ public struct CommandPaletteView: View {
                             && filteredDiscoveredChats.isEmpty
                             && filteredSessions.isEmpty
                             && filteredSshHosts.isEmpty
+                            && filteredProjectScripts.isEmpty
                             && filteredCommands.isEmpty
                             && searchHits.isEmpty
                             && !isSearching
@@ -231,6 +239,11 @@ public struct CommandPaletteView: View {
         }
         .onAppear {
             fieldFocused = true
+            if let projectId = store.selectedProject?.id,
+               store.projectScripts(for: projectId).isEmpty
+            {
+                Task { _ = await store.refreshProjectScripts(projectId: projectId, silent: true) }
+            }
         }
         #if os(macOS)
         .onExitCommand {
@@ -451,6 +464,60 @@ public struct CommandPaletteView: View {
         #endif
     }
 
+    private func projectScriptRow(_ script: ProjectScript) -> some View {
+        let rowId = "script:\(script.id)"
+        let isHovered = hoveredRowId == rowId
+        let projectId = store.selectedProject?.id
+
+        return Button {
+            dismiss()
+            if let projectId {
+                Task {
+                    _ = await store.runProjectScript(
+                        projectId: projectId,
+                        scriptId: script.id,
+                        sessionId: store.selectedSessionId
+                    )
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: script.icon.sfSymbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(VibemuxTheme.emerald)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(script.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Text(script.command)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 6)
+
+                VibemuxGlassBadge("Script", monospaced: false)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            hoveredRowId = hovering ? rowId : (hoveredRowId == rowId ? nil : hoveredRowId)
+        }
+        #endif
+    }
+
     private func commandRow(_ cmd: QuickCommand) -> some View {
         let rowId = "cmd:\(cmd.id)"
         let isHovered = hoveredRowId == rowId
@@ -554,7 +621,54 @@ public struct CommandPaletteView: View {
     // MARK: - Filtering & Live FTS5 Search
 
     private var allCommands: [QuickCommand] {
-        [
+        var list: [QuickCommand] = []
+        if let active = store.selectedSession, !active.isCoordinator, !active.archived {
+            let isPlan = active.effectiveInteractionMode == .plan
+            list.append(
+                QuickCommand(
+                    id: "toggle-plan-mode",
+                    title: isPlan ? "Switch to Build Mode" : "Toggle Plan Mode",
+                    subtitle: isPlan
+                        ? "Exit Plan Mode and return to Build Mode for this session"
+                        : "Enter Plan Mode to draft a reviewable plan before making edits",
+                    symbol: "list.bullet.clipboard",
+                    shortcut: nil,
+                    action: {
+                        Task {
+                            _ = await store.setSessionInteractionMode(
+                                sessionId: active.id,
+                                mode: isPlan ? .build : .plan
+                            )
+                        }
+                    }
+                )
+            )
+
+            if active.harness.supportsStructuredMode {
+                let nextRunner: RunnerMode = active.isStructuredMode ? .pty : .structured
+                list.append(
+                    QuickCommand(
+                        id: "toggle-runner-mode",
+                        title: active.isStructuredMode ? "Switch Session to PTY Mode" : "Switch Session to Structured Mode",
+                        subtitle: active.isStructuredMode
+                            ? "Use direct terminal PTY runner for this session"
+                            : "Enable structured turns, plans, approvals, and provider hot-swap",
+                        symbol: active.isStructuredMode ? "apple.terminal" : "rectangle.stack",
+                        shortcut: nil,
+                        action: {
+                            Task {
+                                _ = await store.setSessionRunnerMode(
+                                    sessionId: active.id,
+                                    mode: nextRunner
+                                )
+                            }
+                        }
+                    )
+                )
+            }
+        }
+
+        list.append(contentsOf: [
             QuickCommand(
                 id: "open-coordinator",
                 title: "Open Vibe Coordinator",
@@ -715,7 +829,26 @@ public struct CommandPaletteView: View {
                 shortcut: "⌘,",
                 action: { store.activeSheet = .settings }
             ),
-        ]
+        ])
+        return list
+    }
+
+    private var filteredProjectScripts: [ProjectScript] {
+        guard let projectId = store.selectedProject?.id,
+              store.selectedSession?.isCoordinator != true
+        else { return [] }
+        let scripts = store.projectScripts(for: projectId)
+        guard !scripts.isEmpty else { return [] }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return Array(scripts.prefix(6)) }
+        if q == "script" || q == "scripts" || q == "run" {
+            return scripts
+        }
+        return scripts.filter { script in
+            script.name.lowercased().contains(q)
+                || script.command.lowercased().contains(q)
+                || script.id.lowercased().contains(q)
+        }
     }
 
     private var showCoordinatorMatch: Bool {
@@ -775,6 +908,15 @@ public struct CommandPaletteView: View {
         } else if let firstHost = filteredSshHosts.first {
             dismiss()
             Task { _ = await store.openSshSession(host: firstHost.alias) }
+        } else if let firstScript = filteredProjectScripts.first, let projectId = store.selectedProject?.id {
+            dismiss()
+            Task {
+                _ = await store.runProjectScript(
+                    projectId: projectId,
+                    scriptId: firstScript.id,
+                    sessionId: store.selectedSessionId
+                )
+            }
         } else if showCoordinatorMatch {
             store.selectCoordinator()
             dismiss()

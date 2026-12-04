@@ -16,6 +16,7 @@ import { StringDecoder } from "node:string_decoder";
 import { parseVerifyTarget, scrubSecrets, sha256Hex, type VerifyTarget } from "@vibemux/core";
 import { Duration, Effect, Fiber } from "effect";
 import { stripSensitiveEnv } from "./pty.ts";
+import type { GitDiffScope } from "./structuredTypes.ts";
 import type { DiffFileStat } from "./types.vibe";
 
 export type { VerifyTarget };
@@ -857,27 +858,91 @@ function parseNumstatZ(stdout: string): DiffFileStat[] {
   return files;
 }
 
+function resolveBranchMergeBase(canonicalPath: string, preferredBranch?: string): string {
+  const safePreferred =
+    preferredBranch && preferredBranch.trim().length > 0
+      ? assertSafeGitRef(preferredBranch)
+      : resolveDefaultBranch(canonicalPath);
+  const candidates = [
+    safePreferred,
+    `refs/heads/${safePreferred}`,
+    `refs/remotes/origin/${safePreferred}`,
+  ];
+  for (const candidate of candidates) {
+    const verify = runGit(canonicalPath, ["rev-parse", "--verify", candidate]);
+    if (!verify.ok) continue;
+    const mergeBase = runGit(canonicalPath, ["merge-base", candidate, "HEAD"]);
+    if (mergeBase.ok && mergeBase.stdout.trim().length > 0) {
+      return mergeBase.stdout.trim();
+    }
+  }
+  return "HEAD";
+}
+
+function resolveDiffCommits(
+  canonicalPath: string,
+  resolvedScope: GitDiffScope,
+  options: {
+    readonly fromCommit?: string;
+    readonly toCommit?: string;
+    readonly defaultBranch?: string;
+    readonly tempDir: string;
+  },
+): { readonly fromSpec: string; readonly toSpec: string } {
+  if (resolvedScope === "unstaged") {
+    const targetCommit = captureWorkingTreeCommit(
+      canonicalPath,
+      options.tempDir,
+      "vibemux live diff snapshot",
+    );
+    return { fromSpec: "HEAD^{commit}", toSpec: `${targetCommit}^{commit}` };
+  }
+  if (resolvedScope === "branch") {
+    const baseSha = assertSafeGitRef(resolveBranchMergeBase(canonicalPath, options.defaultBranch));
+    const targetCommit = captureWorkingTreeCommit(
+      canonicalPath,
+      options.tempDir,
+      "vibemux branch diff snapshot",
+    );
+    return { fromSpec: `${baseSha}^{commit}`, toSpec: `${targetCommit}^{commit}` };
+  }
+  const safeFrom = assertSafeGitRef(options.fromCommit ?? "HEAD");
+  const targetCommit = options.toCommit
+    ? assertSafeGitRef(options.toCommit)
+    : captureWorkingTreeCommit(canonicalPath, options.tempDir, "vibemux live diff snapshot");
+  return { fromSpec: `${safeFrom}^{commit}`, toSpec: `${targetCommit}^{commit}` };
+}
+
 export function computeSessionGitDiff(options: {
   readonly worktreePath: string;
-  readonly fromCommit: string;
+  readonly fromCommit?: string;
   readonly toCommit?: string;
+  readonly scope?: GitDiffScope;
+  readonly defaultBranch?: string;
   readonly tempDir: string;
   readonly maxPatchBytes?: number;
-}): { readonly files: readonly DiffFileStat[]; readonly patch: string; readonly truncated: boolean } {
+}): {
+  readonly scope: GitDiffScope;
+  readonly files: readonly DiffFileStat[];
+  readonly patch: string;
+  readonly truncated: boolean;
+} {
+  const resolvedScope: GitDiffScope =
+    options.scope ??
+    ((options.fromCommit && options.fromCommit !== "HEAD") || options.toCommit ? "turn" : "unstaged");
   if (!existsSync(options.worktreePath)) {
-    return { files: [], patch: "", truncated: false };
+    return { scope: resolvedScope, files: [], patch: "", truncated: false };
   }
   const canonicalPath = realpathSync(options.worktreePath);
   const top = runGit(canonicalPath, ["rev-parse", "--show-toplevel"]);
   if (!top.ok) {
-    return { files: [], patch: "", truncated: false };
+    return { scope: resolvedScope, files: [], patch: "", truncated: false };
   }
-  const safeFrom = assertSafeGitRef(options.fromCommit);
-  const targetCommit = options.toCommit
-    ? assertSafeGitRef(options.toCommit)
-    : captureWorkingTreeCommit(canonicalPath, options.tempDir, "vibemux live diff snapshot");
-  const fromSpec = `${safeFrom}^{commit}`;
-  const toSpec = `${targetCommit}^{commit}`;
+  const headCheck = runGit(canonicalPath, ["rev-parse", "--verify", "HEAD"]);
+  if (!headCheck.ok) {
+    return { scope: resolvedScope, files: [], patch: "", truncated: false };
+  }
+  const { fromSpec, toSpec } = resolveDiffCommits(canonicalPath, resolvedScope, options);
 
   const numstat = runGit(canonicalPath, ["diff", "--numstat", "-z", fromSpec, toSpec]);
   const files = numstat.ok ? parseNumstatZ(numstat.stdout) : [];
@@ -896,9 +961,10 @@ export function computeSessionGitDiff(options: {
   const scrubbedPatch = scrubSecrets(patchRes.ok ? patchRes.stdout : "");
   const limit = Math.max(1024, options.maxPatchBytes ?? 65536);
   if (Buffer.byteLength(scrubbedPatch, "utf8") <= limit) {
-    return { files, patch: scrubbedPatch, truncated: false };
+    return { scope: resolvedScope, files, patch: scrubbedPatch, truncated: false };
   }
   return {
+    scope: resolvedScope,
     files,
     patch: truncateUtf8Safe(scrubbedPatch, limit),
     truncated: true,

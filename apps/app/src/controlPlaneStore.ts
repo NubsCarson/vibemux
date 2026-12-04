@@ -11,6 +11,10 @@ import {
 } from "../gen/app.effect.vibe";
 import { createHttpTransport, defaultHttpTransport } from "./transport.ts";
 import {
+  applyStructuredStreamEventToState,
+  createStructuredStoreSlice,
+} from "./structuredStoreSlice.ts";
+import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
   type AntigravityConversationOutcome,
@@ -41,6 +45,12 @@ import {
   type DiscoveredChatSource,
   type DiscoveredChatSummary,
   EMPTY_DISCOVERED_CHAT_COUNTS,
+  type FetchDiffOptions,
+  type GitDiffScope,
+  type GitShipActionResult,
+  type GitShipProgressEvent,
+  type GitShipRequest,
+  type GitShipStatus,
   type NodeBootstrapKind,
   type NodeBootstrapScript,
   type NodeBootstrapScriptOutcome,
@@ -56,16 +66,32 @@ import {
   type PreviewSessionOutcome,
   type PreviewSessionResult,
   type PreviewUrlEntry,
+  type ProjectScript,
+  type RunProjectScriptOutcome,
   type SafetyPosture,
   type SearchHit,
   type SendMode,
+  type SessionApprovalResolveOutcome,
+  type SessionApprovalResolveRequest,
   type SessionCheckpointRecord,
   type SessionDiffResult,
+  type SessionGitGenerateMessageOutcome,
+  type SessionGitShipOutcome,
+  type SessionImplementPlanOutcome,
+  type SessionInterruptOutcome,
   type SessionRecord,
   type SessionResizeOutcome,
+  type SessionSettingsPatch,
+  type SessionSettingsUpdateOutcome,
+  type SessionStructuredStreamEvent,
+  type SessionSwitchProviderOutcome,
+  type SessionSwitchProviderRequest,
+  type SessionTurnsResponse,
   type SshHostRecord,
   type SshSessionOpenOutcome,
   type StreamChunkEvent,
+  type StructuredItem,
+  type StructuredTurn,
   VIBE_COORDINATOR_SESSION_ID,
   type VaultItemDetailOutcome,
   type VaultItemDetailRecord,
@@ -246,6 +272,17 @@ export interface ControlPlaneState {
   readonly vaultItemPreviewLoading: boolean;
   readonly vaultItemPreviewError: string | null;
   readonly pendingVaultChipsBySession: Readonly<Record<string, readonly PendingVaultChip[]>>;
+  readonly turnsBySession: Readonly<Record<string, readonly StructuredTurn[]>>;
+  readonly itemsBySession: Readonly<Record<string, readonly StructuredItem[]>>;
+  readonly turnsLoadingBySession: Readonly<Record<string, boolean>>;
+  readonly diffScopeBySession: Readonly<Record<string, GitDiffScope>>;
+  readonly gitShipStatusBySession: Readonly<Record<string, GitShipStatus | null>>;
+  readonly gitShipLoadingBySession: Readonly<Record<string, boolean>>;
+  readonly gitShipProgressBySession: Readonly<Record<string, readonly GitShipProgressEvent[]>>;
+  readonly gitShipLastResultBySession: Readonly<Record<string, GitShipActionResult | null>>;
+  readonly gitShipErrorBySession: Readonly<Record<string, string | null>>;
+  readonly projectScriptsByProject: Readonly<Record<string, readonly ProjectScript[]>>;
+  readonly projectScriptsLoadingByProject: Readonly<Record<string, boolean>>;
 }
 
 export interface VoiceStoreMethods {
@@ -312,8 +349,55 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     sessionId: string,
     fromTurn?: number,
     toTurn?: number,
+    scope?: GitDiffScope,
   ) => Promise<void>;
-  readonly rollbackSession: (sessionId: string, turn: number) => Promise<ActionResult>;
+  readonly loadSessionDiff: (
+    sessionId: string,
+    options?: FetchDiffOptions,
+  ) => Promise<void>;
+  readonly rollbackSession: (
+    sessionId: string,
+    turn: number,
+    rollbackConversation?: boolean,
+  ) => Promise<ActionResult>;
+  readonly loadSessionTurns: (
+    sessionId: string,
+    limit?: number,
+  ) => Promise<SessionTurnsResponse | null>;
+  readonly interruptSession: (sessionId: string) => Promise<SessionInterruptOutcome>;
+  readonly resolveSessionApproval: (
+    sessionId: string,
+    requestId: string,
+    request: SessionApprovalResolveRequest,
+  ) => Promise<SessionApprovalResolveOutcome>;
+  readonly updateSessionSettings: (
+    sessionId: string,
+    patch: SessionSettingsPatch,
+  ) => Promise<SessionSettingsUpdateOutcome>;
+  readonly switchSessionProvider: (
+    sessionId: string,
+    request: SessionSwitchProviderRequest,
+  ) => Promise<SessionSwitchProviderOutcome>;
+  readonly implementSessionPlan: (
+    sessionId: string,
+    planId: string,
+    target?: "same_session" | "new_session",
+  ) => Promise<SessionImplementPlanOutcome>;
+  readonly loadGitShipStatus: (sessionId: string) => Promise<GitShipStatus | null>;
+  readonly generateGitShipMessage: (
+    sessionId: string,
+    kind?: "commit" | "pr",
+  ) => Promise<SessionGitGenerateMessageOutcome>;
+  readonly runGitShip: (
+    sessionId: string,
+    request: GitShipRequest,
+  ) => Promise<SessionGitShipOutcome>;
+  readonly loadProjectScripts: (projectId: string) => Promise<readonly ProjectScript[]>;
+  readonly runProjectScript: (
+    projectId: string,
+    scriptId: string,
+    sessionId?: string,
+  ) => Promise<RunProjectScriptOutcome>;
   readonly requestPairing: (baseUrl?: string) => Promise<void>;
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
@@ -614,6 +698,17 @@ function createInitialState(paired: boolean): ControlPlaneState {
     vaultItemPreviewLoading: false,
     vaultItemPreviewError: null,
     pendingVaultChipsBySession: {},
+    turnsBySession: {},
+    itemsBySession: {},
+    turnsLoadingBySession: {},
+    diffScopeBySession: {},
+    gitShipStatusBySession: {},
+    gitShipLoadingBySession: {},
+    gitShipProgressBySession: {},
+    gitShipLastResultBySession: {},
+    gitShipErrorBySession: {},
+    projectScriptsByProject: {},
+    projectScriptsLoadingByProject: {},
   };
 }
 
@@ -741,6 +836,7 @@ function createStreamController(
   transport: ControlPlaneTransport,
   onEvent: (token: number, event: ControlPlaneSseEvent) => void,
   onChunk: (token: number, sessionId: string, chunk: StreamChunkEvent) => void,
+  onStructuredEvent: (token: number, sessionId: string, event: SessionStructuredStreamEvent) => void,
   onAuthRejected: (token: number) => void,
 ): StreamController {
   let eventsUnsub: (() => void) | null = null;
@@ -782,6 +878,7 @@ function createStreamController(
           sessionUnsubs.delete(sessionId);
           if (status === 401 || status === 403) onAuthRejected(token);
         },
+        (event) => onStructuredEvent(token, sessionId, event),
       );
       sessionUnsubs.set(sessionId, unsub);
     }
@@ -825,6 +922,7 @@ function applySnapshotToState(
   const validIds = new Set(snapshot.sessions.map((s) => s.id));
   validIds.add(VIBE_COORDINATOR_SESSION_ID);
   const validNodeIds = new Set(snapshot.nodes.map((n) => n.id));
+  const validProjectIds = new Set(snapshot.projects.map((p) => p.id));
   const nextSessionId = pickNextSessionId(snapshot, state.selectedSessionId);
   const nextSplitSessionId = state.splitOpen
     ? pickSplitSessionId(snapshot, nextSessionId, state.splitSessionId)
@@ -852,6 +950,20 @@ function applySnapshotToState(
     previewUrlsBySession: pruneRecordByIds(state.previewUrlsBySession, validIds),
     pendingVaultChipsBySession: pruneRecordByIds(state.pendingVaultChipsBySession, validIds),
     nodeScreenErrorById: pruneRecordByIds(state.nodeScreenErrorById, validNodeIds),
+    turnsBySession: pruneRecordByIds(state.turnsBySession, validIds),
+    itemsBySession: pruneRecordByIds(state.itemsBySession, validIds),
+    turnsLoadingBySession: pruneRecordByIds(state.turnsLoadingBySession, validIds),
+    diffScopeBySession: pruneRecordByIds(state.diffScopeBySession, validIds),
+    gitShipStatusBySession: pruneRecordByIds(state.gitShipStatusBySession, validIds),
+    gitShipLoadingBySession: pruneRecordByIds(state.gitShipLoadingBySession, validIds),
+    gitShipProgressBySession: pruneRecordByIds(state.gitShipProgressBySession, validIds),
+    gitShipLastResultBySession: pruneRecordByIds(state.gitShipLastResultBySession, validIds),
+    gitShipErrorBySession: pruneRecordByIds(state.gitShipErrorBySession, validIds),
+    projectScriptsByProject: pruneRecordByIds(state.projectScriptsByProject, validProjectIds),
+    projectScriptsLoadingByProject: pruneRecordByIds(
+      state.projectScriptsLoadingByProject,
+      validProjectIds,
+    ),
   };
 }
 
@@ -1700,10 +1812,19 @@ function createDiscoveryStoreSlice(host: DiscoverySliceHost): DiscoveryStoreSlic
 
 type UtilityStoreMethods = Pick<
   ControlPlaneStore,
-  "loadDiffAndCheckpoints" | "rollbackSession" | "requestPairing" | "clearPairing" | "search"
+  | "loadDiffAndCheckpoints"
+  | "loadSessionDiff"
+  | "rollbackSession"
+  | "requestPairing"
+  | "clearPairing"
+  | "search"
 >;
 
-function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods {
+interface UtilitySliceHost extends DiscoverySliceHost {
+  readonly onSessionRolledBack?: (sessionId: string) => Promise<void>;
+}
+
+function createUtilityStoreSlice(host: UtilitySliceHost): UtilityStoreMethods {
   let searchSeq = 0;
   let diffSeq = 0;
   let pairSeq = 0;
@@ -1712,28 +1833,49 @@ function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods 
     sessionId: string,
     fromTurn?: number,
     toTurn?: number,
+    scope?: GitDiffScope,
   ): Promise<void> {
     if (!sessionId) return;
     const token = host.getGeneration();
     const seq = ++diffSeq;
-    host.emit({ ...host.getState(), diffLoading: true, rollbackError: null });
+    const currentBefore = host.getState();
+    const resolvedScope = scope ?? currentBefore.diffScopeBySession[sessionId];
+    host.emit({
+      ...currentBefore,
+      diffLoading: true,
+      rollbackError: null,
+      ...(resolvedScope
+        ? { diffScopeBySession: { ...currentBefore.diffScopeBySession, [sessionId]: resolvedScope } }
+        : {}),
+    });
     const [checkpoints, diff] = await Promise.all([
       host.transport.fetchCheckpoints ? host.transport.fetchCheckpoints(sessionId) : Promise.resolve([]),
-      host.transport.fetchDiff ? host.transport.fetchDiff(sessionId, fromTurn, toTurn) : Promise.resolve(null),
+      host.transport.fetchDiff
+        ? host.transport.fetchDiff(sessionId, fromTurn, toTurn, resolvedScope)
+        : Promise.resolve(null),
     ]);
     if (host.getGeneration() !== token || seq !== diffSeq) return;
     const current = host.getState();
+    const nextScope = diff?.scope ?? resolvedScope;
     host.emit({
       ...current,
       diffLoading: false,
       checkpointsBySession: { ...current.checkpointsBySession, [sessionId]: checkpoints },
       diffBySession: { ...current.diffBySession, [sessionId]: diff },
+      ...(nextScope
+        ? { diffScopeBySession: { ...current.diffScopeBySession, [sessionId]: nextScope } }
+        : {}),
     });
+  }
+
+  async function loadSessionDiff(sessionId: string, options?: FetchDiffOptions): Promise<void> {
+    await loadDiffAndCheckpoints(sessionId, options?.fromTurn, options?.toTurn, options?.scope);
   }
 
   return {
     loadDiffAndCheckpoints,
-    rollbackSession: async (sessionId, turn) => {
+    loadSessionDiff,
+    rollbackSession: async (sessionId, turn, rollbackConversation) => {
       const token = host.getGeneration();
       host.emit({
         ...host.getState(),
@@ -1743,7 +1885,10 @@ function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods 
       });
       const result = await host.transport.postAction(
         `/api/sessions/${encodeURIComponent(sessionId)}/rollback`,
-        { turn },
+        {
+          turn,
+          ...(rollbackConversation !== undefined ? { rollbackConversation } : {}),
+        },
       );
       if (host.getGeneration() !== token) return result;
       if (!result.ok) {
@@ -1762,7 +1907,11 @@ function createUtilityStoreSlice(host: DiscoverySliceHost): UtilityStoreMethods 
         rollbackError: null,
         feedback: { variant: "ok", message: `Rolled back ${sessionId} to turn ${turn}` },
       });
-      await Promise.all([host.refresh(), loadDiffAndCheckpoints(sessionId)]);
+      await Promise.all([
+        host.refresh(),
+        loadDiffAndCheckpoints(sessionId),
+        host.onSessionRolledBack ? host.onSessionRolledBack(sessionId) : Promise.resolve(),
+      ]);
       return result;
     },
     requestPairing: async (baseUrl) => {
@@ -3100,6 +3249,7 @@ interface SessionPaneSliceHost {
   readonly hasListeners: () => boolean;
   readonly loadCoordinator: ControlPlaneStore["loadCoordinator"];
   readonly loadSessionAttachments: ControlPlaneStore["loadSessionAttachments"];
+  readonly loadSessionTurns: ControlPlaneStore["loadSessionTurns"];
 }
 
 type SessionPaneMethods = Pick<
@@ -3167,6 +3317,10 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       syncActiveStreams(next);
       if (next.snapshot.connected && sessionId) {
         void host.loadSessionAttachments(sessionId);
+        const session = next.snapshot.sessions.find((s) => s.id === sessionId);
+        if (session?.runnerMode === "structured") {
+          void host.loadSessionTurns(sessionId);
+        }
       }
     },
     openSplit: (sessionId) => {
@@ -3181,6 +3335,12 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       host.emit(next);
       if (!wasOpen) void syncSplitPaneOpened(host.machine);
       syncActiveStreams(next);
+      if (next.snapshot.connected && targetId) {
+        const session = next.snapshot.sessions.find((s) => s.id === targetId);
+        if (session?.runnerMode === "structured") {
+          void host.loadSessionTurns(targetId);
+        }
+      }
     },
     setSplitSession: (sessionId) => {
       const current = host.getState();
@@ -3190,6 +3350,12 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       host.emit(next);
       if (!wasOpen) void syncSplitPaneOpened(host.machine);
       syncActiveStreams(next);
+      if (next.snapshot.connected) {
+        const session = next.snapshot.sessions.find((s) => s.id === sessionId);
+        if (session?.runnerMode === "structured") {
+          void host.loadSessionTurns(sessionId);
+        }
+      }
     },
     closeSplit: () => {
       const current = host.getState();
@@ -3200,6 +3366,45 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       syncActiveStreams(next);
     },
   };
+}
+
+function hydrateConnectedRefresh(
+  token: number,
+  nextState: ControlPlaneState,
+  transport: ControlPlaneTransport,
+  streams: StreamController,
+  discovery: DiscoveryStoreSlice,
+  superpowers: SuperpowersStoreSlice["methods"],
+  loadSessionTurns: ControlPlaneStore["loadSessionTurns"],
+): void {
+  if (!nextState.snapshot.connected) return;
+  const activeIds = collectActiveStreamSessionIds(nextState);
+  streams.ensureEvents(token, true, activeIds);
+  if (transport.fetchSessionAttachments) {
+    for (const activeId of activeIds) {
+      void superpowers.loadSessionAttachments(activeId);
+    }
+  }
+  if (transport.fetchSessionTurns) {
+    for (const activeId of activeIds) {
+      const session = nextState.snapshot.sessions.find((s) => s.id === activeId);
+      if (session?.runnerMode === "structured") {
+        void loadSessionTurns(activeId);
+      }
+    }
+  }
+  if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
+    void discovery.methods.loadDiscoveredChats(nextState.discoveredChatFilter);
+  }
+  if (!nextState.sshHostsLoaded && transport.fetchSshHosts) {
+    void discovery.methods.loadSshHosts();
+  }
+  if (!nextState.configLoaded && transport.fetchConfig) {
+    void superpowers.loadConfig();
+  }
+  if (!nextState.coordinatorLoaded && transport.fetchCoordinator) {
+    void superpowers.loadCoordinator({ silent: true });
+  }
 }
 
 export function createControlPlaneStore(
@@ -3228,7 +3433,7 @@ export function createControlPlaneStore(
   ): Promise<ActionResult> {
     if (generation !== token) return result;
     if (!result.ok) {
-      if (result.status === 401 || result.status === 403) {
+      if (result.status === 401 || (result.status === 403 && result.code !== "ADMIN_REQUIRED")) {
         transport.setAuthToken?.(null);
         await syncConnectionOffline(machine, true);
         voice.onConnectionReset();
@@ -3272,13 +3477,36 @@ export function createControlPlaneStore(
     onAuthCleared: () => voice.onConnectionReset(),
   };
   const discovery = createDiscoveryStoreSlice(sharedHost);
-  const utility = createUtilityStoreSlice(sharedHost);
   const superpowersSlice = createSuperpowersStoreSlice({
     ...sharedHost,
     refreshDiscoveredChats: () =>
       discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true }),
   });
   const superpowers = superpowersSlice.methods;
+
+  const utility = createUtilityStoreSlice({
+    ...sharedHost,
+    onSessionRolledBack: async (sessionId) => {
+      if (transport.fetchSessionTurns) {
+        await structured.loadSessionTurns(sessionId);
+      }
+    },
+  });
+
+  const structured = createStructuredStoreSlice({
+    transport,
+    getState: () => state,
+    emit,
+    getGeneration: () => generation,
+    refresh: () => refresh(),
+    selectSession: (sessionId) => sessionPaneMethods.selectSession(sessionId),
+    loadSessionDiff: utility.loadSessionDiff,
+    openPreview: superpowers.openPreview,
+    onAuthRejected: async (status, code) => {
+      if (status === 403 && code === "ADMIN_REQUIRED") return;
+      await handleSliceAuthRejection(sharedHost, status);
+    },
+  });
 
   const streams = createStreamController(
     transport,
@@ -3307,6 +3535,10 @@ export function createControlPlaneStore(
       emit(nextState);
       voice.maybeTriggerAutoSpeak(nextState);
     },
+    (token, sessionId, event) => {
+      if (generation !== token) return;
+      emit(applyStructuredStreamEventToState(state, sessionId, event));
+    },
     (token) => {
       if (generation !== token) return;
       streams.closeAll();
@@ -3332,6 +3564,7 @@ export function createControlPlaneStore(
     hasListeners: () => listeners.size > 0,
     loadCoordinator: superpowers.loadCoordinator,
     loadSessionAttachments: superpowers.loadSessionAttachments,
+    loadSessionTurns: structured.loadSessionTurns,
   });
 
   async function executeRefresh(): Promise<void> {
@@ -3356,25 +3589,15 @@ export function createControlPlaneStore(
     emit(nextState);
     voice.maybeTriggerAutoSpeak(nextState);
     if (nextState.snapshot.connected && listeners.size > 0) {
-      const activeIds = collectActiveStreamSessionIds(nextState);
-      streams.ensureEvents(token, true, activeIds);
-      if (transport.fetchSessionAttachments) {
-        for (const activeId of activeIds) {
-          void superpowers.loadSessionAttachments(activeId);
-        }
-      }
-      if (!nextState.discoveredChatsLoaded && transport.fetchDiscoveredChats) {
-        void discovery.methods.loadDiscoveredChats(nextState.discoveredChatFilter);
-      }
-      if (!nextState.sshHostsLoaded && transport.fetchSshHosts) {
-        void discovery.methods.loadSshHosts();
-      }
-      if (!nextState.configLoaded && transport.fetchConfig) {
-        void superpowers.loadConfig();
-      }
-      if (!nextState.coordinatorLoaded && transport.fetchCoordinator) {
-        void superpowers.loadCoordinator({ silent: true });
-      }
+      hydrateConnectedRefresh(
+        token,
+        nextState,
+        transport,
+        streams,
+        discovery,
+        superpowers,
+        structured.loadSessionTurns,
+      );
     }
   }
 
@@ -3404,6 +3627,7 @@ export function createControlPlaneStore(
     ...discovery.methods,
     ...utility,
     ...superpowers,
+    ...structured,
     ...sessionPaneMethods,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;

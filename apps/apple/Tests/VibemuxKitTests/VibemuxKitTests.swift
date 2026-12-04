@@ -6135,4 +6135,517 @@ extension VibemuxKitTests {
         #expect(deleteRequests[2].path == "/api/projects/vibemux-demo")
         #expect(deleteRequests[2].auth == "Bearer \(token)")
     }
+
+    // MARK: - T3 Structured Turns, Plan Mode, Provider Hot-Swap, Git Ship & Project Scripts Tests
+
+    @Test("Decodes all 12 StructuredItem kinds, unknown fallback, SessionRecord additive fields, Git Ship, and ProjectScript DTOs")
+    func structuredAndGitShipDtoDecoding() throws {
+        let decoder = JSONDecoder()
+
+        let turnsJSON = #"""
+        {
+          "ok": true,
+          "sessionId": "sess-struct-1",
+          "turns": [
+            {
+              "id": "turn-1",
+              "sessionId": "sess-struct-1",
+              "ordinal": 1,
+              "harness": "claude",
+              "modelId": "claude-sonnet-4-5",
+              "reasoningEffort": "high",
+              "interactionMode": "plan",
+              "status": "completed",
+              "checkpointTurn": 1,
+              "tokenUsage": { "inputTokens": 1200, "outputTokens": 450, "totalTokens": 1650, "costUsd": 0.012 },
+              "startedAt": 1700000000000,
+              "completedAt": 1700000012000
+            }
+          ],
+          "items": [
+            { "id": "i1", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 1, "status": "completed", "createdAt": 1, "updatedAt": 1, "type": "user_message", "text": "Build auth" },
+            { "id": "i2", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 2, "status": "completed", "createdAt": 2, "updatedAt": 2, "type": "reasoning", "text": "Checking files", "streaming": false },
+            { "id": "i3", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 3, "status": "completed", "createdAt": 3, "updatedAt": 3, "type": "assistant_message", "text": "Here is the plan.", "phase": "final_answer", "streaming": false },
+            { "id": "i4", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 4, "status": "completed", "createdAt": 4, "updatedAt": 4, "type": "command_execution", "command": "swift test", "output": "Passed", "exitCode": 0, "truncated": false },
+            { "id": "i5", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 5, "status": "completed", "createdAt": 5, "updatedAt": 5, "type": "file_change", "path": "Sources/Auth.swift", "operation": "modify", "additions": 18, "deletions": 4 },
+            { "id": "i6", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 6, "status": "completed", "createdAt": 6, "updatedAt": 6, "type": "tool_call", "toolName": "read_file", "inputSummary": "Auth.swift", "outputSummary": "42 lines" },
+            { "id": "i7", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 7, "status": "completed", "createdAt": 7, "updatedAt": 7, "type": "todo_list", "explanation": "Rollout steps", "steps": [{ "id": "s1", "text": "Wire DTOs", "status": "completed" }] },
+            { "id": "i8", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 8, "status": "completed", "createdAt": 8, "updatedAt": 8, "type": "proposed_plan", "planId": "plan-1", "markdown": "## Plan\n- Step 1", "streaming": false, "planStatus": "active" },
+            { "id": "i9", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 9, "status": "waiting", "createdAt": 9, "updatedAt": 9, "type": "approval_request", "requestId": "req-1", "kind": "command", "prompt": "Run tests?", "command": "pnpm test", "options": [{ "id": "o1", "label": "Accept", "decision": "accept" }] },
+            { "id": "i10", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 10, "status": "waiting", "createdAt": 10, "updatedAt": 10, "type": "user_input_request", "requestId": "req-2", "questions": [{ "id": "q1", "question": "Pick target", "options": [{ "label": "iOS" }, { "label": "macOS" }] }] },
+            { "id": "i11", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 11, "status": "completed", "createdAt": 11, "updatedAt": 11, "type": "handoff", "fromHarness": "claude", "toHarness": "codex", "summary": "Handed off context" },
+            { "id": "i12", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 12, "status": "failed", "createdAt": 12, "updatedAt": 12, "type": "error", "message": "Rate limited", "failureClass": "usage_limit", "resetAt": 1700003600000 },
+            { "id": "i13", "sessionId": "sess-struct-1", "turnId": "turn-1", "ordinal": 13, "status": "completed", "createdAt": 13, "updatedAt": 13, "type": "future_widget_v2", "summary": "Forward compatible payload" }
+          ]
+        }
+        """#
+
+        let response = try decoder.decode(StructuredTurnsResponse.self, from: Data(turnsJSON.utf8))
+        #expect(response.turns.count == 1)
+        #expect(response.turns[0].interactionMode == .plan)
+        #expect(response.turns[0].reasoningEffort == .high)
+        #expect(response.turns[0].tokenUsage?.compactLabel == "1.6k tok" || response.turns[0].tokenUsage?.compactLabel == "1.7k tok")
+        #expect(response.items.count == 13)
+
+        if case .proposedPlan(let planId, let md, let streaming, let planStatus) = response.items[7].kind {
+            #expect(planId == "plan-1")
+            #expect(md.contains("Step 1"))
+            #expect(!streaming)
+            #expect(planStatus == .active)
+        } else {
+            Issue.record("Expected proposedPlan at index 7")
+        }
+
+        if case .error(let msg, let failureClass, let resetAt) = response.items[11].kind {
+            #expect(msg == "Rate limited")
+            #expect(failureClass == .usageLimit)
+            #expect(resetAt == 1700003600000)
+        } else {
+            Issue.record("Expected error item at index 11")
+        }
+
+        if case .unknown(let rawType, let summary) = response.items[12].kind {
+            #expect(rawType == "future_widget_v2")
+            #expect(summary == "Forward compatible payload")
+        } else {
+            Issue.record("Expected unknown fallback item at index 12")
+        }
+
+        let shipStatusJSON = #"""
+        {
+          "ok": true,
+          "sessionId": "sess-struct-1",
+          "status": {
+            "isRepo": true,
+            "branch": "feat/structured",
+            "defaultBranch": "main",
+            "isDefaultBranch": false,
+            "hasUpstream": true,
+            "upstreamRef": "origin/feat/structured",
+            "hasPrimaryRemote": true,
+            "primaryRemote": "origin",
+            "dirty": true,
+            "aheadCount": 2,
+            "behindCount": 0,
+            "aheadOfDefaultCount": 2,
+            "files": [{ "path": "Sources/A.swift", "status": "M.", "staged": true, "unstaged": false, "untracked": false }],
+            "pr": null,
+            "prTemplatePath": ".github/PULL_REQUEST_TEMPLATE.md",
+            "prTemplate": "## Summary",
+            "quickAction": "commit_push_pr"
+          }
+        }
+        """#
+        let gitStatusResp = try decoder.decode(SessionGitStatusResponse.self, from: Data(shipStatusJSON.utf8))
+        #expect(gitStatusResp.status.quickAction == .commitPushPr)
+        #expect(gitStatusResp.status.quickAction.displayTitle == "Commit, Push & PR")
+        #expect(gitStatusResp.status.prTemplatePath == ".github/PULL_REQUEST_TEMPLATE.md")
+
+        let diffJSON = #"""
+        {
+          "sessionId": "sess-struct-1",
+          "scope": "branch",
+          "fromTurn": null,
+          "toTurn": null,
+          "files": [{ "path": "Sources/A.swift", "additions": 10, "deletions": 2 }],
+          "patch": "+line",
+          "truncated": false
+        }
+        """#
+        let diff = try decoder.decode(SessionDiffResponse.self, from: Data(diffJSON.utf8))
+        #expect(diff.scope == .branch)
+        #expect(diff.files.count == 1)
+
+        let scriptsJSON = #"""
+        {
+          "ok": true,
+          "projectId": "proj-1",
+          "scripts": [
+            { "id": "dev", "name": "Dev", "command": "pnpm dev", "icon": "play", "source": "package_json", "previewUrl": "http://127.0.0.1:3000", "autoOpenPreview": true }
+          ]
+        }
+        """#
+        let scriptsResp = try decoder.decode(ProjectScriptsResponse.self, from: Data(scriptsJSON.utf8))
+        #expect(scriptsResp.scripts.count == 1)
+        #expect(scriptsResp.scripts[0].icon == .play)
+        #expect(scriptsResp.scripts[0].autoOpenPreview == true)
+    }
+
+    @Test("Parses all 7 structured and git SSE frames via SSEParser + DaemonClient.decodeSessionStreamEnvelope")
+    func structuredSessionSseParsing() throws {
+        var parser = SSEParser()
+        let rawLines = [
+            "event: turn.upsert",
+            #"data: {"type":"turn.upsert","sessionId":"sess-1","turn":{"id":"t1","sessionId":"sess-1","ordinal":1,"harness":"claude","interactionMode":"build","status":"running","startedAt":100},"ts":100}"#,
+            "",
+            "event: item.upsert",
+            #"data: {"type":"item.upsert","sessionId":"sess-1","item":{"id":"i1","sessionId":"sess-1","turnId":"t1","ordinal":1,"status":"running","createdAt":101,"updatedAt":101,"type":"assistant_message","text":"Hello ","streaming":true},"ts":101}"#,
+            "",
+            "event: item.delta",
+            #"data: {"type":"item.delta","sessionId":"sess-1","turnId":"t1","itemId":"i1","field":"text","delta":"world!","ts":102}"#,
+            "",
+            "event: approval.requested",
+            #"data: {"type":"approval.requested","sessionId":"sess-1","turnId":"t1","itemId":"i2","requestId":"req-9","kind":"command","prompt":"Allow cargo test?","ts":103}"#,
+            "",
+            "event: approval.resolved",
+            #"data: {"type":"approval.resolved","sessionId":"sess-1","turnId":"t1","itemId":"i2","requestId":"req-9","decision":"accept","ts":104}"#,
+            "",
+            "event: usage.updated",
+            #"data: {"type":"usage.updated","sessionId":"sess-1","turnId":"t1","tokenUsage":{"inputTokens":500,"outputTokens":200,"totalTokens":700},"ts":105}"#,
+            "",
+            "event: git.action.progress",
+            #"data: {"type":"git.action.progress","sessionId":"sess-1","action":"commit_push_pr","phase":"push","status":"completed","message":"Pushed origin/feat","ts":106}"#,
+            "",
+        ]
+
+        var envelopes: [SessionStreamEnvelope] = []
+        for line in rawLines {
+            if let frame = parser.feedLine(line),
+               let env = DaemonClient.decodeSessionStreamEnvelope(frame: frame, sessionId: "sess-1")
+            {
+                envelopes.append(env)
+            }
+        }
+
+        #expect(envelopes.count == 7)
+        if case .structured(.turnUpsert(let sid, let turn, _)) = envelopes[0] {
+            #expect(sid == "sess-1")
+            #expect(turn.id == "t1")
+        } else { Issue.record("Expected turnUpsert") }
+
+        if case .structured(.itemUpsert(_, let item, _)) = envelopes[1] {
+            #expect(item.id == "i1")
+        } else { Issue.record("Expected itemUpsert") }
+
+        if case .structured(.itemDelta(_, let turnId, let itemId, let field, let delta, _)) = envelopes[2] {
+            #expect(turnId == "t1")
+            #expect(itemId == "i1")
+            #expect(field == .text)
+            #expect(delta == "world!")
+        } else { Issue.record("Expected itemDelta") }
+
+        if case .structured(.approvalRequested(let req)) = envelopes[3] {
+            #expect(req.requestId == "req-9")
+            #expect(req.kind == .command)
+        } else { Issue.record("Expected approvalRequested") }
+
+        if case .structured(.approvalResolved(let res)) = envelopes[4] {
+            #expect(res.requestId == "req-9")
+            #expect(res.decision == .accept)
+        } else { Issue.record("Expected approvalResolved") }
+
+        if case .structured(.usageUpdated(_, let turnId, let usage, _)) = envelopes[5] {
+            #expect(turnId == "t1")
+            #expect(usage.totalTokens == 700)
+        } else { Issue.record("Expected usageUpdated") }
+
+        if case .structured(.gitActionProgress(let progress)) = envelopes[6] {
+            #expect(progress.phase == .push)
+            #expect(progress.status == .completed)
+            #expect(progress.message == "Pushed origin/feat")
+        } else { Issue.record("Expected gitActionProgress") }
+    }
+
+    @Test("DaemonClient round-trips all structured, Git Ship, scoped diff, rollback, and project script endpoints")
+    func structuredAndGitShipClientRoundTrips() async throws {
+        defer { MockURLProtocol.setHandler { _ in throw URLError(.cancelled) } }
+
+        final class RequestLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [(method: String, path: String, query: String?)] = []
+            func record(method: String, path: String, query: String?) {
+                lock.lock()
+                entries.append((method, path, query))
+                lock.unlock()
+            }
+            func snapshot() -> [(method: String, path: String, query: String?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries
+            }
+        }
+
+        let log = RequestLog()
+        let sessionJson = #"""
+        {
+          "id": "sess-1",
+          "projectId": "proj-1",
+          "parentId": "",
+          "rootId": "sess-1",
+          "harness": "codex",
+          "permissionMode": "supervised",
+          "accountId": "acc-1",
+          "worktreePath": "/tmp/worktree",
+          "branch": "feat/t3",
+          "status": "idle",
+          "oscState": "idle",
+          "oscMessage": "",
+          "pid": null,
+          "alive": true,
+          "archived": false,
+          "createdAt": 1000,
+          "updatedAt": 2000,
+          "lineCount": 0,
+          "recentOutput": "",
+          "queuedPrompts": [],
+          "runnerMode": "structured",
+          "interactionMode": "plan",
+          "modelId": "gpt-5.4",
+          "reasoningEffort": "high"
+        }
+        """#
+
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "tok_test"),
+            sessionConfiguration: network
+        )
+
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            log.record(method: method, path: url.path, query: url.query)
+            let okResp: (String) -> (HTTPURLResponse, Data) = { body in
+                (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    Data(body.utf8)
+                )
+            }
+
+            switch (method, url.path) {
+            case ("GET", "/api/sessions/sess-1/turns"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","turns":[],"items":[]}"#)
+            case ("POST", "/api/sessions/sess-1/interrupt"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","interrupted":true}"#)
+            case ("POST", "/api/sessions/sess-1/approvals/req-1"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","requestId":"req-1","resolved":true}"#)
+            case ("PATCH", "/api/sessions/sess-1/settings"):
+                return okResp(#"{"ok":true,"session":\#(sessionJson)}"#)
+            case ("POST", "/api/sessions/sess-1/switch-provider"):
+                return okResp("""
+                {"ok":true,"session":\(sessionJson),"handoffItem":{"id":"h1","sessionId":"sess-1","turnId":"t1","ordinal":1,"status":"completed","createdAt":10,"updatedAt":10,"type":"handoff","fromHarness":"claude","toHarness":"codex","summary":"Switched"},"handoff":{"summaryMarkdown":"Switched","includedTurns":[1],"truncated":false,"byteLength":8,"omittedItemCount":0}}
+                """)
+            case ("POST", "/api/sessions/sess-1/plan/plan-1/implement"):
+                return okResp("""
+                {"ok":true,"target":"same_session","session":\(sessionJson),"planItem":{"id":"p1","sessionId":"sess-1","turnId":"t1","ordinal":2,"status":"completed","createdAt":11,"updatedAt":11,"type":"proposed_plan","planId":"plan-1","markdown":"## Plan","streaming":false,"planStatus":"implemented"},"sendResult":{"sent":true,"turnId":"t2"}}
+                """)
+            case ("GET", "/api/sessions/sess-1/diff"):
+                return okResp(#"{"sessionId":"sess-1","scope":"branch","fromTurn":null,"toTurn":null,"files":[],"patch":"","truncated":false}"#)
+            case ("POST", "/api/sessions/sess-1/rollback"):
+                return okResp(#"{"sessionId":"sess-1","rolledBackToTurn":1,"checkpoint":null,"conversationRolledBack":true,"prunedTurns":2,"prunedItems":6}"#)
+            case ("GET", "/api/sessions/sess-1/git/status"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","status":{"isRepo":true,"branch":"feat/t3","defaultBranch":"main","isDefaultBranch":false,"hasUpstream":false,"upstreamRef":null,"hasPrimaryRemote":true,"primaryRemote":"origin","dirty":true,"aheadCount":0,"behindCount":0,"aheadOfDefaultCount":0,"files":[],"pr":null,"prTemplatePath":null,"prTemplate":null,"quickAction":"commit_push_pr"}}"#)
+            case ("POST", "/api/sessions/sess-1/git/generate-message"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","kind":"commit","title":"feat: ship UI","body":"- add timeline","message":"feat: ship UI\n\n- add timeline"}"#)
+            case ("POST", "/api/sessions/sess-1/git/ship"):
+                return okResp(#"{"ok":true,"sessionId":"sess-1","result":{"ok":true,"action":"commit_push_pr","branch":"feat/t3","commitSha":"abc1234","pushed":true,"pr":{"number":42,"url":"https://github.com/example/repo/pull/42","title":"feat: ship UI","state":"open","isDraft":false},"phases":[]}}"#)
+            case ("GET", "/api/projects/proj-1/scripts"), ("PUT", "/api/projects/proj-1/scripts"):
+                return okResp(#"{"ok":true,"projectId":"proj-1","scripts":[{"id":"dev","name":"Dev","command":"pnpm dev","icon":"play","previewUrl":"http://127.0.0.1:3000","autoOpenPreview":true}]}"#)
+            case ("POST", "/api/projects/proj-1/scripts/dev/run"):
+                return okResp("""
+                {"ok":true,"projectId":"proj-1","session":\(sessionJson),"script":{"id":"dev","name":"Dev","command":"pnpm dev","icon":"play","previewUrl":"http://127.0.0.1:3000","autoOpenPreview":true},"previewUrl":"http://127.0.0.1:3000"}
+                """)
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                    Data(#"{"error":"not found"}"#.utf8)
+                )
+            }
+        }
+
+        let turns = try await client.fetchSessionTurns(sessionId: "sess-1", limit: 25)
+        #expect(turns.ok)
+        let interrupted = try await client.interruptSession(sessionId: "sess-1")
+        #expect(interrupted.interrupted)
+        let resolved = try await client.resolveSessionApproval(sessionId: "sess-1", requestId: "req-1", decision: .accept)
+        #expect(resolved.resolved)
+        let updated = try await client.updateSessionSettings(sessionId: "sess-1", runnerMode: .structured, interactionMode: .plan, clearModelId: true, reasoningEffort: .high)
+        #expect(updated.runnerMode == .structured)
+        let switched = try await client.switchSessionProvider(sessionId: "sess-1", harness: .codex, modelId: "gpt-5.4")
+        #expect(switched.session.harness == .codex)
+        let implemented = try await client.implementSessionPlan(sessionId: "sess-1", planId: "plan-1", target: .sameSession)
+        #expect(implemented.target == .sameSession)
+        let diff = try await client.fetchSessionDiff(sessionId: "sess-1", scope: .branch)
+        #expect(diff.scope == .branch)
+        let rolledBack = try await client.rollbackSession(sessionId: "sess-1", turn: 1, rollbackConversation: true)
+        #expect(rolledBack.conversationRolledBack == true)
+        let gitStatus = try await client.fetchGitShipStatus(sessionId: "sess-1")
+        #expect(gitStatus.quickAction == .commitPushPr)
+        let generated = try await client.generateGitShipMessage(sessionId: "sess-1", kind: .commit)
+        #expect(generated.title == "feat: ship UI")
+        let shipRes = try await client.runGitShip(sessionId: "sess-1", input: GitShipActionInput(action: .commitPushPr, commitMessage: "feat: ship UI"))
+        #expect(shipRes.pr?.number == 42)
+        let scripts = try await client.fetchProjectScripts(projectId: "proj-1")
+        #expect(scripts.count == 1)
+        let savedScripts = try await client.saveProjectScripts(projectId: "proj-1", scripts: scripts)
+        #expect(savedScripts.count == 1)
+        let runRes = try await client.runProjectScript(projectId: "proj-1", scriptId: "dev", sessionId: "sess-1")
+        #expect(runRes.previewUrl == "http://127.0.0.1:3000")
+
+        let recorded = log.snapshot()
+        let hasTurnsReq = recorded.contains { entry in
+            entry.method == "GET" && entry.path == "/api/sessions/sess-1/turns" && entry.query == "limit=25"
+        }
+        let hasBranchDiffReq = recorded.contains { entry in
+            entry.method == "GET" && entry.path == "/api/sessions/sess-1/diff" && entry.query == "scope=branch"
+        }
+        let hasGitShipReq = recorded.contains { entry in
+            entry.method == "POST" && entry.path == "/api/sessions/sess-1/git/ship"
+        }
+        let hasScriptRunReq = recorded.contains { entry in
+            entry.method == "POST" && entry.path == "/api/projects/proj-1/scripts/dev/run"
+        }
+        #expect(hasTurnsReq)
+        #expect(hasBranchDiffReq)
+        #expect(hasGitShipReq)
+        #expect(hasScriptRunReq)
+    }
+
+    @Test("VibemuxStore coalesces structured item.delta bursts, tracks approvals/usage/git progress, and auto-opens preview for project scripts")
+    @MainActor
+    func structuredStoreStateAndDeltaCoalescing() async throws {
+        defer { MockURLProtocol.setHandler { _ in throw URLError(.cancelled) } }
+
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [MockURLProtocol.self]
+        let client = DaemonClient(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "tok_store"),
+            sessionConfiguration: network
+        )
+        let store = VibemuxStore(
+            config: DaemonConnectionConfig(baseURL: "http://127.0.0.1:4390", bearerToken: "tok_store"),
+            client: client
+        )
+        defer { store.stop() }
+
+        let turn = StructuredTurn(
+            id: "turn-1",
+            sessionId: "sess-1",
+            ordinal: 1,
+            harness: .claude,
+            interactionMode: .build,
+            status: .running,
+            startedAt: 100
+        )
+        store.applyStructuredEvent(.turnUpsert(sessionId: "sess-1", turn: turn, ts: 100), fallbackSessionId: "sess-1")
+        #expect(store.turns(for: "sess-1").count == 1)
+        #expect(store.isStructuredTurnRunning(for: "sess-1") == true)
+
+        let msg = StructuredItem(
+            id: "item-1",
+            sessionId: "sess-1",
+            turnId: "turn-1",
+            ordinal: 1,
+            status: .running,
+            createdAt: 101,
+            updatedAt: 101,
+            kind: .assistantMessage(text: "Hello", phase: nil, streaming: true)
+        )
+        store.applyStructuredEvent(.itemUpsert(sessionId: "sess-1", item: msg, ts: 101), fallbackSessionId: "sess-1")
+        store.applyStructuredEvent(.itemDelta(sessionId: "sess-1", turnId: "turn-1", itemId: "item-1", field: .text, delta: " ", ts: 102), fallbackSessionId: "sess-1")
+        store.applyStructuredEvent(.itemDelta(sessionId: "sess-1", turnId: "turn-1", itemId: "item-1", field: .text, delta: "world!", ts: 103), fallbackSessionId: "sess-1")
+        store.flushPendingStructuredDeltas()
+
+        if case .assistantMessage(let text, _, let streaming) = store.items(for: "sess-1").first?.kind {
+            #expect(text == "Hello world!")
+            #expect(streaming == true)
+        } else {
+            Issue.record("Expected coalesced assistant message")
+        }
+
+        store.applyStructuredEvent(
+            .approvalRequested(
+                ApprovalRequestedStreamEvent(
+                    sessionId: "sess-1",
+                    turnId: "turn-1",
+                    itemId: "item-app-1",
+                    requestId: "req-42",
+                    kind: .command,
+                    prompt: "Run swift test?",
+                    ts: 104
+                )
+            ),
+            fallbackSessionId: "sess-1"
+        )
+        #expect(store.liveStatuses["sess-1"] == .blocked)
+        #expect(store.items(for: "sess-1").contains(where: { $0.id == "item-app-1" }))
+
+        store.applyStructuredEvent(
+            .approvalResolved(
+                ApprovalResolvedStreamEvent(
+                    sessionId: "sess-1",
+                    turnId: "turn-1",
+                    itemId: "item-app-1",
+                    requestId: "req-42",
+                    decision: .acceptForSession,
+                    ts: 105
+                )
+            ),
+            fallbackSessionId: "sess-1"
+        )
+        if let appItem = store.items(for: "sess-1").first(where: { $0.id == "item-app-1" }),
+           case .approvalRequest(_, _, _, _, _, _, _, let decision) = appItem.kind
+        {
+            #expect(decision == .acceptForSession)
+            #expect(appItem.status == .completed)
+        } else {
+            Issue.record("Expected resolved approval item")
+        }
+
+        store.applyStructuredEvent(
+            .usageUpdated(
+                sessionId: "sess-1",
+                turnId: "turn-1",
+                tokenUsage: StructuredTokenUsage(inputTokens: 1000, outputTokens: 500, totalTokens: 1500),
+                ts: 106
+            ),
+            fallbackSessionId: "sess-1"
+        )
+        #expect(store.turns(for: "sess-1").first?.tokenUsage?.totalTokens == 1500)
+
+        store.applyStructuredEvent(
+            .gitActionProgress(
+                GitActionProgressStreamEvent(
+                    sessionId: "sess-1",
+                    action: .commitPushPr,
+                    phase: .pr,
+                    status: .completed,
+                    message: "Opened PR #42",
+                    ts: 107
+                )
+            ),
+            fallbackSessionId: "sess-1"
+        )
+        #expect(store.gitShipProgressBySessionId["sess-1"] == "Opened PR #42")
+        #expect(store.gitShipPhasesBySessionId["sess-1"]?.count == 1)
+
+        // Verify runProjectScript auto-opens web preview when previewUrl + autoOpenPreview are returned
+        MockURLProtocol.setSendableHandler { request in
+            let url = try #require(request.url)
+            let ok: (String) -> (HTTPURLResponse, Data) = { body in
+                (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!,
+                    Data(body.utf8)
+                )
+            }
+            if url.path == "/api/projects/proj-1/scripts/dev/run" {
+                return ok(#"""
+                {"ok":true,"projectId":"proj-1","session":{"id":"sess-script","projectId":"proj-1","parentId":"","rootId":"sess-script","harness":"shell","permissionMode":"supervised","accountId":"","worktreePath":"/tmp/wt","branch":"main","status":"working","oscState":"working","oscMessage":"","pid":123,"alive":true,"archived":false,"createdAt":1,"updatedAt":1,"lineCount":0,"recentOutput":"","queuedPrompts":[]},"script":{"id":"dev","name":"Dev Server","command":"pnpm dev","icon":"play","previewUrl":"http://127.0.0.1:3000","autoOpenPreview":true},"previewUrl":"http://127.0.0.1:3000"}
+                """#)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(#"{"error":"not found"}"#.utf8))
+        }
+
+        let runResp = await store.runProjectScript(projectId: "proj-1", scriptId: "dev")
+        #expect(runResp?.previewUrl == "http://127.0.0.1:3000")
+        #expect(store.showWebPreview == true)
+        #expect(store.webPreviewURL == "http://127.0.0.1:3000")
+        #expect(store.webPreviewTitle == "Dev Server")
+    }
 }

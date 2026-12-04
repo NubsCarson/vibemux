@@ -10,11 +10,16 @@ import {
 import {
   type AttachmentRecord,
   type ConnectedSnapshot,
+  type GitDiffScope,
   type PreviewUrlEntry,
+  type ProjectScript,
+  type ProposedPlanItem,
   type QueuedPromptRecord,
   type SendMode,
   type SessionCheckpointRecord,
   type SessionRecord,
+  type StructuredItem,
+  type StructuredTurn,
   type TerminalViewMode,
   buildComposerRouteGroups,
   formatProjectLabel,
@@ -23,6 +28,7 @@ import {
 } from "../types.ts";
 import { DeferredInteractiveTerminalPane } from "./DeferredInteractiveTerminalPane.tsx";
 import { DiffCheckpointsDrawer } from "./DiffCheckpointsDrawer.tsx";
+import { ProjectScriptsMenu } from "./ProjectScriptsMenu.tsx";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
   HarnessTag,
@@ -30,6 +36,7 @@ import {
   OscStatusBadge,
 } from "./StatusPrimitives.tsx";
 import { SpawnSubAgentDialog } from "./SpawnSubAgentDialog.tsx";
+import { StructuredTimeline } from "./StructuredTimeline.tsx";
 import { TerminalPane } from "./TerminalPane.tsx";
 import { WebPreviewPane } from "./WebPreviewPane.tsx";
 
@@ -47,6 +54,9 @@ export interface PanelWorkspaceProps {
 const EMPTY_ATTACHMENTS: readonly AttachmentRecord[] = [];
 const EMPTY_CHECKPOINTS: readonly SessionCheckpointRecord[] = [];
 const EMPTY_PREVIEW_URLS: readonly PreviewUrlEntry[] = [];
+const EMPTY_TURNS: readonly StructuredTurn[] = [];
+const EMPTY_ITEMS: readonly StructuredItem[] = [];
+const EMPTY_SCRIPTS: readonly ProjectScript[] = [];
 
 interface PromptQueueStripProps {
   readonly sessionId: string;
@@ -130,6 +140,9 @@ function SecondarySplitPane({
   const output = resolveSessionTerminalOutput(state, session);
   const oscState = normalizeOscState(session);
   const availableSessions = snapshot.sessions.filter((s) => !s.archived || s.id === session.id);
+  const splitStructured = session.runnerMode === "structured";
+  const splitTurns = state.turnsBySession[session.id] ?? EMPTY_TURNS;
+  const splitItems = state.itemsBySession[session.id] ?? EMPTY_ITEMS;
 
   async function handleSplitSend() {
     const trimmed = splitPrompt.trim();
@@ -201,6 +214,37 @@ function SecondarySplitPane({
           fontSize={fontSize}
           ariaLabel="Split interactive VT100 terminal"
         />
+      ) : splitViewMode === "clean" && splitStructured ? (
+        <StructuredTimeline
+          sessionId={session.id}
+          harness={session.harness}
+          {...(session.interactionMode ? { interactionMode: session.interactionMode } : {})}
+          turns={splitTurns}
+          items={splitItems}
+          loading={state.turnsLoadingBySession[session.id] === true}
+          busyAction={state.busyAction}
+          ariaLabel="Split structured session timeline"
+          onBrowseHistory={store.markBrowsingHistory}
+          onFollowBottom={store.markFollowBottom}
+          onRevertTurn={(turn) => {
+            void store.rollbackSession(session.id, turn, true);
+          }}
+          onOpenFileDiff={(checkpointTurn) => {
+            void store.loadSessionDiff(session.id, {
+              scope: checkpointTurn !== undefined ? "turn" : "unstaged",
+              ...(checkpointTurn !== undefined ? { toTurn: checkpointTurn } : {}),
+            });
+          }}
+          onResolveApproval={(requestId, request) => {
+            void store.resolveSessionApproval(session.id, requestId, request);
+          }}
+          onImplementPlan={(planId, target) => {
+            void store.implementSessionPlan(session.id, planId, target);
+          }}
+          onRevisePlan={(plan) => {
+            setSplitPrompt(`Revise plan ${plan.planId}: `);
+          }}
+        />
       ) : (
         <TerminalPane
           resetKey={`split:${session.id}`}
@@ -248,6 +292,7 @@ function SecondarySplitPane({
 }
 
 interface WorkspaceHeaderProps {
+  readonly projectId: string;
   readonly projectLabel: string;
   readonly sessionLabel: string;
   readonly harness: string;
@@ -264,17 +309,23 @@ interface WorkspaceHeaderProps {
   readonly archived: boolean;
   readonly stopLoading: boolean;
   readonly archiveLoading: boolean;
+  readonly projectScripts: readonly ProjectScript[];
+  readonly projectScriptsLoading: boolean;
+  readonly busyAction: string | null;
   readonly onChangeViewMode: (mode: TerminalViewMode) => void;
   readonly onToggleSearch: () => void;
   readonly onToggleSplit: () => void;
   readonly onTogglePreview: () => void;
   readonly onToggleDiff: () => void;
+  readonly onLoadProjectScripts: () => void;
+  readonly onRunProjectScript: (scriptId: string) => void;
   readonly onOpenSpawn: () => void;
   readonly onStop: () => void;
   readonly onArchive: () => void;
 }
 
 function WorkspaceHeader({
+  projectId,
   projectLabel,
   sessionLabel,
   harness,
@@ -291,11 +342,16 @@ function WorkspaceHeader({
   archived,
   stopLoading,
   archiveLoading,
+  projectScripts,
+  projectScriptsLoading,
+  busyAction,
   onChangeViewMode,
   onToggleSearch,
   onToggleSplit,
   onTogglePreview,
   onToggleDiff,
+  onLoadProjectScripts,
+  onRunProjectScript,
   onOpenSpawn,
   onStop,
   onArchive,
@@ -353,6 +409,15 @@ function WorkspaceHeader({
         >
           Split
         </Button>
+
+        <ProjectScriptsMenu
+          projectId={projectId}
+          scripts={projectScripts}
+          loading={projectScriptsLoading}
+          busyAction={busyAction}
+          onLoadScripts={onLoadProjectScripts}
+          onRunScript={onRunProjectScript}
+        />
 
         <Button
           type="button"
@@ -431,6 +496,7 @@ interface PrimaryWorkspacePaneProps {
   readonly terminalFontSize: number;
   readonly onCloseSearch: () => void;
   readonly onChangeViewMode: (mode: TerminalViewMode) => void;
+  readonly onOpenFileDiff: (checkpointTurn?: number, filePath?: string) => void;
 }
 
 function PrimaryWorkspacePane({
@@ -445,12 +511,31 @@ function PrimaryWorkspacePane({
   terminalFontSize,
   onCloseSearch,
   onChangeViewMode,
+  onOpenFileDiff,
 }: PrimaryWorkspacePaneProps) {
+  const [draftBySession, setDraftBySession] = useState<Readonly<Record<string, string>>>({});
   const terminalOutput = resolveSessionTerminalOutput(state, activeSession);
   const routeGroups = useMemo(() => buildComposerRouteGroups(snapshot), [snapshot]);
   const queuedPrompts = activeSession.queuedPrompts ?? [];
   const primarySelectableSessions = snapshot.sessions.filter(
     (s) => !s.archived || s.id === activeSession.id,
+  );
+  const isStructured = activeSession.runnerMode === "structured";
+  const turns = state.turnsBySession[activeSession.id] ?? EMPTY_TURNS;
+  const items = state.itemsBySession[activeSession.id] ?? EMPTY_ITEMS;
+  const turnsLoading = state.turnsLoadingBySession[activeSession.id] === true;
+  const activeTurnRunning =
+    isStructured && turns.some((t) => t.status === "running" || t.status === "waiting");
+  const draftPrompt = draftBySession[activeSession.id] ?? "";
+
+  const handleRevisePlan = useCallback(
+    (plan: ProposedPlanItem) => {
+      setDraftBySession((prev) => ({
+        ...prev,
+        [activeSession.id]: `Please revise plan (${plan.planId}): `,
+      }));
+    },
+    [activeSession.id],
   );
 
   return (
@@ -495,6 +580,31 @@ function PrimaryWorkspacePane({
           alive={activeSession.alive}
           fontSize={terminalFontSize}
         />
+      ) : viewMode === "clean" && isStructured ? (
+        <StructuredTimeline
+          sessionId={activeSession.id}
+          harness={activeSession.harness}
+          {...(activeSession.interactionMode ? { interactionMode: activeSession.interactionMode } : {})}
+          turns={turns}
+          items={items}
+          loading={turnsLoading}
+          busyAction={state.busyAction}
+          searchOpen={searchOpen}
+          onCloseSearch={onCloseSearch}
+          onBrowseHistory={store.markBrowsingHistory}
+          onFollowBottom={store.markFollowBottom}
+          onRevertTurn={(checkpointTurn) => {
+            void store.rollbackSession(activeSession.id, checkpointTurn, true);
+          }}
+          onOpenFileDiff={onOpenFileDiff}
+          onResolveApproval={(requestId, request) => {
+            void store.resolveSessionApproval(activeSession.id, requestId, request);
+          }}
+          onImplementPlan={(planId, target) => {
+            void store.implementSessionPlan(activeSession.id, planId, target);
+          }}
+          onRevisePlan={handleRevisePlan}
+        />
       ) : (
         <TerminalPane
           resetKey={activeSession.id}
@@ -538,11 +648,20 @@ function PrimaryWorkspacePane({
           <SessionComposerArea
             key={activeSession.id}
             sessionId={activeSession.id}
+            session={activeSession}
+            activeTurnRunning={activeTurnRunning}
             routeGroups={routeGroups}
             busy={state.busyAction === `send:${activeSession.id}`}
             appState={appState}
             state={state}
             store={store}
+            promptValue={draftPrompt}
+            onPromptValueChange={(next) => {
+              setDraftBySession((prev) => ({ ...prev, [activeSession.id]: next }));
+            }}
+            onInterruptTurn={() => {
+              void store.interruptSession(activeSession.id);
+            }}
             onSend={async (text, steerMode) => {
               const mode: SendMode = steerMode ? "immediate" : "auto";
               const res = await store.runAction(
@@ -564,17 +683,22 @@ function PrimaryWorkspacePane({
 
 function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneStore) {
   const onRefresh = useCallback(
-    (fromTurn?: number, toTurn?: number) => {
+    (fromTurn?: number, toTurn?: number, scope?: GitDiffScope) => {
       if (!activeSessionId) return;
-      void store.loadDiffAndCheckpoints(activeSessionId, fromTurn, toTurn);
+      void store.loadSessionDiff(activeSessionId, {
+        ...(scope ? { scope } : {}),
+        ...(fromTurn !== undefined ? { fromTurn } : {}),
+        ...(toTurn !== undefined ? { toTurn } : {}),
+      });
+      void store.loadGitShipStatus(activeSessionId);
     },
     [activeSessionId, store],
   );
 
   const onRollback = useCallback(
-    (turn: number) => {
+    (turn: number, rollbackConversation?: boolean) => {
       if (!activeSessionId) return;
-      void store.rollbackSession(activeSessionId, turn);
+      void store.rollbackSession(activeSessionId, turn, rollbackConversation);
     },
     [activeSessionId, store],
   );
@@ -593,7 +717,86 @@ function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneSt
     [activeSessionId, store],
   );
 
-  return { onRefresh, onRollback, onSendReviewPrompt };
+  const onGenerateGitMessage = useCallback(
+    (kind: "commit" | "pr") => store.generateGitShipMessage(activeSessionId, kind),
+    [activeSessionId, store],
+  );
+
+  const onRunGitShip = useCallback(
+    (request: Parameters<ControlPlaneStore["runGitShip"]>[1]) =>
+      store.runGitShip(activeSessionId, request),
+    [activeSessionId, store],
+  );
+
+  return { onRefresh, onRollback, onSendReviewPrompt, onGenerateGitMessage, onRunGitShip };
+}
+
+function WorkspaceDiffInspector({
+  activeSession,
+  state,
+  diffHandlers,
+  onClose,
+}: {
+  readonly activeSession: SessionRecord;
+  readonly state: ControlPlaneState;
+  readonly diffHandlers: ReturnType<typeof useWorkspaceDiffHandlers>;
+  readonly onClose: () => void;
+}) {
+  const checkpoints = state.checkpointsBySession[activeSession.id] ?? EMPTY_CHECKPOINTS;
+  const sessionDiff = state.diffBySession[activeSession.id] ?? null;
+  const diffScope = state.diffScopeBySession[activeSession.id] ?? sessionDiff?.scope ?? "unstaged";
+  const gitShipStatus = state.gitShipStatusBySession[activeSession.id] ?? null;
+  const gitShipLoading = state.gitShipLoadingBySession[activeSession.id] === true;
+  const gitShipProgress = state.gitShipProgressBySession[activeSession.id];
+  const gitShipLastResult = state.gitShipLastResultBySession[activeSession.id] ?? null;
+  const gitShipError = state.gitShipErrorBySession[activeSession.id] ?? null;
+  return (
+    <DiffCheckpointsDrawer
+      key={activeSession.id}
+      sessionId={activeSession.id}
+      checkpoints={checkpoints}
+      diff={sessionDiff}
+      diffScope={diffScope}
+      isStructuredSession={activeSession.runnerMode === "structured"}
+      loading={state.diffLoading}
+      busyAction={state.busyAction}
+      rollbackError={state.rollbackError}
+      gitShipStatus={gitShipStatus}
+      gitShipLoading={gitShipLoading}
+      {...(gitShipProgress ? { gitShipProgress } : {})}
+      gitShipLastResult={gitShipLastResult}
+      gitShipError={gitShipError}
+      onRefresh={diffHandlers.onRefresh}
+      onRollback={diffHandlers.onRollback}
+      onSendReviewPrompt={diffHandlers.onSendReviewPrompt}
+      onGenerateGitMessage={diffHandlers.onGenerateGitMessage}
+      onRunGitShip={diffHandlers.onRunGitShip}
+      onClose={onClose}
+    />
+  );
+}
+
+function WorkspaceOscBanner({
+  oscMessage,
+  oscState,
+}: {
+  readonly oscMessage: string;
+  readonly oscState: ReturnType<typeof normalizeOscState>;
+}) {
+  if (!oscMessage) return null;
+  return (
+    <div
+      role={oscState === "blocked" ? "alert" : "status"}
+      className={cn(
+        "flex shrink-0 items-center gap-2 border-b border-foreground/8 border-l-2 px-4 py-1.5 font-mono text-xs text-foreground backdrop-blur-sm sm:px-6",
+        oscState === "blocked"
+          ? "border-l-warn bg-warn/10"
+          : "border-l-foreground/25 bg-foreground/5",
+      )}
+    >
+      <span className="truncate">{oscMessage}</span>
+    </div>
+  );
 }
 
 export function PanelWorkspace({
@@ -636,6 +839,19 @@ export function PanelWorkspace({
 
   const diffHandlers = useWorkspaceDiffHandlers(activeSessionId, store);
 
+  const handleOpenFileDiff = useCallback(
+    (checkpointTurn?: number) => {
+      if (!activeSessionId) return;
+      if (!showDiff) onToggleDiff();
+      void store.loadSessionDiff(activeSessionId, {
+        scope: checkpointTurn !== undefined ? "turn" : "unstaged",
+        ...(checkpointTurn !== undefined ? { toTurn: checkpointTurn } : {}),
+      });
+      void store.loadGitShipStatus(activeSessionId);
+    },
+    [activeSessionId, onToggleDiff, showDiff, store],
+  );
+
   if (!state.snapshot.connected) {
     return (
       <OfflinePanelState
@@ -676,8 +892,9 @@ export function PanelWorkspace({
   const projectLabel = activeProject ? formatProjectLabel(activeProject) : activeSession.projectId;
   const isRootSession = activeSession.parentId === null;
   const oscState = normalizeOscState(activeSession);
-  const checkpoints = state.checkpointsBySession[activeSession.id] ?? EMPTY_CHECKPOINTS;
-  const sessionDiff = state.diffBySession[activeSession.id] ?? null;
+  const projectScripts = state.projectScriptsByProject[activeSession.projectId] ?? EMPTY_SCRIPTS;
+  const projectScriptsLoading =
+    state.projectScriptsLoadingByProject[activeSession.projectId] === true;
   const permissionMode = activeSession.permissionMode ?? "supervised";
   const terminalFontSize = state.configData?.config.terminal.fontSize ?? 13;
   const splitSession = state.splitOpen
@@ -688,6 +905,7 @@ export function PanelWorkspace({
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <WorkspaceHeader
+        projectId={activeSession.projectId}
         projectLabel={projectLabel}
         sessionLabel={isRootSession ? "root" : activeSession.id}
         harness={activeSession.harness}
@@ -704,6 +922,9 @@ export function PanelWorkspace({
         archived={activeSession.archived}
         stopLoading={state.busyAction === `stop:${activeSession.id}`}
         archiveLoading={state.busyAction === `archive:${activeSession.id}`}
+        projectScripts={projectScripts}
+        projectScriptsLoading={projectScriptsLoading}
+        busyAction={state.busyAction}
         onChangeViewMode={setViewMode}
         onToggleSearch={() => {
           const next = !searchOpen;
@@ -716,6 +937,12 @@ export function PanelWorkspace({
         }}
         onTogglePreview={() => store.togglePreview(activeSession.id)}
         onToggleDiff={onToggleDiff}
+        onLoadProjectScripts={() => {
+          void store.loadProjectScripts(activeSession.projectId);
+        }}
+        onRunProjectScript={(scriptId) => {
+          void store.runProjectScript(activeSession.projectId, scriptId, activeSession.id);
+        }}
         onOpenSpawn={() => setSpawnOpen(true)}
         onStop={() => {
           void store.runAction(
@@ -735,19 +962,7 @@ export function PanelWorkspace({
         }}
       />
 
-      {activeSession.oscMessage ? (
-        <div
-          role={oscState === "blocked" ? "alert" : "status"}
-          className={cn(
-            "flex shrink-0 items-center gap-2 border-b border-foreground/8 border-l-2 px-4 py-1.5 font-mono text-xs text-foreground backdrop-blur-sm sm:px-6",
-            oscState === "blocked"
-              ? "border-l-warn bg-warn/10"
-              : "border-l-foreground/25 bg-foreground/5",
-          )}
-        >
-          <span className="truncate">{activeSession.oscMessage}</span>
-        </div>
-      ) : null}
+      <WorkspaceOscBanner oscMessage={activeSession.oscMessage} oscState={oscState} />
 
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div
@@ -770,6 +985,7 @@ export function PanelWorkspace({
             terminalFontSize={terminalFontSize}
             onCloseSearch={handleCloseSearch}
             onChangeViewMode={setViewMode}
+            onOpenFileDiff={handleOpenFileDiff}
           />
 
           {splitSession ? (
@@ -803,17 +1019,10 @@ export function PanelWorkspace({
         </div>
 
         {showDiff ? (
-          <DiffCheckpointsDrawer
-            key={activeSession.id}
-            sessionId={activeSession.id}
-            checkpoints={checkpoints}
-            diff={sessionDiff}
-            loading={state.diffLoading}
-            busyAction={state.busyAction}
-            rollbackError={state.rollbackError}
-            onRefresh={diffHandlers.onRefresh}
-            onRollback={diffHandlers.onRollback}
-            onSendReviewPrompt={diffHandlers.onSendReviewPrompt}
+          <WorkspaceDiffInspector
+            activeSession={activeSession}
+            state={state}
+            diffHandlers={diffHandlers}
             onClose={onCloseDiff}
           />
         ) : null}

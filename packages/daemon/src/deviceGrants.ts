@@ -394,6 +394,9 @@ const ADMIN_ONLY_NEW_ROUTES: readonly { readonly method: string; readonly patter
   { method: "POST", pattern: /^\/api\/window-glass\/sessions$/ },
   { method: "POST", pattern: /^\/api\/window-glass\/sessions\/[^/]+\/(?:state|frames)$/ },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+\/host-events$/ },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/git\/ship$/ },
+  { method: "PUT", pattern: /^\/api\/projects\/[^/]+\/scripts$/ },
+  { method: "POST", pattern: /^\/api\/projects\/[^/]+\/scripts\/[^/]+\/run$/ },
 ];
 
 interface ScopedRouteRule {
@@ -410,10 +413,19 @@ const SCOPED_DEVICE_GRANT_ALLOWLIST: readonly ScopedRouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/capture$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/turns$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/git\/status$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/projects\/[^/]+\/scripts$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/accounts\/auth-profiles$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/accounts\/[^/]+\/auth-status$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/accounts\/[^/]+\/reauth\/status$/, requiredScopesAny: ["read"] },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/send$/, requiredScopesAny: ["chat"] },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/interrupt$/, requiredScopesAny: ["chat"] },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/approvals\/[^/]+$/, requiredScopesAny: ["chat"] },
+  { method: "PATCH", pattern: /^\/api\/sessions\/[^/]+\/settings$/, requiredScopesAny: ["chat"] },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/switch-provider$/, requiredScopesAny: ["chat"] },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/plan\/[^/]+\/implement$/, requiredScopesAny: ["chat"] },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/git\/generate-message$/, requiredScopesAny: ["chat"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions$/, requiredScopesAny: ["glass:watch", "glass:control"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+$/, requiredScopesAny: ["glass:watch", "glass:control"] },
   { method: "GET", pattern: /^\/api\/window-glass\/sessions\/[^/]+\/stream$/, requiredScopesAny: ["glass:watch", "glass:control"] },
@@ -459,8 +471,9 @@ export function authorizeApiRequest(caller: ApiCallerIdentity, rawMethod: string
 
 /** @throws {never} */
 export function redactSessionForScopedGrant(session: SessionRecord): SessionRecord {
-  const { modelConnectionId: _omitted, ...rest } = session;
+  const { modelConnectionId: _omitted, nativeThreadId: _omittedThread, ...rest } = session;
   void _omitted;
+  void _omittedThread;
   return {
     ...rest,
     accountId: "",

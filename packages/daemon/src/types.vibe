@@ -19,19 +19,121 @@ import {
   type VerifyTarget,
   type Worktree,
 } from "@vibemux/core"
+import {
+  isStructuredHarness,
+  parseGitDiffScope,
+  parseInteractionMode,
+  parseProjectScriptIcon,
+  parseReasoningEffort,
+  parseRunnerMode,
+  type ApprovalRequestItem,
+  type AssistantMessageItem,
+  type CommandExecutionItem,
+  type ErrorItem,
+  type FileChangeItem,
+  type GitDiffScope,
+  type GitPullRequestInfo,
+  type GitQuickAction,
+  type GitShipActionInput,
+  type GitShipActionKind,
+  type GitShipActionResult,
+  type GitShipFileStatus,
+  type GitShipProgressEvent,
+  type GitShipProgressPhase,
+  type GitShipStatus,
+  type HandoffItem,
+  type InteractionMode,
+  type ProjectScript,
+  type ProjectScriptIcon,
+  type ProjectScriptSource,
+  type ProposedPlanItem,
+  type ReasoningEffort,
+  type ReasoningItem,
+  type RunnerMode,
+  type StructuredApprovalDecision,
+  type StructuredApprovalOption,
+  type StructuredDeltaField,
+  type StructuredFailureClass,
+  type StructuredHarness,
+  type StructuredItem,
+  type StructuredItemBase,
+  type StructuredItemStatus,
+  type StructuredSessionSettingsPatch,
+  type StructuredStreamEvent,
+  type StructuredTodoStep,
+  type StructuredTokenUsage,
+  type StructuredTurn,
+  type StructuredTurnStatus,
+  type StructuredUserInputOption,
+  type StructuredUserInputQuestion,
+  type TodoListItem,
+  type ToolCallItem,
+  type UserInputRequestItem,
+  type UserMessageItem,
+} from "./structuredTypes.ts"
 
 export {
+  isStructuredHarness,
   isValidEntityId,
   normalizePermissionMode,
   normalizeProviderId,
   normalizeSendMode,
+  parseGitDiffScope,
   parseHarnessId,
+  parseInteractionMode,
   parsePermissionMode,
+  parseProjectScriptIcon,
+  parseReasoningEffort,
+  parseRunnerMode,
   parseVerifyTarget,
+  type ApprovalRequestItem,
+  type AssistantMessageItem,
+  type CommandExecutionItem,
+  type ErrorItem,
+  type FileChangeItem,
+  type GitDiffScope,
+  type GitPullRequestInfo,
+  type GitQuickAction,
+  type GitShipActionInput,
+  type GitShipActionKind,
+  type GitShipActionResult,
+  type GitShipFileStatus,
+  type GitShipProgressEvent,
+  type GitShipProgressPhase,
+  type GitShipStatus,
+  type HandoffItem,
   type HarnessId,
+  type InteractionMode,
   type PermissionMode,
+  type ProjectScript,
+  type ProjectScriptIcon,
+  type ProjectScriptSource,
+  type ProposedPlanItem,
   type ProviderId,
+  type ReasoningEffort,
+  type ReasoningItem,
+  type RunnerMode,
   type SendMode,
+  type StructuredApprovalDecision,
+  type StructuredApprovalOption,
+  type StructuredDeltaField,
+  type StructuredFailureClass,
+  type StructuredHarness,
+  type StructuredItem,
+  type StructuredItemBase,
+  type StructuredItemStatus,
+  type StructuredSessionSettingsPatch,
+  type StructuredStreamEvent,
+  type StructuredTodoStep,
+  type StructuredTokenUsage,
+  type StructuredTurn,
+  type StructuredTurnStatus,
+  type StructuredUserInputOption,
+  type StructuredUserInputQuestion,
+  type TodoListItem,
+  type ToolCallItem,
+  type UserInputRequestItem,
+  type UserMessageItem,
   type VerifyTarget,
 }
 
@@ -112,11 +214,124 @@ export interface DiffFileStat {
 
 export interface SessionDiffResult {
   readonly sessionId: string
+  readonly scope?: GitDiffScope
   readonly fromTurn: number | null
   readonly toTurn: number | null
   readonly files: readonly DiffFileStat[]
   readonly patch: string
   readonly truncated: boolean
+}
+
+export interface GitActionProgressStreamEvent {
+  readonly type: "git.action.progress"
+  readonly sessionId: string
+  readonly action: GitShipActionKind
+  readonly phase: GitShipProgressPhase
+  readonly status: "started" | "completed" | "failed"
+  readonly message: string
+  readonly ts: number
+}
+
+export type DaemonStructuredStreamEvent = StructuredStreamEvent | GitActionProgressStreamEvent
+
+export interface SessionTurnsResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly turns: readonly StructuredTurn[]
+  readonly items: readonly StructuredItem[]
+}
+
+export interface SessionInterruptResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly interrupted: boolean
+}
+
+export interface SessionApprovalResolveResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly requestId: string
+  readonly resolved: true
+}
+
+export interface SessionSettingsResponse {
+  readonly ok: true
+  readonly session: SessionRecord
+}
+
+export interface SessionHandoffSummary {
+  readonly summaryMarkdown: string
+  readonly includedTurns: readonly number[]
+  readonly truncated: boolean
+  readonly byteLength: number
+  readonly omittedItemCount: number
+}
+
+export interface SessionSwitchProviderResponse {
+  readonly ok: true
+  readonly session: SessionRecord
+  readonly handoffItem: HandoffItem
+  readonly handoff: SessionHandoffSummary
+}
+
+export interface SessionImplementPlanResponse {
+  readonly ok: true
+  readonly target: "same_session" | "new_session"
+  readonly session: SessionRecord
+  readonly planItem: ProposedPlanItem
+  readonly sendResult: {
+    readonly routedToSessionId?: string
+    readonly dispatchedTask?: BridgeTaskRecord
+    readonly queuedPrompt?: QueuedPromptRecord
+    readonly queued?: boolean
+    readonly sent: boolean
+    readonly turnId?: string
+    readonly turn?: StructuredTurn
+  }
+}
+
+export interface SessionRollbackResponse {
+  readonly sessionId: string
+  readonly rolledBackToTurn: number
+  readonly checkpoint: SessionCheckpointRecord | undefined
+  readonly conversationRolledBack?: boolean
+  readonly prunedTurns?: number
+  readonly prunedItems?: number
+}
+
+export interface SessionGitStatusResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly status: GitShipStatus
+}
+
+export interface SessionGitGenerateMessageResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly kind: "commit" | "pr"
+  readonly title: string
+  readonly body: string
+  readonly message: string
+}
+
+export interface SessionGitShipResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly result: GitShipActionResult
+}
+
+export interface ProjectScriptsResponse {
+  readonly ok: true
+  readonly projectId: string
+  readonly scripts: readonly ProjectScript[]
+}
+
+export interface RunProjectScriptResponse {
+  readonly ok: true
+  readonly projectId: string
+  readonly session: SessionRecord
+  readonly script: ProjectScript
+  readonly previewUrl: string | null
 }
 
 export type PairingLanPostureMode =
@@ -207,6 +422,11 @@ export interface SessionRecord {
   readonly recentOutput: string
   readonly queuedPrompts: readonly QueuedPromptRecord[]
   readonly control?: SessionControlState
+  readonly runnerMode?: RunnerMode
+  readonly interactionMode?: InteractionMode
+  readonly modelId?: string
+  readonly reasoningEffort?: ReasoningEffort
+  readonly nativeThreadId?: string
 }
 
 export interface SessionChunkRecord {

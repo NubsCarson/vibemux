@@ -785,7 +785,11 @@ public actor DaemonClient {
         accountId: String? = nil,
         branch: String? = nil,
         worktreePath: String? = nil,
-        modelConnectionId: String? = nil
+        modelConnectionId: String? = nil,
+        runnerMode: RunnerMode? = nil,
+        interactionMode: InteractionMode? = nil,
+        modelId: String? = nil,
+        reasoningEffort: ReasoningEffort? = nil
     ) async throws -> SessionRecord {
         struct Body: Encodable {
             let projectId: String
@@ -796,6 +800,10 @@ public actor DaemonClient {
             let accountId: String?
             let branch: String?
             let worktreePath: String?
+            let runnerMode: String?
+            let interactionMode: String?
+            let modelId: String?
+            let reasoningEffort: String?
         }
         let body = Body(
             projectId: projectId,
@@ -805,7 +813,11 @@ public actor DaemonClient {
             permissionMode: permissionMode?.rawValue,
             accountId: accountId?.nilIfEmpty,
             branch: branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-            worktreePath: worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            worktreePath: worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            runnerMode: runnerMode?.rawValue,
+            interactionMode: interactionMode?.rawValue,
+            modelId: modelId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            reasoningEffort: reasoningEffort?.rawValue
         )
         let response: SessionWrapperResponse = try await send(method: "POST", path: "/api/sessions", body: body)
         return response.session
@@ -1181,26 +1193,290 @@ public actor DaemonClient {
 
     public func getSessionDiff(
         sessionId: String,
+        scope: GitDiffScope? = nil,
         fromTurn: Int? = nil,
         toTurn: Int? = nil
     ) async throws -> SessionDiffResult {
+        try await fetchSessionDiff(sessionId: sessionId, scope: scope, from: fromTurn, to: toTurn)
+    }
+
+    public func fetchSessionDiff(
+        sessionId: String,
+        scope: GitDiffScope? = nil,
+        from: Int? = nil,
+        to: Int? = nil
+    ) async throws -> SessionDiffResult {
         let encodedId = encodePathSegment(sessionId)
         var items: [URLQueryItem] = []
-        if let fromTurn {
-            items.append(URLQueryItem(name: "from", value: String(fromTurn)))
+        if let scope {
+            items.append(URLQueryItem(name: "scope", value: scope.rawValue))
         }
-        if let toTurn {
-            items.append(URLQueryItem(name: "to", value: String(toTurn)))
+        if let from {
+            items.append(URLQueryItem(name: "from", value: String(from)))
+        }
+        if let to {
+            items.append(URLQueryItem(name: "to", value: String(to)))
         }
         return try await send(method: "GET", path: "/api/sessions/\(encodedId)/diff", queryItems: items)
     }
 
-    public func rollbackSession(sessionId: String, turn: Int) async throws -> RollbackSessionResponse {
+    public func rollbackSession(
+        sessionId: String,
+        turn: Int,
+        rollbackConversation: Bool? = nil
+    ) async throws -> RollbackSessionResponse {
         struct Body: Encodable {
             let turn: Int
+            let rollbackConversation: Bool?
         }
         let encodedId = encodePathSegment(sessionId)
-        return try await send(method: "POST", path: "/api/sessions/\(encodedId)/rollback", body: Body(turn: turn))
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/rollback",
+            body: Body(turn: turn, rollbackConversation: rollbackConversation)
+        )
+    }
+
+    // MARK: - Structured Turns, Plan Mode, Provider Hot-Swap, Git Ship & Project Scripts
+
+    public func fetchSessionTurns(
+        sessionId: String,
+        limit: Int? = 50
+    ) async throws -> StructuredTurnsResponse {
+        let encodedId = encodePathSegment(sessionId)
+        var queryItems: [URLQueryItem] = []
+        if let limit {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        return try await send(
+            method: "GET",
+            path: "/api/sessions/\(encodedId)/turns",
+            queryItems: queryItems
+        )
+    }
+
+    public func interruptSession(sessionId: String) async throws -> SessionInterruptResponse {
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/interrupt",
+            body: EmptyBody()
+        )
+    }
+
+    public func resolveSessionApproval(
+        sessionId: String,
+        requestId: String,
+        decision: StructuredApprovalDecision? = nil,
+        feedback: String? = nil,
+        answers: [String: [String]]? = nil
+    ) async throws -> SessionApprovalResolveResponse {
+        struct Body: Encodable {
+            let decision: String?
+            let feedback: String?
+            let answers: [String: [String]]?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let encodedReq = encodePathSegment(requestId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/approvals/\(encodedReq)",
+            body: Body(
+                decision: decision?.rawValue,
+                feedback: feedback?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                answers: answers
+            )
+        )
+    }
+
+    public func updateSessionSettings(
+        sessionId: String,
+        runnerMode: RunnerMode? = nil,
+        interactionMode: InteractionMode? = nil,
+        permissionMode: PermissionMode? = nil,
+        modelId: String? = nil,
+        clearModelId: Bool = false,
+        reasoningEffort: ReasoningEffort? = nil,
+        clearReasoningEffort: Bool = false
+    ) async throws -> SessionRecord {
+        struct Body: Encodable {
+            let runnerMode: RunnerMode?
+            let interactionMode: InteractionMode?
+            let permissionMode: PermissionMode?
+            let modelId: String?
+            let clearModelId: Bool
+            let reasoningEffort: ReasoningEffort?
+            let clearReasoningEffort: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case runnerMode
+                case interactionMode
+                case permissionMode
+                case modelId
+                case reasoningEffort
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                if let runnerMode {
+                    try c.encode(runnerMode.rawValue, forKey: .runnerMode)
+                }
+                if let interactionMode {
+                    try c.encode(interactionMode.rawValue, forKey: .interactionMode)
+                }
+                if let permissionMode {
+                    try c.encode(permissionMode.rawValue, forKey: .permissionMode)
+                }
+                if clearModelId {
+                    try c.encodeNil(forKey: .modelId)
+                } else if let cleanedModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                    try c.encode(cleanedModel, forKey: .modelId)
+                }
+                if clearReasoningEffort {
+                    try c.encodeNil(forKey: .reasoningEffort)
+                } else if let reasoningEffort {
+                    try c.encode(reasoningEffort.rawValue, forKey: .reasoningEffort)
+                }
+            }
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionSettingsResponse = try await send(
+            method: "PATCH",
+            path: "/api/sessions/\(encodedId)/settings",
+            body: Body(
+                runnerMode: runnerMode,
+                interactionMode: interactionMode,
+                permissionMode: permissionMode,
+                modelId: modelId,
+                clearModelId: clearModelId,
+                reasoningEffort: reasoningEffort,
+                clearReasoningEffort: clearReasoningEffort
+            )
+        )
+        return response.session
+    }
+
+    public func switchSessionProvider(
+        sessionId: String,
+        harness: HarnessId,
+        modelId: String? = nil,
+        reasoningEffort: ReasoningEffort? = nil,
+        accountId: String? = nil
+    ) async throws -> SessionSwitchProviderResponse {
+        struct Body: Encodable {
+            let harness: String
+            let modelId: String?
+            let reasoningEffort: String?
+            let accountId: String?
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/switch-provider",
+            body: Body(
+                harness: harness.rawValue,
+                modelId: modelId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                reasoningEffort: reasoningEffort?.rawValue,
+                accountId: accountId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            )
+        )
+    }
+
+    public func implementSessionPlan(
+        sessionId: String,
+        planId: String,
+        target: PlanImplementTarget = .sameSession
+    ) async throws -> SessionImplementPlanResponse {
+        struct Body: Encodable {
+            let target: String
+        }
+        let encodedId = encodePathSegment(sessionId)
+        let encodedPlan = encodePathSegment(planId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/plan/\(encodedPlan)/implement",
+            body: Body(target: target.rawValue)
+        )
+    }
+
+    public func fetchGitShipStatus(sessionId: String) async throws -> GitShipStatus {
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionGitStatusResponse = try await send(
+            method: "GET",
+            path: "/api/sessions/\(encodedId)/git/status"
+        )
+        return response.status
+    }
+
+    public func generateGitShipMessage(
+        sessionId: String,
+        kind: GitGeneratedMessageKind
+    ) async throws -> GitGeneratedMessageResponse {
+        struct Body: Encodable {
+            let kind: String
+        }
+        let encodedId = encodePathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/git/generate-message",
+            body: Body(kind: kind.rawValue)
+        )
+    }
+
+    public func runGitShip(
+        sessionId: String,
+        input: GitShipActionInput
+    ) async throws -> GitShipActionResult {
+        let encodedId = encodePathSegment(sessionId)
+        let response: SessionGitShipResponse = try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/git/ship",
+            body: input,
+            timeoutInterval: 90
+        )
+        return response.result
+    }
+
+    public func fetchProjectScripts(projectId: String) async throws -> [ProjectScript] {
+        let encodedId = encodePathSegment(projectId)
+        let response: ProjectScriptsResponse = try await send(
+            method: "GET",
+            path: "/api/projects/\(encodedId)/scripts"
+        )
+        return response.scripts
+    }
+
+    public func saveProjectScripts(
+        projectId: String,
+        scripts: [ProjectScript]
+    ) async throws -> [ProjectScript] {
+        struct Body: Encodable {
+            let scripts: [ProjectScript]
+        }
+        let encodedId = encodePathSegment(projectId)
+        let response: ProjectScriptsResponse = try await send(
+            method: "PUT",
+            path: "/api/projects/\(encodedId)/scripts",
+            body: Body(scripts: scripts)
+        )
+        return response.scripts
+    }
+
+    public func runProjectScript(
+        projectId: String,
+        scriptId: String,
+        sessionId: String? = nil
+    ) async throws -> ProjectScriptRunResponse {
+        struct Body: Encodable {
+            let sessionId: String?
+        }
+        let encodedProject = encodePathSegment(projectId)
+        let encodedScript = encodePathSegment(scriptId)
+        return try await send(
+            method: "POST",
+            path: "/api/projects/\(encodedProject)/scripts/\(encodedScript)/run",
+            body: Body(sessionId: sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+        )
     }
 
     // MARK: - Quotas & Accounts
@@ -2794,6 +3070,126 @@ public actor DaemonClient {
         }
     }
 
+    public static func decodeSessionStreamEnvelope(
+        frame: SSEFrame,
+        sessionId: String,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> SessionStreamEnvelope? {
+        guard let payloadData = frame.data.data(using: .utf8) else { return nil }
+        switch frame.event {
+        case "chunk":
+            guard let event = try? decoder.decode(SessionStreamEvent.self, from: payloadData) else { return nil }
+            return .chunk(event)
+        case "control.update":
+            guard let rawUpdate = try? decoder.decode(ControlUpdateEvent.self, from: payloadData) else { return nil }
+            let resolvedSessionId = rawUpdate.sessionId.isEmpty ? sessionId : rawUpdate.sessionId
+            return .controlUpdate(
+                ControlUpdateEvent(
+                    sessionId: resolvedSessionId,
+                    control: rawUpdate.control,
+                    reason: rawUpdate.reason,
+                    ts: rawUpdate.ts
+                )
+            )
+        case "turn.upsert",
+             "item.upsert",
+             "item.delta",
+             "approval.requested",
+             "approval.resolved",
+             "usage.updated",
+             "git.action.progress":
+            if let decoded = try? decoder.decode(StructuredStreamEvent.self, from: payloadData) {
+                return .structured(Self.normalizeStructuredEvent(decoded, fallbackSessionId: sessionId))
+            }
+            // Fallback in case payload omitted `"type"` and relied solely on `event:` header
+            switch frame.event {
+            case "approval.requested":
+                if let p = try? decoder.decode(ApprovalRequestedStreamEvent.self, from: payloadData) {
+                    return .structured(Self.normalizeStructuredEvent(.approvalRequested(p), fallbackSessionId: sessionId))
+                }
+            case "approval.resolved":
+                if let p = try? decoder.decode(ApprovalResolvedStreamEvent.self, from: payloadData) {
+                    return .structured(Self.normalizeStructuredEvent(.approvalResolved(p), fallbackSessionId: sessionId))
+                }
+            case "git.action.progress":
+                if let p = try? decoder.decode(GitActionProgressStreamEvent.self, from: payloadData) {
+                    return .structured(Self.normalizeStructuredEvent(.gitActionProgress(p), fallbackSessionId: sessionId))
+                }
+            default:
+                break
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func normalizeStructuredEvent(
+        _ event: StructuredStreamEvent,
+        fallbackSessionId: String
+    ) -> StructuredStreamEvent {
+        switch event {
+        case .turnUpsert(let sid, let turn, let ts):
+            return .turnUpsert(sessionId: sid.isEmpty ? fallbackSessionId : sid, turn: turn, ts: ts)
+        case .itemUpsert(let sid, let item, let ts):
+            return .itemUpsert(sessionId: sid.isEmpty ? fallbackSessionId : sid, item: item, ts: ts)
+        case .itemDelta(let sid, let turnId, let itemId, let field, let delta, let ts):
+            return .itemDelta(
+                sessionId: sid.isEmpty ? fallbackSessionId : sid,
+                turnId: turnId,
+                itemId: itemId,
+                field: field,
+                delta: delta,
+                ts: ts
+            )
+        case .approvalRequested(let p):
+            return .approvalRequested(
+                ApprovalRequestedStreamEvent(
+                    sessionId: p.sessionId.isEmpty ? fallbackSessionId : p.sessionId,
+                    turnId: p.turnId,
+                    itemId: p.itemId,
+                    requestId: p.requestId,
+                    kind: p.kind,
+                    prompt: p.prompt,
+                    reason: p.reason,
+                    options: p.options,
+                    questions: p.questions,
+                    ts: p.ts
+                )
+            )
+        case .approvalResolved(let p):
+            return .approvalResolved(
+                ApprovalResolvedStreamEvent(
+                    sessionId: p.sessionId.isEmpty ? fallbackSessionId : p.sessionId,
+                    turnId: p.turnId,
+                    itemId: p.itemId,
+                    requestId: p.requestId,
+                    decision: p.decision,
+                    answers: p.answers,
+                    ts: p.ts
+                )
+            )
+        case .usageUpdated(let sid, let turnId, let usage, let ts):
+            return .usageUpdated(
+                sessionId: sid.isEmpty ? fallbackSessionId : sid,
+                turnId: turnId,
+                tokenUsage: usage,
+                ts: ts
+            )
+        case .gitActionProgress(let p):
+            return .gitActionProgress(
+                GitActionProgressStreamEvent(
+                    sessionId: p.sessionId.isEmpty ? fallbackSessionId : p.sessionId,
+                    action: p.action,
+                    phase: p.phase,
+                    status: p.status,
+                    message: p.message,
+                    ts: p.ts
+                )
+            )
+        }
+    }
+
     public func sessionEnvelopeStream(
         sessionId: String,
         clientId: String? = nil,
@@ -2831,25 +3227,13 @@ public actor DaemonClient {
                     var parser = SSEParser()
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        guard let frame = parser.feedLine(line),
-                              let payloadData = frame.data.data(using: .utf8)
-                        else { continue }
-
-                        if frame.event == "chunk",
-                           let event = try? jsonDecoder.decode(SessionStreamEvent.self, from: payloadData)
-                        {
-                            continuation.yield(.chunk(event))
-                        } else if frame.event == "control.update",
-                                  let rawUpdate = try? jsonDecoder.decode(ControlUpdateEvent.self, from: payloadData)
-                        {
-                            let resolvedSessionId = rawUpdate.sessionId.isEmpty ? sessionId : rawUpdate.sessionId
-                            let normalized = ControlUpdateEvent(
-                                sessionId: resolvedSessionId,
-                                control: rawUpdate.control,
-                                reason: rawUpdate.reason,
-                                ts: rawUpdate.ts
-                            )
-                            continuation.yield(.controlUpdate(normalized))
+                        guard let frame = parser.feedLine(line) else { continue }
+                        if let envelope = Self.decodeSessionStreamEnvelope(
+                            frame: frame,
+                            sessionId: sessionId,
+                            decoder: jsonDecoder
+                        ) {
+                            continuation.yield(envelope)
                         }
                     }
                     continuation.finish()

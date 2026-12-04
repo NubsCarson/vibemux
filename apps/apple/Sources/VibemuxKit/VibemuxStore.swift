@@ -265,10 +265,36 @@ public final class VibemuxStore {
     // Diff & Checkpoints Inspector State
     public var checkpoints: [SessionCheckpointRecord] = []
     public var currentDiff: SessionDiffResult?
+    public var activeDiffScope: GitDiffScope = .unstaged
     public var diffFromTurn: Int?
     public var diffToTurn: Int?
     public var isLoadingDiff = false
     public var diffError: String?
+
+    // T3-Grade Structured Turns, Git Ship & Per-Project Quick Scripts State
+    public var turnsBySessionId: [String: [StructuredTurn]] = [:]
+    public var itemsBySessionId: [String: [StructuredItem]] = [:]
+    public var loadingTurnsSessionIds: Set<String> = []
+    public var gitShipStatusBySessionId: [String: GitShipStatus] = [:]
+    public var gitShipProgressBySessionId: [String: String] = [:]
+    public var gitShipPhasesBySessionId: [String: [GitActionProgressStreamEvent]] = [:]
+    public var isLoadingGitShipStatus = false
+    public var isRunningGitShip = false
+    public var projectScriptsByProjectId: [String: [ProjectScript]] = [:]
+    public var isRunningProjectScriptId: String?
+    public var composerFocusTrigger: Int = 0
+    public var structuredDeltaFlushIntervalNanoseconds: UInt64 = 24_000_000
+
+    private struct PendingStructuredDeltaKey: Hashable {
+        let sessionId: String
+        let turnId: String
+        let itemId: String
+        let field: StructuredDeltaField
+    }
+
+    @ObservationIgnored private var pendingStructuredDeltas: [PendingStructuredDeltaKey: (delta: String, ts: Double)] = [:]
+    @ObservationIgnored private var pendingStructuredDeltaOrder: [PendingStructuredDeltaKey] = []
+    @ObservationIgnored private var structuredDeltaFlushTask: Task<Void, Never>?
 
     // Pairing State
     public var activePairing: PairingCreateResult?
@@ -462,6 +488,10 @@ public final class VibemuxStore {
         chatsRefreshDebounceTask = nil
         discoveredChatDetailTask?.cancel()
         discoveredChatDetailTask = nil
+        structuredDeltaFlushTask?.cancel()
+        structuredDeltaFlushTask = nil
+        pendingStructuredDeltas.removeAll()
+        pendingStructuredDeltaOrder.removeAll()
     }
 
     public func retryConnection() {
@@ -852,6 +882,15 @@ public final class VibemuxStore {
             }
             if showWebPreview {
                 Task { await refreshPreviewUrls(sessionId: sessionId, silent: true) }
+            }
+            if let selected = session(for: sessionId) {
+                if selected.isStructuredMode {
+                    Task { await refreshSessionTurns(sessionId: sessionId, silent: true) }
+                }
+                if !selected.isCoordinator && projectScriptsByProjectId[selected.projectId] == nil {
+                    let projectId = selected.projectId
+                    Task { await refreshProjectScripts(projectId: projectId, silent: true) }
+                }
             }
             syncLiveActivityIfNeeded()
         }
@@ -1368,6 +1407,8 @@ public final class VibemuxStore {
                             self.applyStreamChunk(chunk, sessionId: sessionId)
                         case .controlUpdate(let update):
                             self.applyControlUpdate(update.control, sessionId: update.sessionId)
+                        case .structured(let structuredEvent):
+                            self.applyStructuredEvent(structuredEvent, fallbackSessionId: sessionId)
                         }
                     }
                 } catch {
@@ -1550,6 +1591,9 @@ public final class VibemuxStore {
             }
             if !vaultAttached.isEmpty {
                 clearPendingVaultAttachments(for: sessionId)
+            }
+            if let turn = res.turn {
+                upsertStructuredTurn(turn, sessionId: sessionId)
             }
             if res.queued == true {
                 showBanner(.info, "Queued prompt for next turn")
@@ -1929,7 +1973,14 @@ public final class VibemuxStore {
 
     // MARK: - Diff & Checkpoints
 
+    public func setDiffScope(_ scope: GitDiffScope) {
+        guard activeDiffScope != scope else { return }
+        activeDiffScope = scope
+        Task { await loadDiffAndCheckpoints(scope: scope) }
+    }
+
     public func loadDiffAndCheckpoints(
+        scope: GitDiffScope? = nil,
         fromTurn: Int? = nil,
         toTurn: Int? = nil,
         silent: Bool = false
@@ -1939,13 +1990,21 @@ public final class VibemuxStore {
             isLoadingDiff = true
         }
         diffError = nil
-        let targetFrom = fromTurn ?? diffFromTurn
-        let targetTo = toTurn ?? diffToTurn
+        let targetScope = scope ?? activeDiffScope
+        let targetFrom = targetScope == .turn ? (fromTurn ?? diffFromTurn) : fromTurn
+        let targetTo = targetScope == .turn ? (toTurn ?? diffToTurn) : toTurn
 
         do {
             async let cpsTask = client.listCheckpoints(sessionId: sessionId)
-            async let diffTask = client.getSessionDiff(sessionId: sessionId, fromTurn: targetFrom, toTurn: targetTo)
+            async let diffTask = client.fetchSessionDiff(
+                sessionId: sessionId,
+                scope: targetScope,
+                from: targetFrom,
+                to: targetTo
+            )
+            async let gitStatusTask = refreshGitShipStatus(sessionId: sessionId, silent: true)
             let (cps, diff) = try await (cpsTask, diffTask)
+            _ = await gitStatusTask
             self.checkpoints = cps
             self.currentDiff = diff
         } catch {
@@ -1954,15 +2013,34 @@ public final class VibemuxStore {
         isLoadingDiff = false
     }
 
-    public func rollbackSelectedSession(to turn: Int) async -> Bool {
+    public func rollbackSelectedSession(to turn: Int, rollbackConversation: Bool? = nil) async -> Bool {
         guard let sessionId = selectedSessionId else { return false }
+        return await rollbackSession(sessionId: sessionId, to: turn, rollbackConversation: rollbackConversation)
+    }
+
+    @discardableResult
+    public func rollbackSession(
+        sessionId: String,
+        to turn: Int,
+        rollbackConversation: Bool? = nil
+    ) async -> Bool {
         diffError = nil
         do {
-            let res = try await client.rollbackSession(sessionId: sessionId, turn: turn)
-            showBanner(.success, "Rolled back to turn \(res.rolledBackToTurn)")
+            let res = try await client.rollbackSession(
+                sessionId: sessionId,
+                turn: turn,
+                rollbackConversation: rollbackConversation
+            )
+            let suffix = res.conversationRolledBack == true ? " & conversation" : ""
+            showBanner(.success, "Rolled back worktree\(suffix) to turn \(res.rolledBackToTurn)")
             diffFromTurn = nil
             diffToTurn = nil
-            await loadDiffAndCheckpoints()
+            if session(for: sessionId)?.isStructuredMode == true {
+                await refreshSessionTurns(sessionId: sessionId, silent: true)
+            }
+            if selectedSessionId == sessionId {
+                await loadDiffAndCheckpoints(silent: true)
+            }
             await refreshSnapshot()
             return true
         } catch {
@@ -2065,7 +2143,14 @@ public final class VibemuxStore {
                 controlHeartbeatTasks.removeValue(forKey: sid)?.cancel()
                 resizeDebounceTasks.removeValue(forKey: sid)?.cancel()
                 rawInputTasks.removeValue(forKey: sid)?.cancel()
+                turnsBySessionId.removeValue(forKey: sid)
+                itemsBySessionId.removeValue(forKey: sid)
+                loadingTurnsSessionIds.remove(sid)
+                gitShipStatusBySessionId.removeValue(forKey: sid)
+                gitShipProgressBySessionId.removeValue(forKey: sid)
+                gitShipPhasesBySessionId.removeValue(forKey: sid)
             }
+            projectScriptsByProjectId.removeValue(forKey: project.id)
             automationsByProject.removeValue(forKey: project.id)
             if selectedAutomationsProjectId == project.id {
                 selectedAutomationsProjectId = nil
@@ -3896,6 +3981,662 @@ public final class VibemuxStore {
             return res
         } catch {
             automationRunNowTracker.finish(projectId: projectId, triggerId: id, succeeded: false)
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: - T3-Grade Structured Turns, Plan Mode, Provider Hot-Swap, Git Ship & Project Scripts
+
+    public func turns(for sessionId: String) -> [StructuredTurn] {
+        turnsBySessionId[sessionId] ?? []
+    }
+
+    public func items(for sessionId: String) -> [StructuredItem] {
+        itemsBySessionId[sessionId] ?? []
+    }
+
+    public func isStructuredTurnRunning(for sessionId: String) -> Bool {
+        if let latest = turnsBySessionId[sessionId]?.last, latest.status.isActive {
+            return true
+        }
+        if let sess = session(for: sessionId), sess.isStructuredMode {
+            let st = effectiveStatus(for: sess)
+            return st == .working || st == .blocked
+        }
+        return false
+    }
+
+    public func gitShipStatus(for sessionId: String) -> GitShipStatus? {
+        gitShipStatusBySessionId[sessionId]
+    }
+
+    public func projectScripts(for projectId: String) -> [ProjectScript] {
+        projectScriptsByProjectId[projectId] ?? []
+    }
+
+    public func requestComposerFocus() {
+        composerFocusTrigger &+= 1
+    }
+
+    public func applyStructuredEvent(_ event: StructuredStreamEvent, fallbackSessionId: String) {
+        switch event {
+        case .turnUpsert(let sid, let turn, _):
+            let resolvedSid = sid.isEmpty ? fallbackSessionId : sid
+            flushPendingStructuredDeltas()
+            upsertStructuredTurn(turn, sessionId: resolvedSid)
+            switch turn.status {
+            case .running:
+                liveStatuses[resolvedSid] = .working
+                liveOscStates[resolvedSid] = .working
+            case .waiting:
+                liveStatuses[resolvedSid] = .blocked
+                liveOscStates[resolvedSid] = .blocked
+            case .completed:
+                liveStatuses[resolvedSid] = .done
+                liveOscStates[resolvedSid] = .done
+            case .interrupted, .failed, .rolledBack:
+                liveStatuses[resolvedSid] = .idle
+                liveOscStates[resolvedSid] = .idle
+            }
+
+        case .itemUpsert(let sid, let item, _):
+            let resolvedSid = sid.isEmpty ? fallbackSessionId : sid
+            flushPendingStructuredDeltas()
+            upsertStructuredItem(item, sessionId: resolvedSid)
+
+        case .itemDelta(let sid, let turnId, let itemId, let field, let delta, let ts):
+            let resolvedSid = sid.isEmpty ? fallbackSessionId : sid
+            guard !delta.isEmpty else { return }
+            let key = PendingStructuredDeltaKey(
+                sessionId: resolvedSid,
+                turnId: turnId,
+                itemId: itemId,
+                field: field
+            )
+            if var existing = pendingStructuredDeltas[key] {
+                existing.delta += delta
+                existing.ts = max(existing.ts, ts)
+                pendingStructuredDeltas[key] = existing
+            } else {
+                pendingStructuredDeltas[key] = (delta: delta, ts: ts)
+                pendingStructuredDeltaOrder.append(key)
+            }
+            scheduleStructuredDeltaFlush()
+
+        case .approvalRequested(let payload):
+            let resolvedSid = payload.sessionId.isEmpty ? fallbackSessionId : payload.sessionId
+            flushPendingStructuredDeltas()
+            liveStatuses[resolvedSid] = .blocked
+            liveOscStates[resolvedSid] = .blocked
+            liveOscMessages[resolvedSid] = payload.prompt
+            ensureApprovalItemPresent(payload: payload, sessionId: resolvedSid)
+            let projName = session(for: resolvedSid).map { displayTitle(for: $0) } ?? resolvedSid
+            VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                sessionId: resolvedSid,
+                sessionTitle: projName,
+                oscMessage: payload.prompt
+            )
+
+        case .approvalResolved(let payload):
+            let resolvedSid = payload.sessionId.isEmpty ? fallbackSessionId : payload.sessionId
+            flushPendingStructuredDeltas()
+            var list = itemsBySessionId[resolvedSid] ?? []
+            if let idx = list.firstIndex(where: { $0.id == payload.itemId })
+                ?? list.firstIndex(where: { item in
+                    switch item.kind {
+                    case .approvalRequest(let reqId, _, _, _, _, _, _, _):
+                        return reqId == payload.requestId
+                    case .userInputRequest(let reqId, _, _):
+                        return reqId == payload.requestId
+                    default:
+                        return false
+                    }
+                })
+            {
+                list[idx] = list[idx].applyingApprovalResolution(
+                    decision: payload.decision,
+                    answers: payload.answers,
+                    updatedAt: payload.ts
+                )
+                itemsBySessionId[resolvedSid] = list
+            }
+            VibemuxNotificationManager.shared.clearBlockedState(for: resolvedSid)
+
+        case .usageUpdated(let sid, let turnId, let usage, _):
+            let resolvedSid = sid.isEmpty ? fallbackSessionId : sid
+            var list = turnsBySessionId[resolvedSid] ?? []
+            if let idx = list.firstIndex(where: { $0.id == turnId }) {
+                list[idx] = list[idx].withTokenUsage(usage)
+                turnsBySessionId[resolvedSid] = list
+            }
+
+        case .gitActionProgress(let payload):
+            let resolvedSid = payload.sessionId.isEmpty ? fallbackSessionId : payload.sessionId
+            gitShipProgressBySessionId[resolvedSid] = payload.message
+            var phases = gitShipPhasesBySessionId[resolvedSid] ?? []
+            if let existingIdx = phases.lastIndex(where: { $0.phase == payload.phase && $0.action == payload.action }) {
+                phases[existingIdx] = payload
+            } else {
+                phases.append(payload)
+            }
+            gitShipPhasesBySessionId[resolvedSid] = phases
+        }
+    }
+
+    public func flushPendingStructuredDeltas() {
+        structuredDeltaFlushTask?.cancel()
+        structuredDeltaFlushTask = nil
+        guard !pendingStructuredDeltaOrder.isEmpty else { return }
+
+        let order = pendingStructuredDeltaOrder
+        let batch = pendingStructuredDeltas
+        pendingStructuredDeltaOrder.removeAll(keepingCapacity: true)
+        pendingStructuredDeltas.removeAll(keepingCapacity: true)
+
+        var touchedSessions: Set<String> = []
+        var workingLists: [String: [StructuredItem]] = [:]
+
+        for key in order {
+            guard let entry = batch[key], !entry.delta.isEmpty else { continue }
+            var list = workingLists[key.sessionId] ?? itemsBySessionId[key.sessionId] ?? []
+            if let idx = list.firstIndex(where: { $0.id == key.itemId }) {
+                list[idx] = list[idx].applyingDelta(
+                    field: key.field,
+                    delta: entry.delta,
+                    updatedAt: entry.ts
+                )
+            } else {
+                let nextOrdinal = (list.filter { $0.turnId == key.turnId }.map(\.ordinal).max() ?? 0) + 1
+                let kind: StructuredItem.Kind = switch key.field {
+                case .text:
+                    .assistantMessage(text: entry.delta, phase: nil, streaming: true)
+                case .output:
+                    .commandExecution(command: "", output: entry.delta, exitCode: nil, truncated: nil)
+                case .markdown:
+                    .proposedPlan(planId: key.itemId, markdown: entry.delta, streaming: true, planStatus: .active)
+                }
+                let created = StructuredItem(
+                    id: key.itemId,
+                    sessionId: key.sessionId,
+                    turnId: key.turnId,
+                    ordinal: nextOrdinal,
+                    status: .running,
+                    title: nil,
+                    createdAt: entry.ts,
+                    updatedAt: entry.ts,
+                    kind: kind
+                )
+                list.append(created)
+            }
+            workingLists[key.sessionId] = list
+            touchedSessions.insert(key.sessionId)
+        }
+
+        for sid in touchedSessions {
+            if let updated = workingLists[sid] {
+                itemsBySessionId[sid] = updated
+            }
+        }
+    }
+
+    private func scheduleStructuredDeltaFlush() {
+        guard structuredDeltaFlushTask == nil else { return }
+        let interval = structuredDeltaFlushIntervalNanoseconds
+        structuredDeltaFlushTask = Task { @MainActor [weak self] in
+            if interval > 0 {
+                try? await Task.sleep(nanoseconds: interval)
+            }
+            guard !Task.isCancelled else { return }
+            self?.flushPendingStructuredDeltas()
+        }
+    }
+
+    private func upsertStructuredTurn(_ turn: StructuredTurn, sessionId: String) {
+        var list = turnsBySessionId[sessionId] ?? []
+        if let idx = list.firstIndex(where: { $0.id == turn.id }) {
+            list[idx] = turn
+        } else {
+            list.append(turn)
+        }
+        list.sort { lhs, rhs in
+            if lhs.ordinal != rhs.ordinal { return lhs.ordinal < rhs.ordinal }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.id < rhs.id
+        }
+        turnsBySessionId[sessionId] = list
+    }
+
+    private func upsertStructuredItem(_ item: StructuredItem, sessionId: String) {
+        var list = itemsBySessionId[sessionId] ?? []
+        if let idx = list.firstIndex(where: { $0.id == item.id }) {
+            list[idx] = item
+        } else {
+            list.append(item)
+        }
+        list.sort { lhs, rhs in
+            if lhs.turnId == rhs.turnId && lhs.ordinal != rhs.ordinal {
+                return lhs.ordinal < rhs.ordinal
+            }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            if lhs.ordinal != rhs.ordinal { return lhs.ordinal < rhs.ordinal }
+            return lhs.id < rhs.id
+        }
+        itemsBySessionId[sessionId] = list
+    }
+
+    private func ensureApprovalItemPresent(payload: ApprovalRequestedStreamEvent, sessionId: String) {
+        let existing = itemsBySessionId[sessionId] ?? []
+        if existing.contains(where: { $0.id == payload.itemId }) {
+            return
+        }
+        let nextOrdinal = (existing.filter { $0.turnId == payload.turnId }.map(\.ordinal).max() ?? 0) + 1
+        let kind: StructuredItem.Kind
+        if payload.kind == .userInput || (payload.questions?.isEmpty == false) {
+            kind = .userInputRequest(
+                requestId: payload.requestId,
+                questions: payload.questions ?? [],
+                answers: nil
+            )
+        } else {
+            let defaultOptions = payload.options ?? [
+                StructuredApprovalOption(id: "accept", label: "Accept", decision: .accept),
+                StructuredApprovalOption(id: "acceptForSession", label: "Allow for Session", decision: .acceptForSession),
+                StructuredApprovalOption(id: "decline", label: "Decline", decision: .decline),
+            ]
+            kind = .approvalRequest(
+                requestId: payload.requestId,
+                approvalKind: payload.kind,
+                prompt: payload.prompt,
+                reason: payload.reason,
+                command: nil,
+                path: nil,
+                options: defaultOptions,
+                decision: nil
+            )
+        }
+        let synthetic = StructuredItem(
+            id: payload.itemId,
+            sessionId: sessionId,
+            turnId: payload.turnId,
+            ordinal: nextOrdinal,
+            status: .waiting,
+            title: nil,
+            createdAt: payload.ts,
+            updatedAt: payload.ts,
+            kind: kind
+        )
+        upsertStructuredItem(synthetic, sessionId: sessionId)
+    }
+
+    @discardableResult
+    public func refreshSessionTurns(
+        sessionId explicitSessionId: String? = nil,
+        limit: Int = 50,
+        silent: Bool = false
+    ) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        if !silent {
+            loadingTurnsSessionIds.insert(sessionId)
+        }
+        defer { loadingTurnsSessionIds.remove(sessionId) }
+        do {
+            let res = try await client.fetchSessionTurns(sessionId: sessionId, limit: limit)
+            flushPendingStructuredDeltas()
+            turnsBySessionId[sessionId] = res.turns.sorted { lhs, rhs in
+                if lhs.ordinal != rhs.ordinal { return lhs.ordinal < rhs.ordinal }
+                return lhs.startedAt < rhs.startedAt
+            }
+            itemsBySessionId[sessionId] = res.items.sorted { lhs, rhs in
+                if lhs.turnId == rhs.turnId && lhs.ordinal != rhs.ordinal {
+                    return lhs.ordinal < rhs.ordinal
+                }
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.ordinal < rhs.ordinal
+            }
+            return true
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public func interruptSession(sessionId explicitSessionId: String? = nil) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        do {
+            let res = try await client.interruptSession(sessionId: sessionId)
+            if res.interrupted {
+                showBanner(.info, "Interrupted active turn")
+            }
+            await refreshSessionTurns(sessionId: sessionId, silent: true)
+            await refreshSnapshot()
+            return res.interrupted
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func resolveApproval(
+        sessionId: String,
+        requestId: String,
+        decision: StructuredApprovalDecision? = nil,
+        feedback: String? = nil,
+        answers: [String: [String]]? = nil
+    ) async -> Bool {
+        do {
+            _ = try await client.resolveSessionApproval(
+                sessionId: sessionId,
+                requestId: requestId,
+                decision: decision,
+                feedback: feedback,
+                answers: answers
+            )
+            // Optimistically mark item resolved while SSE settles
+            var list = itemsBySessionId[sessionId] ?? []
+            if let idx = list.firstIndex(where: { item in
+                switch item.kind {
+                case .approvalRequest(let reqId, _, _, _, _, _, _, _):
+                    return reqId == requestId
+                case .userInputRequest(let reqId, _, _):
+                    return reqId == requestId
+                default:
+                    return false
+                }
+            }) {
+                list[idx] = list[idx].applyingApprovalResolution(
+                    decision: decision,
+                    answers: answers,
+                    updatedAt: Date().timeIntervalSince1970 * 1000
+                )
+                itemsBySessionId[sessionId] = list
+            }
+            VibemuxNotificationManager.shared.clearBlockedState(for: sessionId)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setSessionInteractionMode(
+        sessionId explicitSessionId: String? = nil,
+        mode: InteractionMode
+    ) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        do {
+            _ = try await client.updateSessionSettings(sessionId: sessionId, interactionMode: mode)
+            await refreshSnapshot()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setSessionRunnerMode(
+        sessionId explicitSessionId: String? = nil,
+        mode: RunnerMode
+    ) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        do {
+            _ = try await client.updateSessionSettings(sessionId: sessionId, runnerMode: mode)
+            await refreshSnapshot()
+            if mode == .structured {
+                await refreshSessionTurns(sessionId: sessionId, silent: true)
+            }
+            showBanner(.success, "Switched session to \(mode.displayName) mode")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setSessionReasoningEffort(
+        sessionId explicitSessionId: String? = nil,
+        effort: ReasoningEffort?
+    ) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        do {
+            _ = try await client.updateSessionSettings(
+                sessionId: sessionId,
+                reasoningEffort: effort,
+                clearReasoningEffort: effort == nil
+            )
+            await refreshSnapshot()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setSessionModelId(
+        sessionId explicitSessionId: String? = nil,
+        modelId: String?
+    ) async -> Bool {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return false }
+        let trimmedModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
+        do {
+            _ = try await client.updateSessionSettings(
+                sessionId: sessionId,
+                modelId: cleaned,
+                clearModelId: cleaned == nil
+            )
+            await refreshSnapshot()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func switchSessionProvider(
+        sessionId explicitSessionId: String? = nil,
+        harness: HarnessId,
+        modelId: String? = nil,
+        reasoningEffort: ReasoningEffort? = nil,
+        accountId: String? = nil
+    ) async -> SessionSwitchProviderResponse? {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return nil }
+        do {
+            let res = try await client.switchSessionProvider(
+                sessionId: sessionId,
+                harness: harness,
+                modelId: modelId,
+                reasoningEffort: reasoningEffort,
+                accountId: accountId
+            )
+            upsertStructuredItem(res.handoffItem, sessionId: sessionId)
+            showBanner(.success, "Switched to \(harness.displayName) · Context handed off")
+            await refreshSnapshot()
+            await refreshSessionTurns(sessionId: sessionId, silent: true)
+            return res
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func implementPlan(
+        sessionId: String,
+        planId: String,
+        target: PlanImplementTarget = .sameSession
+    ) async -> SessionImplementPlanResponse? {
+        do {
+            let res = try await client.implementSessionPlan(
+                sessionId: sessionId,
+                planId: planId,
+                target: target
+            )
+            upsertStructuredItem(res.planItem, sessionId: sessionId)
+            if let newTurn = res.sendResult.turn {
+                upsertStructuredTurn(newTurn, sessionId: res.session.id)
+            }
+            await refreshSnapshot()
+            if target == .newSession && res.session.id != sessionId {
+                selectSession(res.session.id)
+                await refreshSessionTurns(sessionId: res.session.id, silent: true)
+                showBanner(.success, "Implementing plan in new thread")
+            } else {
+                await refreshSessionTurns(sessionId: sessionId, silent: true)
+                showBanner(.success, "Implementing plan")
+            }
+            return res
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func refreshGitShipStatus(
+        sessionId explicitSessionId: String? = nil,
+        silent: Bool = false
+    ) async -> GitShipStatus? {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return nil }
+        if !silent {
+            isLoadingGitShipStatus = true
+        }
+        defer {
+            if !silent {
+                isLoadingGitShipStatus = false
+            }
+        }
+        do {
+            let status = try await client.fetchGitShipStatus(sessionId: sessionId)
+            gitShipStatusBySessionId[sessionId] = status
+            return status
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    public func generateGitMessage(
+        sessionId explicitSessionId: String? = nil,
+        kind: GitGeneratedMessageKind
+    ) async -> GitGeneratedMessageResponse? {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return nil }
+        do {
+            return try await client.generateGitShipMessage(sessionId: sessionId, kind: kind)
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func runGitShip(
+        sessionId explicitSessionId: String? = nil,
+        input: GitShipActionInput
+    ) async -> GitShipActionResult? {
+        guard let sessionId = explicitSessionId ?? selectedSessionId else { return nil }
+        isRunningGitShip = true
+        gitShipProgressBySessionId[sessionId] = "Starting \(input.action.displayTitle)…"
+        gitShipPhasesBySessionId[sessionId] = []
+        defer { isRunningGitShip = false }
+        do {
+            let result = try await client.runGitShip(sessionId: sessionId, input: input)
+            if let pr = result.pr {
+                showBanner(.success, "PR #\(pr.number) ready on \(result.branch)")
+            } else if result.pushed == true {
+                showBanner(.success, "Pushed \(result.branch)")
+            } else if result.pulled == true {
+                showBanner(.success, "Pulled \(result.branch)")
+            } else if let sha = result.commitSha, !sha.isEmpty {
+                showBanner(.success, "Committed \(String(sha.prefix(7))) on \(result.branch)")
+            } else {
+                showBanner(.success, "\(input.action.displayTitle) completed")
+            }
+            _ = await refreshGitShipStatus(sessionId: sessionId, silent: true)
+            if selectedSessionId == sessionId {
+                await loadDiffAndCheckpoints(silent: true)
+            }
+            await refreshSnapshot()
+            return result
+        } catch {
+            gitShipProgressBySessionId[sessionId] = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func refreshProjectScripts(
+        projectId: String,
+        silent: Bool = false
+    ) async -> [ProjectScript] {
+        do {
+            let scripts = try await client.fetchProjectScripts(projectId: projectId)
+            projectScriptsByProjectId[projectId] = scripts
+            return scripts
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return projectScriptsByProjectId[projectId] ?? []
+        }
+    }
+
+    @discardableResult
+    public func saveProjectScripts(
+        projectId: String,
+        scripts: [ProjectScript]
+    ) async -> Bool {
+        do {
+            let saved = try await client.saveProjectScripts(projectId: projectId, scripts: scripts)
+            projectScriptsByProjectId[projectId] = saved
+            showBanner(.success, "Saved \(saved.count) project script\(saved.count == 1 ? "" : "s")")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func runProjectScript(
+        projectId: String,
+        scriptId: String,
+        sessionId: String? = nil
+    ) async -> ProjectScriptRunResponse? {
+        isRunningProjectScriptId = scriptId
+        defer {
+            if isRunningProjectScriptId == scriptId {
+                isRunningProjectScriptId = nil
+            }
+        }
+        do {
+            let res = try await client.runProjectScript(
+                projectId: projectId,
+                scriptId: scriptId,
+                sessionId: sessionId
+            )
+            showBanner(.success, "Running \(res.script.name)")
+            if let previewUrl = res.previewUrl,
+               !previewUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               res.script.autoOpenPreview == true
+            {
+                openWebPreview(url: previewUrl, title: res.script.name)
+            }
+            await refreshSnapshot()
+            return res
+        } catch {
             showBanner(.error, error.localizedDescription)
             return nil
         }

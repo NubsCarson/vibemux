@@ -7,7 +7,34 @@ import {
   normalizePermissionMode,
   normalizeProviderId,
 } from "@vibemux/core";
+import {
+  type GitDiffScope,
+  type GitGenerateMessageResult,
+  type GitShipActionResult,
+  type GitShipRequest,
+  type GitShipStatus,
+  type HandoffItem,
+  type InteractionMode,
+  type ProjectScript,
+  type ProposedPlanItem,
+  type ReasoningEffort,
+  type RunnerMode,
+  type SessionApprovalResolveRequest,
+  type SessionSettingsPatch,
+  type SessionStructuredStreamEvent,
+  type SessionSwitchProviderHandoffMeta,
+  type SessionSwitchProviderRequest,
+  type SessionTurnsResponse,
+  parseGitDiffScope,
+  parseGitShipActionResult,
+  parseInteractionMode,
+  parseProjectScript,
+  parseReasoningEffort,
+  parseRunnerMode,
+  parseStructuredItem,
+} from "./structuredTypes.ts";
 
+export * from "./structuredTypes.ts";
 export { normalizePermissionMode, type PermissionMode, type SendMode };
 export type WorktreeStatus = Worktree.WorktreeStatus;
 export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
@@ -234,6 +261,7 @@ export interface DiffFileStat {
 
 export interface SessionDiffResult {
   readonly sessionId: string;
+  readonly scope?: GitDiffScope;
   readonly fromTurn: number | null;
   readonly toTurn: number | null;
   readonly files: readonly DiffFileStat[];
@@ -337,6 +365,11 @@ export interface SessionRecord {
   readonly lineCount: number;
   readonly recentOutput: string;
   readonly queuedPrompts?: readonly QueuedPromptRecord[];
+  readonly runnerMode?: RunnerMode;
+  readonly interactionMode?: InteractionMode;
+  readonly modelId?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly nativeThreadId?: string;
 }
 
 export interface AccountRecord {
@@ -848,6 +881,102 @@ export interface ModelConnectionChoice {
   readonly modelId: string;
 }
 
+export type SessionInterruptOutcome =
+  | { readonly ok: true; readonly sessionId: string; readonly interrupted: boolean }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionApprovalResolveOutcome =
+  | { readonly ok: true; readonly sessionId: string; readonly requestId: string; readonly resolved: boolean }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionSettingsUpdateOutcome =
+  | { readonly ok: true; readonly session: SessionRecord }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionSwitchProviderOutcome =
+  | {
+      readonly ok: true;
+      readonly session: SessionRecord;
+      readonly handoffItem?: HandoffItem;
+      readonly handoff?: SessionSwitchProviderHandoffMeta;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionImplementPlanOutcome =
+  | {
+      readonly ok: true;
+      readonly target: "same_session" | "new_session";
+      readonly session: SessionRecord;
+      readonly planItem?: ProposedPlanItem;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionGitGenerateMessageOutcome =
+  | { readonly ok: true; readonly data: GitGenerateMessageResult }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type SessionGitShipOutcome =
+  | { readonly ok: true; readonly sessionId: string; readonly result: GitShipActionResult }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
+export type RunProjectScriptOutcome =
+  | {
+      readonly ok: true;
+      readonly projectId: string;
+      readonly session: SessionRecord;
+      readonly script: ProjectScript;
+      readonly previewUrl: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly status?: number;
+      readonly offline?: boolean;
+    };
+
 export interface ControlPlaneTransport {
   readonly fetchModelConnections?: () => Promise<readonly ModelConnectionChoice[] | null>;
   readonly fetchSnapshot: () => Promise<ControlPlaneSnapshot>;
@@ -855,7 +984,54 @@ export interface ControlPlaneTransport {
   readonly deleteAction?: (path: string) => Promise<ActionResult>;
   readonly searchArchive: (query: string) => Promise<readonly SearchHit[]>;
   readonly fetchCheckpoints?: (sessionId: string) => Promise<readonly SessionCheckpointRecord[]>;
-  readonly fetchDiff?: (sessionId: string, fromTurn?: number, toTurn?: number) => Promise<SessionDiffResult | null>;
+  readonly fetchDiff?: (
+    sessionId: string,
+    fromTurn?: number,
+    toTurn?: number,
+    scope?: GitDiffScope,
+  ) => Promise<SessionDiffResult | null>;
+  readonly fetchSessionTurns?: (
+    sessionId: string,
+    limit?: number,
+  ) => Promise<SessionTurnsResponse | null>;
+  readonly interruptSession?: (sessionId: string) => Promise<SessionInterruptOutcome>;
+  readonly resolveSessionApproval?: (
+    sessionId: string,
+    requestId: string,
+    request: SessionApprovalResolveRequest,
+  ) => Promise<SessionApprovalResolveOutcome>;
+  readonly updateSessionSettings?: (
+    sessionId: string,
+    patch: SessionSettingsPatch,
+  ) => Promise<SessionSettingsUpdateOutcome>;
+  readonly switchSessionProvider?: (
+    sessionId: string,
+    request: SessionSwitchProviderRequest,
+  ) => Promise<SessionSwitchProviderOutcome>;
+  readonly implementSessionPlan?: (
+    sessionId: string,
+    planId: string,
+    target?: "same_session" | "new_session",
+  ) => Promise<SessionImplementPlanOutcome>;
+  readonly fetchGitShipStatus?: (sessionId: string) => Promise<GitShipStatus | null>;
+  readonly generateGitShipMessage?: (
+    sessionId: string,
+    kind?: "commit" | "pr",
+  ) => Promise<SessionGitGenerateMessageOutcome>;
+  readonly runGitShip?: (
+    sessionId: string,
+    request: GitShipRequest,
+  ) => Promise<SessionGitShipOutcome>;
+  readonly fetchProjectScripts?: (projectId: string) => Promise<readonly ProjectScript[]>;
+  readonly saveProjectScripts?: (
+    projectId: string,
+    scripts: readonly ProjectScript[],
+  ) => Promise<readonly ProjectScript[] | null>;
+  readonly runProjectScript?: (
+    projectId: string,
+    scriptId: string,
+    sessionId?: string,
+  ) => Promise<RunProjectScriptOutcome>;
   readonly createPairing?: (baseUrl?: string) => Promise<PairingCreateOutcome>;
   readonly redeemPairing?: (code: string) => Promise<PairingRedeemOutcome>;
   readonly fetchVoiceHealth?: () => Promise<VoiceHealthResponse>;
@@ -946,6 +1122,7 @@ export interface ControlPlaneTransport {
     sessionId: string,
     onChunk: (chunk: StreamChunkEvent) => void,
     onError?: (status?: number) => void,
+    onStructuredEvent?: (event: SessionStructuredStreamEvent) => void,
   ) => () => void;
 }
 
@@ -1147,6 +1324,11 @@ function parseProject(raw: Record<string, unknown>): ProjectRecord {
 
 function parseSession(raw: Record<string, unknown>): SessionRecord {
   const id = readString(raw, "id");
+  const runnerMode = parseRunnerMode(raw.runnerMode);
+  const interactionMode = parseInteractionMode(raw.interactionMode);
+  const modelId = readString(raw, "modelId").trim();
+  const reasoningEffort = parseReasoningEffort(raw.reasoningEffort);
+  const nativeThreadId = readString(raw, "nativeThreadId").trim();
   return {
     id,
     projectId: readString(raw, "projectId"),
@@ -1168,6 +1350,11 @@ function parseSession(raw: Record<string, unknown>): SessionRecord {
     lineCount: readNumber(raw, "lineCount"),
     recentOutput: readString(raw, "recentOutput"),
     queuedPrompts: parseArray(raw.queuedPrompts, parseQueuedPrompt),
+    ...(runnerMode ? { runnerMode } : {}),
+    ...(interactionMode ? { interactionMode } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(nativeThreadId ? { nativeThreadId } : {}),
   };
 }
 
@@ -1344,6 +1531,7 @@ export function parseCheckpoints(input: unknown): readonly SessionCheckpointReco
 
 export function parseSessionDiff(input: unknown): SessionDiffResult | null {
   if (!isRecord(input) || readBoolean(input, "offline")) return null;
+  const scope = parseGitDiffScope(input.scope);
   const files = parseArray(input.files, (raw) => ({
     path: readString(raw, "path"),
     additions: readNumber(raw, "additions"),
@@ -1351,6 +1539,7 @@ export function parseSessionDiff(input: unknown): SessionDiffResult | null {
   }));
   return {
     sessionId: readString(input, "sessionId"),
+    ...(scope ? { scope } : {}),
     fromTurn: readNullableNumber(input, "fromTurn"),
     toTurn: readNullableNumber(input, "toTurn"),
     files,
@@ -3161,4 +3350,203 @@ export function stripVaultMentionTrigger(text: string, trigger: VaultMentionTrig
   const after = text.slice(trigger.tokenEnd).trimStart();
   if (before && after) return `${before} ${after}`;
   return before || after;
+}
+
+function buildOutcomeFailure(
+  action: ActionResult,
+  fallback: string,
+): {
+  readonly ok: false;
+  readonly error: string;
+  readonly code?: string;
+  readonly status?: number;
+  readonly offline?: boolean;
+} {
+  return {
+    ok: false,
+    ...(action.offline ? { offline: true } : {}),
+    ...(action.status !== undefined ? { status: action.status } : {}),
+    ...(action.code ? { code: action.code } : {}),
+    error: action.error ?? fallback,
+  };
+}
+
+export function parseSessionInterruptOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionInterruptOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected interrupt response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to interrupt session");
+  return {
+    ok: true,
+    sessionId: readString(input, "sessionId"),
+    interrupted: readBoolean(input, "interrupted", true),
+  };
+}
+
+export function parseSessionApprovalResolveOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionApprovalResolveOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected approval response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to resolve approval");
+  return {
+    ok: true,
+    sessionId: readString(input, "sessionId"),
+    requestId: readString(input, "requestId"),
+    resolved: readBoolean(input, "resolved", true),
+  };
+}
+
+export function parseSessionSettingsUpdateOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionSettingsUpdateOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected settings response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to update session settings");
+  if (!isRecord(input.session)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Settings response missing session" };
+  }
+  return { ok: true, session: parseSession(input.session) };
+}
+
+export function parseSessionSwitchProviderOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionSwitchProviderOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected provider switch response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to switch session provider");
+  if (!isRecord(input.session)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Provider switch response missing session" };
+  }
+  const parsedItem = parseStructuredItem(input.handoffItem);
+  const handoffItem = parsedItem?.type === "handoff" ? parsedItem : undefined;
+  const rawHandoff = isRecord(input.handoff) ? input.handoff : null;
+  const handoff: SessionSwitchProviderHandoffMeta | undefined = rawHandoff
+    ? {
+        summaryMarkdown: readString(rawHandoff, "summaryMarkdown"),
+        includedTurns: Array.isArray(rawHandoff.includedTurns)
+          ? rawHandoff.includedTurns.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+          : [],
+        truncated: readBoolean(rawHandoff, "truncated"),
+        byteLength: readNumber(rawHandoff, "byteLength"),
+        omittedItemCount: readNumber(rawHandoff, "omittedItemCount"),
+      }
+    : undefined;
+  return {
+    ok: true,
+    session: parseSession(input.session),
+    ...(handoffItem ? { handoffItem } : {}),
+    ...(handoff ? { handoff } : {}),
+  };
+}
+
+export function parseSessionImplementPlanOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionImplementPlanOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected implement plan response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to implement proposed plan");
+  if (!isRecord(input.session)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Implement plan response missing session" };
+  }
+  const target = input.target === "new_session" ? "new_session" : "same_session";
+  const parsedItem = parseStructuredItem(input.planItem);
+  const planItem = parsedItem?.type === "proposed_plan" ? parsedItem : undefined;
+  return {
+    ok: true,
+    target,
+    session: parseSession(input.session),
+    ...(planItem ? { planItem } : {}),
+  };
+}
+
+export function parseGitGenerateMessageOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionGitGenerateMessageOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected message generator response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to generate git message");
+  return {
+    ok: true,
+    data: {
+      sessionId: readString(input, "sessionId"),
+      kind: input.kind === "pr" ? "pr" : "commit",
+      title: readString(input, "title"),
+      body: readString(input, "body"),
+      message: readString(input, "message"),
+    },
+  };
+}
+
+export function parseGitShipOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): SessionGitShipOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected git ship response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Git ship action failed");
+  const result = parseGitShipActionResult(input.result);
+  if (!result) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Git ship response missing result" };
+  }
+  return {
+    ok: true,
+    sessionId: readString(input, "sessionId"),
+    result,
+  };
+}
+
+export function parseRunProjectScriptOutcome(
+  input: unknown,
+  httpOk: boolean,
+  status?: number,
+): RunProjectScriptOutcome {
+  if (!isRecord(input)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Unexpected script run response" };
+  }
+  const action = parseActionResult(input, httpOk, status);
+  if (!action.ok) return buildOutcomeFailure(action, "Failed to run project script");
+  if (!isRecord(input.session)) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Script run response missing session" };
+  }
+  const script = parseProjectScript(input.script);
+  if (!script) {
+    return { ok: false, ...(status !== undefined ? { status } : {}), error: "Script run response missing script" };
+  }
+  const previewUrl = readNullableString(input, "previewUrl");
+  return {
+    ok: true,
+    projectId: readString(input, "projectId"),
+    session: parseSession(input.session),
+    script,
+    previewUrl,
+  };
 }

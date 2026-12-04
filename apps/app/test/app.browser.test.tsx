@@ -21,10 +21,20 @@ import {
   type DiscoveredChatFilter,
   type DiscoveredChatMessage,
   type DiscoveredChatSummary,
+  type GitDiffScope,
+  type GitShipRequest,
+  type GitShipStatus,
   type NodeBootstrapKind,
   type PairPeerRequest,
+  type ProjectScript,
   type SafetyPosture,
+  type SessionApprovalResolveRequest,
+  type SessionSettingsPatch,
+  type SessionStructuredStreamEvent,
+  type SessionSwitchProviderRequest,
   type StreamChunkEvent,
+  type StructuredItem,
+  type StructuredTurn,
   VIBE_COORDINATOR_SESSION_ID,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
@@ -2839,6 +2849,534 @@ it("renders composer image thumbnails, inline embedded media with lightbox, and 
   expect(sentText).toContain("[Attached image: /tmp/vibemux/attachments/vibemux/att-up-1-thumb.png]");
   expect(sentText).toContain("[Attached video: /tmp/vibemux/attachments/vibemux/att-up-2-clip.mp4]");
   expect(sentText).toContain("[Vault: Architecture Guidelines (Notes)]");
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("renders StructuredTimeline, Plan Mode Implement Plan/Revise, approvals, provider hot-swap, and per-turn Revert", async () => {
+  const baseSnap = makeLiveSnapshot();
+  let current: ConnectedSnapshot = {
+    ...baseSnap,
+    sessions: baseSnap.sessions.map((s) =>
+      s.id === "vibemux"
+        ? {
+            ...s,
+            runnerMode: "structured",
+            interactionMode: "plan",
+            modelId: "claude-sonnet-4-5",
+            reasoningEffort: "medium",
+          }
+        : s,
+    ),
+  };
+
+  const streamHooks: { pushStructured: ((event: SessionStructuredStreamEvent) => void) | null } = {
+    pushStructured: null,
+  };
+  const settingsPatches: SessionSettingsPatch[] = [];
+  const switchedProviders: SessionSwitchProviderRequest[] = [];
+  const approvalCalls: { readonly requestId: string; readonly request: SessionApprovalResolveRequest }[] = [];
+  const planImplementCalls: { readonly planId: string; readonly target: string }[] = [];
+  const interruptCalls: string[] = [];
+  const rollbackPayloads: Record<string, unknown>[] = [];
+  const diffCalls: { readonly scope?: GitDiffScope; readonly toTurn?: number }[] = [];
+
+  const turn1: StructuredTurn = {
+    id: "turn-1",
+    sessionId: "vibemux",
+    ordinal: 1,
+    harness: "claude",
+    modelId: "claude-sonnet-4-5",
+    reasoningEffort: "medium",
+    interactionMode: "plan",
+    status: "running",
+    checkpointTurn: 1,
+    tokenUsage: { inputTokens: 1000, outputTokens: 500, totalTokens: 1500, costUsd: 0.012 },
+    startedAt: 1700000001000,
+  };
+
+  const initialItems: readonly StructuredItem[] = [
+    {
+      id: "it-u1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 1,
+      status: "completed",
+      createdAt: 1700000001001,
+      updatedAt: 1700000001001,
+      type: "user_message",
+      text: "Design the structured turn timeline",
+    },
+    {
+      id: "it-r1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 2,
+      status: "completed",
+      createdAt: 1700000001002,
+      updatedAt: 1700000001002,
+      type: "reasoning",
+      text: "Inspecting daemon routes and UI layout.",
+      streaming: false,
+    },
+    {
+      id: "it-c1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 3,
+      status: "completed",
+      createdAt: 1700000001003,
+      updatedAt: 1700000001003,
+      type: "command_execution",
+      command: "pnpm --filter @repo/app typecheck",
+      output: "0 errors found",
+      exitCode: 0,
+    },
+    {
+      id: "it-f1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 4,
+      status: "completed",
+      createdAt: 1700000001004,
+      updatedAt: 1700000001004,
+      type: "file_change",
+      path: "src/components/StructuredTimeline.tsx",
+      operation: "create",
+      additions: 120,
+      deletions: 0,
+    },
+    {
+      id: "it-t1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 5,
+      status: "completed",
+      createdAt: 1700000001005,
+      updatedAt: 1700000001005,
+      type: "todo_list",
+      steps: [
+        { id: "st-1", text: "Wire SSE stream parser", status: "completed" },
+        { id: "st-2", text: "Render plan card", status: "in_progress" },
+      ],
+    },
+    {
+      id: "it-p1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 6,
+      status: "completed",
+      createdAt: 1700000001006,
+      updatedAt: 1700000001006,
+      type: "proposed_plan",
+      planId: "plan-alpha",
+      title: "T3 Timeline Plan",
+      markdown: "## Plan Steps\n- Build StructuredTimeline\n- Wire Plan Mode controls",
+      streaming: false,
+      planStatus: "active",
+    },
+    {
+      id: "it-ap1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 7,
+      status: "waiting",
+      createdAt: 1700000001007,
+      updatedAt: 1700000001007,
+      type: "approval_request",
+      requestId: "apr-1",
+      kind: "command",
+      prompt: "Run production build verification?",
+      command: "pnpm build",
+      options: [
+        { id: "opt-accept", label: "Accept", decision: "accept" },
+        { id: "opt-decline", label: "Decline", decision: "decline" },
+      ],
+    },
+    {
+      id: "it-a1",
+      sessionId: "vibemux",
+      turnId: "turn-1",
+      ordinal: 8,
+      status: "running",
+      createdAt: 1700000001008,
+      updatedAt: 1700000001008,
+      type: "assistant_message",
+      text: "Here is the proposed architecture",
+      streaming: true,
+    },
+  ];
+
+  let turnsState: readonly StructuredTurn[] = [turn1];
+  let itemsState: readonly StructuredItem[] = initialItems;
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(current),
+    postAction: (path, body) => {
+      if (path === "/api/sessions/vibemux/rollback") {
+        rollbackPayloads.push(body);
+      }
+      return Promise.resolve({ ok: true });
+    },
+    searchArchive: () => Promise.resolve([]),
+    fetchCheckpoints: () =>
+      Promise.resolve([
+        {
+          sessionId: "vibemux",
+          turn: 1,
+          refName: "refs/vibemux/checkpoints/vibemux/1",
+          commitSha: "abcdef123456",
+          label: "turn-1",
+          createdAt: 1700000001000,
+        },
+      ]),
+    fetchDiff: (sessionId, fromTurn, toTurn, scope) => {
+      diffCalls.push({ ...(scope ? { scope } : {}), ...(toTurn !== undefined ? { toTurn } : {}) });
+      return Promise.resolve({
+        sessionId,
+        ...(scope ? { scope } : {}),
+        fromTurn: fromTurn ?? null,
+        toTurn: toTurn ?? null,
+        files: [{ path: "src/components/StructuredTimeline.tsx", additions: 120, deletions: 0 }],
+        patch: "--- /dev/null\n+++ b/src/components/StructuredTimeline.tsx\n@@ -0,0 +1,1 @@\n+export const timeline = true;\n",
+        truncated: false,
+      });
+    },
+    fetchSessionTurns: () => Promise.resolve({ sessionId: "vibemux", turns: turnsState, items: itemsState }),
+    interruptSession: (sessionId) => {
+      interruptCalls.push(sessionId);
+      turnsState = turnsState.map((t) => ({ ...t, status: "interrupted" }));
+      return Promise.resolve({ ok: true, sessionId, interrupted: true });
+    },
+    resolveSessionApproval: (sessionId, requestId, request) => {
+      approvalCalls.push({ requestId, request });
+      itemsState = itemsState.map((it) =>
+        it.type === "approval_request" && it.requestId === requestId
+          ? { ...it, status: "completed", ...(request.decision ? { decision: request.decision } : {}) }
+          : it,
+      );
+      return Promise.resolve({ ok: true, sessionId, requestId, resolved: true });
+    },
+    updateSessionSettings: (_sessionId, patch) => {
+      settingsPatches.push(patch);
+      const updated = {
+        ...current.sessions[0],
+        ...(patch.runnerMode ? { runnerMode: patch.runnerMode } : {}),
+        ...(patch.interactionMode ? { interactionMode: patch.interactionMode } : {}),
+        ...(patch.reasoningEffort !== undefined
+          ? patch.reasoningEffort === null
+            ? {}
+            : { reasoningEffort: patch.reasoningEffort }
+          : {}),
+      };
+      current = {
+        ...current,
+        sessions: current.sessions.map((s) => (s.id === "vibemux" ? updated : s)),
+      };
+      return Promise.resolve({ ok: true, session: updated });
+    },
+    switchSessionProvider: (_sessionId, request) => {
+      switchedProviders.push(request);
+      const updated = { ...current.sessions[0], harness: request.harness };
+      current = {
+        ...current,
+        sessions: current.sessions.map((s) => (s.id === "vibemux" ? updated : s)),
+      };
+      const handoffItem: StructuredItem = {
+        id: "it-handoff-1",
+        sessionId: "vibemux",
+        turnId: "turn-1",
+        ordinal: 20,
+        status: "completed",
+        createdAt: 1700000002000,
+        updatedAt: 1700000002000,
+        type: "handoff",
+        fromHarness: "claude",
+        toHarness: request.harness,
+        summary: "Carried over active plan context.",
+      };
+      itemsState = [...itemsState, handoffItem];
+      return Promise.resolve({ ok: true, session: updated, handoffItem });
+    },
+    implementSessionPlan: (_sessionId, planId, target) => {
+      const resolvedTarget = target ?? "same_session";
+      planImplementCalls.push({ planId, target: resolvedTarget });
+      const updated = { ...current.sessions[0], interactionMode: "build" as const };
+      current = {
+        ...current,
+        sessions: current.sessions.map((s) => (s.id === "vibemux" ? updated : s)),
+      };
+      const planItem = initialItems.find((it) => it.type === "proposed_plan");
+      const updatedPlan =
+        planItem && planItem.type === "proposed_plan"
+          ? { ...planItem, planStatus: "implemented" as const }
+          : undefined;
+      if (updatedPlan) {
+        itemsState = itemsState.map((it) => (it.id === updatedPlan.id ? updatedPlan : it));
+      }
+      return Promise.resolve({
+        ok: true,
+        target: resolvedTarget,
+        session: updated,
+        ...(updatedPlan ? { planItem: updatedPlan } : {}),
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: (_id, _onChunk, _onError, onStructured) => {
+      streamHooks.pushStructured = onStructured ?? null;
+      return () => {
+        streamHooks.pushStructured = null;
+      };
+    },
+  };
+
+  await openWith(transport);
+
+  const timeline = page.getByRole("log", { name: "Structured session timeline" });
+  await expect.element(timeline.getByText("Design the structured turn timeline")).toBeVisible();
+  await expect.element(timeline.getByText("Thinking")).toBeVisible();
+  await expect.element(timeline.getByText("pnpm --filter @repo/app typecheck")).toBeVisible();
+  await expect.element(timeline.getByText("exit 0")).toBeVisible();
+  await expect.element(timeline.getByText("Wire SSE stream parser")).toBeVisible();
+  await expect.element(timeline.getByText("1.5k tok · $0.012")).toBeVisible();
+
+  streamHooks.pushStructured?.({
+    type: "item.delta",
+    sessionId: "vibemux",
+    turnId: "turn-1",
+    itemId: "it-a1",
+    field: "text",
+    delta: " with live streaming.",
+    ts: 1700000001500,
+  });
+  await expect
+    .element(timeline.getByText(/Here is the proposed architecture with live streaming\./))
+    .toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Accept", exact: true }));
+  await expect.poll(() => approvalCalls.length).toBe(1);
+  expect(approvalCalls[0]?.request.decision).toBe("accept");
+
+  await userEvent.click(page.getByRole("button", { name: "Implement Plan", exact: true }));
+  await expect.poll(() => planImplementCalls.length).toBe(1);
+  expect(planImplementCalls[0]).toEqual({ planId: "plan-alpha", target: "same_session" });
+  await expect.element(timeline.getByText("Implemented")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Revise", exact: true }));
+  await expect
+    .element(page.getByLabelText("Send command or @mention prompt"))
+    .toHaveValue("Please revise plan (plan-alpha): ");
+
+  await userEvent.click(page.getByRole("button", { name: "Stop active turn" }));
+  await expect.poll(() => interruptCalls).toEqual(["vibemux"]);
+
+  const modeGroup = page.getByRole("group", { name: "Interaction mode" });
+  await userEvent.click(modeGroup.getByRole("button", { name: "Plan", exact: true }));
+  await expect.poll(() => settingsPatches.some((p) => p.interactionMode === "plan")).toBe(true);
+
+  await userEvent.selectOptions(page.getByLabelText("Reasoning effort"), "high");
+  await expect.poll(() => settingsPatches.some((p) => p.reasoningEffort === "high")).toBe(true);
+
+  await userEvent.selectOptions(page.getByLabelText("Switch provider"), "codex");
+  await expect.poll(() => switchedProviders.some((p) => p.harness === "codex")).toBe(true);
+  await expect.element(timeline.getByText(/Switched Claude → Codex · Context handed off/)).toBeVisible();
+
+  await userEvent.click(timeline.getByRole("button", { name: /StructuredTimeline\.tsx/ }));
+  await expect.element(page.getByRole("complementary", { name: "Session diff and checkpoints" })).toBeVisible();
+  await expect.poll(() => diffCalls.some((c) => c.scope === "turn" && c.toTurn === 1)).toBe(true);
+  await userEvent.click(page.getByRole("button", { name: "Close diff inspector" }));
+
+  await userEvent.click(page.getByRole("button", { name: "Revert to Turn 1" }));
+  await expect.poll(() => rollbackPayloads.length).toBe(1);
+  expect(rollbackPayloads[0]).toEqual({ turn: 1, rollbackConversation: true });
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  await page.viewport(390, 844);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("supports Unstaged | Turn | Branch diff scopes, 1-Click Git Ship with PR template/progress, and Project Scripts auto-preview", async () => {
+  const current = makeLiveSnapshot();
+  const streamHooks: { pushStructured: ((event: SessionStructuredStreamEvent) => void) | null } = {
+    pushStructured: null,
+  };
+  const diffScopesRequested: (GitDiffScope | undefined)[] = [];
+  const shipRequests: GitShipRequest[] = [];
+  const ranScripts: { readonly projectId: string; readonly scriptId: string; readonly sessionId?: string }[] = [];
+
+  const shipStatus: GitShipStatus = {
+    isRepo: true,
+    branch: "feat/t3-web",
+    defaultBranch: "main",
+    isDefaultBranch: false,
+    hasUpstream: false,
+    upstreamRef: null,
+    hasPrimaryRemote: true,
+    primaryRemote: "origin",
+    dirty: true,
+    aheadCount: 0,
+    behindCount: 0,
+    aheadOfDefaultCount: 1,
+    files: [{ path: "apps/app/src/App.tsx", status: "M", staged: false, unstaged: true, untracked: false }],
+    pr: null,
+    prTemplatePath: ".github/pull_request_template.md",
+    prTemplate: "## Summary\n- [ ] Verified",
+    quickAction: "commit_push_pr",
+  };
+
+  const scripts: readonly ProjectScript[] = [
+    {
+      id: "dev",
+      name: "Dev Server",
+      command: "pnpm dev",
+      icon: "play",
+      previewUrl: "http://127.0.0.1:5173",
+      autoOpenPreview: true,
+    },
+    {
+      id: "test",
+      name: "Run Tests",
+      command: "pnpm test",
+      icon: "test",
+    },
+  ];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(current),
+    postAction: () => Promise.resolve({ ok: true }),
+    searchArchive: () => Promise.resolve([]),
+    fetchCheckpoints: () =>
+      Promise.resolve([
+        {
+          sessionId: "vibemux",
+          turn: 2,
+          refName: "refs/vibemux/checkpoints/vibemux/2",
+          commitSha: "deadbeef1234",
+          label: "after-edit",
+          createdAt: 1700000002000,
+        },
+      ]),
+    fetchDiff: (sessionId, fromTurn, toTurn, scope) => {
+      diffScopesRequested.push(scope);
+      return Promise.resolve({
+        sessionId,
+        scope: scope ?? "unstaged",
+        fromTurn: fromTurn ?? null,
+        toTurn: toTurn ?? null,
+        files: [{ path: `diff-${scope ?? "unstaged"}.ts`, additions: 4, deletions: 1 }],
+        patch: `--- a/diff-${scope ?? "unstaged"}.ts\n+++ b/diff-${scope ?? "unstaged"}.ts\n@@ -1,1 +1,1 @@\n+export const scope = "${scope ?? "unstaged"}";\n`,
+        truncated: false,
+      });
+    },
+    fetchGitShipStatus: () => Promise.resolve(shipStatus),
+    generateGitShipMessage: (sessionId, kind) =>
+      Promise.resolve({
+        ok: true,
+        data: {
+          sessionId,
+          kind: kind ?? "commit",
+          title: kind === "pr" ? "feat: T3 web workspace" : "feat: wire T3 workspace UI",
+          body: kind === "pr" ? "## Summary\n- Structured timeline and Git Ship" : "",
+          message: "feat: wire T3 workspace UI",
+        },
+      }),
+    runGitShip: (sessionId, request) => {
+      shipRequests.push(request);
+      streamHooks.pushStructured?.({
+        type: "git.action.progress",
+        sessionId,
+        action: request.action,
+        phase: "commit",
+        status: "completed",
+        message: "Created commit 77aa11b",
+        ts: 1700000003000,
+      });
+      return Promise.resolve({
+        ok: true,
+        sessionId,
+        result: {
+          ok: true,
+          action: request.action,
+          branch: "feat/t3-web",
+          commitSha: "77aa11b22cc",
+          pushed: true,
+          pr: {
+            number: 42,
+            url: "https://github.com/org/repo/pull/42",
+            title: request.prTitle || "feat: T3 web workspace",
+            state: "open",
+            isDraft: request.prDraft === true,
+          },
+          phases: [
+            { phase: "commit", status: "completed", message: "Created commit 77aa11b", ts: 1700000003000 },
+            { phase: "push", status: "completed", message: "Pushed feat/t3-web", ts: 1700000003100 },
+            { phase: "pr", status: "completed", message: "Opened PR #42", ts: 1700000003200 },
+          ],
+        },
+      });
+    },
+    fetchProjectScripts: () => Promise.resolve(scripts),
+    runProjectScript: (projectId, scriptId, sessionId) => {
+      ranScripts.push({ projectId, scriptId, ...(sessionId ? { sessionId } : {}) });
+      const matched = scripts.find((s) => s.id === scriptId) ?? scripts[0];
+      return Promise.resolve({
+        ok: true,
+        projectId,
+        session: current.sessions[0],
+        script: matched,
+        previewUrl: matched.previewUrl ?? null,
+      });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: (_id, _onChunk, _onError, onStructured) => {
+      streamHooks.pushStructured = onStructured ?? null;
+      return () => {
+        streamHooks.pushStructured = null;
+      };
+    },
+  };
+
+  await openWith(transport);
+
+  await userEvent.click(page.getByRole("button", { name: "Diff" }));
+  const scopeGroup = page.getByRole("group", { name: "Diff scope" });
+  await expect.element(scopeGroup.getByRole("button", { name: "Unstaged", exact: true })).toBeVisible();
+  await expect.element(scopeGroup.getByRole("button", { name: "Turn", exact: true })).toBeVisible();
+  await expect.element(scopeGroup.getByRole("button", { name: "Branch", exact: true })).toBeVisible();
+
+  await userEvent.click(scopeGroup.getByRole("button", { name: "Turn", exact: true }));
+  await expect.poll(() => diffScopesRequested.includes("turn")).toBe(true);
+  await expect.element(page.getByLabelText("From")).toBeVisible();
+
+  await userEvent.click(scopeGroup.getByRole("button", { name: "Branch", exact: true }));
+  await expect.poll(() => diffScopesRequested.includes("branch")).toBe(true);
+  await expect.element(page.getByText("diff-branch.ts")).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Toggle Git Ship options" }));
+  await expect.element(page.getByText("PR template: .github/pull_request_template.md")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Generate commit message" }));
+  await expect.element(page.getByLabelText("Commit message")).toHaveValue("feat: wire T3 workspace UI");
+  await userEvent.click(page.getByRole("button", { name: "Generate PR message" }));
+  await expect.element(page.getByLabelText("Pull request title")).toHaveValue("feat: T3 web workspace");
+  await userEvent.click(page.getByLabelText("Draft PR"));
+  await userEvent.click(page.getByRole("button", { name: "Run Commit, Push & PR" }));
+
+  await expect.poll(() => shipRequests.length).toBe(1);
+  expect(shipRequests[0]?.action).toBe("commit_push_pr");
+  expect(shipRequests[0]?.prDraft).toBe(true);
+  await expect.element(page.getByRole("link", { name: /PR #42 \(Draft\)/ })).toBeVisible();
+  await expect.element(page.getByText("Opened PR #42")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Close diff inspector" }));
+
+  await userEvent.click(page.getByRole("button", { name: "Project scripts" }));
+  await expect.element(page.getByRole("menuitem", { name: /Dev Server/ })).toBeVisible();
+  await expect.element(page.getByRole("menuitem", { name: /Run Tests/ })).toBeVisible();
+  await userEvent.click(page.getByRole("menuitem", { name: /Dev Server/ }));
+  await expect.poll(() => ranScripts.length).toBe(1);
+  expect(ranScripts[0]).toEqual({ projectId: "vibemux", scriptId: "dev", sessionId: "vibemux" });
+  await expect.element(page.getByRole("region", { name: "Web preview pane" })).toBeVisible();
 
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   await page.viewport(390, 844);

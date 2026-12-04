@@ -10,6 +10,7 @@ public struct DiffInspectorView: View {
     @Bindable var store: VibemuxStore
     public let embeddedInInspector: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
 
     @State private var selectedTab: Tab = .changes
     @State private var selectedFilePath: String?
@@ -18,11 +19,18 @@ public struct DiffInspectorView: View {
     @State private var commentDraft = ""
     @State private var hoveredLineId: Int?
     @State private var isSendingComments = false
+    @State private var showGitShipSheet = false
+    @State private var initialShipAction: GitShipActionKind = .commitPushPr
     @FocusState private var commentFieldFocused: Bool
 
     public init(store: VibemuxStore, embeddedInInspector: Bool = false) {
         self.store = store
         self.embeddedInInspector = embeddedInInspector
+    }
+
+    private var activeGitShipStatus: GitShipStatus? {
+        guard let sid = store.selectedSessionId else { return nil }
+        return store.gitShipStatus(for: sid)
     }
 
     public var body: some View {
@@ -49,6 +57,21 @@ public struct DiffInspectorView: View {
             }
         }
         .background(embeddedInInspector ? Color.clear : VibemuxTheme.canvasBackground(for: colorScheme))
+        .sheet(isPresented: $showGitShipSheet) {
+            if let sid = store.selectedSessionId {
+                GitShipSheetView(
+                    store: store,
+                    sessionId: sid,
+                    initialAction: initialShipAction
+                )
+                .preferredColorScheme(store.appAppearance.colorScheme)
+            }
+        }
+        .onAppear {
+            if let sid = store.selectedSessionId, store.gitShipStatus(for: sid) == nil {
+                Task { _ = await store.refreshGitShipStatus(sessionId: sid, silent: true) }
+            }
+        }
         .alert(
             "Rollback to Turn \(pendingRollbackTurn ?? 0)?",
             isPresented: Binding(
@@ -148,7 +171,12 @@ public struct DiffInspectorView: View {
 
     private var changesView: some View {
         VStack(spacing: 0) {
-            turnRangeBar
+            scopeAndShipHeaderBar
+
+            if store.activeDiffScope == .turn {
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                turnRangeBar
+            }
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
             if let diff = store.currentDiff {
@@ -163,6 +191,133 @@ public struct DiffInspectorView: View {
                 }
             } else {
                 emptyDiffState
+            }
+        }
+    }
+
+    private var scopeAndShipHeaderBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VibemuxGlassSegmentedControl(
+                    options: GitDiffScope.allCases,
+                    selection: Binding(
+                        get: { store.activeDiffScope },
+                        set: { nextScope in
+                            selectedFilePath = nil
+                            store.setDiffScope(nextScope)
+                        }
+                    ),
+                    size: .compact,
+                    fullWidth: true
+                ) { scope in
+                    scope.displayName
+                }
+            }
+
+            if let status = activeGitShipStatus, status.isRepo {
+                gitShipActionBar(status: status)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func gitShipActionBar(status: GitShipStatus) -> some View {
+        let primaryAction = status.quickAction.shipActionKind ?? .commit
+        let isActionable = status.quickAction != .none
+
+        return HStack(spacing: 7) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    Text(status.branch ?? "detached")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if status.aheadCount > 0 {
+                        Text("↑\(status.aheadCount)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.emerald)
+                    }
+                    if status.behindCount > 0 {
+                        Text("↓\(status.behindCount)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.amber)
+                    }
+                }
+
+                if let pr = status.pr, let url = URL(string: pr.url) {
+                    Button {
+                        openURL(url)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 9))
+                            Text("PR #\(pr.number) · \(pr.isDraft ? "Draft" : pr.state.rawValue.capitalized)")
+                                .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(VibemuxTheme.emerald)
+                    }
+                    .buttonStyle(.plain)
+                } else if let hint = status.quickActionHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                } else if status.dirty {
+                    Text("\(status.files.count) changed file\(status.files.count == 1 ? "" : "s")")
+                        .font(.system(size: 10))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // 1-Click Git Ship Split CTA (Primary button + Split menu for alternate actions)
+            HStack(spacing: 3) {
+                VibemuxGlassButton(
+                    status.quickAction == .none ? "Git Ship" : status.quickAction.displayTitle,
+                    systemImage: status.quickAction.sfSymbol,
+                    prominent: isActionable,
+                    compact: true
+                ) {
+                    initialShipAction = primaryAction
+                    showGitShipSheet = true
+                }
+                .disabled(store.isRunningGitShip)
+
+                Menu {
+                    ForEach(GitShipActionKind.allCases) { kind in
+                        Button {
+                            PlatformHaptics.lightImpact()
+                            initialShipAction = kind
+                            showGitShipSheet = true
+                        } label: {
+                            Label(kind.displayTitle, systemImage: kind.sfSymbol)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(VibemuxTheme.subtleFill(for: colorScheme)))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        )
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                #endif
+                .fixedSize()
+                .help("Choose Git Ship action")
             }
         }
     }
@@ -691,10 +846,17 @@ public struct DiffInspectorView: View {
                                     LiquidGlassGroup(spacing: 8) {
                                         HStack(spacing: 8) {
                                             VibemuxGlassButton("Inspect Diff", compact: true) {
+                                                store.activeDiffScope = .turn
                                                 store.diffFromTurn = cp.turn
                                                 store.diffToTurn = nil
                                                 selectedTab = .changes
-                                                Task { await store.loadDiffAndCheckpoints(fromTurn: cp.turn, toTurn: nil) }
+                                                Task {
+                                                    await store.loadDiffAndCheckpoints(
+                                                        scope: .turn,
+                                                        fromTurn: cp.turn,
+                                                        toTurn: nil
+                                                    )
+                                                }
                                             }
 
                                             Spacer(minLength: 4)
@@ -715,6 +877,386 @@ public struct DiffInspectorView: View {
                     .padding(12)
                 }
             }
+        }
+    }
+}
+
+
+// MARK: - 1-Click Git Ship Sheet (Obsidian Liquid Glass)
+
+public struct GitShipSheetView: View {
+    @Bindable var store: VibemuxStore
+    public let sessionId: String
+    public let initialAction: GitShipActionKind
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
+
+    @State private var selectedAction: GitShipActionKind
+    @State private var commitMessage = ""
+    @State private var prTitle = ""
+    @State private var prBody = ""
+    @State private var prDraft = false
+    @State private var featureBranchName = ""
+    @State private var stageAll = true
+    @State private var isGeneratingCommit = false
+    @State private var isGeneratingPr = false
+    @State private var shipResult: GitShipActionResult?
+
+    public init(store: VibemuxStore, sessionId: String, initialAction: GitShipActionKind) {
+        self.store = store
+        self.sessionId = sessionId
+        self.initialAction = initialAction
+        _selectedAction = State(initialValue: initialAction)
+    }
+
+    private var status: GitShipStatus? {
+        store.gitShipStatus(for: sessionId)
+    }
+
+    private var livePhases: [GitActionProgressStreamEvent] {
+        store.gitShipPhasesBySessionId[sessionId] ?? []
+    }
+
+    private var progressMessage: String? {
+        store.gitShipProgressBySessionId[sessionId]
+    }
+
+    private var activePr: GitPullRequestInfo? {
+        shipResult?.pr ?? status?.pr
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            VibemuxSheetHeader(
+                "Git Ship",
+                subtitle: headerSubtitle,
+                onDismiss: { dismiss() }
+            ) {
+                if let status, let templatePath = status.prTemplatePath, !templatePath.isEmpty {
+                    VibemuxGlassBadge(templatePath, icon: "doc.plaintext")
+                }
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let status {
+                        branchOverviewCard(status: status)
+                    }
+
+                    VibemuxGlassSection("Action", icon: "arrow.triangle.pull", card: false) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            VibemuxGlassSegmentedControl(
+                                options: GitShipActionKind.allCases,
+                                selection: $selectedAction,
+                                size: .compact
+                            ) { kind in
+                                kind.shortTitle
+                            }
+                        }
+                    }
+
+                    if selectedAction.includesCommit {
+                        commitSection
+                    }
+
+                    if selectedAction.includesPr {
+                        pullRequestSection
+                    }
+
+                    if let status, status.isDefaultBranch && (selectedAction.includesPr || selectedAction == .commitPush) {
+                        VibemuxGlassSection("Feature Branch (Optional)", icon: "arrow.triangle.branch") {
+                            VibemuxGlassTextField(
+                                "feat/my-changes (leave empty to stay on \(status.defaultBranch))",
+                                text: $featureBranchName,
+                                monospaced: true,
+                                compact: true
+                            )
+                        }
+                    }
+
+                    if !livePhases.isEmpty || (progressMessage != nil && store.isRunningGitShip) || shipResult != nil {
+                        progressSection
+                    }
+
+                    if let pr = activePr, let url = URL(string: pr.url) {
+                        VibemuxGlassCard(cornerRadius: 12, padding: 12, tint: VibemuxTheme.emerald) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Pull Request #\(pr.number)\(pr.isDraft ? " (Draft)" : "")")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    Text(pr.title.isEmpty ? pr.url : pr.title)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 6)
+
+                                VibemuxGlassButton(
+                                    "Open PR",
+                                    systemImage: "arrow.up.right.square",
+                                    prominent: true,
+                                    compact: true
+                                ) {
+                                    openURL(url)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            HStack(spacing: 10) {
+                if let progressMessage, !progressMessage.isEmpty {
+                    Text(progressMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 6)
+
+                VibemuxGlassButton("Close") {
+                    dismiss()
+                }
+                .disabled(store.isRunningGitShip)
+
+                VibemuxGlassButton(
+                    store.isRunningGitShip ? "Running…" : selectedAction.displayTitle,
+                    systemImage: selectedAction.sfSymbol,
+                    prominent: true
+                ) {
+                    executeShip()
+                }
+                .disabled(store.isRunningGitShip)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(VibemuxTheme.elevatedSurface(for: colorScheme))
+        }
+        .background(VibemuxTheme.canvasBackground(for: colorScheme))
+        #if os(macOS)
+        .frame(width: 540, height: 580)
+        #endif
+        .onAppear {
+            Task {
+                if store.gitShipStatus(for: sessionId) == nil {
+                    _ = await store.refreshGitShipStatus(sessionId: sessionId, silent: true)
+                }
+                if prBody.isEmpty, let template = store.gitShipStatus(for: sessionId)?.prTemplate {
+                    prBody = template
+                }
+            }
+        }
+    }
+
+    private var headerSubtitle: String {
+        guard let status else { return "Commit, push, and open pull requests" }
+        let branch = status.branch ?? "detached"
+        let base = status.defaultBranch
+        return "\(branch) → \(base) · \(status.files.count) changed file\(status.files.count == 1 ? "" : "s")"
+    }
+
+    private func branchOverviewCard(status: GitShipStatus) -> some View {
+        VibemuxGlassCard(cornerRadius: 12, padding: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(status.branch ?? "Detached HEAD")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Text(
+                        status.upstreamRef.map { "Upstream: \($0)" }
+                            ?? (status.primaryRemote.map { "Remote: \($0)" } ?? "Local repository")
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+
+                Spacer(minLength: 6)
+
+                if status.dirty {
+                    VibemuxGlassBadge("\(status.files.count) dirty", tint: VibemuxTheme.amber, monospaced: false)
+                }
+                if status.aheadCount > 0 {
+                    VibemuxGlassBadge("↑\(status.aheadCount)", tint: VibemuxTheme.emerald)
+                }
+                if status.behindCount > 0 {
+                    VibemuxGlassBadge("↓\(status.behindCount)", tint: VibemuxTheme.amber)
+                }
+            }
+        }
+    }
+
+    private var commitSection: some View {
+        VibemuxGlassSection("Commit Message", icon: "checkmark.circle") {
+            VibemuxGlassTextEditor(
+                "Describe your changes…",
+                text: $commitMessage,
+                monospaced: false,
+                minHeight: 74
+            )
+
+            Toggle(isOn: $stageAll) {
+                Text("Stage all modified & untracked files")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+            }
+            .toggleStyle(.switch)
+        } trailing: {
+            VibemuxGlassButton(
+                isGeneratingCommit ? "Generating…" : "Generate",
+                systemImage: "text.badge.plus",
+                compact: true
+            ) {
+                isGeneratingCommit = true
+                Task {
+                    if let res = await store.generateGitMessage(sessionId: sessionId, kind: .commit) {
+                        commitMessage = res.message
+                    }
+                    isGeneratingCommit = false
+                }
+            }
+            .disabled(isGeneratingCommit || store.isRunningGitShip)
+        }
+    }
+
+    private var pullRequestSection: some View {
+        VibemuxGlassSection("Pull Request", icon: "arrow.triangle.pull") {
+            VibemuxGlassTextField(
+                "Pull request title",
+                text: $prTitle,
+                compact: false
+            )
+
+            VibemuxGlassTextEditor(
+                "Pull request description…",
+                text: $prBody,
+                monospaced: false,
+                minHeight: 110
+            )
+
+            Toggle(isOn: $prDraft) {
+                Text("Create as Draft PR")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            }
+            .toggleStyle(.switch)
+        } trailing: {
+            VibemuxGlassButton(
+                isGeneratingPr ? "Generating…" : "Generate",
+                systemImage: "text.badge.plus",
+                compact: true
+            ) {
+                isGeneratingPr = true
+                Task {
+                    if let res = await store.generateGitMessage(sessionId: sessionId, kind: .pr) {
+                        prTitle = res.title
+                        prBody = res.body
+                    }
+                    isGeneratingPr = false
+                }
+            }
+            .disabled(isGeneratingPr || store.isRunningGitShip)
+        }
+    }
+
+    private var progressSection: some View {
+        VibemuxGlassSection("Ship Progress", icon: "list.bullet.rectangle") {
+            if !livePhases.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(livePhases.enumerated()), id: \.offset) { _, event in
+                        HStack(spacing: 8) {
+                            phaseStatusIcon(event.status)
+                            Text(event.phase.displayName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text(event.message)
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                        }
+                    }
+                }
+            } else if let result = shipResult {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(result.phases.enumerated()), id: \.offset) { _, phase in
+                        HStack(spacing: 8) {
+                            phaseStatusIcon(phase.status)
+                            Text(phase.phase.displayName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text(phase.message)
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                        }
+                    }
+                }
+            } else if let progressMessage {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(progressMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func phaseStatusIcon(_ status: GitShipProgressStatus) -> some View {
+        switch status {
+        case .started:
+            ProgressView().controlSize(.mini)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(VibemuxTheme.emerald)
+        case .failed:
+            Image(systemName: "xmark.octagon.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(VibemuxTheme.rose)
+        }
+    }
+
+    private func executeShip() {
+        let trimmedBranch = featureBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCommit = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrTitle = prTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrBody = prBody.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let input = GitShipActionInput(
+            action: selectedAction,
+            expectedBranch: status?.branch,
+            remote: status?.primaryRemote,
+            createFeatureBranch: trimmedBranch.isEmpty ? nil : trimmedBranch,
+            commitMessage: trimmedCommit.isEmpty ? nil : trimmedCommit,
+            prTitle: trimmedPrTitle.isEmpty ? nil : trimmedPrTitle,
+            prBody: trimmedPrBody.isEmpty ? nil : trimmedPrBody,
+            prDraft: selectedAction.includesPr ? prDraft : nil,
+            prBaseBranch: selectedAction.includesPr ? status?.defaultBranch : nil,
+            stageAll: selectedAction.includesCommit ? stageAll : nil
+        )
+        Task {
+            let res = await store.runGitShip(sessionId: sessionId, input: input)
+            shipResult = res
         }
     }
 }
