@@ -1,0 +1,21 @@
+// spec/core/turns.md, "Starting, completing, and interrupting turns keep checkpoints strictly to completed Build runs"; spec/core/turns.md, "One-click Git shipping requires an Admin caller, an idle turn, and a valid ship target"
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type { TurnCaller } from "../gen/core__turns.effect.vibe"
+
+export type TurnSender<By extends TurnCaller = TurnCaller> = Sender<By>
+
+export function authenticateAdminCaller(): Sender<"AdminCaller"> {
+  return authenticated("AdminCaller")
+}
+
+export function authenticateChatCaller(): Sender<"ChatCaller"> {
+  return authenticated("ChatCaller")
+}
+
+export function authenticateReadCaller(): Sender<"ReadCaller"> {
+  return authenticated("ReadCaller")
+}
+
+export function authenticateTurnCaller<const Caller extends TurnCaller>(caller: Caller): Sender<Caller> {
+  return authenticated(caller)
+}

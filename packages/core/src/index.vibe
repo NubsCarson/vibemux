@@ -1,6 +1,7 @@
 export * as Bridge from "../gen/core__bridge.effect.vibe"
 export * as Quota from "../gen/core__quota.effect.vibe"
 export * as Session from "../gen/core__session.effect.vibe"
+export * as Turns from "../gen/core__turns.effect.vibe"
 export * as Worktree from "../gen/core__worktree.effect.vibe"
 
 export {
@@ -9,6 +10,30 @@ export {
   authenticateHumanBridgeActor,
   type BridgeSender,
 } from "./bridge.auth.vibe"
+
+export {
+  authenticateAdminCaller,
+  authenticateChatCaller,
+  authenticateReadCaller,
+  authenticateTurnCaller,
+  type TurnSender,
+} from "./turns.auth.vibe"
+
+export { dispatchWithGitAuth } from "./turns.egress.vibe"
+
+export {
+  declassifyTokenRedacted,
+  validShipTarget,
+  type InteractionMode,
+  type PlanState,
+  type SecretShipToken,
+  type ShipTarget,
+  type TurnCaller,
+  type TurnProvider,
+  type TurnState,
+  type TurnStatus,
+  type ValidShipTarget,
+} from "../gen/core__turns.effect.vibe"
 
 export {
   VIBEMUX_VERSION,

@@ -1,22 +1,16 @@
 # Design system
 
-One accent on quiet neutrals. Color carries meaning; position and weight carry hierarchy.
+Obsidian Liquid Glass monochrome. Depth, specular hairlines, and typographic contrast carry hierarchy; color is reserved strictly for earned semantic states.
 
-- **Surfaces.** `background` is the page, `card` a raised panel, `popover` anything floating. `muted` and
-  `secondary` are quiet fills, `accent` the hover and selection fill.
-- **Text.** `foreground` by default, `muted-foreground` for what matters less. Every `x-foreground` is
-  the text color on `x`, and each pair meets WCAG AA in both themes.
-- **Edges.** `border` divides and may be faint. `input` is the edge of a control (a field, a checkbox, an
-  outlined button): it and the focus `ring` stand at least 3:1 off `background` and `card` in both
-  themes (WCAG 1.4.11).
-- **Meaning.** `primary` is the one accent: the main action, links, the focus `ring`. `destructive`,
-  `ok`, `warn` and `info` are states, never decoration.
-- **Shape.** One `radius`; `rounded-sm`, `-md`, `-lg` and `-xl` derive from it. Three shadows, by elevation.
-- **Motion.** `fast` for hover and press, `base` for most changes, `slow` for entering and leaving.
-- **Dark.** Follows the system; a `.dark` or `.light` class on an ancestor overrides it.
+- **Surfaces.** Dark mode layers deep obsidian (`background`), smoked obsidian (`card`, `popover`), and elevated obsidian (`secondary`, `muted`, `accent`). Light mode pairs crisp alabaster (`background`) with pure white (`card`, `popover`) and quiet neutral fills (`secondary`, `muted`, `accent`).
+- **Text.** Crisp high-contrast ink (`foreground`) by default and calm neutral slate (`muted-foreground`) for secondary metadata. Every `x-foreground` pairs with `x` at WCAG AA (4.5:1+) in both themes.
+- **Edges.** `border` forms neutral specular monochrome hairlines. `input` marks interactive control boundaries and `ring` marks keyboard focus; both maintain at least 3:1 contrast against `background` and `card` in both themes (WCAG 1.4.11).
+- **Primary & Meaning.** `primary` is high-contrast monochrome (ivory on obsidian in dark mode, obsidian on white in light mode)—no decorative brand purple or neon chrome. `ok` (emerald), `warn` (amber), `destructive` (rose), and `info` (calm slate-cyan) are earned state signals only, never decoration.
+- **Shape.** One `radius`; `rounded-sm`, `-md`, `-lg` and `-xl` derive from it. Three neutral elevation shadows (`sm`, `md`, `lg`).
+- **Motion.** `fast` for hover and press, `base` for most transitions, `slow` for entering and leaving.
+- **Themes.** Follows system preference; a `.dark` or `.light` class on an ancestor overrides it.
 
-Name a value by its token (`bg-primary`, `var(--primary)`), never by its value. Where a literal color
-is unavoidable, such as a chart series or third-party markup, say why on the line above:
+Name a value by its token (`bg-primary`, `var(--primary)`), never by its literal color. Where a literal color is unavoidable, such as a chart series or third-party markup, state why on the line above:
 `// eslint-disable-next-line design-system/no-literal-colors -- chart series`.
 
 ## Changing it
@@ -25,7 +19,7 @@ is unavoidable, such as a chart series or third-party markup, say why on the lin
 this prose into tokens. To change the design, describe it, and have the change written as a list in a file:
 
 ```json
-[{ "path": "color.light.primary", "value": "oklch(0.45 0.2 277)", "reason": "deeper accent" }]
+[{ "path": "color.dark.ring", "value": "oklch(0.82 0.008 260)", "reason": "crisper focus hairline" }]
 ```
 
 - `pnpm exec spec tokens apply changes.json` refuses an unknown path, an invalid value or a
@@ -36,28 +30,28 @@ this prose into tokens. To change the design, describe it, and have the change w
 <!-- tokens:start -->
 | Color | Light | Dark |
 | --- | --- | --- |
-| `background` | oklch(0.976 0.001 286.4) | oklch(0.17 0.006 285.7) |
-| `foreground` | oklch(0.21 0.006 285.9) | oklch(0.944 0.005 286.3) |
-| `card` | oklch(1 0 0) | oklch(0.206 0.008 285.7) |
-| `card-foreground` | oklch(0.21 0.006 285.9) | oklch(0.944 0.005 286.3) |
-| `popover` | oklch(1 0 0) | oklch(0.206 0.008 285.7) |
-| `popover-foreground` | oklch(0.21 0.006 285.9) | oklch(0.944 0.005 286.3) |
-| `primary` | oklch(0.511 0.23 277) | oklch(0.682 0.173 282.3) |
-| `primary-foreground` | oklch(1 0 0) | oklch(0.17 0.006 285.7) |
-| `secondary` | oklch(0.959 0.004 286.3) | oklch(0.25 0.011 285.6) |
-| `secondary-foreground` | oklch(0.21 0.006 285.9) | oklch(0.944 0.005 286.3) |
-| `muted` | oklch(0.959 0.004 286.3) | oklch(0.25 0.011 285.6) |
-| `muted-foreground` | oklch(0.532 0.017 285.8) | oklch(0.709 0.016 286) |
-| `accent` | oklch(0.958 0.02 279.9) | oklch(0.276 0.072 281.7) |
-| `accent-foreground` | oklch(0.21 0.006 285.9) | oklch(0.944 0.005 286.3) |
-| `destructive` | oklch(0.577 0.215 27.3) | oklch(0.711 0.166 22.2) |
-| `destructive-foreground` | oklch(1 0 0) | oklch(0.17 0.006 285.7) |
-| `border` | oklch(0.92 0.004 286.3) | oklch(0.288 0.013 285.6) |
-| `input` | oklch(0.64 0.012 286.1) | oklch(0.52 0.014 285.7) |
-| `ring` | oklch(0.511 0.23 277) | oklch(0.682 0.173 282.3) |
-| `ok` | oklch(0.527 0.137 150.1) | oklch(0.8 0.182 151.7) |
-| `warn` | oklch(0.555 0.146 49) | oklch(0.837 0.164 84.4) |
-| `info` | oklch(0.5 0.13 255) | oklch(0.82 0.09 253) |
+| `background` | oklch(0.985 0.002 260) | oklch(0.155 0.004 260) |
+| `foreground` | oklch(0.18 0.005 260) | oklch(0.968 0.003 260) |
+| `card` | oklch(1 0 0) | oklch(0.18 0.004 260) |
+| `card-foreground` | oklch(0.18 0.005 260) | oklch(0.968 0.003 260) |
+| `popover` | oklch(1 0 0) | oklch(0.18 0.004 260) |
+| `popover-foreground` | oklch(0.18 0.005 260) | oklch(0.968 0.003 260) |
+| `primary` | oklch(0.18 0.005 260) | oklch(0.955 0.003 260) |
+| `primary-foreground` | oklch(1 0 0) | oklch(0.155 0.004 260) |
+| `secondary` | oklch(0.952 0.003 260) | oklch(0.215 0.005 260) |
+| `secondary-foreground` | oklch(0.18 0.005 260) | oklch(0.968 0.003 260) |
+| `muted` | oklch(0.952 0.003 260) | oklch(0.215 0.005 260) |
+| `muted-foreground` | oklch(0.50 0.012 260) | oklch(0.70 0.012 260) |
+| `accent` | oklch(0.935 0.004 260) | oklch(0.245 0.006 260) |
+| `accent-foreground` | oklch(0.18 0.005 260) | oklch(0.968 0.003 260) |
+| `destructive` | oklch(0.55 0.2 20) | oklch(0.66 0.18 18) |
+| `destructive-foreground` | oklch(1 0 0) | oklch(0.155 0.004 260) |
+| `border` | oklch(0.90 0.004 260) | oklch(0.28 0.006 260) |
+| `input` | oklch(0.62 0.008 260) | oklch(0.50 0.008 260) |
+| `ring` | oklch(0.35 0.006 260) | oklch(0.78 0.008 260) |
+| `ok` | oklch(0.52 0.14 155) | oklch(0.72 0.15 155) |
+| `warn` | oklch(0.55 0.14 62) | oklch(0.77 0.14 72) |
+| `info` | oklch(0.49 0.04 240) | oklch(0.72 0.03 240) |
 
 | Token | Value |
 | --- | --- |

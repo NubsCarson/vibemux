@@ -153,6 +153,9 @@ catalogs:
 
 overrides:
   '@effect/platform-node-shared': 4.1.1
+  '@effect/platform-bun': 4.1.1
+  '@effect/sql-d1': 4.1.1
+  unenv: 2.0.0-rc.24
 
 importers:
 
@@ -160,10 +163,10 @@ importers:
     devDependencies:
       '@alchemy.run/cloudflare':
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
+        version: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       '@alchemy.run/test':
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)
+        version: 2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.1.1(effect@4.1.1)(vitest@5.1.0)
@@ -187,7 +190,7 @@ importers:
         version: 5.1.0(playwright@1.65.0)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)
       alchemy:
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+        version: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       effect:
         specifier: 'catalog:'
         version: 4.1.1
@@ -227,12 +230,15 @@ importers:
       vibelang:
         specifier: 'catalog:'
         version: 0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3)
+      vibelang-runtime:
+        specifier: 'catalog:'
+        version: 0.0.13(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
       vibelang-vite:
         specifier: 'catalog:'
         version: 0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -268,14 +274,14 @@ importers:
         version: 19.3.1(react@19.3.1)
       vibelang-runtime:
         specifier: 'catalog:'
-        version: 0.0.13(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
+        version: 0.0.13(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
     devDependencies:
       '@alchemy.run/cloudflare':
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
+        version: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       '@alchemy.run/test':
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)
+        version: 2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)
       '@antithesishq/bombadil':
         specifier: 'catalog:'
         version: 0.7.10
@@ -305,7 +311,7 @@ importers:
         version: 5.1.0(playwright@1.65.0)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)
       alchemy:
         specifier: 'catalog:'
-        version: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+        version: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       happy-dom:
         specifier: 'catalog:'
         version: 21.0.4
@@ -325,8 +331,8 @@ importers:
         specifier: 'catalog:'
         version: 0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -353,8 +359,8 @@ importers:
         specifier: 'catalog:'
         version: 6.0.3
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -369,7 +375,7 @@ importers:
         version: 4.1.1
       vibelang-runtime:
         specifier: 'catalog:'
-        version: 0.0.13(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
+        version: 0.0.13(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
     devDependencies:
       '@effect/vitest':
         specifier: 'catalog:'
@@ -387,8 +393,8 @@ importers:
         specifier: 'catalog:'
         version: 0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -409,7 +415,7 @@ importers:
         version: 0.1.3
       vibelang-runtime:
         specifier: 'catalog:'
-        version: 0.0.13(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
+        version: 0.0.13(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1)
     devDependencies:
       '@effect/vitest':
         specifier: 'catalog:'
@@ -427,8 +433,8 @@ importers:
         specifier: 'catalog:'
         version: 0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -451,8 +457,8 @@ importers:
         specifier: 'catalog:'
         version: 8.74.0(eslint@10.16.0(jiti@2.7.0))(typescript@6.0.3)
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
 
   packages/ui:
     dependencies:
@@ -530,8 +536,8 @@ importers:
         specifier: 'catalog:'
         version: 0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3)
       vibestack:
-        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz
-        version: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
+        specifier: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz
+        version: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7)
       vite:
         specifier: 'catalog:'
         version: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -554,7 +560,7 @@ packages:
     resolution: {integrity: sha512-OyGH/j5R9QaUdMjvm3y6pIUpMa7T9SvVYvlVd+fWo/eltOf+k/KQxC12QHC2fe22GVs3apL28l9f4VUH8N9aEA==}
     peerDependencies:
       '@distilled.cloud/cloudflare': 1.0.0-rc.18
-      '@effect/platform-bun': ^4.1.0
+      '@effect/platform-bun': 4.1.1
       '@effect/platform-node': ^4.1.0
       effect: ^4.1.0
       rolldown: 1.2.13
@@ -574,7 +580,7 @@ packages:
     peerDependencies:
       '@alchemy.run/domain': 2.0.0-beta.85
       '@alchemy.run/frontend-frameworks': 2.0.0-beta.85
-      '@effect/platform-bun': ^4.1.0
+      '@effect/platform-bun': 4.1.1
       '@effect/platform-node': ^4.1.0
       alchemy: 2.0.0-beta.85
       effect: ^4.1.0
@@ -594,7 +600,7 @@ packages:
   '@alchemy.run/docker@2.0.0-beta.85':
     resolution: {integrity: sha512-AhVdcCTu/paBdDUtGc2U4WEa8+gczkkf7oH7XEeIVjlQ+xX3hmYWlspdfejoJ9pb2JT4myfvp5EeXi/Jcp+W2g==}
     peerDependencies:
-      '@effect/platform-bun': ^4.1.0
+      '@effect/platform-bun': 4.1.1
       alchemy: 2.0.0-beta.85
       effect: ^4.1.0
     peerDependenciesMeta:
@@ -1086,10 +1092,10 @@ packages:
   '@dual-bundle/import-meta-resolve@4.2.1':
     resolution: {integrity: sha512-id+7YRUgoUX6CgV0DtuhirQWodeeA7Lf4i2x71JS/vtA5pRb/hIGWlw+G6MeXvsM+MXrz0VAydTGElX1rAfgPg==}
 
-  '@effect/platform-bun@4.1.7':
-    resolution: {integrity: sha512-UWWFcWhpjtV/A1EUBaIGqCghCIAZmKaJndjV2pHdv4M7Rz/mP+jGwaX5zApX6QYc1dz0CXLO0bkhovQGJI5Zhg==}
+  '@effect/platform-bun@4.1.1':
+    resolution: {integrity: sha512-//p0xPsbvuRfcO+cvq5JqVzR0TLUUS5yNC40xbZ08JNiszg5IxypAgrpKswKpjs2lYvybxdw5DSyVcEWW33Cbg==}
     peerDependencies:
-      effect: ^4.1.7
+      effect: ^4.1.1
 
   '@effect/platform-node-shared@4.1.1':
     resolution: {integrity: sha512-29zdEDs3i5W+t92+mWTFNSfzSHsTpZMcFZ9k4lkkz4tETlC1m4lRwjdjieJtvQ/bKHMnYrCtZwizsBFSf3L5Yg==}
@@ -1104,10 +1110,10 @@ packages:
       effect: ^4.1.1
       redis: '>=5.1.0 <7.0.0'
 
-  '@effect/sql-d1@4.1.7':
-    resolution: {integrity: sha512-qv+D3+xktP+7vVlUKnNiX5NQhyu0nPtyHgtl/C0xMPrdWodiOZUCtCa6ciY0bjLSTPF1ZUjJLRaGOXxGH0h4Tw==}
+  '@effect/sql-d1@4.1.1':
+    resolution: {integrity: sha512-CQMOiw9bmj4ifsUA4KLwIgBJBMpPHaF3OYdXnA9oOxeEmD61+XDLkJUSA2mG7BWCIEZc7MquGxl3HuUVOeqtSA==}
     peerDependencies:
-      effect: ^4.1.7
+      effect: ^4.1.1
 
   '@effect/vitest@4.1.1':
     resolution: {integrity: sha512-VkE9EUXE4G7mXMmV3X3Iu+6k3pZswWjOf7PB2qiaHMoFAZAPtHp+eUZo9oJM4Ip5z+ghQ9K0IDAQM2iG6+w5MA==}
@@ -3031,7 +3037,7 @@ packages:
     hasBin: true
     peerDependencies:
       '@alchemy.run/frontend-frameworks': 2.0.0-beta.85
-      '@effect/platform-bun': ^4.1.0
+      '@effect/platform-bun': 4.1.1
       '@effect/platform-node': ^4.1.0
       effect: ^4.1.0
       vite: ^7.0.0 || ^8.0.0
@@ -4497,8 +4503,8 @@ packages:
     resolution: {integrity: sha512-MqM6wqORYo0jb1WFUwFKZTFWFz6VeBMPj9op5Hq+RvlrQjISQCyLEfx5+/iqOLWC/LL1HliJ5t0NP1BgYpXeVQ==}
     engines: {node: '>=22.19.0'}
 
-  unenv@2.0.0-rc.25:
-    resolution: {integrity: sha512-oXXwuT7VhhvYRQdoy9H0f3Qqgo6kTo0Zbh/OzUxFkeSoZ6LtovJjV9Ocd3SnmKmRLndIS8yPFxo1cJbaexhRVA==}
+  unenv@2.0.0-rc.24:
+    resolution: {integrity: sha512-i7qRCmY42zmCwnYlh9H2SvLEypEFGye5iRmEMKjcGi7zk9UquigRjFtTLz0TYqr0ZGLZhaMHl/foy1bZR+Cwlw==}
 
   universal-user-agent@6.0.1:
     resolution: {integrity: sha512-yCzhz6FN2wU1NiiQRogkTQszlQSlpWaw8SvVegAc+bDxbzHgh1vX8uIe8OYyMH6DwH+sdTJsgMl36+mSMdRJIQ==}
@@ -4611,9 +4617,9 @@ packages:
       typescript:
         optional: true
 
-  vibestack@https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz:
-    resolution: {tarball: https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz}
-    version: 0.3.2
+  vibestack@https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz:
+    resolution: {tarball: https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz}
+    version: 0.3.4
     engines: {node: '>=26'}
     hasBin: true
     peerDependencies:
@@ -4838,16 +4844,16 @@ snapshots:
 
   '@adobe/css-tools@4.5.0': {}
 
-  '@alchemy.run/acme@2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
+  '@alchemy.run/acme@2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
     dependencies:
       '@distilled.cloud/acme': 1.0.0-rc.18(effect@4.1.1)
-      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       effect: 4.1.1
 
-  '@alchemy.run/cloudflare-runtime@2.0.0-beta.85(@distilled.cloud/cloudflare@1.0.0-rc.18(effect@4.1.1))(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(effect@4.1.1)(rolldown@1.2.13)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
+  '@alchemy.run/cloudflare-runtime@2.0.0-beta.85(@distilled.cloud/cloudflare@1.0.0-rc.18(effect@4.1.1))(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(effect@4.1.1)(rolldown@1.2.13)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
       '@alchemy.run/node-utils': 2.0.0-beta.85
-      '@cloudflare/unenv-preset': 2.16.2(unenv@2.0.0-rc.25)(workerd@1.20261026.1)
+      '@cloudflare/unenv-preset': 2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261026.1)
       '@distilled.cloud/cloudflare': 1.0.0-rc.18(effect@4.1.1)
       '@puppeteer/browsers': 3.3.0(yauzl@3.4.0)
       capnp-es: 0.0.16(typescript@6.0.3)
@@ -4855,11 +4861,11 @@ snapshots:
       magic-string: 0.30.21
       mime: 4.1.2
       sharp: 0.35.6(@types/node@26.6.11)
-      unenv: 2.0.0-rc.25
+      unenv: 2.0.0-rc.24
       workerd: 1.20261026.1
       yauzl: 3.4.0
     optionalDependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
       '@effect/platform-node': 4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0))
       rolldown: 1.2.13
       vite: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -4868,26 +4874,26 @@ snapshots:
       - proxy-agent
       - typescript
 
-  '@alchemy.run/cloudflare@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
+  '@alchemy.run/cloudflare@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
-      '@alchemy.run/acme': 2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
-      '@alchemy.run/cloudflare-runtime': 2.0.0-beta.85(@distilled.cloud/cloudflare@1.0.0-rc.18(effect@4.1.1))(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(effect@4.1.1)(rolldown@1.2.13)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
-      '@alchemy.run/docker': 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
-      '@alchemy.run/sql': 2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
+      '@alchemy.run/acme': 2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
+      '@alchemy.run/cloudflare-runtime': 2.0.0-beta.85(@distilled.cloud/cloudflare@1.0.0-rc.18(effect@4.1.1))(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/node@26.6.11)(effect@4.1.1)(rolldown@1.2.13)(typescript@6.0.3)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
+      '@alchemy.run/docker': 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
+      '@alchemy.run/sql': 2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)
       '@distilled.cloud/aws': 1.0.0-rc.18(effect@4.1.1)
       '@distilled.cloud/aws4signer': 1.0.0-rc.18(effect@4.1.1)
       '@distilled.cloud/cloudflare': 1.0.0-rc.18(effect@4.1.1)
       '@distilled.cloud/core': 1.0.0-rc.18(effect@4.1.1)
       '@distilled.cloud/iceberg': 1.0.0-rc.18(effect@4.1.1)
-      '@effect/sql-d1': 4.1.7(effect@4.1.1)
-      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+      '@effect/sql-d1': 4.1.1(effect@4.1.1)
+      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       effect: 4.1.1
       pathe: 2.0.3
       picomatch: 4.0.7
       rolldown: 1.2.13
       tinyglobby: 0.2.17
     optionalDependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
       '@effect/platform-node': 4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0))
       vite: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
     transitivePeerDependencies:
@@ -4900,13 +4906,13 @@ snapshots:
       - proxy-agent
       - typescript
 
-  '@alchemy.run/docker@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
+  '@alchemy.run/docker@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
     dependencies:
-      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       effect: 4.1.1
       rolldown: 1.2.13
     optionalDependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
 
   '@alchemy.run/node-utils@2.0.0-beta.85':
     dependencies:
@@ -4917,18 +4923,18 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.3
 
-  '@alchemy.run/sql@2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
+  '@alchemy.run/sql@2.0.0-beta.85(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)':
     dependencies:
-      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       effect: 4.1.1
 
-  '@alchemy.run/test@2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)':
+  '@alchemy.run/test@2.0.0-beta.85(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1))(effect@4.1.1)(vitest@5.1.0)':
     dependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
       effect: 4.1.1
     optionalDependencies:
       '@effect/vitest': 4.1.1(effect@4.1.1)(vitest@5.1.0)
-      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
+      alchemy: 2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1)
       vitest: 5.1.0(@opentelemetry/api@1.10.0)(@types/node@26.6.11)(@vitest/browser-playwright@5.1.0)(@vitest/ui@5.1.0)(happy-dom@21.0.4)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
     transitivePeerDependencies:
       - bufferutil
@@ -5340,9 +5346,9 @@ snapshots:
       hashery: 1.5.1
       keyv: 5.6.0
 
-  '@cloudflare/unenv-preset@2.16.2(unenv@2.0.0-rc.25)(workerd@1.20261026.1)':
+  '@cloudflare/unenv-preset@2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261026.1)':
     dependencies:
-      unenv: 2.0.0-rc.25
+      unenv: 2.0.0-rc.24
     optionalDependencies:
       workerd: 1.20261026.1
 
@@ -5480,7 +5486,7 @@ snapshots:
 
   '@dual-bundle/import-meta-resolve@4.2.1': {}
 
-  '@effect/platform-bun@4.1.7(effect@4.1.1)':
+  '@effect/platform-bun@4.1.1(effect@4.1.1)':
     dependencies:
       '@effect/platform-node-shared': 4.1.1(effect@4.1.1)
       effect: 4.1.1
@@ -5507,7 +5513,7 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  '@effect/sql-d1@4.1.7(effect@4.1.1)':
+  '@effect/sql-d1@4.1.1(effect@4.1.1)':
     dependencies:
       '@cloudflare/workers-types': 5.20261201.1
       effect: 4.1.1
@@ -7250,7 +7256,7 @@ snapshots:
       json-schema-traverse: 0.4.1
       uri-js: 4.4.1
 
-  alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1):
+  alchemy@2.0.0-beta.85(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(@types/react@19.3.3)(effect@4.1.1)(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.1):
     dependencies:
       '@alchemy.run/node-utils': 2.0.0-beta.85
       '@alchemy.run/sigil': 0.1.0-alpha.1(@types/react@19.3.3)
@@ -7263,7 +7269,7 @@ snapshots:
       tinyglobby: 0.2.17
       yaml: 2.9.1
     optionalDependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
       '@effect/platform-node': 4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0))
       vite: 8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
       ws: 8.23.1
@@ -8820,7 +8826,7 @@ snapshots:
 
   undici@8.14.0: {}
 
-  unenv@2.0.0-rc.25:
+  unenv@2.0.0-rc.24:
     dependencies:
       pathe: 2.0.3
 
@@ -8875,11 +8881,11 @@ snapshots:
   vibelang-linux-x64@0.0.13:
     optional: true
 
-  vibelang-runtime@0.0.13(@effect/platform-bun@4.1.7(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1):
+  vibelang-runtime@0.0.13(@effect/platform-bun@4.1.1(effect@4.1.1))(@effect/platform-node@4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.1):
     dependencies:
       effect: 4.1.1
     optionalDependencies:
-      '@effect/platform-bun': 4.1.7(effect@4.1.1)
+      '@effect/platform-bun': 4.1.1(effect@4.1.1)
       '@effect/platform-node': 4.1.1(effect@4.1.1)(redis@6.4.0(@opentelemetry/api@1.10.0))
 
   vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)):
@@ -8903,7 +8909,7 @@ snapshots:
       vibelang-linux-arm64: 0.0.13
       vibelang-linux-x64: 0.0.13
 
-  vibestack@https://github.com/lalalune/vibestack/releases/download/v0.3.2/vibestack-0.3.2.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7):
+  vibestack@https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz(@effect/vitest@4.1.1(effect@4.1.1)(vitest@5.1.0))(@vitest/browser-playwright@5.1.0)(effect@4.1.1)(vibelang-vite@0.0.13(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(vibelang@0.0.13(@babel/core@7.29.16)(effect@4.1.1)(typescript@6.0.3))(vite@8.3.5(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(vitest@5.1.0)(zod@4.6.7):
     dependencies:
       '@antithesishq/bombadil': 0.7.10
       '@informalsystems/quint': 0.33.1

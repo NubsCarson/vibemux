@@ -1,0 +1,17 @@
+// spec/core/turns.md, "Ship tokens are branded secrets with redacted display and dedicated Git-auth egress"; spec/core/turns.md, "One-click Git shipping requires an Admin caller, an idle turn, and a valid ship target"
+import {
+  type SecretShipToken,
+  type ValidShipTarget,
+  declassifyToGitAuth,
+} from "../gen/core__turns.effect.vibe"
+
+export function dispatchWithGitAuth<R>(
+  target: ValidShipTarget,
+  token: SecretShipToken,
+  sink: (request: { readonly branch: string; readonly authorization: string }) => R,
+): R {
+  return sink({
+    branch: target.currentBranch,
+    authorization: `Bearer ${declassifyToGitAuth(token)}`,
+  })
+}

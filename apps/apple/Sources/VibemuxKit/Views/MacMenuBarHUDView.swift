@@ -2,300 +2,118 @@
 import AppKit
 import SwiftUI
 
-/// Sleek native macOS Menu Bar Live HUD popover for instant Safety Posture switching, 1-click Bridge Approvals, session jumping, quota readout, and Live Voice launch.
 public struct MacMenuBarHUDView: View {
     @Bindable var store: VibemuxStore
     public let onOpenMainWindow: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     public init(store: VibemuxStore, onOpenMainWindow: @escaping () -> Void = {}) {
         self.store = store
         self.onOpenMainWindow = onOpenMainWindow
     }
 
-    private var blockedSessions: [SessionRecord] {
-        store.sessions.filter { !$0.archived && (store.effectiveStatus(for: $0) == .blocked || store.effectiveOscState(for: $0) == .blocked) }
-    }
-
-    private var hasAttentionNeeded: Bool {
-        !store.pendingApprovals.isEmpty || !blockedSessions.isEmpty
-    }
-
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header: Live Status + Open Main Window
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(
-                        !store.connectionState.isOnline
-                            ? VibemuxTheme.rose
-                            : (hasAttentionNeeded ? VibemuxTheme.amber : VibemuxTheme.emerald)
-                    )
-                    .frame(width: 8, height: 8)
+        let isOnline = store.connectionState.isOnline
+        let visible = store.orderedVisibleSessions.filter { !$0.archived }
+        let blocked = visible.filter {
+            store.effectiveStatus(for: $0) == .blocked || store.effectiveOscState(for: $0) == .blocked
+        }
+        let blockedIDs = Set(blocked.map(\.id))
+        let working = visible.filter {
+            !blockedIDs.contains($0.id) && store.effectiveStatus(for: $0) == .working
+        }
+        let approvals = store.pendingApprovals.count
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Vibemux")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    Text(statusSubtitle)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .lineLimit(1)
-                }
+        Button("Open Vibemux", action: onOpenMainWindow)
 
-                Spacer()
+        Button("Vibe Coordinator") {
+            store.selectCoordinator()
+            onOpenMainWindow()
+        }
+        .keyboardShortcut("0")
+        .disabled(!isOnline || store.coordinatorSession == nil)
 
-                VibemuxGlassButton("Open", systemImage: "macwindow", compact: true) {
+        if !isOnline {
+            Divider()
+            Button("Reconnect to Daemon") {
+                store.retryConnection()
+            }
+        } else if approvals > 0 || !blocked.isEmpty || !working.isEmpty {
+            Divider()
+
+            if approvals > 0 {
+                Button(approvals == 1 ? "Review 1 Pending Approval…" : "Review \(approvals) Pending Approvals…") {
+                    store.activeSheet = .mesh
                     onOpenMainWindow()
                 }
             }
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            // Prominent Pinned Vibe Coordinator Action
-            Button {
-                store.selectCoordinator()
-                onOpenMainWindow()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "command")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        .frame(width: 18)
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text("Open Vibe Coordinator")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        Text(store.coordinatorBrainBadge)
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    }
-
-                    Spacer()
-
-                    VibemuxGlassBadge("⌘0")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .vibemuxSmokedGlassSurface(cornerRadius: 11, colorScheme: colorScheme, interactive: true)
-                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-
-            // Safety Posture 3-Segment Liquid Glass Switcher
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: store.safetyPosture.sfSymbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.postureColor(for: store.safetyPosture))
-                    Text("SAFETY POSTURE")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.5)
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Spacer()
-                    if store.safetyPosture == .autonomous {
-                        VibemuxGlassBadge("AUTO-EXEC", tint: VibemuxTheme.amber)
-                    }
-                }
-
-                VibemuxGlassSegmentedControl(
-                    options: SafetyPosture.allCases,
-                    selection: Binding(
-                        get: { store.safetyPosture },
-                        set: { next in
-                            guard next != store.safetyPosture else { return }
-                            Task { _ = await store.setSafetyPosture(next) }
-                        }
-                    ),
-                    size: .compact,
-                    fullWidth: true,
-                    tint: { $0 == .autonomous ? VibemuxTheme.amber : nil }
-                ) { posture in
-                    posture.displayName
-                }
-                .disabled(store.isUpdatingPosture)
+            ForEach(blocked.prefix(3)) { session in
+                sessionButton(session, status: .blocked)
             }
 
-            // 1-Click Pending Approvals
-            if !store.pendingApprovals.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "hand.raised.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(VibemuxTheme.amber)
-                        Text("PENDING APPROVALS (\(store.pendingApprovals.count))")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.5)
-                            .foregroundStyle(VibemuxTheme.amber)
-                    }
-
-                    ForEach(store.pendingApprovals.prefix(3)) { task in
-                        VibemuxGlassCard(cornerRadius: 10, padding: 9, tint: VibemuxTheme.amber) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                                Text(task.prompt)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                                    .lineLimit(2)
-                                LiquidGlassGroup(spacing: 6) {
-                                    HStack(spacing: 6) {
-                                        Button("Approve") {
-                                            Task { await store.approveBridgeTask(task.id) }
-                                        }
-                                        .vibemuxPillButton(prominent: true, compact: true, tint: VibemuxTheme.emerald)
-
-                                        Button("Reject") {
-                                            Task { await store.rejectBridgeTask(task.id) }
-                                        }
-                                        .vibemuxPillButton(destructive: true, compact: true)
-
-                                        Spacer()
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-            }
-
-            // Active Sessions Jump List
-            VStack(alignment: .leading, spacing: 4) {
-                Text("ACTIVE SESSIONS")
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.5)
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-
-                let visible = Array(store.orderedVisibleSessions.prefix(5))
-                if visible.isEmpty {
-                    Text("No active sessions")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                        .padding(.vertical, 3)
-                } else {
-                    ForEach(visible) { sess in
-                        let projName = store.projects.first(where: { $0.id == sess.projectId })?.name ?? sess.projectId
-                        let st = store.effectiveStatus(for: sess)
-                        Button {
-                            store.selectSession(sess.id)
-                            onOpenMainWindow()
-                        } label: {
-                            HStack(spacing: 7) {
-                                StatusDotView(status: st, size: 5.5)
-                                Text(sess.isRoot ? projName : "\(projName) · \(sess.branch.isEmpty ? sess.id : sess.branch)")
-                                    .font(.system(size: 12, weight: sess.id == store.selectedSessionId ? .semibold : .regular))
-                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Spacer(minLength: 4)
-                                Text(st.label)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.statusColor(for: st))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(sess.id == store.selectedSessionId ? VibemuxTheme.selectionFill(for: colorScheme) : .clear)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            // Quota % Readout
-            if let acc = store.activeAccount {
-                let clampedFraction = min(max(acc.fiveHourFraction, 0), 1)
-                VibemuxGlassCard(cornerRadius: 10, padding: 9) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Image(systemName: "gauge.with.dots.needle.67percent")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            Text(acc.label.isEmpty ? acc.provider.cliLabel : acc.label)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                            Spacer()
-                            Text("\(acc.fiveHourPercent)% 5h")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(VibemuxTheme.quotaColor(for: clampedFraction))
-                        }
-
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(VibemuxTheme.hairline(for: colorScheme))
-                                Capsule()
-                                    .fill(VibemuxTheme.quotaColor(for: clampedFraction))
-                                    .frame(width: clampedFraction > 0 ? max(4, geo.size.width * clampedFraction) : 0)
-                            }
-                        }
-                        .frame(height: 4)
-                    }
-                }
-            }
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            // 1-Click Start Live Voice Mode + Refresh
-            LiquidGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button {
-                        if store.selectedSession == nil {
-                            store.selectCoordinator()
-                        }
-                        onOpenMainWindow()
-                        if !store.voice.isLiveVoiceActive {
-                            store.voice.toggleLiveVoice()
-                        }
-                    } label: {
-                        Label(
-                            store.voice.isLiveVoiceActive ? "Live Voice Active" : "Start Live Voice",
-                            systemImage: "waveform"
-                        )
-                    }
-                    .vibemuxPillButton(
-                        prominent: true,
-                        tint: store.voice.isLiveVoiceActive ? VibemuxTheme.emerald : nil,
-                        fullWidth: true
-                    )
-                    .disabled(store.selectedSession == nil && store.coordinatorSession == nil)
-
-                    VibemuxGlassIconButton(
-                        systemImage: "arrow.clockwise",
-                        size: 30,
-                        iconSize: 11.5,
-                        accessibilityLabel: "Refresh daemon snapshot"
-                    ) {
-                        Task { await store.refreshSnapshot() }
-                    }
-                    .help("Refresh daemon snapshot")
-                }
+            ForEach(working.prefix(max(0, 3 - blocked.count))) { session in
+                sessionButton(session, status: .working)
             }
         }
-        .padding(14)
-        .frame(width: 332)
-        .preferredColorScheme(store.appAppearance.colorScheme)
+
+        Divider()
+
+        Button(store.voice.isLiveVoiceActive ? "Open Live Voice" : "Start Live Voice") {
+            if store.selectedSession == nil {
+                store.selectCoordinator()
+            }
+            onOpenMainWindow()
+            if !store.voice.isLiveVoiceActive {
+                store.voice.toggleLiveVoice()
+            }
+        }
+        .disabled(!isOnline || (store.selectedSession == nil && store.coordinatorSession == nil))
+
+        Menu("Controls") {
+            if isOnline {
+                Text("\(store.safetyPosture.displayName) safety mode")
+
+                Button("Mesh & Approvals…") {
+                    store.activeSheet = .mesh
+                    onOpenMainWindow()
+                }
+
+                Button("Quotas & Failover…") {
+                    store.activeSheet = .quotas
+                    onOpenMainWindow()
+                }
+            }
+
+            Button("Connection Settings…") {
+                store.activeSheet = .settings
+                onOpenMainWindow()
+            }
+            .keyboardShortcut(",")
+
+            if isOnline {
+                Button("Refresh") {
+                    Task { await store.refreshSnapshot() }
+                }
+                .keyboardShortcut("r")
+            }
+        }
+
+        Divider()
+
+        Button("Quit Vibemux") {
+            NSApp.terminate(nil)
+        }
+        .keyboardShortcut("q")
     }
 
-    private var statusSubtitle: String {
-        if !store.connectionState.isOnline {
-            return "Daemon offline"
+    private func sessionButton(_ session: SessionRecord, status: SessionDisplayStatus) -> some View {
+        let project = store.projects.first(where: { $0.id == session.projectId })?.name ?? session.projectId
+        let branch = session.branch.isEmpty ? session.id : session.branch
+        let title = session.isRoot ? project : "\(project) · \(branch)"
+        return Button("\(title) · \(status.label)") {
+            store.selectSession(session.id)
+            onOpenMainWindow()
         }
-        if !store.pendingApprovals.isEmpty {
-            return "\(store.pendingApprovals.count) approval\(store.pendingApprovals.count == 1 ? "" : "s") pending"
-        }
-        if !blockedSessions.isEmpty {
-            return "\(blockedSessions.count) session\(blockedSessions.count == 1 ? "" : "s") blocked"
-        }
-        return "Live · \(store.orderedVisibleSessions.count) active"
     }
 }
 #endif

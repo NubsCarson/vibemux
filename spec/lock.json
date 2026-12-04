@@ -173,7 +173,7 @@
     },
     "spec/core/index.md": {
       "@document": [
-        "d75ecdd4702e"
+        "f2a89ddadd24"
       ]
     },
     "spec/core/quota.md": {
@@ -317,6 +317,113 @@
         "e3b0c44298fc",
         "8460170184ed",
         "cfec9c36672c"
+      ]
+    },
+    "spec/core/turns.md": {
+      "@document": [
+        "f1504eb4a7e1"
+      ],
+      "## Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping": [
+        "d50435ea47db"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Turn state tracks lifecycle status, Plan mode, active provider, checkpoints, secrets, and checked ship targets": [
+        "25bd92b611fd",
+        "d98322998575"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Ship tokens are branded secrets with redacted display and dedicated Git-auth egress": [
+        "88e66cc60700",
+        "df228657c04e",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Starting, completing, and interrupting turns keep checkpoints strictly to completed Build runs": [
+        "bcaaa3780eb4",
+        "3838ab578f83",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Plan mode halts after proposing a plan and atomic implementation transitions into a Build turn": [
+        "ad71c88ced46",
+        "cb1cb9a4f26d",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Approval gates pause a running turn until explicitly approved or declined": [
+        "09069cde8c36",
+        "d2399593f01b",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Mid-thread provider switches happen only while idle and queue a handoff for the next turn": [
+        "b629cbb81954",
+        "8e17db118b83",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Rollback decrements checkpoints while idle and marks conversation-first revert on Codex": [
+        "a69c65a35085",
+        "152fde867b40",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / One-click Git shipping requires an Admin caller, an idle turn, and a valid ship target": [
+        "5a816b294a68",
+        "db9335652714",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Updating session settings exposes PATCH /api/sessions/:id/settings to chat callers": [
+        "e3b0c44298fc",
+        "8ff85cffb445",
+        "4b997947d234"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Switching providers exposes POST /api/sessions/:id/switch-provider to chat callers": [
+        "e3b0c44298fc",
+        "a4dde4d7df9b",
+        "4b997947d234"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Implementing a proposed plan exposes POST /api/sessions/:id/plan/:planId/implement to chat callers": [
+        "e3b0c44298fc",
+        "260803d9ee06",
+        "4b997947d234"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Resolving a pending approval exposes POST /api/sessions/:id/approvals/:requestId to chat callers": [
+        "e3b0c44298fc",
+        "ac7ec41fd282",
+        "4b997947d234"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / One-click Git shipping exposes POST /api/sessions/:id/git/ship strictly to admin callers": [
+        "e3b0c44298fc",
+        "b7c0060cae0d",
+        "4b997947d234"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Counters stay non-negative and pending proposals, handoffs, and Codex reverts only exist while idle": [
+        "e3b0c44298fc",
+        "6909a110c67a",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Git ships are always authorized by an Admin caller on a non-empty verified branch": [
+        "e3b0c44298fc",
+        "e71b7358434a",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Provider changes occur only via switchProvider while idle and always queue a handoff": [
+        "e3b0c44298fc",
+        "597f2adcef16",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Proposing a plan halts to idle and implementing it atomically enters Build mode": [
+        "e3b0c44298fc",
+        "410dd103622a",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Checkpoints grow only on completed Build turns and shrink only on idle rollbacks": [
+        "e3b0c44298fc",
+        "c72e28ee98b1",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Shipping, handoff, and approval counters never decrease and only Admin Git ship increments shippedCount": [
+        "e3b0c44298fc",
+        "4adeba6f8e73",
+        "ae1b33f0d4b7"
+      ],
+      "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping / Plan implementation, approval resolution, provider handoff consumption, Codex rollback, and Admin Git ship are all reachable": [
+        "e3b0c44298fc",
+        "38fae40a9337",
+        "ae1b33f0d4b7"
       ]
     },
     "spec/core/worktree.md": {

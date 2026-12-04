@@ -1,15 +1,23 @@
-// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
+// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/turns.md, "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping"
 import { assert, describe, it } from "@effect/vitest"
+import * as Schema from "effect/Schema"
 import {
   Bridge,
   Quota,
   Session,
+  Turns,
   VIBEMUX_VERSION,
   Worktree,
+  authenticateAdminCaller,
   authenticateAgentBridgeActor,
   authenticateBridgeActor,
+  authenticateChatCaller,
   authenticateHumanBridgeActor,
+  authenticateReadCaller,
+  authenticateTurnCaller,
   decodeBase64UrlToUtf8,
+  declassifyTokenRedacted,
+  dispatchWithGitAuth,
   formatBytes,
   isValidEntityId,
   normalizePermissionMode,
@@ -23,6 +31,8 @@ import {
   parseVerifyTarget,
   scrubSecrets,
   sha256Hex,
+  validShipTarget,
+  type ShipTarget,
 } from "../src/index.vibe"
 
 describe('Quota failover and rate-limit detection (spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover")', () => {
@@ -448,6 +458,152 @@ describe('Agent bridge dispatch and secret scrubbing (spec/core/bridge.md, "Stor
         assert.strictEqual(forgedPostureState, undefined)
         assert.strictEqual(agentCanEscalate, false)
         assert.strictEqual(agentEnabledEscalate, false)
+      })
+    }
+  })
+})
+
+describe('Structured turns, Plan mode, approvals, provider handoff, rollback, and admin Git ship (spec/core/turns.md, "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping")', () => {
+  it.effect("enforces Plan->Propose->Implement, approvals, idle-only provider handoff, Codex rollback, ValidShipTarget, secret egress, and Admin-only Git ship", () => effect {
+    const validTarget: ShipTarget = { expectedBranch: "feat/turns", currentBranch: "feat/turns", secretsClean: true }
+    const mismatchedBranchTarget: ShipTarget = { expectedBranch: "feat/turns", currentBranch: "main", secretsClean: true }
+    const dirtySecretsTarget: ShipTarget = { expectedBranch: "feat/turns", currentBranch: "feat/turns", secretsClean: false }
+    const emptyBranchTarget: ShipTarget = { expectedBranch: "", currentBranch: "", secretsClean: true }
+
+    const decodedToken = try Schema.decodeUnknownEffect(Turns.Schemas.SecretShipToken)("ghp_turns_ship_secret_98765")
+    const decodedValidTarget = try Schema.decodeUnknownEffect(Turns.Schemas.ValidShipTarget)(validTarget)
+    const invalidTargetDecodeTag = Schema.decodeUnknownEffect(Turns.Schemas.ValidShipTarget)(mismatchedBranchTarget) catch (error) => error._tag
+
+    const guardMatched = validShipTarget(validTarget)
+    const egressCaptured = guardMatched
+      ? dispatchWithGitAuth(validTarget, decodedToken, (request) => ({
+          branch: request.branch,
+          hasBearerPrefix: request.authorization.startsWith("Bearer "),
+          matchesExpectedLength: request.authorization.length === "Bearer ghp_turns_ship_secret_98765".length,
+        }))
+      : undefined
+    const schemaTargetEgress = dispatchWithGitAuth(decodedValidTarget, decodedToken, (request) => request.branch)
+
+    const reader = authenticateReadCaller()
+    const shipGitAdmits: readonly ["AdminCaller"] = Turns.admits.shipGit
+    const startTurnAdmits: readonly ["AdminCaller", "ChatCaller"] = Turns.admits.startTurn
+
+    try Effect.try(() => {
+      assert.strictEqual(guardMatched, true)
+      assert.strictEqual(validShipTarget(mismatchedBranchTarget), false)
+      assert.strictEqual(validShipTarget(dirtySecretsTarget), false)
+      assert.strictEqual(validShipTarget(emptyBranchTarget), false)
+      assert.strictEqual(invalidTargetDecodeTag, "SchemaError")
+      assert.strictEqual(declassifyTokenRedacted(decodedToken), "***")
+      assert.deepStrictEqual(egressCaptured, {
+        branch: "feat/turns",
+        hasBearerPrefix: true,
+        matchesExpectedLength: true,
+      })
+      assert.strictEqual(schemaTargetEgress, "feat/turns")
+      assert.strictEqual(reader, "ReadCaller")
+      assert.deepStrictEqual(shipGitAdmits, ["AdminCaller"])
+      assert.deepStrictEqual(startTurnAdmits, ["AdminCaller", "ChatCaller"])
+      assert.deepStrictEqual(
+        Turns.instances.Endpoint.map((e) => ({ method: e.method, path: e.path, does: e.does, as: e.as, spec: e.machine.spec })),
+        [
+          { method: "Patch", path: "/api/sessions/:id/settings", does: "updateSettings", as: "ChatCaller", spec: "core__turns" },
+          { method: "Post", path: "/api/sessions/:id/switch-provider", does: "switchProvider", as: "ChatCaller", spec: "core__turns" },
+          { method: "Post", path: "/api/sessions/:id/plan/:planId/implement", does: "implementPlan", as: "ChatCaller", spec: "core__turns" },
+          { method: "Post", path: "/api/sessions/:id/approvals/:requestId", does: "resolveApproval", as: "ChatCaller", spec: "core__turns" },
+          { method: "Post", path: "/api/sessions/:id/git/ship", does: "shipGit", as: "AdminCaller", spec: "core__turns" },
+        ],
+      )
+    })
+
+    provide Turns.machine() {
+      const m = try Turns.Machine
+      const admin = authenticateAdminCaller()
+      const chat = authenticateChatCaller()
+      const initialState = try m.get()
+
+      const readStartEnabled = Turns.enabled(initialState, { type: "startTurn" }, "ReadCaller")
+      const readShipAllowed = Turns.canShipGit(initialState, "ReadCaller", validTarget)
+      const chatShipAllowed = Turns.canShipGit(initialState, "ChatCaller", validTarget)
+
+      const chatConfigTokenTag = m.receive({ type: "configureShipToken", shipToken: "ghp_unauthorized" }, chat) catch (error) => error._tag
+      const configured = try m.send({ type: "configureShipToken", shipToken: decodedToken }, admin)
+
+      const planMode = try m.send({ type: "updateSettings", nextMode: "ModePlan" }, chat)
+      const planRunning = try m.send({ type: "startTurn" }, chat)
+      const switchWhileRunningTag = m.send({ type: "switchProvider", nextProvider: "ProviderCodex" }, chat) catch (error) => error._tag
+      const proposed = try m.send({ type: "proposePlan" }, chat)
+      const implemented = try m.send({ type: "implementPlan" }, authenticateTurnCaller("ChatCaller"))
+
+      const awaiting = try m.send({ type: "requestApproval" }, chat)
+      const switchWhileAwaitingTag = m.send({ type: "switchProvider", nextProvider: "ProviderCodex" }, chat) catch (error) => error._tag
+      const resumed = try m.send({ type: "resolveApproval", approved: true }, chat)
+      const firstCheckpoint = try m.send({ type: "completeTurn" }, chat)
+
+      try m.send({ type: "startTurn" }, chat)
+      try m.send({ type: "requestApproval" }, chat)
+      const declined = try m.send({ type: "resolveApproval", approved: false }, chat)
+
+      try m.send({ type: "startTurn" }, chat)
+      const interrupted = try m.send({ type: "interruptTurn" }, chat)
+
+      const switchedToCodex = try m.send({ type: "switchProvider", nextProvider: "ProviderCodex" }, chat)
+      const sameProviderTag = m.send({ type: "switchProvider", nextProvider: "ProviderCodex" }, chat) catch (error) => error._tag
+      const handoffConsumed = try m.send({ type: "startTurn" }, chat)
+      const secondCheckpoint = try m.send({ type: "completeTurn" }, chat)
+      const rolledBack = try m.send({ type: "rollbackTurn" }, chat)
+
+      const chatShipTag = m.receive({ type: "shipGit", target: validTarget }, chat) catch (error) => error._tag
+      const mismatchShipTag = m.send({ type: "shipGit", target: mismatchedBranchTarget }, admin) catch (error) => error._tag
+      const dirtySecretShipTag = m.send({ type: "shipGit", target: dirtySecretsTarget }, admin) catch (error) => error._tag
+      const shipped = try m.send({ type: "shipGit", target: validTarget }, admin)
+      const shipReceipt = try Effect.try(() => Turns.shipGitRoute.receipt("git-push", shipped))
+      const forgedState = Turns.parseState({ ...shipped, lastShipBy: "ChatCaller" })
+
+      try Effect.try(() => {
+        assert.strictEqual(readStartEnabled, false)
+        assert.strictEqual(readShipAllowed, false)
+        assert.strictEqual(chatShipAllowed, false)
+        assert.strictEqual(chatConfigTokenTag, "Rejected")
+        assert.strictEqual(declassifyTokenRedacted(configured.shipToken), "***")
+        assert.strictEqual(planMode.interactionMode, "ModePlan")
+        assert.strictEqual(planRunning.turnStatus, "TurnRunning")
+        assert.strictEqual(switchWhileRunningTag, "Rejected")
+        assert.strictEqual(proposed.planState, "PlanProposed")
+        assert.strictEqual(proposed.turnStatus, "TurnIdle")
+        assert.strictEqual(proposed.checkpointCount, 0)
+        assert.strictEqual(implemented.interactionMode, "ModeBuild")
+        assert.strictEqual(implemented.planState, "PlanImplemented")
+        assert.strictEqual(implemented.turnStatus, "TurnRunning")
+        assert.strictEqual(awaiting.turnStatus, "TurnAwaitingApproval")
+        assert.strictEqual(switchWhileAwaitingTag, "Rejected")
+        assert.strictEqual(resumed.turnStatus, "TurnRunning")
+        assert.strictEqual(resumed.resolvedApprovals, 1)
+        assert.strictEqual(firstCheckpoint.turnStatus, "TurnIdle")
+        assert.strictEqual(firstCheckpoint.checkpointCount, 1)
+        assert.strictEqual(declined.turnStatus, "TurnIdle")
+        assert.strictEqual(declined.resolvedApprovals, 2)
+        assert.strictEqual(declined.checkpointCount, 1)
+        assert.strictEqual(interrupted.turnStatus, "TurnIdle")
+        assert.strictEqual(interrupted.checkpointCount, 1)
+        assert.strictEqual(switchedToCodex.provider, "ProviderCodex")
+        assert.strictEqual(switchedToCodex.hasPendingHandoff, true)
+        assert.strictEqual(sameProviderTag, "Rejected")
+        assert.strictEqual(handoffConsumed.hasPendingHandoff, false)
+        assert.strictEqual(handoffConsumed.handoffCount, 1)
+        assert.strictEqual(secondCheckpoint.checkpointCount, 2)
+        assert.strictEqual(rolledBack.checkpointCount, 1)
+        assert.strictEqual(rolledBack.conversationReverted, true)
+        assert.strictEqual(chatShipTag, "Rejected")
+        assert.strictEqual(mismatchShipTag, "Rejected")
+        assert.strictEqual(dirtySecretShipTag, "Rejected")
+        assert.strictEqual(shipped.shippedCount, 1)
+        assert.strictEqual(shipped.lastShipBy, "AdminCaller")
+        assert.strictEqual(shipped.lastShippedBranch, "feat/turns")
+        assert.strictEqual(shipReceipt.spec, "core__turns")
+        assert.strictEqual(shipReceipt.effect, "git-push")
+        assert.strictEqual(shipReceipt.step, "shipGit")
+        assert.strictEqual(forgedState, undefined)
       })
     }
   })

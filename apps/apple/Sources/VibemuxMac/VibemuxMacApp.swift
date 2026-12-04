@@ -205,25 +205,15 @@ struct VibemuxMacApp: App {
         } label: {
             menuBarLabel
         }
-        .menuBarExtraStyle(.window)
+        .menuBarExtraStyle(.menu)
     }
 
-    @ViewBuilder
     private var menuBarLabel: some View {
-        let count = store.pendingApprovals.count
-        HStack(spacing: 4) {
-            Image(systemName: needsAttentionBadge ? "exclamationmark.triangle.fill" : "terminal.fill")
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(
-                    !store.connectionState.isOnline
-                        ? VibemuxTheme.rose
-                        : (needsAttentionBadge ? VibemuxTheme.amber : VibemuxTheme.emerald)
-                )
-            if count > 0 {
-                Text("\(count)")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-            }
-        }
+        let isOnline = store.connectionState.isOnline
+        let symbol = !isOnline ? "bolt.slash" : (needsAttentionBadge ? "exclamationmark.triangle" : "terminal")
+        let status = !isOnline ? "offline" : (needsAttentionBadge ? "needs attention" : "online")
+        return Image(systemName: symbol)
+            .accessibilityLabel("Vibemux, \(status)")
     }
 
     private func activateMainWindow() {
