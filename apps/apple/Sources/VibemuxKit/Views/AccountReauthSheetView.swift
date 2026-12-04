@@ -441,15 +441,15 @@ public struct AccountReauthSheetView: View {
                     authStatePill(profile.authState)
                 }
 
-                Text("Isolated Per-Account Auth · \(profile.accountId)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .lineLimit(1)
+                    Text("Isolated sign-in · \(profile.accountId)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
             }
 
             Spacer(minLength: 10)
 
-            VibemuxGlassButton("Verify Status", systemImage: "checkmark.shield", compact: true) {
+            VibemuxGlassButton("Verify", systemImage: "checkmark.shield", compact: true) {
                 Task { _ = await store.verifyAccountAuth(accountId: accountId) }
             }
             .disabled(isBusy)
@@ -481,10 +481,10 @@ public struct AccountReauthSheetView: View {
                     .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Mac Hosts Your CLI Accounts — No Phone Sign-In Required")
+                    Text("Managed on Your Mac")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    Text("CLI credentials live strictly on \(store.pairedHostDisplayName). Check status, trigger or monitor Mac re-auth, or optionally sign in via an isolated local mobile browser profile.")
+                    Text("Credentials stay on \(store.pairedHostDisplayName). Check status or trigger re-auth from here.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
@@ -511,9 +511,10 @@ public struct AccountReauthSheetView: View {
 
             HStack(spacing: 8) {
                 VibemuxGlassBadge(
-                    "Isolated Profile · \(shortUUID) · Local Only",
+                    "Isolated Profile · \(shortUUID)",
                     icon: "lock.rectangle.stack"
                 )
+                .help(profile.storageIsolationNote)
                 .accessibilityIdentifier("account.reauth.profileBadge")
 
                 Spacer(minLength: 4)
@@ -525,7 +526,7 @@ public struct AccountReauthSheetView: View {
                 .disabled(isBusy)
                 .accessibilityIdentifier("account.reauth.verify")
                 #else
-                Text(profile.storageIsolationNote)
+                Text("Cookies stay isolated to this account")
                     .font(.system(size: 11))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
@@ -696,17 +697,17 @@ public struct AccountReauthSheetView: View {
                 VibemuxGlassCard(cornerRadius: 16, padding: 14, useGlass: true) {
                     VStack(alignment: .leading, spacing: 14) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Label("Official System Browser Sign-In", systemImage: "safari")
+                            Label("Sign In with Browser", systemImage: "safari")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                            Text("Opens the official HTTPS provider sign-in page in your default browser. Best when using passkeys, hardware keys, or corporate SSO identity providers.")
+                            Text("Opens the official sign-in page in your default browser — best for passkeys, security keys, or SSO.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("OFFICIAL LOGIN DESTINATION")
+                            Text("LOGIN URL")
                                 .font(.system(size: 10, weight: .semibold))
                                 .tracking(0.6)
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
@@ -736,17 +737,18 @@ public struct AccountReauthSheetView: View {
                                     .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
                             )
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    Text("Allowed hosts:")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                        .fixedSize()
-                                    ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
-                                        VibemuxGlassBadge(host)
+                            DisclosureGroup("Verified Domains") {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(Array(allowedHosts).sorted(), id: \.self) { host in
+                                            VibemuxGlassBadge(host)
+                                        }
                                     }
+                                    .padding(.top, 4)
                                 }
                             }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -757,7 +759,7 @@ public struct AccountReauthSheetView: View {
                                             openURL(url)
                                         }
                                     } label: {
-                                        Label("Open Official Login", systemImage: "arrow.up.right.square")
+                                        Label("Open Login", systemImage: "arrow.up.right.square")
                                             .lineLimit(1)
                                     }
                                     .vibemuxPillButton(prominent: true)
@@ -774,7 +776,7 @@ public struct AccountReauthSheetView: View {
                                             }
                                         }
                                     } label: {
-                                        Label("Start Mac CLI Callback", systemImage: "terminal")
+                                        Label("Start CLI Callback", systemImage: "terminal")
                                             .lineLimit(1)
                                     }
                                     .vibemuxPillButton()
@@ -783,7 +785,7 @@ public struct AccountReauthSheetView: View {
                                     Button {
                                         Task { _ = await store.verifyAccountAuth(accountId: accountId) }
                                     } label: {
-                                        Label("Verify Status", systemImage: "checkmark.shield")
+                                        Label("Verify", systemImage: "checkmark.shield")
                                             .lineLimit(1)
                                     }
                                     .vibemuxPillButton()
@@ -809,7 +811,7 @@ public struct AccountReauthSheetView: View {
                 VibemuxGlassCard(cornerRadius: 16, padding: 14, useGlass: true) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Label("Official CLI / Device Code Re-Auth", systemImage: "terminal")
+                            Label("Sign In via CLI", systemImage: "terminal")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             Spacer()
@@ -822,30 +824,6 @@ public struct AccountReauthSheetView: View {
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         }
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            metadataRow(label: "CLI Command", value: profile.cliLoginCommand.isEmpty ? "Official provider CLI" : profile.cliLoginCommand)
-                            metadataRow(
-                                label: "Config Dir",
-                                value: profile.profileDir.isEmpty ? "Default provider directory" : profile.profileDir
-                            )
-                            metadataRow(
-                                label: "Browser Profile",
-                                value: profile.browserProfileUuid
-                            )
-                            if let lastReauthAt = profile.lastReauthAt, lastReauthAt > 0 {
-                                metadataRow(
-                                    label: "Last Re-Auth",
-                                    value: VibemuxFormat.relativeTime(fromEpochMs: lastReauthAt)
-                                )
-                            }
-                        }
-                        .padding(10)
-                        .background(VibemuxTheme.fieldSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                        )
-
                         ScrollView(.horizontal, showsIndicators: false) {
                             LiquidGlassGroup(spacing: 8) {
                                 HStack(spacing: 8) {
@@ -857,7 +835,7 @@ public struct AccountReauthSheetView: View {
                                         }
                                     } label: {
                                         Label(
-                                            isPollingActiveRun ? "CLI Login Running…" : "Start Official CLI Login",
+                                            isPollingActiveRun ? "Signing In…" : "Start CLI Login",
                                             systemImage: "play.fill"
                                         )
                                         .lineLimit(1)
@@ -885,7 +863,7 @@ public struct AccountReauthSheetView: View {
                                     Button {
                                         Task { _ = await store.verifyAccountAuth(accountId: accountId) }
                                     } label: {
-                                        Label("Verify Status", systemImage: "checkmark.shield")
+                                        Label("Verify", systemImage: "checkmark.shield")
                                             .lineLimit(1)
                                     }
                                     .vibemuxPillButton()
@@ -893,6 +871,35 @@ public struct AccountReauthSheetView: View {
                                 }
                             }
                         }
+
+                        DisclosureGroup("Technical Details") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                metadataRow(label: "Command", value: profile.cliLoginCommand.isEmpty ? "Official provider CLI" : profile.cliLoginCommand)
+                                metadataRow(
+                                    label: "Config Folder",
+                                    value: profile.profileDir.isEmpty ? "Default" : profile.profileDir
+                                )
+                                metadataRow(
+                                    label: "Browser Profile",
+                                    value: profile.browserProfileUuid
+                                )
+                                if let lastReauthAt = profile.lastReauthAt, lastReauthAt > 0 {
+                                    metadataRow(
+                                        label: "Last Sign-In",
+                                        value: VibemuxFormat.relativeTime(fromEpochMs: lastReauthAt)
+                                    )
+                                }
+                            }
+                            .padding(10)
+                            .background(VibemuxTheme.fieldSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                            )
+                            .padding(.top, 6)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                 }
 
@@ -912,7 +919,7 @@ public struct AccountReauthSheetView: View {
                     Circle()
                         .fill(run.status.tintColor)
                         .frame(width: 8, height: 8)
-                    Text("CLI Re-Auth Run · \(run.status.label)")
+                    Text("Sign-In Progress · \(run.status.label)")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     if run.status.isActive {
@@ -928,7 +935,7 @@ public struct AccountReauthSheetView: View {
                 if let detectedURL = run.validatedDetectedAuthURL(allowedHosts: allowedHosts) {
                     VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.emerald) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("Verified Official Auth URL Detected", systemImage: "checkmark.shield.fill")
+                            Label("Sign-In Link Ready", systemImage: "checkmark.shield.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.emerald)
 
@@ -945,7 +952,7 @@ public struct AccountReauthSheetView: View {
                                         selectedMethod = .inAppProfile
                                         webController.load(detectedURL)
                                     } label: {
-                                        Label("Open in Isolated Profile", systemImage: "lock.rectangle.stack")
+                                        Label("Open In-App", systemImage: "lock.rectangle.stack")
                                     }
                                     .vibemuxPillButton(prominent: true, compact: true)
                                     .accessibilityIdentifier("account.reauth.openDetectedInIsolatedProfile")
@@ -953,7 +960,7 @@ public struct AccountReauthSheetView: View {
                                     Button {
                                         openURL(detectedURL)
                                     } label: {
-                                        Label("System Browser", systemImage: "safari")
+                                        Label("Browser", systemImage: "safari")
                                     }
                                     .vibemuxPillButton(compact: true)
                                 }
@@ -1002,7 +1009,7 @@ public struct AccountReauthSheetView: View {
 
                 if !run.safeOutputTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("REDACTED CLI OUTPUT")
+                        Text("CLI OUTPUT")
                             .font(.system(size: 9.5, weight: .semibold))
                             .tracking(0.5)
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))

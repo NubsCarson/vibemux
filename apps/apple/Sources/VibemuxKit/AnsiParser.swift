@@ -16,7 +16,7 @@ public struct AnsiTerminalPalette: Sendable {
 
     /// Calm obsidian dark terminal palette inspired by Conductor & Rex.
     public static let dark = AnsiTerminalPalette(
-        defaultForeground: Color(red: 0.87, green: 0.89, blue: 0.93),
+        defaultForeground: Color(red: 236.0 / 255.0, green: 238.0 / 255.0, blue: 242.0 / 255.0),
         standard: [
             Color(red: 0.25, green: 0.28, blue: 0.34), // 0 black
             Color(red: 0.94, green: 0.44, blue: 0.46), // 1 red
@@ -216,65 +216,31 @@ public enum AnsiParser {
         }
     }
 
+    private enum SGRToken {
+        case code(Int)
+        case subparams([Int])
+    }
+
     private enum EscapeOutcome {
         case osc(String)
-        case sgr([Int])
+        case sgr([SGRToken])
+        case eraseLine(mode: Int)
+        case eraseToEndOfScreen
+        case cursorToColumn1
+        case cursorUp(count: Int)
         case ignored
     }
 
-    /// Strips OSC sequences (including Rex `OSC 7501`), CSI escape sequences, and control characters to plain text.
+    /// Strips OSC sequences (including Rex `OSC 7501`), CSI/DCS/APC/Kitty escape sequences, and control characters to plain text while resolving inline carriage-return overwrites.
     public static func stripANSI(_ raw: String) -> String {
-        let normalized = normalizeCarriageReturns(raw)
-        let scalars = Array(normalized.unicodeScalars)
-        var out = String.UnicodeScalarView()
-        out.reserveCapacity(scalars.count)
-
-        var i = 0
-        while i < scalars.count {
-            let s = scalars[i]
-            if s.value == 0x1B {
-                i = advancePastEscape(scalars: scalars, from: i).nextIndex
-                continue
-            }
-            if s.value == 0x07 || s.value == 0x08 {
-                i += 1
-                continue
-            }
-            out.append(s)
-            i += 1
-        }
-        return String(out)
+        guard !raw.isEmpty else { return "" }
+        return stripAndExtract(raw, collectOsc7501: false).strippedText
     }
 
     /// Extracts any embedded Rex `OSC 7501` status signals while returning clean stripped text.
     public static func parseOsc7501(_ raw: String) -> (signals: [ParsedOsc7501Signal], strippedText: String) {
-        let normalized = normalizeCarriageReturns(raw)
-        let scalars = Array(normalized.unicodeScalars)
-        var out = String.UnicodeScalarView()
-        out.reserveCapacity(scalars.count)
-        var signals: [ParsedOsc7501Signal] = []
-
-        var i = 0
-        while i < scalars.count {
-            let s = scalars[i]
-            if s.value == 0x1B {
-                let step = advancePastEscape(scalars: scalars, from: i)
-                if case .osc(let oscBody) = step.outcome,
-                   let parsed = decodeOsc7501Body(oscBody)
-                {
-                    signals.append(parsed)
-                }
-                i = step.nextIndex
-                continue
-            }
-            if s.value == 0x07 {
-                i += 1
-                continue
-            }
-            out.append(s)
-            i += 1
-        }
-        return (signals, String(out))
+        guard !raw.isEmpty else { return ([], "") }
+        return stripAndExtract(raw, collectOsc7501: true)
     }
 
     /// Parses raw PTY output into an `AttributedString` with ANSI SGR styling and OSC/control sequences stripped.
@@ -283,9 +249,21 @@ public enum AnsiParser {
         palette: AnsiTerminalPalette = .dark,
         fontSize: CGFloat = 12.5
     ) -> AttributedString {
-        let normalized = normalizeCarriageReturns(raw)
-        var state = SGRState()
-        return parseSegment(normalized, state: &state, palette: palette, fontSize: fontSize)
+        guard !raw.isEmpty else { return AttributedString() }
+        let lines = parseLines(raw, palette: palette, fontSize: fontSize, maxLines: Int.max)
+        guard !lines.isEmpty else { return AttributedString() }
+        if lines.count == 1 {
+            return lines[0].attributed
+        }
+        var combined = AttributedString()
+        let newline = AttributedString("\n")
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 {
+                combined.append(newline)
+            }
+            combined.append(line.attributed)
+        }
+        return combined
     }
 
     /// Parses raw PTY output into line-indexed styled `AnsiTerminalLine` entries for crisp line-numbered rendering.
@@ -296,37 +274,157 @@ public enum AnsiParser {
         maxLines: Int = 2000
     ) -> [AnsiTerminalLine] {
         guard !raw.isEmpty else { return [] }
-        let normalized = normalizeCarriageReturns(raw)
-        var rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let droppedPrefix: Int
-        if rawLines.count > maxLines {
-            droppedPrefix = rawLines.count - maxLines
-            rawLines = Array(rawLines.suffix(maxLines))
-        } else {
-            droppedPrefix = 0
-        }
+
+        let (slice, droppedPrefix) = sliceTailLines(raw, maxLines: maxLines)
+        let scalars = Array(slice.unicodeScalars)
 
         var state = SGRState()
-        var result: [AnsiTerminalLine] = []
-        result.reserveCapacity(rawLines.count)
+        var cachedAttributes = makeAttributeContainer(state: state, palette: palette, fontSize: fontSize)
+        var styleDirty = false
 
-        for (offset, rawLine) in rawLines.enumerated() {
-            let (styled, plain) = parseLineWithState(
-                rawLine,
-                state: &state,
-                palette: palette,
-                fontSize: fontSize
-            )
-            let number = droppedPrefix + offset + 1
+        var result: [AnsiTerminalLine] = []
+        result.reserveCapacity(min(maxLines, 256))
+
+        var lineAttributed = AttributedString()
+        var linePlain = String.UnicodeScalarView()
+        var chunk = String.UnicodeScalarView()
+        var pendingLineOverwrite = false
+        var pendingCursorUpOne = false
+        var nextLineNumber = droppedPrefix + 1
+
+        func flushChunk() {
+            guard !chunk.isEmpty else { return }
+            if styleDirty {
+                cachedAttributes = makeAttributeContainer(state: state, palette: palette, fontSize: fontSize)
+                styleDirty = false
+            }
+            let text = String(chunk)
+            chunk.removeAll(keepingCapacity: true)
+            lineAttributed.append(AttributedString(text, attributes: cachedAttributes))
+        }
+
+        func clearCurrentLine() {
+            chunk.removeAll(keepingCapacity: true)
+            linePlain.removeAll(keepingCapacity: true)
+            lineAttributed = AttributedString()
+            pendingLineOverwrite = false
+        }
+
+        func commitCurrentLine() {
+            flushChunk()
+            let plain = String(linePlain)
             result.append(
                 AnsiTerminalLine(
-                    id: number,
-                    lineNumber: number,
+                    id: nextLineNumber,
+                    lineNumber: nextLineNumber,
                     plainText: plain,
-                    attributed: styled
+                    attributed: lineAttributed
                 )
             )
+            nextLineNumber += 1
+            linePlain.removeAll(keepingCapacity: true)
+            lineAttributed = AttributedString()
+            pendingLineOverwrite = false
+            pendingCursorUpOne = false
         }
+
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            let v = s.value
+
+            if v == 0x1B || (v >= 0x80 && v <= 0x9F) {
+                let step = advancePastEscape(scalars: scalars, from: i)
+                switch step.outcome {
+                case .sgr(let tokens):
+                    flushChunk()
+                    let previous = state
+                    applySGRTokens(tokens, to: &state, palette: palette)
+                    if state != previous {
+                        styleDirty = true
+                    }
+                case .eraseLine(let mode):
+                    if mode == 2 || mode == 1 || (mode == 0 && pendingLineOverwrite) {
+                        if linePlain.isEmpty && pendingCursorUpOne && !result.isEmpty {
+                            result.removeLast()
+                            nextLineNumber -= 1
+                            pendingCursorUpOne = false
+                        } else {
+                            clearCurrentLine()
+                        }
+                    }
+                case .eraseToEndOfScreen:
+                    if linePlain.isEmpty && pendingCursorUpOne && !result.isEmpty {
+                        result.removeLast()
+                        nextLineNumber -= 1
+                        pendingCursorUpOne = false
+                    } else if pendingLineOverwrite {
+                        clearCurrentLine()
+                    }
+                case .cursorToColumn1:
+                    flushChunk()
+                    pendingLineOverwrite = true
+                case .cursorUp(let count):
+                    if count == 1 && linePlain.isEmpty {
+                        pendingCursorUpOne = true
+                    }
+                case .osc, .ignored:
+                    break
+                }
+                i = step.nextIndex
+                continue
+            }
+
+            if v == 0x0D { // CR
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x0A {
+                    commitCurrentLine()
+                    i += 2
+                } else {
+                    flushChunk()
+                    pendingLineOverwrite = true
+                    i += 1
+                }
+                continue
+            }
+
+            if v == 0x0A { // LF
+                commitCurrentLine()
+                i += 1
+                continue
+            }
+
+            if v == 0x08 { // BS
+                if !pendingLineOverwrite && !chunk.isEmpty {
+                    chunk.removeLast()
+                    if !linePlain.isEmpty {
+                        linePlain.removeLast()
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            // Strip remaining non-printable C0 controls (except TAB) and DEL
+            if (v < 0x20 && v != 0x09) || v == 0x7F {
+                i += 1
+                continue
+            }
+
+            if pendingCursorUpOne && linePlain.isEmpty && !result.isEmpty {
+                result.removeLast()
+                nextLineNumber -= 1
+                pendingCursorUpOne = false
+            }
+            if pendingLineOverwrite {
+                clearCurrentLine()
+            }
+
+            chunk.append(s)
+            linePlain.append(s)
+            i += 1
+        }
+
+        commitCurrentLine()
         return result
     }
 
@@ -766,9 +864,10 @@ public enum AnsiParser {
     }
 
     private static func isShellNoiseLine(_ trimmed: String) -> Bool {
-        // Bare prompt indicators & zsh partial-line '%' markers
+        // Bare prompt indicators, zsh partial-line '%' markers, or orphaned single-glyph spinners
         if trimmed == "%" || trimmed == "$" || trimmed == "#" || trimmed == ">"
             || trimmed == "❯" || trimmed == "➜" || trimmed == "»" || trimmed == "λ" || trimmed == "›"
+            || (trimmed.count == 1 && "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(trimmed))
         {
             return true
         }
@@ -884,12 +983,21 @@ public enum AnsiParser {
         let chars = Array(trimmed)
         guard !chars.isEmpty else { return false }
 
-        // Bare OSC payload echo (ESC missing): ]7501;..., ]133;..., ]1337;..., ]0;..., ]7;file://...
+        // Bare OSC payload echo (ESC missing): ]7501;..., ]133;..., ]1337;..., ]0;..., ]1;..., ]2;..., ]7;..., ]8;..., ]9;..., ]10;..., ]11;..., ]52;...
         if trimmed.hasPrefix("]7501;")
             || trimmed.hasPrefix("]133;")
             || trimmed.hasPrefix("]1337;")
             || trimmed.hasPrefix("]0;")
-            || trimmed.hasPrefix("]7;file://")
+            || trimmed.hasPrefix("]1;")
+            || trimmed.hasPrefix("]2;")
+            || trimmed.hasPrefix("]4;")
+            || trimmed.hasPrefix("]7;")
+            || trimmed.hasPrefix("]8;")
+            || trimmed.hasPrefix("]9;")
+            || trimmed.hasPrefix("]10;")
+            || trimmed.hasPrefix("]11;")
+            || trimmed.hasPrefix("]12;")
+            || trimmed.hasPrefix("]52;")
         {
             return true
         }
@@ -959,16 +1067,15 @@ public enum AnsiParser {
                 return false
             }
 
-            // Unescaped CSI bracketed echo (ESC dropped): [?2004h, [?2004l, [?25l, [0m, [2K, [1;32m
+            // Unescaped CSI bracketed echo (ESC dropped): [?2004h, [?2004l, [?25l, [?1u, [>1u, [<u, [=1;1u, [0m, [2K, [1;32m
             if chars[i] == "[", i + 1 < chars.count {
-                if chars[i + 1] == "?" {
+                let p = chars[i + 1]
+                if p == "?" || p == ">" || p == "<" || p == "=" {
                     var j = i + 2
-                    var sawParam = false
-                    while j < chars.count, chars[j].isNumber || chars[j] == ";" {
-                        sawParam = true
+                    while j < chars.count, chars[j].isNumber || chars[j] == ";" || chars[j] == ":" {
                         j += 1
                     }
-                    if sawParam, j < chars.count, chars[j].isLetter {
+                    if j < chars.count, chars[j].isLetter {
                         matchedToken = true
                         i = j + 1
                         continue
@@ -977,11 +1084,11 @@ public enum AnsiParser {
                 }
                 var j = i + 1
                 var sawDigit = false
-                while j < chars.count, chars[j].isNumber || chars[j] == ";" {
+                while j < chars.count, chars[j].isNumber || chars[j] == ";" || chars[j] == ":" {
                     if chars[j].isNumber { sawDigit = true }
                     j += 1
                 }
-                if sawDigit, j < chars.count, "mKJHABCDEFG".contains(chars[j]) {
+                if sawDigit, j < chars.count, "mKJHABCDEFGsu".contains(chars[j]) {
                     matchedToken = true
                     i = j + 1
                     continue
@@ -1054,7 +1161,7 @@ public enum AnsiParser {
             }
         }
 
-        // 4. macOS default bash prompt: "MacBook-Pro:vibemux nubs$ [cmd]"
+        // 4. macOS default bash prompt: "dev-host:vibemux dev$ [cmd]"
         if let dollarIdx = trimmed.firstIndex(of: "$") {
             let head = String(trimmed[..<dollarIdx])
             let tail = String(trimmed[trimmed.index(after: dollarIdx)...])
@@ -1109,209 +1216,439 @@ public enum AnsiParser {
 
     // MARK: - Internal Engine
 
-    private static func parseSegment(
-        _ input: String,
-        state: inout SGRState,
-        palette: AnsiTerminalPalette,
-        fontSize: CGFloat
-    ) -> AttributedString {
-        parseLineWithState(input, state: &state, palette: palette, fontSize: fontSize).0
+    private static func sliceTailLines(_ raw: String, maxLines: Int) -> (slice: Substring, droppedPrefix: Int) {
+        guard maxLines > 0, maxLines < Int.max else {
+            return (raw[...], 0)
+        }
+        var newlineCount = 0
+        for byte in raw.utf8 where byte == 0x0A {
+            newlineCount += 1
+        }
+        let totalLines = newlineCount + 1
+        guard totalLines > maxLines else {
+            return (raw[...], 0)
+        }
+        let droppedPrefix = totalLines - maxLines
+        var seen = 0
+        let utf8 = raw.utf8
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x0A {
+                seen += 1
+                if seen == droppedPrefix {
+                    let nextIdx = utf8.index(after: idx)
+                    return (raw[nextIdx...], droppedPrefix)
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return (raw[...], 0)
     }
 
-    private static func parseLineWithState(
-        _ input: String,
-        state: inout SGRState,
-        palette: AnsiTerminalPalette,
-        fontSize: CGFloat
-    ) -> (AttributedString, String) {
-        let scalars = Array(input.unicodeScalars)
-        var result = AttributedString()
-        var plainAll = String.UnicodeScalarView()
-        var chunk = String.UnicodeScalarView()
+    private static func stripAndExtract(
+        _ raw: String,
+        collectOsc7501: Bool
+    ) -> (signals: [ParsedOsc7501Signal], strippedText: String) {
+        let scalars = Array(raw.unicodeScalars)
+        var signals: [ParsedOsc7501Signal] = []
+        var lines: [String] = []
+        var currentLine = String.UnicodeScalarView()
+        var pendingLineOverwrite = false
+        var pendingCursorUpOne = false
 
-        func flushChunk() {
-            guard !chunk.isEmpty else { return }
-            let text = String(chunk)
-            chunk.removeAll(keepingCapacity: true)
-            var attr = AttributedString(text)
-            applyStyle(state: state, to: &attr, palette: palette, fontSize: fontSize)
-            result.append(attr)
+        func commitLine() {
+            lines.append(String(currentLine))
+            currentLine.removeAll(keepingCapacity: true)
+            pendingLineOverwrite = false
+            pendingCursorUpOne = false
         }
 
         var i = 0
         while i < scalars.count {
             let s = scalars[i]
-            if s.value == 0x1B {
-                flushChunk()
+            let v = s.value
+
+            if v == 0x1B || (v >= 0x80 && v <= 0x9F) {
                 let step = advancePastEscape(scalars: scalars, from: i)
-                if case .sgr(let codes) = step.outcome {
-                    applySGRCodes(codes, to: &state, palette: palette)
+                switch step.outcome {
+                case .osc(let oscBody):
+                    if collectOsc7501, let parsed = decodeOsc7501Body(oscBody) {
+                        signals.append(parsed)
+                    }
+                case .eraseLine(let mode):
+                    if mode == 2 || mode == 1 || (mode == 0 && pendingLineOverwrite) {
+                        if currentLine.isEmpty && pendingCursorUpOne && !lines.isEmpty {
+                            lines.removeLast()
+                            pendingCursorUpOne = false
+                        } else {
+                            currentLine.removeAll(keepingCapacity: true)
+                            pendingLineOverwrite = false
+                        }
+                    }
+                case .eraseToEndOfScreen:
+                    if currentLine.isEmpty && pendingCursorUpOne && !lines.isEmpty {
+                        lines.removeLast()
+                        pendingCursorUpOne = false
+                    } else if pendingLineOverwrite {
+                        currentLine.removeAll(keepingCapacity: true)
+                        pendingLineOverwrite = false
+                    }
+                case .cursorToColumn1:
+                    pendingLineOverwrite = true
+                case .cursorUp(let count):
+                    if count == 1 && currentLine.isEmpty {
+                        pendingCursorUpOne = true
+                    }
+                case .sgr, .ignored:
+                    break
                 }
                 i = step.nextIndex
                 continue
             }
-            if s.value == 0x07 || s.value == 0x08 {
+
+            if v == 0x0D { // CR
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x0A {
+                    commitLine()
+                    i += 2
+                } else {
+                    pendingLineOverwrite = true
+                    i += 1
+                }
+                continue
+            }
+
+            if v == 0x0A { // LF
+                commitLine()
                 i += 1
                 continue
             }
-            chunk.append(s)
-            plainAll.append(s)
+
+            if v == 0x08 { // BS
+                if !pendingLineOverwrite && !currentLine.isEmpty {
+                    currentLine.removeLast()
+                }
+                i += 1
+                continue
+            }
+
+            if (v < 0x20 && v != 0x09) || v == 0x7F {
+                i += 1
+                continue
+            }
+
+            if pendingCursorUpOne && currentLine.isEmpty && !lines.isEmpty {
+                lines.removeLast()
+                pendingCursorUpOne = false
+            }
+            if pendingLineOverwrite {
+                currentLine.removeAll(keepingCapacity: true)
+                pendingLineOverwrite = false
+            }
+
+            currentLine.append(s)
             i += 1
         }
-        flushChunk()
-        return (result, String(plainAll))
+
+        commitLine()
+        return (signals, lines.joined(separator: "\n"))
     }
 
-    private static func applyStyle(
+    private static func makeAttributeContainer(
         state: SGRState,
-        to attr: inout AttributedString,
         palette: AnsiTerminalPalette,
         fontSize: CGFloat
-    ) {
+    ) -> AttributeContainer {
+        var container = AttributeContainer()
         let baseFG = state.foreground ?? palette.defaultForeground
-        attr.foregroundColor = state.isDim ? baseFG.opacity(0.58) : baseFG
+        container.foregroundColor = state.isDim ? baseFG.opacity(0.58) : baseFG
         if let bg = state.background {
-            attr.backgroundColor = bg
+            container.backgroundColor = bg
         }
         var font = Font.system(size: fontSize, weight: state.isBold ? .semibold : .regular, design: .monospaced)
         if state.isItalic {
             font = font.italic()
         }
-        attr.font = font
+        container.font = font
         if state.isUnderline {
-            attr.underlineStyle = .single
+            container.underlineStyle = .single
         }
+        return container
     }
 
-    /// Consumes an ESC sequence starting at `index` and returns the next scalar index and parsed outcome.
+    /// Consumes a 7-bit `ESC` or 8-bit C1 escape sequence starting at `index` and returns the next scalar index and parsed outcome.
     private static func advancePastEscape(
         scalars: [Unicode.Scalar],
         from index: Int
     ) -> (nextIndex: Int, outcome: EscapeOutcome) {
+        let firstValue = scalars[index].value
+
+        // 8-bit C1 control introducers
+        if firstValue != 0x1B {
+            switch firstValue {
+            case 0x9B: // CSI
+                return consumeCSI(scalars: scalars, paramStart: index + 1)
+            case 0x9D: // OSC
+                return consumeOSC(scalars: scalars, bodyStart: index + 1)
+            case 0x90, 0x98, 0x9E, 0x9F: // DCS / SOS / PM / APC
+                return consumeStringTerminatedEscape(scalars: scalars, bodyStart: index + 1)
+            default:
+                return (index + 1, .ignored)
+            }
+        }
+
         let next = index + 1
         guard next < scalars.count else { return (scalars.count, .ignored) }
         let intro = scalars[next]
 
-        // OSC: ESC ] ... (BEL | ESC \)
+        // OSC: ESC ] ... (BEL | ESC \ | 0x9C)
         if intro == "]" {
-            var j = next + 1
-            var body = String.UnicodeScalarView()
-            while j < scalars.count {
-                if scalars[j].value == 0x07 {
-                    return (j + 1, .osc(String(body)))
-                }
-                if scalars[j].value == 0x1B, j + 1 < scalars.count, scalars[j + 1] == "\\" {
-                    return (j + 2, .osc(String(body)))
-                }
-                body.append(scalars[j])
-                j += 1
-            }
-            return (scalars.count, .osc(String(body)))
+            return consumeOSC(scalars: scalars, bodyStart: next + 1)
         }
 
         // CSI: ESC [ params finalByte (0x40..0x7E)
         if intro == "[" {
-            var j = next + 1
-            var params = String.UnicodeScalarView()
-            while j < scalars.count {
-                let v = scalars[j].value
-                if v >= 0x40 && v <= 0x7E {
-                    let finalChar = scalars[j]
-                    if finalChar == "m" {
-                        let paramStr = String(params)
-                        let codes = paramStr.isEmpty
-                            ? [0]
-                            : paramStr.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
-                        return (j + 1, .sgr(codes))
-                    }
-                    return (j + 1, .ignored)
-                }
-                params.append(scalars[j])
-                j += 1
-            }
-            return (scalars.count, .ignored)
+            return consumeCSI(scalars: scalars, paramStart: next + 1)
         }
 
-        // DCS / APC / PM / SOS: ESC (P | _ | ^ | X) ... ESC \
+        // DCS / APC / PM / SOS: ESC (P | _ | ^ | X) ... (ESC \ | 0x9C | BEL)
         if intro == "P" || intro == "_" || intro == "^" || intro == "X" {
-            var j = next + 1
-            while j < scalars.count {
-                if scalars[j].value == 0x1B, j + 1 < scalars.count, scalars[j + 1] == "\\" {
-                    return (j + 2, .ignored)
-                }
-                j += 1
-            }
-            return (scalars.count, .ignored)
+            return consumeStringTerminatedEscape(scalars: scalars, bodyStart: next + 1)
         }
 
-        // Two-byte or charset escape (e.g. ESC ( B)
-        if intro == "(" || intro == ")" || intro == "*" || intro == "+" {
+        // Three-byte charset / DEC line-attribute escapes (e.g. ESC ( B, ESC # 8, ESC % G)
+        if intro == "(" || intro == ")" || intro == "*" || intro == "+" || intro == "#" || intro == "%" || intro == " " {
             return (min(next + 2, scalars.count), .ignored)
         }
         return (min(next + 1, scalars.count), .ignored)
     }
 
-    private static func applySGRCodes(_ codes: [Int], to state: inout SGRState, palette: AnsiTerminalPalette) {
-        var idx = 0
-        while idx < codes.count {
-            let code = codes[idx]
-            switch code {
-            case 0:
-                state.reset()
-            case 1:
-                state.isBold = true
-            case 2:
-                state.isDim = true
-            case 3:
-                state.isItalic = true
-            case 4:
-                state.isUnderline = true
-            case 22:
-                state.isBold = false
-                state.isDim = false
-            case 23:
-                state.isItalic = false
-            case 24:
-                state.isUnderline = false
-            case 30 ... 37:
-                state.foreground = palette.standard[code - 30]
-            case 39:
-                state.foreground = nil
-            case 40 ... 47:
-                state.background = palette.standard[code - 40]
-            case 49:
-                state.background = nil
-            case 90 ... 97:
-                state.foreground = palette.bright[code - 90]
-            case 100 ... 107:
-                state.background = palette.bright[code - 100]
-            case 38:
-                if idx + 2 < codes.count, codes[idx + 1] == 5 {
-                    state.foreground = palette.color256(min(max(codes[idx + 2], 0), 255))
-                    idx += 2
-                } else if idx + 4 < codes.count, codes[idx + 1] == 2 {
-                    let r = Double(min(max(codes[idx + 2], 0), 255)) / 255.0
-                    let g = Double(min(max(codes[idx + 3], 0), 255)) / 255.0
-                    let b = Double(min(max(codes[idx + 4], 0), 255)) / 255.0
-                    state.foreground = Color(red: r, green: g, blue: b)
-                    idx += 4
-                }
-            case 48:
-                if idx + 2 < codes.count, codes[idx + 1] == 5 {
-                    state.background = palette.color256(min(max(codes[idx + 2], 0), 255))
-                    idx += 2
-                } else if idx + 4 < codes.count, codes[idx + 1] == 2 {
-                    let r = Double(min(max(codes[idx + 2], 0), 255)) / 255.0
-                    let g = Double(min(max(codes[idx + 3], 0), 255)) / 255.0
-                    let b = Double(min(max(codes[idx + 4], 0), 255)) / 255.0
-                    state.background = Color(red: r, green: g, blue: b)
-                    idx += 4
-                }
-            default:
-                break
+    private static func consumeOSC(
+        scalars: [Unicode.Scalar],
+        bodyStart: Int
+    ) -> (nextIndex: Int, outcome: EscapeOutcome) {
+        var j = bodyStart
+        var body = String.UnicodeScalarView()
+        while j < scalars.count {
+            let v = scalars[j].value
+            if v == 0x07 || v == 0x9C {
+                return (j + 1, .osc(String(body)))
             }
-            idx += 1
+            if v == 0x1B, j + 1 < scalars.count, scalars[j + 1] == "\\" {
+                return (j + 2, .osc(String(body)))
+            }
+            // Guard against unclosed malformed OSC swallowing subsequent lines
+            if v == 0x0A || v == 0x0D {
+                return (j, .osc(String(body)))
+            }
+            body.append(scalars[j])
+            j += 1
         }
+        return (scalars.count, .osc(String(body)))
+    }
+
+    private static func consumeStringTerminatedEscape(
+        scalars: [Unicode.Scalar],
+        bodyStart: Int
+    ) -> (nextIndex: Int, outcome: EscapeOutcome) {
+        var j = bodyStart
+        while j < scalars.count {
+            let v = scalars[j].value
+            if v == 0x9C || v == 0x07 {
+                return (j + 1, .ignored)
+            }
+            if v == 0x1B, j + 1 < scalars.count, scalars[j + 1] == "\\" {
+                return (j + 2, .ignored)
+            }
+            j += 1
+        }
+        return (scalars.count, .ignored)
+    }
+
+    private static func consumeCSI(
+        scalars: [Unicode.Scalar],
+        paramStart: Int
+    ) -> (nextIndex: Int, outcome: EscapeOutcome) {
+        var j = paramStart
+        var params = String.UnicodeScalarView()
+        var hasPrivateOrIntermediate = false
+
+        while j < scalars.count {
+            let s = scalars[j]
+            let v = s.value
+            if v >= 0x40 && v <= 0x7E {
+                if !hasPrivateOrIntermediate {
+                    if s == "m" {
+                        return (j + 1, .sgr(parseSGRTokens(String(params))))
+                    }
+                    if s == "K" {
+                        let mode = Int(String(params).split(separator: ";").first ?? "") ?? 0
+                        return (j + 1, .eraseLine(mode: mode))
+                    }
+                    if s == "G" || s == "`" {
+                        let col = Int(String(params).split(separator: ";").first ?? "") ?? 1
+                        return (j + 1, col <= 1 ? .cursorToColumn1 : .ignored)
+                    }
+                    if s == "A" {
+                        let count = Int(String(params).split(separator: ";").first ?? "") ?? 1
+                        return (j + 1, .cursorUp(count: max(1, count)))
+                    }
+                    if s == "J" {
+                        let mode = Int(String(params).split(separator: ";").first ?? "") ?? 0
+                        return (j + 1, mode == 0 ? .eraseToEndOfScreen : .ignored)
+                    }
+                }
+                return (j + 1, .ignored)
+            }
+            if v >= 0x3C && v <= 0x3F { // < = > ? (DEC private / Kitty keyboard / xterm)
+                hasPrivateOrIntermediate = true
+                j += 1
+                continue
+            }
+            if v >= 0x20 && v <= 0x2F { // intermediate bytes
+                hasPrivateOrIntermediate = true
+                j += 1
+                continue
+            }
+            if v >= 0x30 && v <= 0x3B { // 0-9 : ;
+                params.append(s)
+                j += 1
+                continue
+            }
+            // Interrupted / malformed CSI sequence: stop without consuming non-CSI byte
+            return (j, .ignored)
+        }
+        return (scalars.count, .ignored)
+    }
+
+    private static func parseSGRTokens(_ paramStr: String) -> [SGRToken] {
+        guard !paramStr.isEmpty else { return [.code(0)] }
+        return paramStr.split(separator: ";", omittingEmptySubsequences: false).map { part in
+            if part.contains(":") {
+                let subs = part.split(separator: ":", omittingEmptySubsequences: false).map { Int($0) ?? -1 }
+                return .subparams(subs)
+            }
+            return .code(Int(part) ?? 0)
+        }
+    }
+
+    private static func applySGRTokens(_ tokens: [SGRToken], to state: inout SGRState, palette: AnsiTerminalPalette) {
+        var idx = 0
+        while idx < tokens.count {
+            switch tokens[idx] {
+            case .subparams(let subs):
+                guard let head = subs.first else {
+                    idx += 1
+                    continue
+                }
+                switch head {
+                case 4:
+                    let mode = subs.count > 1 ? subs[1] : 1
+                    state.isUnderline = (mode != 0)
+                case 38:
+                    if let color = decodeExtendedSubparamColor(subs, palette: palette) {
+                        state.foreground = color
+                    }
+                case 48:
+                    if let color = decodeExtendedSubparamColor(subs, palette: palette) {
+                        state.background = color
+                    }
+                default:
+                    break
+                }
+                idx += 1
+
+            case .code(let code):
+                switch code {
+                case 0:
+                    state.reset()
+                case 1:
+                    state.isBold = true
+                case 2:
+                    state.isDim = true
+                case 3:
+                    state.isItalic = true
+                case 4:
+                    state.isUnderline = true
+                case 22:
+                    state.isBold = false
+                    state.isDim = false
+                case 23:
+                    state.isItalic = false
+                case 24:
+                    state.isUnderline = false
+                case 30 ... 37:
+                    state.foreground = palette.standard[code - 30]
+                case 39:
+                    state.foreground = nil
+                case 40 ... 47:
+                    state.background = palette.standard[code - 40]
+                case 49:
+                    state.background = nil
+                case 90 ... 97:
+                    state.foreground = palette.bright[code - 90]
+                case 100 ... 107:
+                    state.background = palette.bright[code - 100]
+                case 38:
+                    if idx + 2 < tokens.count,
+                       case .code(5) = tokens[idx + 1],
+                       case .code(let colorIdx) = tokens[idx + 2]
+                    {
+                        state.foreground = palette.color256(min(max(colorIdx, 0), 255))
+                        idx += 2
+                    } else if idx + 4 < tokens.count,
+                              case .code(2) = tokens[idx + 1],
+                              case .code(let rc) = tokens[idx + 2],
+                              case .code(let gc) = tokens[idx + 3],
+                              case .code(let bc) = tokens[idx + 4]
+                    {
+                        let r = Double(min(max(rc, 0), 255)) / 255.0
+                        let g = Double(min(max(gc, 0), 255)) / 255.0
+                        let b = Double(min(max(bc, 0), 255)) / 255.0
+                        state.foreground = Color(red: r, green: g, blue: b)
+                        idx += 4
+                    }
+                case 48:
+                    if idx + 2 < tokens.count,
+                       case .code(5) = tokens[idx + 1],
+                       case .code(let colorIdx) = tokens[idx + 2]
+                    {
+                        state.background = palette.color256(min(max(colorIdx, 0), 255))
+                        idx += 2
+                    } else if idx + 4 < tokens.count,
+                              case .code(2) = tokens[idx + 1],
+                              case .code(let rc) = tokens[idx + 2],
+                              case .code(let gc) = tokens[idx + 3],
+                              case .code(let bc) = tokens[idx + 4]
+                    {
+                        let r = Double(min(max(rc, 0), 255)) / 255.0
+                        let g = Double(min(max(gc, 0), 255)) / 255.0
+                        let b = Double(min(max(bc, 0), 255)) / 255.0
+                        state.background = Color(red: r, green: g, blue: b)
+                        idx += 4
+                    }
+                default:
+                    break
+                }
+                idx += 1
+            }
+        }
+    }
+
+    private static func decodeExtendedSubparamColor(_ subs: [Int], palette: AnsiTerminalPalette) -> Color? {
+        guard subs.count >= 3 else { return nil }
+        if subs[1] == 5, subs[2] >= 0 {
+            return palette.color256(min(max(subs[2], 0), 255))
+        }
+        if subs[1] == 2 {
+            // Supports both ITU T.416 `38:2:cs:r:g:b` (6+ parts) and `38:2:r:g:b` (5 parts)
+            let rgbOffset = subs.count >= 6 ? 3 : 2
+            guard rgbOffset + 2 < subs.count else { return nil }
+            let r = Double(min(max(subs[rgbOffset], 0), 255)) / 255.0
+            let g = Double(min(max(subs[rgbOffset + 1], 0), 255)) / 255.0
+            let b = Double(min(max(subs[rgbOffset + 2], 0), 255)) / 255.0
+            return Color(red: r, green: g, blue: b)
+        }
+        return nil
     }
 
     private static func decodeOsc7501Body(_ body: String) -> ParsedOsc7501Signal? {
@@ -1355,17 +1692,5 @@ public enum AnsiParser {
         default: return nil
         }
         return ParsedOsc7501Signal(state: state, message: rawMessage)
-    }
-
-    private static func normalizeCarriageReturns(_ raw: String) -> String {
-        let crlfNormalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        guard crlfNormalized.contains("\r") else { return crlfNormalized }
-        return crlfNormalized
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line -> String in
-                let parts = line.split(separator: "\r", omittingEmptySubsequences: false)
-                return String(parts.last ?? "")
-            }
-            .joined(separator: "\n")
     }
 }

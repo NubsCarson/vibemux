@@ -47,7 +47,7 @@ public enum ComposerRoute: Hashable, Sendable {
         return trimmed
     }
 
-    /// Resolves selectable harnesses for a registered mesh node (supporting multi-MacBook same-harness routing).
+    /// Resolves selectable harnesses for a registered mesh node (supporting multi-Mac same-harness routing).
     public static func selectableHarnesses(for node: NodeRecord) -> [HarnessId] {
         let source = node.allowedCapabilities ?? node.capabilities
         var result: [HarnessId] = []
@@ -70,6 +70,102 @@ public enum ComposerRoute: Hashable, Sendable {
             result.append(.shell)
         }
         return result
+    }
+}
+
+// MARK: - Lightweight Bounded LRU Cache for ANSI Clean/Raw Parsing (Zero Per-Keystroke Re-Parse)
+
+@MainActor
+private final class TerminalOutputParseCache {
+    static let shared = TerminalOutputParseCache()
+
+    private struct CacheKey: Hashable {
+        let sessionId: String
+        let bufferEpoch: Int
+        let utf8Count: Int
+        let isDark: Bool
+        let fontSizeTenths: Int
+    }
+
+    private struct CleanEntry {
+        let rawText: String
+        let items: [AnsiCleanItem]
+        var lastUsedTick: UInt64
+    }
+
+    private struct RawEntry {
+        let rawText: String
+        let lines: [AnsiTerminalLine]
+        var lastUsedTick: UInt64
+    }
+
+    private static let maxEntries = 16
+    private var tick: UInt64 = 0
+    private var cleanCache: [CacheKey: CleanEntry] = [:]
+    private var rawCache: [CacheKey: RawEntry] = [:]
+
+    func cleanItems(
+        sessionId: String,
+        bufferEpoch: Int,
+        rawText: String,
+        colorScheme: ColorScheme,
+        fontSize: CGFloat
+    ) -> [AnsiCleanItem] {
+        guard !rawText.isEmpty else { return [] }
+        let key = CacheKey(
+            sessionId: sessionId,
+            bufferEpoch: bufferEpoch,
+            utf8Count: rawText.utf8.count,
+            isDark: colorScheme == .dark,
+            fontSizeTenths: Int((fontSize * 10).rounded())
+        )
+        tick &+= 1
+        if var cached = cleanCache[key], cached.rawText == rawText {
+            cached.lastUsedTick = tick
+            cleanCache[key] = cached
+            return cached.items
+        }
+        let palette = AnsiTerminalPalette.palette(for: colorScheme)
+        let parsed = AnsiParser.parseCleanItems(rawText, palette: palette, fontSize: fontSize)
+        cleanCache[key] = CleanEntry(rawText: rawText, items: parsed, lastUsedTick: tick)
+        if cleanCache.count > Self.maxEntries,
+           let oldest = cleanCache.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key
+        {
+            cleanCache.removeValue(forKey: oldest)
+        }
+        return parsed
+    }
+
+    func rawLines(
+        sessionId: String,
+        bufferEpoch: Int,
+        rawText: String,
+        colorScheme: ColorScheme,
+        fontSize: CGFloat
+    ) -> [AnsiTerminalLine] {
+        guard !rawText.isEmpty else { return [] }
+        let key = CacheKey(
+            sessionId: sessionId,
+            bufferEpoch: bufferEpoch,
+            utf8Count: rawText.utf8.count,
+            isDark: colorScheme == .dark,
+            fontSizeTenths: Int((fontSize * 10).rounded())
+        )
+        tick &+= 1
+        if var cached = rawCache[key], cached.rawText == rawText {
+            cached.lastUsedTick = tick
+            rawCache[key] = cached
+            return cached.lines
+        }
+        let palette = AnsiTerminalPalette.palette(for: colorScheme)
+        let parsed = AnsiParser.parseLines(rawText, palette: palette, fontSize: fontSize)
+        rawCache[key] = RawEntry(rawText: rawText, lines: parsed, lastUsedTick: tick)
+        if rawCache.count > Self.maxEntries,
+           let oldest = rawCache.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key
+        {
+            rawCache.removeValue(forKey: oldest)
+        }
+        return parsed
     }
 }
 
@@ -270,6 +366,7 @@ public struct WorkspaceCanvasView: View {
         }
         .sheet(item: $lightboxAttachment) { attachment in
             AttachmentLightboxSheet(store: store, attachment: attachment)
+                .preferredColorScheme(store.appAppearance.colorScheme)
         }
         #if os(iOS)
         .photosPicker(
@@ -355,6 +452,7 @@ public struct WorkspaceCanvasView: View {
             #endif
             .popover(isPresented: $showPaneSessionPopover, arrowEdge: .bottom) {
                 splitPaneSessionPopoverContent(paneId: paneId, currentSession: session)
+                    .preferredColorScheme(store.appAppearance.colorScheme)
             }
 
             Spacer(minLength: 4)
@@ -398,7 +496,7 @@ public struct WorkspaceCanvasView: View {
                 Text("ASSIGN PANE SESSION")
                     .font(.system(size: 9.5, weight: .semibold))
                     .tracking(0.5)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .padding(.horizontal, 8)
                     .padding(.bottom, 2)
 
@@ -507,36 +605,58 @@ public struct WorkspaceCanvasView: View {
         let oscState = store.effectiveOscState(for: session)
         let oscMessage = store.effectiveOscMessage(for: session)
         let rawText = store.effectiveText(for: session)
+        let bufferEpoch = store.sessionBufferEpochs[session.id] ?? 0
         let attachments = store.pendingAttachments(for: session.id)
         let vaultAttachments = store.pendingVaultAttachments(for: session.id)
-        let queueClearance: CGFloat = session.queuedPrompts.isEmpty ? 0 : 48
-        let attachmentClearance: CGFloat = (attachments.isEmpty && vaultAttachments.isEmpty) ? 0 : 44
-        let baseClearance: CGFloat = 104 + queueClearance + attachmentClearance
+        let queueClearance: CGFloat = session.queuedPrompts.isEmpty
+            ? 0
+            : CGFloat(min(session.queuedPrompts.count, 3)) * 38 + 14
+        let attachmentClearance: CGFloat = (attachments.isEmpty && vaultAttachments.isEmpty && !store.isUploadingAttachment) ? 0 : 56
+        let baseClearance: CGFloat = 124 + queueClearance + attachmentClearance
         #if os(macOS)
-        let voiceOverlayClearance: CGFloat = (isActivePane && store.voice.isLiveVoiceActive) ? 156 : 0
+        let voiceOverlayClearance: CGFloat = (isActivePane && store.voice.isLiveVoiceActive) ? 164 : 0
         #else
         let voiceOverlayClearance: CGFloat = 0
         #endif
         let composerClearance: CGFloat = baseClearance + voiceOverlayClearance
-        let palette = AnsiTerminalPalette.palette(for: colorScheme)
         let isFindVisible = isActivePane && store.showInChatFind
+        let hasFindQuery = isFindVisible && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let cleanItems = resolvedTerminalMode == .clean
-            ? AnsiParser.parseCleanItems(rawText, palette: palette, fontSize: 13)
+            ? TerminalOutputParseCache.shared.cleanItems(
+                sessionId: session.id,
+                bufferEpoch: bufferEpoch,
+                rawText: rawText,
+                colorScheme: colorScheme,
+                fontSize: 13
+            )
             : []
-        let rawLines = resolvedTerminalMode != .clean
-            ? AnsiParser.parseLines(rawText, palette: palette, fontSize: 12)
+        let needsRawLines = resolvedTerminalMode == .raw || (resolvedTerminalMode == .terminal && hasFindQuery)
+        let rawLines = needsRawLines
+            ? TerminalOutputParseCache.shared.rawLines(
+                sessionId: session.id,
+                bufferEpoch: bufferEpoch,
+                rawText: rawText,
+                colorScheme: colorScheme,
+                fontSize: 12.5
+            )
             : []
-        let findMatches = computeFindMatches(
-            mode: resolvedTerminalMode,
-            cleanItems: cleanItems,
-            rawLines: rawLines
-        )
+        let findMatches = hasFindQuery
+            ? computeFindMatches(
+                mode: resolvedTerminalMode,
+                cleanItems: cleanItems,
+                rawLines: rawLines
+            )
+            : []
         let activeMatchTargetId: String? = {
             guard isFindVisible, !findMatches.isEmpty else { return nil }
             let clamped = min(max(activeMatchIndex, 0), findMatches.count - 1)
             return findMatches[clamped].targetId
         }()
         let matchedTargetIds = isFindVisible ? Set(findMatches.map(\.targetId)) : Set<String>()
+        let configuredTerminalFontSize: CGFloat = {
+            let rawSize = CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13)
+            return rawSize >= 9 && rawSize <= 32 ? rawSize : 13
+        }()
 
         return VStack(spacing: 0) {
             if session.isCoordinator {
@@ -597,9 +717,9 @@ public struct WorkspaceCanvasView: View {
                 if resolvedTerminalMode == .terminal {
                     InteractiveTerminalView(
                         sessionId: session.id,
-                        bufferEpoch: store.sessionBufferEpochs[session.id] ?? 0,
+                        bufferEpoch: bufferEpoch,
                         fullText: rawText,
-                        fontSize: CGFloat(store.daemonConfig?.config.terminal.fontSize ?? 13),
+                        fontSize: configuredTerminalFontSize,
                         isFocusedPane: isActivePane,
                         isReadOnlyWatchMode: isWatchMode,
                         hostCols: control?.hostCols ?? 120,
@@ -639,7 +759,7 @@ public struct WorkspaceCanvasView: View {
                         rawLines: rawLines,
                         matchedTargetIds: matchedTargetIds,
                         activeMatchTargetId: activeMatchTargetId,
-                        composerClearance: isWatchMode ? 88 : composerClearance
+                        composerClearance: isWatchMode ? 96 : composerClearance
                     )
                     .overlay(alignment: .top) {
                         if status == .blocked || oscState == .blocked || status == .working || oscState == .working {
@@ -708,6 +828,7 @@ public struct WorkspaceCanvasView: View {
                 session: session,
                 selectedRoute: selectedRoute
             )
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
         #endif
     }
@@ -1256,13 +1377,7 @@ public struct WorkspaceCanvasView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 20)
-                    .padding(.bottom, (session.queuedPrompts.isEmpty ? 74 : 122) + {
-                        #if os(macOS)
-                        return store.voice.isLiveVoiceActive ? 152 : 0
-                        #else
-                        return 0
-                        #endif
-                    }())
+                    .padding(.bottom, max(80, composerClearance - 24))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .help("Scroll to latest output")
                 }
@@ -1291,21 +1406,21 @@ public struct WorkspaceCanvasView: View {
                             : "\(session.harness.displayName) session ready"
                     )
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.88))
                     Text(
                         session.isCoordinator
                             ? "Ask across all workspaces, SSH machines, and local chats — or @mention any harness or remote node."
                             : "Send a prompt below or @mention a harness or remote node."
                     )
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button("Inspect raw shell output") {
                             updateTerminalMode(.raw)
                         }
                         .font(.system(size: 12, weight: .medium))
                         .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         .padding(.top, 2)
                     }
                 }
@@ -1355,6 +1470,25 @@ public struct WorkspaceCanvasView: View {
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
+    private static func linesNeedHorizontalScroll(_ lines: [AnsiTerminalLine], wideThreshold: Int = 104) -> Bool {
+        var pipeRows = 0
+        for line in lines {
+            let text = line.plainText
+            if text.contains(where: { "┌┬┐├┼┤└┴┘╔╦╗╠╬╣╚╩╝│║".contains($0) }) {
+                return true
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("|") && trimmed.filter({ $0 == "|" }).count >= 2 {
+                pipeRows += 1
+                if pipeRows >= 2 { return true }
+            }
+            if text.count >= wideThreshold && !text.contains(" ") {
+                return true
+            }
+        }
+        return false
+    }
+
     @ViewBuilder
     private func cleanBlockRow(_ block: AnsiCleanBlock, sessionId: String) -> some View {
         let joinedText = block.lines.map(\.plainText).joined(separator: "\n")
@@ -1377,6 +1511,8 @@ public struct WorkspaceCanvasView: View {
                         if let line = block.lines.first {
                             Text(line.attributed)
                                 .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -1400,6 +1536,8 @@ public struct WorkspaceCanvasView: View {
                                 .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             Text(remaining)
                                 .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -1424,7 +1562,7 @@ public struct WorkspaceCanvasView: View {
             case .statusSuccess: VibemuxTheme.emerald
             case .statusWarning: VibemuxTheme.amber
             case .statusError: VibemuxTheme.rose
-            default: .secondary
+            default: VibemuxTheme.secondaryInk(for: colorScheme)
             }
             HStack(alignment: .top, spacing: 10) {
                 Capsule()
@@ -1435,7 +1573,10 @@ public struct WorkspaceCanvasView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(block.lines) { line in
                         Text(line.attributed)
-                            .lineSpacing(4.5)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
@@ -1446,20 +1587,51 @@ public struct WorkspaceCanvasView: View {
         case .output:
             VStack(alignment: .leading, spacing: 6) {
                 if inlineAttachments.isEmpty {
-                    VStack(alignment: .leading, spacing: 3.5) {
-                        ForEach(block.lines) { line in
-                            Text(line.attributed)
-                                .lineSpacing(4.5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                    if Self.linesNeedHorizontalScroll(block.lines) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(block.lines) { line in
+                                    Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                        .lineSpacing(3.5)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                        }
+                        .background(
+                            VibemuxTheme.cardSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 3.5) {
+                            ForEach(block.lines) { line in
+                                Text(line.attributed)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .lineSpacing(4)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
                         }
                     }
                 } else {
                     if let remaining = strippedInlineText, !remaining.isEmpty {
                         Text(remaining)
                             .font(.system(size: 13))
-                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme).opacity(0.92))
-                            .lineSpacing(4.5)
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
@@ -1495,8 +1667,8 @@ public struct WorkspaceCanvasView: View {
         LazyVStack(alignment: .leading, spacing: 3) {
             if lines.isEmpty {
                 Text("Waiting for raw PTY stream…")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .padding(.top, 24)
                     .padding(.horizontal, 20)
             } else {
@@ -1506,13 +1678,16 @@ public struct WorkspaceCanvasView: View {
                     let isActive = activeMatchTargetId == rowId
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text("\(line.lineNumber)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(isActive ? VibemuxTheme.amber : .secondary.opacity(0.35))
-                            .frame(width: 36, alignment: .trailing)
+                            .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(isActive ? VibemuxTheme.amber : VibemuxTheme.tertiaryInk(for: colorScheme))
+                            .frame(width: 38, alignment: .trailing)
                             .accessibilityHidden(true)
 
                         Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
-                            .lineSpacing(4)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
@@ -1698,6 +1873,7 @@ public struct WorkspaceCanvasView: View {
                             )
                             .textFieldStyle(.plain)
                             .font(.system(size: 13))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             .lineLimit(1 ... 5)
                             .focused($composerFocused)
                             .disabled(session.archived)
@@ -1783,6 +1959,7 @@ public struct WorkspaceCanvasView: View {
                             )
                             .textFieldStyle(.plain)
                             .font(.system(size: 13.5))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             .lineLimit(1 ... 5)
                             .focused($composerFocused)
                             .disabled(session.archived)
@@ -1883,6 +2060,7 @@ public struct WorkspaceCanvasView: View {
                         }
                     )
                     .presentationDetents([.medium, .large])
+                    .preferredColorScheme(store.appAppearance.colorScheme)
                 }
                 #endif
             }
@@ -1973,6 +2151,7 @@ public struct WorkspaceCanvasView: View {
             }
             .padding(8)
             .frame(width: 248)
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
         #endif
     }
@@ -2059,6 +2238,7 @@ public struct WorkspaceCanvasView: View {
                     showVaultPicker = false
                 }
             )
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -2082,6 +2262,7 @@ public struct WorkspaceCanvasView: View {
         }
         .popover(isPresented: $showRoutePicker, arrowEdge: .top) {
             routePickerPopoverContent(defaultHarness: defaultHarness)
+                .preferredColorScheme(store.appAppearance.colorScheme)
         }
         .help("Select target harness or device")
         #else
@@ -2221,7 +2402,7 @@ public struct WorkspaceCanvasView: View {
                 Text("THIS MAC")
                     .font(.system(size: 9.5, weight: .semibold))
                     .tracking(0.5)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .padding(.horizontal, 8)
                     .padding(.bottom, 1)
 
@@ -2246,11 +2427,11 @@ public struct WorkspaceCanvasView: View {
                         HStack(spacing: 5) {
                             Image(systemName: node.kind.sfSymbol)
                                 .font(.system(size: 9))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             Text(node.name.uppercased())
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .tracking(0.5)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                 .lineLimit(1)
                             Circle()
                                 .fill(node.online ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.55))
@@ -2306,12 +2487,12 @@ public struct WorkspaceCanvasView: View {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .foregroundStyle(isSelected ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
                     .frame(width: 16)
 
                 Text(title)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .lineLimit(1)
 
                 if let onlineDot {
@@ -2324,12 +2505,12 @@ public struct WorkspaceCanvasView: View {
 
                 Text(detail)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .lineLimit(1)
 
                 Image(systemName: "checkmark")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .opacity(isSelected ? 1 : 0)
                     .frame(width: 12)
             }
@@ -2339,7 +2520,7 @@ public struct WorkspaceCanvasView: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(
                         isSelected
-                            ? Color.accentColor.opacity(0.14)
+                            ? VibemuxTheme.selectionFill(for: colorScheme)
                             : (isHovered ? Color.primary.opacity(0.07) : .clear)
                     )
             )
@@ -3126,12 +3307,13 @@ private struct AttachmentLightboxSheet: View {
                     VStack(spacing: 12) {
                         Image(systemName: "doc.text")
                             .font(.system(size: 32, weight: .light))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         Text(attachment.filename)
                             .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         Text(attachment.path)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .multilineTextAlignment(.center)
                             .textSelection(.enabled)
                             .padding(.horizontal, 24)
@@ -3270,16 +3452,36 @@ public struct CleanCollapsibleCardView: View {
                 Divider()
                     .overlay(VibemuxTheme.hairline(for: colorScheme))
 
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(card.lines) { line in
-                        Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                if shouldScrollHorizontally {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(card.lines) { line in
+                                Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    .lineSpacing(3.5)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 10)
                     }
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(card.lines) { line in
+                            Text(line.attributed.characters.isEmpty ? AttributedString(" ") : line.attributed)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                .lineSpacing(3.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
             }
         }
         .background(
@@ -3290,6 +3492,7 @@ public struct CleanCollapsibleCardView: View {
                         : VibemuxTheme.cardSurface(for: colorScheme)
                 )
         )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
@@ -3308,6 +3511,19 @@ public struct CleanCollapsibleCardView: View {
             }
         }
     }
+
+    private var shouldScrollHorizontally: Bool {
+        if card.kind == .fileEdit {
+            return true
+        }
+        for line in card.lines {
+            let text = line.plainText
+            if text.count >= 96 || text.contains(where: { "┌┬┐├┼┤└┴┘╔╦╗╠╬╣╚╩╝│║".contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Graceful Offline State (Zero Fake Data)
@@ -3315,6 +3531,7 @@ public struct CleanCollapsibleCardView: View {
 public struct OfflineEmptyStateView: View {
     @Bindable var store: VibemuxStore
     public let reason: String
+    @Environment(\.colorScheme) private var colorScheme
     @State private var copiedCommand = false
 
     private let launchCommand = "pnpm cli daemon start"
@@ -3328,21 +3545,22 @@ public struct OfflineEmptyStateView: View {
         VStack(spacing: 18) {
             Image(systemName: "bolt.horizontal.circle")
                 .font(.system(size: 32, weight: .light))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 60, height: 60)
                 .vibemuxGlassCircle(interactive: false)
 
             VStack(spacing: 6) {
                 Text("Vibemux Daemon Offline")
                     .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
 
                 Text("Unable to reach \(store.config.baseURL)")
                     .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
                 Text(reason)
                     .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                     .frame(maxWidth: 420)
@@ -3351,6 +3569,7 @@ public struct OfflineEmptyStateView: View {
             HStack(spacing: 10) {
                 Text(launchCommand)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .textSelection(.enabled)
 
                 Button {
@@ -3364,7 +3583,7 @@ public struct OfflineEmptyStateView: View {
                 } label: {
                     Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(copiedCommand ? VibemuxTheme.emerald : .secondary)
+                        .foregroundStyle(copiedCommand ? VibemuxTheme.emerald : VibemuxTheme.secondaryInk(for: colorScheme))
                 }
                 .buttonStyle(.plain)
                 .help("Copy command")

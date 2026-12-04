@@ -236,6 +236,7 @@ public struct MacWorkspaceRootView: View {
                 .inspector(isPresented: inspectorBinding) {
                     DiffInspectorView(store: store, embeddedInInspector: true)
                         .inspectorColumnWidth(min: 340, ideal: 400, max: 520)
+                        .preferredColorScheme(store.appAppearance.colorScheme)
                 }
                 .animation(VibemuxMotion.panelSpring, value: store.showDiffInspector)
             }
@@ -262,29 +263,33 @@ public struct MacWorkspaceRootView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.showCommandPalette)
+        .preferredColorScheme(store.appAppearance.colorScheme)
         .sheet(item: $store.activeSheet) { sheet in
-            switch sheet {
-            case .quotas:
-                QuotasSheetView(store: store)
-            case .accountReauth(let accountId):
-                AccountReauthSheetView(store: store, accountId: accountId)
-            case .worktrees:
-                WorktreesSheetView(store: store)
-            case .mesh:
-                MeshSheetView(store: store)
-            case .pair:
-                PairSheetView(store: store)
-            case .settings:
-                SettingsSheetView(store: store)
-            case .newProject:
-                NewProjectSheetView(store: store)
-            case .spawnSubAgent(let projectId):
-                SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
-            case .newAntigravityChat:
-                NewAntigravityChatSheetView(store: store)
-            case .windowGlass:
-                WindowGlassViewerView(store: store)
+            Group {
+                switch sheet {
+                case .quotas:
+                    QuotasSheetView(store: store)
+                case .accountReauth(let accountId):
+                    AccountReauthSheetView(store: store, accountId: accountId)
+                case .worktrees:
+                    WorktreesSheetView(store: store)
+                case .mesh:
+                    MeshSheetView(store: store)
+                case .pair:
+                    PairSheetView(store: store)
+                case .settings:
+                    SettingsSheetView(store: store)
+                case .newProject:
+                    NewProjectSheetView(store: store)
+                case .spawnSubAgent(let projectId):
+                    SpawnSubAgentSheetView(store: store, initialProjectId: projectId)
+                case .newAntigravityChat:
+                    NewAntigravityChatSheetView(store: store)
+                case .windowGlass:
+                    WindowGlassViewerView(store: store)
+                }
             }
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
         .onAppear {
             store.start()
@@ -435,7 +440,7 @@ public struct MacWorkspaceRootView: View {
 
     private func bannerToast(_ banner: VibemuxBanner) -> some View {
         let accent: Color = switch banner.kind {
-        case .info: .secondary
+        case .info: VibemuxTheme.secondaryInk(for: colorScheme)
         case .success: VibemuxTheme.emerald
         case .warning: VibemuxTheme.amber
         case .error: VibemuxTheme.rose
@@ -453,14 +458,14 @@ public struct MacWorkspaceRootView: View {
                 .foregroundStyle(accent)
             Text(banner.message)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(2)
             Button {
                 withAnimation { store.banner = nil }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
             .buttonStyle(.plain)
         }

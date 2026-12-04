@@ -22,9 +22,9 @@ struct ModelConnectionsSection: View {
     @State private var results: [String: String] = [:]
 
     var body: some View {
-        VibemuxGlassSection("Model Connections", icon: "cpu", card: false) {
+        VibemuxGlassSection("Model Providers", icon: "cpu", card: false) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("OpenCode CLI connects from the daemon host. For a model running on another device, use that device’s LAN address.")
+                Text("Connect local or OpenAI-compatible endpoints (Ollama, LM Studio, or LAN servers).")
                     .font(.system(size: 11.5))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
@@ -32,7 +32,7 @@ struct ModelConnectionsSection: View {
                 if loading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
-                        Text("Loading connections…")
+                        Text("Loading providers…")
                             .font(.system(size: 11.5))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
@@ -60,7 +60,7 @@ struct ModelConnectionsSection: View {
 
                 if !loading && error == nil && connections.isEmpty {
                     VibemuxGlassCard(cornerRadius: 11, padding: 12) {
-                        Text("No custom model endpoints configured.")
+                        Text("No custom model endpoints added yet.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -80,9 +80,10 @@ struct ModelConnectionsSection: View {
                                 Spacer(minLength: 6)
 
                                 VibemuxGlassBadge(
-                                    connection.hasApiKey ? "API Key Saved" : "Keyless",
+                                    connection.hasApiKey ? "Key Saved" : "No Key",
                                     icon: connection.hasApiKey ? "key.fill" : nil,
-                                    tint: connection.hasApiKey ? VibemuxTheme.emerald : nil
+                                    tint: connection.hasApiKey ? VibemuxTheme.emerald : nil,
+                                    monospaced: false
                                 )
                             }
 
@@ -105,7 +106,7 @@ struct ModelConnectionsSection: View {
                                         .vibemuxPillButton(compact: true)
                                         .accessibilityIdentifier("models.edit.\(connection.id)")
 
-                                    Button(testing.contains(connection.id) ? "Checking…" : "Test Connection") {
+                                    Button(testing.contains(connection.id) ? "Testing…" : "Test") {
                                         Task { await test(connection) }
                                     }
                                     .vibemuxPillButton(compact: true)
@@ -142,7 +143,7 @@ struct ModelConnectionsSection: View {
                 }
             }
         } trailing: {
-            VibemuxGlassButton("Add Connection", systemImage: "plus", compact: true) {
+            VibemuxGlassButton("Add", systemImage: "plus", compact: true) {
                 editor = .add
             }
             .accessibilityIdentifier("models.add")
@@ -158,6 +159,7 @@ struct ModelConnectionsSection: View {
                 results[saved.id] = nil
                 editor = nil
             }
+            .preferredColorScheme(colorScheme)
         }
         .alert("Delete model connection?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                presenting: deletion) { connection in
@@ -223,7 +225,7 @@ private struct ModelConnectionEditor: View {
     }
 
     private var titleText: String {
-        draft.original == nil ? "Add Model Connection" : "Edit Model Connection"
+        draft.original == nil ? "Add Model Provider" : "Edit Model Provider"
     }
 
     private var validationErrorText: String? {
@@ -262,7 +264,7 @@ private struct ModelConnectionEditor: View {
         VStack(spacing: 0) {
             VibemuxSheetHeader(
                 titleText,
-                subtitle: "OpenAI-compatible endpoint reached from the daemon host",
+                subtitle: "OpenAI-compatible API endpoint",
                 showCloseButton: !saving
             )
 
@@ -294,7 +296,7 @@ private struct ModelConnectionEditor: View {
     private var editorContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VibemuxGlassSection("OpenAI-Compatible Endpoint", icon: "network") {
+                VibemuxGlassSection("Endpoint", icon: "network") {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Name")
                             .font(.system(size: 11.5, weight: .medium))
@@ -339,7 +341,7 @@ private struct ModelConnectionEditor: View {
                     }
                 }
 
-                VibemuxGlassSection("Credentials", icon: "key") {
+                VibemuxGlassSection("API Key", icon: "key") {
                     VibemuxGlassTextField(
                         draft.original?.hasApiKey == true ? "Replacement API key (optional)" : "API key (optional)",
                         text: $draft.apiKey,
@@ -357,6 +359,7 @@ private struct ModelConnectionEditor: View {
                     if draft.original?.hasApiKey == true {
                         Toggle("Remove saved key", isOn: $draft.removeKey)
                             .font(.system(size: 12))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             .accessibilityIdentifier("models.clearKey")
                     }
                 }
@@ -431,7 +434,7 @@ struct OpenCodeConnectionPicker: View {
                         Circle()
                             .fill(cli.available ? VibemuxTheme.emerald : VibemuxTheme.amber)
                             .frame(width: 6, height: 6)
-                        Text(cli.available ? "OpenCode CLI on host" + (cli.version.map { " · " + $0 } ?? "") : "OpenCode CLI is unavailable on the daemon host.")
+                        Text(cli.available ? "OpenCode ready" + (cli.version.map { " · " + $0 } ?? "") : "OpenCode CLI not found on host.")
                             .font(.system(size: 11))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .accessibilityIdentifier("session.opencodeStatus")

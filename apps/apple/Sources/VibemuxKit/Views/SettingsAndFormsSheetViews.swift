@@ -3,12 +3,22 @@ import SwiftUI
 import AppKit
 #endif
 
-// MARK: - Connection & Settings Sheet
+// MARK: - Settings Sheet
 
 public struct SettingsSheetView: View {
+    private enum SettingsTab: String, CaseIterable, Identifiable {
+        case general = "General"
+        case devices = "Devices"
+        case advanced = "Advanced"
+
+        var id: String { rawValue }
+    }
+
     @Bindable var store: VibemuxStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+
+    @State private var selectedTab: SettingsTab = .general
 
     @State private var baseURL: String
     @State private var bearerToken: String
@@ -24,6 +34,7 @@ public struct SettingsSheetView: View {
     @State private var defaultTerminalMode: TerminalRenderMode = .clean
     @State private var initLuaRaw = ""
     @State private var didHydrateConfig = false
+    @State private var hasUnsavedGeneralChanges = false
     @State private var allowControlByEnrollmentId: [String: Bool] = [:]
 
     private static let starterInitLua = """
@@ -68,39 +79,43 @@ public struct SettingsSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            VibemuxSheetHeader(
-                "Connection & Settings",
-                subtitle: "Local loopback, paired Tailscale daemon, appearance & config"
-            )
+            VibemuxSheetHeader("Settings", subtitle: nil, showDivider: false)
             #endif
+
+            VibemuxGlassSegmentedControl(
+                options: SettingsTab.allCases,
+                selection: $selectedTab,
+                fullWidth: true
+            ) { $0.rawValue }
+            .padding(.horizontal, 16)
+            #if os(iOS)
+            .padding(.top, 10)
+            #endif
+            .padding(.bottom, 10)
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    daemonConnectionSection
-
-                    cloudBootstrapAndGrantsSection
-
-                    ModelConnectionsSection(client: store.client, host: store.config.baseURL)
-                        .id(store.config.baseURL)
-
-                    appearanceAndTerminalSection
-
-                    localEcosystemStatusRow
-
-                    if let daemon = store.snapshot?.daemon {
-                        liveDaemonSection(daemon)
+                    switch selectedTab {
+                    case .general:
+                        generalTabContent
+                    case .devices:
+                        devicesTabContent
+                    case .advanced:
+                        advancedTabContent
                     }
-
-                    notificationsAndInitLuaSection
                 }
                 .padding(16)
             }
+            .clipped()
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 580, height: 740)
+        .frame(width: 540, height: 620)
         #else
-        .navigationTitle("Connection & Config")
+        .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -125,7 +140,533 @@ public struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Daemon Connection Section
+    // MARK: - Tab 1: General
+
+    @ViewBuilder
+    private var generalTabContent: some View {
+        appearanceAndViewSection
+        notificationsSection
+        localServicesSection
+        ModelConnectionsSection(client: store.client, host: store.config.baseURL)
+            .id(store.config.baseURL)
+    }
+
+    private var appearanceAndViewSection: some View {
+        let engineCaps = store.terminalEngineCapabilities
+        let defaultViewBinding = Binding<TerminalRenderMode>(
+            get: { defaultTerminalMode },
+            set: { next in
+                guard next != defaultTerminalMode else { return }
+                defaultTerminalMode = next
+                persistGeneralPreferenceChange()
+            }
+        )
+
+        return VibemuxGlassSection("Appearance & View", icon: "paintbrush") {
+            HStack(spacing: 10) {
+                Text("Appearance")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Spacer(minLength: 8)
+                VibemuxGlassSegmentedControl(
+                    options: AppAppearance.allCases,
+                    selection: $store.appAppearance,
+                    size: .compact
+                ) { $0.displayName }
+            }
+
+            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+            HStack(spacing: 10) {
+                Text("Default View")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                VibemuxGlassSegmentedControl(
+                    options: TerminalRenderMode.allCases,
+                    selection: defaultViewBinding,
+                    size: .compact
+                ) { $0.rawValue }
+            }
+
+            if engineCaps.isGhosttyKitLinked {
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                HStack(spacing: 10) {
+                    Text("Terminal Engine")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Spacer(minLength: 8)
+                    VibemuxGlassSegmentedControl(
+                        options: TerminalEnginePreference.allCases,
+                        selection: $store.terminalEnginePreference,
+                        size: .compact
+                    ) { $0.displayName }
+                }
+            }
+        }
+    }
+
+    private var notificationsSection: some View {
+        let blockedBinding = Binding<Bool>(
+            get: { notifyOnBlocked },
+            set: { next in
+                notifyOnBlocked = next
+                persistGeneralPreferenceChange()
+            }
+        )
+        let approvalBinding = Binding<Bool>(
+            get: { notifyOnApproval },
+            set: { next in
+                notifyOnApproval = next
+                persistGeneralPreferenceChange()
+            }
+        )
+        let doneBinding = Binding<Bool>(
+            get: { notifyOnDone },
+            set: { next in
+                notifyOnDone = next
+                persistGeneralPreferenceChange()
+            }
+        )
+
+        return VibemuxGlassSection("Notifications", icon: "bell") {
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle("Agent needs input", isOn: blockedBinding)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Toggle("Approval requested", isOn: approvalBinding)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                Toggle("Task finished", isOn: doneBinding)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            }
+        } trailing: {
+            if store.isLoadingDaemonConfig || store.isSavingDaemonConfig {
+                ProgressView().controlSize(.mini)
+            } else if hasUnsavedGeneralChanges {
+                Button("Save") {
+                    saveGeneralPreferences()
+                }
+                .vibemuxPillButton(prominent: true, compact: true)
+            }
+        }
+    }
+
+    private var localServicesSection: some View {
+        let vibemuxOnline = store.connectionState.isOnline
+        let vibemuxDetail = store.snapshot.map { ":\($0.daemon.port)" } ?? (vibemuxOnline ? "Live" : "Offline")
+
+        let blueboxAvailable = store.voice.health?.available == true
+            || store.mcpAttachments.contains(where: { $0.kind == .bluebox && $0.status == .attached })
+        let blueboxDetail = blueboxAvailable ? "Ready" : "Idle"
+
+        let vault = store.vaultStatus
+        let nubstackAvailable = vault?.available == true
+        let nubstackDetail: String = {
+            guard let vault, vault.available else { return "Not Found" }
+            if vault.daemonListening {
+                return "\(vault.itemCount) · Live"
+            }
+            return "\(vault.itemCount) items"
+        }()
+
+        return VibemuxGlassSection("Local Services", icon: "square.stack.3d.up", card: false) {
+            HStack(spacing: 8) {
+                localServicePill(
+                    name: "Vibemux",
+                    detail: vibemuxDetail,
+                    online: vibemuxOnline
+                )
+                localServicePill(
+                    name: "Bluebox Voice",
+                    detail: blueboxDetail,
+                    online: blueboxAvailable
+                )
+                localServicePill(
+                    name: "Nubstack Vault",
+                    detail: nubstackDetail,
+                    online: nubstackAvailable
+                )
+            }
+        } trailing: {
+            if store.isLoadingVaultStatus {
+                ProgressView().controlSize(.mini)
+            } else {
+                VibemuxGlassIconButton(
+                    systemImage: "arrow.clockwise",
+                    size: 22,
+                    accessibilityLabel: "Refresh Local Services"
+                ) {
+                    Task { await store.refreshVaultStatus(silent: false) }
+                }
+                .help("Refresh local service status")
+            }
+        }
+    }
+
+    private func localServicePill(
+        name: String,
+        detail: String,
+        online: Bool
+    ) -> some View {
+        VibemuxGlassCard(cornerRadius: 11, padding: 9) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(online ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
+                        .frame(width: 6, height: 6)
+                    Text(name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                Text(detail)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Tab 2: Devices
+
+    @ViewBuilder
+    private var devicesTabContent: some View {
+        pairingAndBootstrapSection
+
+        #if os(macOS)
+        if !store.pendingEnrollments.isEmpty {
+            pendingApprovalsSection
+        }
+
+        pairedDevicesSection
+        #endif
+    }
+
+    private var pairingAndBootstrapSection: some View {
+        let capability = store.cloudPairingCapability
+        let isReady = capability.isReady
+        let isBootstrapEnabled = store.bootstrapStatus?.enabled == true
+        let transportClass = BootstrapTransportSecurity.classify(baseURL: store.config.baseURL)
+
+        let optInBinding = Binding<Bool>(
+            get: { isReady && (store.cloudBootstrapOptIn || isBootstrapEnabled) },
+            set: { next in
+                Task {
+                    if next {
+                        _ = await store.enableBootstrap(ttlHours: 24, rotate: true)
+                    } else {
+                        _ = await store.disableBootstrap()
+                    }
+                }
+            }
+        )
+
+        return VibemuxGlassSection("Pairing", icon: "iphone.and.arrow.forward", card: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Quick Pair CTA
+                VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Pair a Device")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Text("Scan a one-time QR code to connect your phone, tablet, or another Mac.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VibemuxGlassButton("Pair iPhone or iPad…", systemImage: "qrcode", prominent: true, compact: true) {
+                            store.activeSheet = .pair
+                        }
+                        .fixedSize()
+                    }
+                }
+
+                // iCloud Auto-Pairing
+                VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("iCloud Auto-Pairing")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                Text("Automatically recognize this Mac from your iPhone or iPad signed into the same Apple Account.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("Enable iCloud Auto-Pairing", isOn: optInBinding)
+                                .labelsHidden()
+                                .disabled(!isReady || !store.connectionState.isOnline || store.isMutatingBootstrap)
+                        }
+
+                        if !isReady {
+                            HStack(spacing: 6) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.amber)
+                                Text("Not available in this build — use QR pairing above.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            }
+                        } else if !transportClass.isProtected {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "lock.trianglebadge.exclamationmark")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.amber)
+                                    .padding(.top, 1)
+                                Text("Auto-pairing requires HTTPS or verified Tailscale. QR pairing works anytime.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        if let err = store.cloudBootstrapError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(VibemuxTheme.rose)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                        DisclosureGroup("Technical Details") {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("Syncs only a revocable vbm_boot_* pairing secret in iCloud Keychain — never AI provider credentials or your host admin token.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                switch capability {
+                                case .ready(let accessGroup):
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(VibemuxTheme.emerald)
+                                            .frame(width: 6, height: 6)
+                                        Text("Shared Keychain Group: \(accessGroup)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    if !transportClass.isProtected {
+                                        Text("Transport security: bootstrap redeem & claim require HTTPS/TLS, loopback, or a verified Tailscale peer.")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                case .unavailable(let reason):
+                                    Text(reason)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                }
+            }
+        } trailing: {
+            if store.isLoadingBootstrap || store.isMutatingBootstrap || store.isLoadingDeviceGrants {
+                ProgressView().controlSize(.mini)
+            } else if store.connectionState.isOnline {
+                VibemuxGlassIconButton(
+                    systemImage: "arrow.clockwise",
+                    size: 22,
+                    accessibilityLabel: "Refresh Pairing & Devices"
+                ) {
+                    Task {
+                        _ = await store.fetchBootstrapStatus(silent: false)
+                        #if os(macOS)
+                        _ = await store.fetchDeviceGrants(silent: false)
+                        _ = await store.fetchPendingEnrollments(silent: false)
+                        #endif
+                    }
+                }
+                .help("Refresh pairing status and connected devices")
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var pendingApprovalsSection: some View {
+        VibemuxGlassSection(
+            "Pending Approvals (\(store.pendingEnrollments.count))",
+            icon: "hand.raised.fill",
+            card: false,
+            tint: VibemuxTheme.amber
+        ) {
+            VStack(spacing: 8) {
+                ForEach(store.pendingEnrollments) { pending in
+                    let allowControlBinding = Binding<Bool>(
+                        get: { allowControlByEnrollmentId[pending.enrollmentId] ?? false },
+                        set: { allowControlByEnrollmentId[pending.enrollmentId] = $0 }
+                    )
+
+                    VibemuxGlassCard(cornerRadius: 12, padding: 12, tint: VibemuxTheme.amber) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pending.deviceLabel)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    Text("Key \(pending.deviceKeyFingerprint)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("CODE")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    Text(pending.approvalCode)
+                                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.emerald)
+                                }
+                            }
+
+                            Toggle("Allow remote screen control", isOn: allowControlBinding)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+
+                            LiquidGlassGroup(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Spacer()
+                                    Button("Deny", role: .destructive) {
+                                        let enrollmentId = pending.enrollmentId
+                                        Task {
+                                            if await store.denyPendingEnrollment(enrollmentId: enrollmentId) {
+                                                allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
+                                            }
+                                        }
+                                    }
+                                    .vibemuxPillButton(destructive: true, compact: true)
+                                    .disabled(store.decidingEnrollmentId == pending.enrollmentId)
+
+                                    Button(allowControlBinding.wrappedValue ? "Approve · Full Control" : "Approve") {
+                                        let enrollmentId = pending.enrollmentId
+                                        let allow = allowControlBinding.wrappedValue
+                                        Task {
+                                            if await store.approvePendingEnrollment(
+                                                enrollmentId: enrollmentId,
+                                                allowGlassControl: allow
+                                            ) {
+                                                allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
+                                            }
+                                        }
+                                    }
+                                    .vibemuxPillButton(prominent: true, compact: true, tint: VibemuxTheme.emerald)
+                                    .disabled(store.decidingEnrollmentId == pending.enrollmentId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var pairedDevicesSection: some View {
+        let activeCount = store.deviceGrants.filter { $0.isActive() }.count
+
+        return VibemuxGlassSection("Paired Devices (\(activeCount))", icon: "checkmark.shield", card: false) {
+            if store.deviceGrants.isEmpty {
+                VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                    Text("No paired devices yet.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(store.deviceGrants) { grant in
+                        let active = grant.isActive()
+                        let hasFullControl = grant.scopes.contains(DeviceGrantScope.glassControl.rawValue)
+
+                        VibemuxGlassCard(cornerRadius: 11, padding: 11) {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(active ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
+                                    .frame(width: 7, height: 7)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(grant.deviceLabel)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(active ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .lineLimit(1)
+
+                                    HStack(spacing: 6) {
+                                        VibemuxGlassBadge(
+                                            hasFullControl ? "Full Control" : "Watch Only",
+                                            tint: active && hasFullControl ? VibemuxTheme.emerald : nil,
+                                            monospaced: false
+                                        )
+                                        .help("Scopes: \(grant.scopes.joined(separator: ", "))")
+
+                                        VibemuxGlassBadge(
+                                            friendlyGrantSource(grant.source),
+                                            monospaced: false
+                                        )
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                if active {
+                                    Button(store.revokingGrantId == grant.grantId ? "Revoking…" : "Revoke", role: .destructive) {
+                                        Task { _ = await store.revokeDeviceGrant(grantId: grant.grantId) }
+                                    }
+                                    .vibemuxPillButton(destructive: true, compact: true)
+                                    .disabled(store.revokingGrantId == grant.grantId)
+                                } else {
+                                    VibemuxGlassBadge("Revoked", monospaced: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func friendlyGrantSource(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("cloud") || lower.contains("bootstrap") {
+            return "iCloud"
+        }
+        if lower.contains("qr") || lower.contains("pair") {
+            return "QR"
+        }
+        return raw
+    }
+    #endif
+
+    // MARK: - Tab 3: Advanced
+
+    @ViewBuilder
+    private var advancedTabContent: some View {
+        daemonConnectionSection
+
+        if let daemon = store.snapshot?.daemon {
+            daemonRuntimeSection(daemon)
+        }
+
+        pushWebhooksSection
+        configFileSection
+        terminalEngineAdvancedSection
+    }
 
     private var daemonConnectionSection: some View {
         let normalizedPin = HostTLSCertificatePinner.normalizeFingerprint(tlsFingerprintSha256)
@@ -146,11 +687,10 @@ public struct SettingsSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("Bearer Token (optional on loopback; vbm_* for paired devices)")
+                Text("Bearer Token (optional on localhost)")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
-                VibemuxGlassTextField("Optional Bearer token", text: $bearerToken, isSecure: true, icon: "key", monospaced: true)
+                VibemuxGlassTextField("Optional token", text: $bearerToken, isSecure: true, icon: "key", monospaced: true)
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -159,7 +699,7 @@ public struct SettingsSheetView: View {
 
             if isPinnedTLS, let shortFP = HostTLSCertificatePinner.shortFingerprint(normalizedPin) {
                 tlsPinnedBanner(
-                    detail: "Host Leaf SHA-256: \(shortFP)…",
+                    detail: "SHA-256: \(shortFP)…",
                     showClearButton: true,
                     accessibilityId: "settings.tlsPinnedStatus"
                 )
@@ -167,19 +707,18 @@ public struct SettingsSheetView: View {
                       let shortFP = HostTLSCertificatePinner.shortFingerprint(hostBootstrapFP)
             {
                 tlsPinnedBanner(
-                    detail: "Host Cert SHA-256: \(shortFP)…",
+                    detail: "Host SHA-256: \(shortFP)…",
                     showClearButton: false,
                     accessibilityId: "settings.hostTlsPinnedStatus"
                 )
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("Pinned Host TLS SHA-256 Fingerprint (optional; set automatically via QR)")
-                    .font(.system(size: 11, weight: .medium))
+                Text("Pinned TLS Fingerprint (optional)")
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
                 VibemuxGlassTextField(
-                    "Optional 64-hex SHA-256 leaf cert fingerprint",
+                    "64-char SHA-256 (auto-filled by QR)",
                     text: $tlsFingerprintSha256,
                     icon: "lock.shield",
                     monospaced: true,
@@ -234,83 +773,8 @@ public struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Appearance & Terminal Section
-
-    private var appearanceAndTerminalSection: some View {
-        let engineCaps = store.terminalEngineCapabilities
-        let isMetal = engineCaps.usesGhosttyMetal
-        let badgeTint = isMetal ? VibemuxTheme.emerald : VibemuxTheme.slate
-
-        return VibemuxGlassSection("Appearance & Terminal", icon: "paintbrush") {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Appearance")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    Text("Obsidian dark Liquid Glass is the default")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                }
-                Spacer(minLength: 8)
-                VibemuxGlassSegmentedControl(
-                    options: AppAppearance.allCases,
-                    selection: $store.appAppearance,
-                    size: .compact
-                ) { $0.displayName }
-            }
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            HStack(spacing: 10) {
-                Text("Default Terminal Mode")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Spacer(minLength: 6)
-                VibemuxGlassSegmentedControl(
-                    options: TerminalRenderMode.allCases,
-                    selection: $defaultTerminalMode,
-                    size: .compact
-                ) { $0.rawValue }
-            }
-
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Terminal Engine")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    Spacer()
-                    VibemuxGlassBadge(
-                        engineCaps.activeEngineLabel,
-                        icon: isMetal ? "sparkles" : "apple.terminal",
-                        tint: badgeTint
-                    )
-                }
-
-                VibemuxGlassSegmentedControl(
-                    options: TerminalEnginePreference.allCases,
-                    selection: $store.terminalEnginePreference,
-                    size: .compact,
-                    fullWidth: true
-                ) { $0.displayName }
-
-                if !engineCaps.isGhosttyKitLinked {
-                    Text("GhosttyKit Metal engine is not linked in this build; using SwiftTerm VT100.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-    }
-
-    // MARK: - Live Daemon Section
-
-    private func liveDaemonSection(_ daemon: DaemonRuntimeInfo) -> some View {
-        VibemuxGlassSection("Live Daemon", icon: "cpu") {
+    private func daemonRuntimeSection(_ daemon: DaemonRuntimeInfo) -> some View {
+        VibemuxGlassSection("Daemon Runtime", icon: "cpu") {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
                     Label("PID \(daemon.pid)", systemImage: "cpu").fixedSize()
@@ -336,12 +800,10 @@ public struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Notifications & init.lua Section
-
-    private var notificationsAndInitLuaSection: some View {
-        VibemuxGlassSection("Push Webhooks (ntfy) & init.lua", icon: "bell.badge") {
+    private var pushWebhooksSection: some View {
+        VibemuxGlassSection("Push Webhooks (ntfy)", icon: "bell.badge") {
             VStack(alignment: .leading, spacing: 5) {
-                Text("ntfy / Push Webhook URL")
+                Text("Webhook URL")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 VibemuxGlassTextField("https://ntfy.sh/vibemux-alerts", text: $webhookUrl, icon: "bell", monospaced: true)
@@ -353,31 +815,35 @@ public struct SettingsSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("Webhook Bearer Token (optional; leave \"***\" to preserve existing)")
-                    .font(.system(size: 11, weight: .medium))
+                Text("Bearer Token (optional)")
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
-                VibemuxGlassTextField("Optional Bearer token", text: $webhookBearer, icon: "key", monospaced: true)
+                VibemuxGlassTextField("Leave *** to keep existing", text: $webhookBearer, isSecure: true, icon: "key", monospaced: true)
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     #endif
             }
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            VStack(alignment: .leading, spacing: 7) {
-                Toggle("Notify on OSC 7501 Blocked (agent needs input)", isOn: $notifyOnBlocked)
-                    .font(.system(size: 12))
-                Toggle("Notify on Pending Bridge Approval", isOn: $notifyOnApproval)
-                    .font(.system(size: 12))
-                Toggle("Notify on Session Done", isOn: $notifyOnDone)
-                    .font(.system(size: 12))
+            HStack {
+                Spacer()
+                Button(store.isSavingDaemonConfig ? "Saving…" : "Save Webhook") {
+                    saveWebhookOnly()
+                }
+                .vibemuxPillButton(prominent: true, compact: true)
+                .disabled(store.isSavingDaemonConfig)
             }
+            .padding(.top, 2)
+        } trailing: {
+            if store.isLoadingDaemonConfig {
+                ProgressView().controlSize(.mini)
+            }
+        }
+    }
 
-            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
-
-            VStack(alignment: .leading, spacing: 6) {
+    private var configFileSection: some View {
+        VibemuxGlassSection("Config File (init.lua)", icon: "doc.text") {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(store.daemonConfig?.initLuaPath ?? "~/.vibemux/init.lua")
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -399,354 +865,47 @@ public struct SettingsSheetView: View {
                     monospaced: true,
                     minHeight: 108
                 )
-                .frame(maxHeight: 148)
-            }
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .frame(maxHeight: 156)
 
-            HStack {
-                Spacer()
-                Button(store.isSavingDaemonConfig ? "Saving…" : "Save Config & init.lua") {
-                    saveWebhookAndInitLua()
+                HStack {
+                    Spacer()
+                    Button(store.isSavingDaemonConfig ? "Saving…" : "Save Config") {
+                        saveWebhookAndInitLua()
+                    }
+                    .vibemuxPillButton(prominent: true, compact: true)
+                    .disabled(store.isSavingDaemonConfig)
                 }
-                .vibemuxPillButton(prominent: true, compact: true)
-                .disabled(store.isSavingDaemonConfig)
-            }
-            .padding(.top, 2)
-        } trailing: {
-            if store.isLoadingDaemonConfig {
-                ProgressView().controlSize(.mini)
             }
         }
     }
 
-    // MARK: - Same-Owner Auto-Pairing & Device Grants
+    private var terminalEngineAdvancedSection: some View {
+        let engineCaps = store.terminalEngineCapabilities
+        let isMetal = engineCaps.usesGhosttyMetal
+        let badgeTint = isMetal ? VibemuxTheme.emerald : VibemuxTheme.slate
 
-    private var cloudBootstrapAndGrantsSection: some View {
-        let capability = store.cloudPairingCapability
-        let isReady = capability.isReady
-        let isBootstrapEnabled = store.bootstrapStatus?.enabled == true
-        let transportClass = BootstrapTransportSecurity.classify(baseURL: store.config.baseURL)
+        return VibemuxGlassSection("Terminal Engine", icon: "apple.terminal") {
+            VStack(alignment: .leading, spacing: 8) {
+                VibemuxGlassSegmentedControl(
+                    options: TerminalEnginePreference.allCases,
+                    selection: $store.terminalEnginePreference,
+                    size: .compact,
+                    fullWidth: true
+                ) { $0.displayName }
 
-        let optInBinding = Binding<Bool>(
-            get: { isReady && (store.cloudBootstrapOptIn || isBootstrapEnabled) },
-            set: { next in
-                Task {
-                    if next {
-                        _ = await store.enableBootstrap(ttlHours: 24, rotate: true)
-                    } else {
-                        _ = await store.disableBootstrap()
-                    }
-                }
-            }
-        )
-
-        return VibemuxGlassSection("Same-Owner Auto-Pairing & Device Grants", icon: "key.icloud", card: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                // Explicit Opt-In Toggle + Honest Signing Gate
-                VibemuxGlassCard(cornerRadius: 12, padding: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Same-Owner Auto-Pairing (iCloud Keychain)")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                                Text("Opt-in (OFF by default). Syncs ONLY a revocable vbm_boot_* secret — never AI provider credentials or your host admin token.")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Toggle("Enable Same-Owner Auto-Pairing", isOn: optInBinding)
-                                .labelsHidden()
-                                .disabled(!isReady || !store.connectionState.isOnline || store.isMutatingBootstrap)
-                        }
-
-                        switch capability {
-                        case .ready(let accessGroup):
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(VibemuxTheme.emerald)
-                                    .frame(width: 6.5, height: 6.5)
-                                Text("Shared Keychain Group: \(accessGroup)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            if !transportClass.isProtected {
-                                HStack(alignment: .top, spacing: 6) {
-                                    Image(systemName: "lock.trianglebadge.exclamationmark")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(VibemuxTheme.amber)
-                                    Text("Unverified HTTP endpoint: bootstrap redeem & claim require HTTPS/TLS, loopback, or positively verified Tailscale peer (426 otherwise). QR pairing remains available.")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        case .unavailable(let reason):
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(alignment: .top, spacing: 6) {
-                                    Image(systemName: "key.slash")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(VibemuxTheme.amber)
-                                        .padding(.top, 1)
-                                    Text(reason)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                VibemuxGlassButton("Open QR Pairing", systemImage: "qrcode", compact: true) {
-                                    store.activeSheet = .pair
-                                }
-                            }
-                        }
-
-                        if let err = store.cloudBootstrapError, !err.isEmpty {
-                            Text(err)
-                                .font(.system(size: 11))
-                                .foregroundStyle(VibemuxTheme.rose)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-
-                #if os(macOS)
-                // Mac-Side Mandatory Local Approvals Queue (with 6-digit SAS Code + Scope Selector)
-                if !store.pendingEnrollments.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("PENDING DEVICE APPROVALS (\(store.pendingEnrollments.count))")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.5)
-                            .foregroundStyle(VibemuxTheme.amber)
-
-                        ForEach(store.pendingEnrollments) { pending in
-                            let allowControlBinding = Binding<Bool>(
-                                get: { allowControlByEnrollmentId[pending.enrollmentId] ?? false },
-                                set: { allowControlByEnrollmentId[pending.enrollmentId] = $0 }
-                            )
-                            VibemuxGlassCard(cornerRadius: 12, padding: 11, tint: VibemuxTheme.amber) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(pending.deviceLabel)
-                                                .font(.system(size: 12.5, weight: .semibold))
-                                            Text("Key: \(pending.deviceKeyFingerprint)")
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                        }
-                                        Spacer()
-                                        VStack(alignment: .trailing, spacing: 2) {
-                                            Text("VERIFY CODE")
-                                                .font(.system(size: 9, weight: .semibold))
-                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                            Text(pending.approvalCode)
-                                                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(VibemuxTheme.emerald)
-                                        }
-                                    }
-
-                                    Toggle("Allow Window Glass Remote Control (glass:control)", isOn: allowControlBinding)
-                                        .font(.system(size: 11.5))
-
-                                    LiquidGlassGroup(spacing: 8) {
-                                        HStack(spacing: 8) {
-                                            Spacer()
-                                            Button("Deny", role: .destructive) {
-                                                let enrollmentId = pending.enrollmentId
-                                                Task {
-                                                    if await store.denyPendingEnrollment(enrollmentId: enrollmentId) {
-                                                        allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
-                                                    }
-                                                }
-                                            }
-                                            .vibemuxPillButton(destructive: true, compact: true)
-                                            .disabled(store.decidingEnrollmentId == pending.enrollmentId)
-
-                                            Button(allowControlBinding.wrappedValue ? "Approve (Watch + Control)" : "Approve (Watch-Only)") {
-                                                let enrollmentId = pending.enrollmentId
-                                                let allow = allowControlBinding.wrappedValue
-                                                Task {
-                                                    if await store.approvePendingEnrollment(
-                                                        enrollmentId: enrollmentId,
-                                                        allowGlassControl: allow
-                                                    ) {
-                                                        allowControlByEnrollmentId.removeValue(forKey: enrollmentId)
-                                                    }
-                                                }
-                                            }
-                                            .vibemuxPillButton(prominent: true, compact: true, tint: VibemuxTheme.emerald)
-                                            .disabled(store.decidingEnrollmentId == pending.enrollmentId)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Paired Device Grants List (One-Tap Revoke Per Device)
-                VStack(alignment: .leading, spacing: 6) {
-                    let activeGrants = store.deviceGrants.filter { $0.isActive() }
-                    Text("PAIRED DEVICE GRANTS (\(activeGrants.count) active)")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.5)
+                if !engineCaps.isGhosttyKitLinked {
+                    Text("Using SwiftTerm VT100 in this build.")
+                        .font(.system(size: 11))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-
-                    if store.deviceGrants.isEmpty {
-                        VibemuxGlassCard(cornerRadius: 11, padding: 10) {
-                            Text("No paired mobile device grants yet. Pair via QR or opt-in iCloud Keychain bootstrap.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    } else {
-                        ForEach(store.deviceGrants) { grant in
-                            let active = grant.isActive()
-                            VibemuxGlassCard(cornerRadius: 11, padding: 10) {
-                                HStack(spacing: 10) {
-                                    Circle()
-                                        .fill(active ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
-                                        .frame(width: 7, height: 7)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(grant.deviceLabel)
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(active ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
-                                            VibemuxGlassBadge(grant.source)
-                                        }
-                                        Text("Scopes: \(grant.scopes.joined(separator: ", "))")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer(minLength: 6)
-
-                                    if active {
-                                        Button(store.revokingGrantId == grant.grantId ? "Revoking…" : "Revoke", role: .destructive) {
-                                            Task { _ = await store.revokeDeviceGrant(grantId: grant.grantId) }
-                                        }
-                                        .vibemuxPillButton(destructive: true, compact: true)
-                                        .disabled(store.revokingGrantId == grant.grantId)
-                                    } else {
-                                        VibemuxGlassBadge("Revoked")
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
-                #endif
             }
         } trailing: {
-            if store.isLoadingBootstrap || store.isMutatingBootstrap || store.isLoadingDeviceGrants {
-                ProgressView().controlSize(.mini)
-            } else if store.connectionState.isOnline {
-                VibemuxGlassIconButton(
-                    systemImage: "arrow.clockwise",
-                    size: 22,
-                    accessibilityLabel: "Refresh Auto-Pairing & Device Grants"
-                ) {
-                    Task {
-                        _ = await store.fetchBootstrapStatus(silent: false)
-                        #if os(macOS)
-                        _ = await store.fetchDeviceGrants(silent: false)
-                        _ = await store.fetchPendingEnrollments(silent: false)
-                        #endif
-                    }
-                }
-                .help("Refresh iCloud Bootstrap Status, Pending Approvals & Device Grants")
-            }
-        }
-    }
-
-    // MARK: - Local Ecosystem Section
-
-    private var localEcosystemStatusRow: some View {
-        let vibemuxOnline = store.connectionState.isOnline
-        let vibemuxDetail = store.snapshot.map { ":\($0.daemon.port)" } ?? (vibemuxOnline ? "Live" : "Offline")
-
-        let blueboxAvailable = store.voice.health?.available == true
-            || store.mcpAttachments.contains(where: { $0.kind == .bluebox && $0.status == .attached })
-        let blueboxDetail = blueboxAvailable ? "Ready" : "Idle"
-
-        let vault = store.vaultStatus
-        let nubstackAvailable = vault?.available == true
-        let nubstackDetail: String = {
-            guard let vault, vault.available else { return "Not Found" }
-            if vault.daemonListening {
-                return "\(vault.itemCount) · Live"
-            }
-            return "\(vault.itemCount) items"
-        }()
-
-        return VibemuxGlassSection("Local Ecosystem", icon: "square.stack.3d.up", card: false) {
-            HStack(spacing: 8) {
-                ecosystemStatusPill(
-                    name: "Vibemux",
-                    detail: vibemuxDetail,
-                    symbol: "terminal",
-                    online: vibemuxOnline
-                )
-                ecosystemStatusPill(
-                    name: "Bluebox",
-                    detail: blueboxDetail,
-                    symbol: "waveform",
-                    online: blueboxAvailable
-                )
-                ecosystemStatusPill(
-                    name: "Nubstack",
-                    detail: nubstackDetail,
-                    symbol: "cube.transparent",
-                    online: nubstackAvailable
-                )
-            }
-        } trailing: {
-            if store.isLoadingVaultStatus {
-                ProgressView().controlSize(.mini)
-            } else {
-                VibemuxGlassIconButton(
-                    systemImage: "arrow.clockwise",
-                    size: 22,
-                    accessibilityLabel: "Refresh Local Ecosystem Status"
-                ) {
-                    Task { await store.refreshVaultStatus(silent: false) }
-                }
-                .help("Refresh Local Ecosystem Status")
-            }
-        }
-    }
-
-    private func ecosystemStatusPill(
-        name: String,
-        detail: String,
-        symbol: String,
-        online: Bool
-    ) -> some View {
-        VibemuxGlassCard(cornerRadius: 11, padding: 9) {
-            HStack(spacing: 7) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(online ? VibemuxTheme.emerald : VibemuxTheme.slate.opacity(0.45))
-                            .frame(width: 5.5, height: 5.5)
-                        Text(name)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                            .lineLimit(1)
-                    }
-                    Text(detail)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
+            VibemuxGlassBadge(
+                engineCaps.activeEngineLabel,
+                icon: isMetal ? "sparkles" : "apple.terminal",
+                tint: badgeTint
+            )
         }
     }
 
@@ -761,11 +920,10 @@ public struct SettingsSheetView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.emerald)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
+                    Text("Encrypted · Cert-Pinned")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.emerald)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
                     Text(detail)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
@@ -782,16 +940,65 @@ public struct SettingsSheetView: View {
         .accessibilityIdentifier(accessibilityId)
     }
 
+    // MARK: - Config Persistence Helpers
+
     private func hydrateFromDaemonConfig() {
         guard !didHydrateConfig, let resp = store.daemonConfig else { return }
         didHydrateConfig = true
         webhookUrl = resp.config.notifications.webhookUrl ?? ""
         webhookBearer = resp.config.notifications.webhookBearer ?? ""
-        notifyOnBlocked = resp.config.notifications.onBlocked
-        notifyOnApproval = resp.config.notifications.onApproval
-        notifyOnDone = resp.config.notifications.onDone
-        defaultTerminalMode = Self.terminalRenderMode(from: resp.config.terminal.defaultMode)
+        if !hasUnsavedGeneralChanges {
+            notifyOnBlocked = resp.config.notifications.onBlocked
+            notifyOnApproval = resp.config.notifications.onApproval
+            notifyOnDone = resp.config.notifications.onDone
+            defaultTerminalMode = Self.terminalRenderMode(from: resp.config.terminal.defaultMode)
+        }
         initLuaRaw = resp.initLuaRaw ?? ""
+    }
+
+    private func persistGeneralPreferenceChange() {
+        hasUnsavedGeneralChanges = true
+        if didHydrateConfig && store.connectionState.isOnline {
+            saveGeneralPreferences()
+        }
+    }
+
+    private func saveGeneralPreferences() {
+        var nextConfig = store.daemonConfig?.config ?? DaemonUserConfig()
+        nextConfig.notifications = DaemonNotificationsConfig(
+            webhookUrl: nextConfig.notifications.webhookUrl ?? "",
+            webhookBearer: nextConfig.notifications.webhookBearer ?? "",
+            onBlocked: notifyOnBlocked,
+            onApproval: notifyOnApproval,
+            onDone: notifyOnDone
+        )
+        nextConfig.terminal.defaultMode = defaultTerminalMode.wireValue
+        Task {
+            let ok = await store.saveDaemonConfig(config: nextConfig, initLuaRaw: nil)
+            if ok {
+                hasUnsavedGeneralChanges = false
+            }
+        }
+    }
+
+    private func saveWebhookOnly() {
+        var nextConfig = store.daemonConfig?.config ?? DaemonUserConfig()
+        let cleanedUrl = webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedBearer = webhookBearer.trimmingCharacters(in: .whitespacesAndNewlines)
+        nextConfig.notifications = DaemonNotificationsConfig(
+            webhookUrl: cleanedUrl,
+            webhookBearer: cleanedBearer,
+            onBlocked: notifyOnBlocked,
+            onApproval: notifyOnApproval,
+            onDone: notifyOnDone
+        )
+        nextConfig.terminal.defaultMode = defaultTerminalMode.wireValue
+        Task {
+            let ok = await store.saveDaemonConfig(config: nextConfig, initLuaRaw: nil)
+            if ok {
+                hasUnsavedGeneralChanges = false
+            }
+        }
     }
 
     private func saveWebhookAndInitLua() {
@@ -810,7 +1017,10 @@ public struct SettingsSheetView: View {
             ? nil
             : initLuaRaw
         Task {
-            _ = await store.saveDaemonConfig(config: nextConfig, initLuaRaw: luaPayload)
+            let ok = await store.saveDaemonConfig(config: nextConfig, initLuaRaw: luaPayload)
+            if ok {
+                hasUnsavedGeneralChanges = false
+            }
         }
     }
 }
@@ -826,7 +1036,7 @@ public struct NewProjectSheetView: View {
     @State private var rootPath = ""
     @State private var selectedModelConnection = ""
     @State private var harness: HarnessId = .claude
-    @State private var defaultBranch = "develop"
+    @State private var defaultBranch = ""
     @State private var autoMerge = false
     @State private var isSubmitting = false
 
@@ -843,17 +1053,14 @@ public struct NewProjectSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            VibemuxSheetHeader(
-                "New Project",
-                subtitle: "Register a repository and launch its canonical root session"
-            )
+            VibemuxSheetHeader("New Project", subtitle: nil)
             #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    VibemuxGlassSection("Repository", icon: "folder") {
+                    VibemuxGlassSection("Project", icon: "folder") {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Repository Path")
+                            Text("Folder")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             HStack(spacing: 8) {
@@ -871,57 +1078,71 @@ public struct NewProjectSheetView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Project Name")
+                            Text("Name")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            VibemuxGlassTextField("e.g. vibemux", text: $name)
+                            VibemuxGlassTextField("e.g. my-app", text: $name)
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 #endif
                         }
-                    }
 
-                    VibemuxGlassSection("Session Defaults", icon: "terminal") {
-                        HStack(alignment: .top, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Root Harness")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Picker("Harness", selection: $harness) {
-                                    ForEach(HarnessId.allCases) { h in
-                                        Text(h.launchLabel).tag(h)
-                                    }
+                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                        HStack(spacing: 10) {
+                            Text("Agent")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            Spacer(minLength: 8)
+                            Picker("Agent", selection: $harness) {
+                                ForEach(HarnessId.allCases) { h in
+                                    Text(h.launchLabel).tag(h)
                                 }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .accessibilityIdentifier("session.harness")
                             }
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Default Branch")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                VibemuxGlassTextField("develop", text: $defaultBranch, icon: "arrow.triangle.branch", monospaced: true, compact: true)
-                                    #if os(iOS)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    #endif
-                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .accessibilityIdentifier("session.harness")
                         }
 
                         if harness == .opencode {
                             OpenCodeConnectionPicker(store: store, inherit: false, selected: $selectedModelConnection)
                         }
+                    }
 
-                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                    VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                        DisclosureGroup("Advanced Options") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Default Branch")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    VibemuxGlassTextField(
+                                        "Auto-detect (main)",
+                                        text: $defaultBranch,
+                                        icon: "arrow.triangle.branch",
+                                        monospaced: true,
+                                        compact: true
+                                    )
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    #endif
+                                }
 
-                        Toggle("Auto-merge verified worktrees into default branch", isOn: $autoMerge)
-                            .font(.system(size: 12))
+                                Toggle("Auto-merge verified branches", isOn: $autoMerge)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                 }
                 .padding(16)
             }
+            .clipped()
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -955,7 +1176,7 @@ public struct NewProjectSheetView: View {
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 480, height: 430)
+        .frame(width: 460, height: 396)
         #else
         .navigationTitle("New Project")
         .navigationBarTitleDisplayMode(.inline)
@@ -993,10 +1214,12 @@ public struct SpawnSubAgentSheetView: View {
     @State private var selectedProjectId: String
     @State private var selectedModelConnection = ""
     @State private var harness: HarnessId = .codex
+    @State private var initialTask = ""
     @State private var permissionMode: PermissionMode = .autoEdits
     @State private var branch = ""
     @State private var selectedAccountId = ""
     @State private var isSubmitting = false
+    @FocusState private var taskFocused: Bool
 
     public init(store: VibemuxStore, initialProjectId: String?) {
         self.store = store
@@ -1010,21 +1233,18 @@ public struct SpawnSubAgentSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            VibemuxSheetHeader(
-                "Spawn Sub-Agent",
-                subtitle: "Launch a persistent child agent under a project root"
-            )
+            VibemuxSheetHeader("Spawn Sub-Agent", subtitle: nil)
             #endif
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    VibemuxGlassSection("Target & Harness", icon: "plus.rectangle.on.rectangle") {
+                    VibemuxGlassSection("Sub-Agent", icon: "plus.rectangle.on.rectangle") {
                         HStack(spacing: 10) {
-                            Text("Project")
+                            Text("Workspace")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             Spacer(minLength: 8)
-                            Picker("Project", selection: $selectedProjectId) {
+                            Picker("Workspace", selection: $selectedProjectId) {
                                 ForEach(store.projects) { project in
                                     Text(project.name).tag(project.id)
                                 }
@@ -1035,74 +1255,105 @@ public struct SpawnSubAgentSheetView: View {
 
                         Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Harness")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Picker("Harness", selection: $harness) {
-                                    ForEach(HarnessId.allCases) { h in
-                                        Text(h.launchLabel).tag(h)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .accessibilityIdentifier("session.harness")
-                            }
-
+                        HStack(spacing: 10) {
+                            Text("Agent")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             Spacer(minLength: 8)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Permissions")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Picker("Permissions", selection: $permissionMode) {
-                                    ForEach(PermissionMode.allCases) { m in
-                                        Text(m.displayName).tag(m)
-                                    }
+                            Picker("Agent", selection: $harness) {
+                                ForEach(HarnessId.allCases) { h in
+                                    Text(h.launchLabel).tag(h)
                                 }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
                             }
-                        }
-                    }
-
-                    VibemuxGlassSection("Branch & Profile", icon: "arrow.triangle.branch") {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Feature Branch (optional)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            VibemuxGlassTextField("e.g. feat/quota-failover", text: $branch, icon: "arrow.triangle.branch", monospaced: true)
-                                #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                #endif
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .accessibilityIdentifier("session.harness")
                         }
 
                         if harness == .opencode {
                             OpenCodeConnectionPicker(store: store, inherit: true, selected: $selectedModelConnection)
-                        } else if !store.accounts.isEmpty {
-                            Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+                        }
 
-                            HStack(spacing: 10) {
-                                Text("Account Profile")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Spacer(minLength: 8)
-                                Picker("Account", selection: $selectedAccountId) {
-                                    Text("Auto (Active Policy)").tag("")
-                                    ForEach(store.accounts) { acc in
-                                        Text("\(acc.label.isEmpty ? acc.id : acc.label) (\(acc.provider.cliLabel))").tag(acc.id)
+                        Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Initial Task (optional)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+
+                            TextField(
+                                "What should this agent work on first?",
+                                text: $initialTask,
+                                axis: .vertical
+                            )
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(2 ... 4)
+                            .focused($taskFocused)
+                            .vibemuxGlassField(colorScheme: colorScheme, isFocused: taskFocused)
+                        }
+                    }
+
+                    VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                        DisclosureGroup("Options") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Branch Name (optional)")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    VibemuxGlassTextField(
+                                        "e.g. feat/my-task",
+                                        text: $branch,
+                                        icon: "arrow.triangle.branch",
+                                        monospaced: true,
+                                        compact: true
+                                    )
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    #endif
+                                }
+
+                                HStack(spacing: 10) {
+                                    Text("Permissions")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                    Spacer(minLength: 8)
+                                    Picker("Permissions", selection: $permissionMode) {
+                                        ForEach(PermissionMode.allCases) { m in
+                                            Text(m.displayName).tag(m)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                }
+
+                                if harness != .opencode && !store.accounts.isEmpty {
+                                    HStack(spacing: 10) {
+                                        Text("Account Override")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                        Spacer(minLength: 8)
+                                        Picker("Account Override", selection: $selectedAccountId) {
+                                            Text("Auto").tag("")
+                                            ForEach(store.accounts) { acc in
+                                                Text("\(acc.label.isEmpty ? acc.id : acc.label) (\(acc.provider.cliLabel))").tag(acc.id)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .pickerStyle(.menu)
                                     }
                                 }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
                             }
+                            .padding(.top, 8)
                         }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                 }
                 .padding(16)
             }
+            .clipped()
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -1114,6 +1365,7 @@ public struct SpawnSubAgentSheetView: View {
                 Button(isSubmitting ? "Spawning…" : "Spawn Sub-Agent") {
                     Task {
                         isSubmitting = true
+                        let trimmedTask = initialTask.trimmingCharacters(in: .whitespacesAndNewlines)
                         let ok = await store.spawnSubAgent(
                             projectId: selectedProjectId,
                             harness: harness,
@@ -1122,6 +1374,9 @@ public struct SpawnSubAgentSheetView: View {
                             accountId: harness == .opencode || selectedAccountId.isEmpty ? nil : selectedAccountId,
                             modelConnectionId: harness == .opencode ? selectedModelConnection : nil
                         )
+                        if ok && !trimmedTask.isEmpty, let spawnedId = store.selectedSessionId {
+                            await store.sendPrompt(text: trimmedTask, sessionId: spawnedId)
+                        }
                         isSubmitting = false
                         if ok { dismiss() }
                     }
@@ -1136,7 +1391,7 @@ public struct SpawnSubAgentSheetView: View {
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 460, height: 420)
+        .frame(width: 460, height: 416)
         #else
         .navigationTitle("Spawn Sub-Agent")
         .navigationBarTitleDisplayMode(.inline)
@@ -1169,10 +1424,7 @@ public struct NewAntigravityChatSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            VibemuxSheetHeader(
-                "New Antigravity Chat",
-                subtitle: "Start a local Antigravity conversation"
-            )
+            VibemuxSheetHeader("New Antigravity Chat", subtitle: nil)
             #endif
 
             ScrollView {
@@ -1192,7 +1444,7 @@ public struct NewAntigravityChatSheetView: View {
                         }
                     }
 
-                    VibemuxGlassSection("Model Tier", icon: "sparkles") {
+                    VibemuxGlassSection("Model", icon: "sparkles") {
                         VibemuxGlassSegmentedControl(
                             options: AntigravityModelTier.allCases,
                             selection: $modelTier,
@@ -1212,6 +1464,7 @@ public struct NewAntigravityChatSheetView: View {
                             }
                             TextEditor(text: $prompt)
                                 .font(.system(size: 12.5))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                 .focused($promptFocused)
                                 .vibemuxGlassTextEditor(
                                     colorScheme: colorScheme,
@@ -1222,28 +1475,36 @@ public struct NewAntigravityChatSheetView: View {
                         }
                     }
 
-                    VibemuxGlassSection("Metadata", icon: "tag") {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Title (optional)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            VibemuxGlassTextField("Auto-titled from prompt if blank", text: $title)
-                        }
+                    VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+                        DisclosureGroup("Options (optional)") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Title")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    VibemuxGlassTextField("Auto-titled from prompt", text: $title, compact: true)
+                                }
 
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Tags (optional, comma-separated)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            VibemuxGlassTextField("e.g. swift, preview, refactor", text: $tagsText, icon: "number", monospaced: true)
-                                #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                #endif
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Tags (comma-separated)")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                    VibemuxGlassTextField("e.g. swift, preview, refactor", text: $tagsText, icon: "number", monospaced: true, compact: true)
+                                        #if os(iOS)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        #endif
+                                }
+                            }
+                            .padding(.top, 8)
                         }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                 }
                 .padding(16)
             }
+            .clipped()
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -1262,7 +1523,7 @@ public struct NewAntigravityChatSheetView: View {
                         } else {
                             Image(systemName: "sparkles")
                         }
-                        Text(store.isCreatingAntigravityChat ? "Starting…" : "Start Antigravity Chat")
+                        Text(store.isCreatingAntigravityChat ? "Starting…" : "Start Chat")
                     }
                     .lineLimit(1)
                 }
@@ -1274,7 +1535,7 @@ public struct NewAntigravityChatSheetView: View {
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 500, height: 500)
+        .frame(width: 480, height: 430)
         #else
         .navigationTitle("New Antigravity Chat")
         .navigationBarTitleDisplayMode(.inline)

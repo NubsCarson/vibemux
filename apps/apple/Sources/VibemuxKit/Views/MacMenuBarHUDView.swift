@@ -36,9 +36,10 @@ public struct MacMenuBarHUDView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Vibemux")
                         .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     Text(statusSubtitle)
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
                 }
 
@@ -99,7 +100,7 @@ public struct MacMenuBarHUDView: View {
                     Text("SAFETY POSTURE")
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.5)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     Spacer()
                     if store.safetyPosture == .autonomous {
                         VibemuxGlassBadge("AUTO-EXEC", tint: VibemuxTheme.amber)
@@ -142,10 +143,11 @@ public struct MacMenuBarHUDView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("\(task.sourceHarness) → \(task.targetNodeId)/\(task.targetHarness)")
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                     .lineLimit(1)
                                 Text(task.prompt)
                                     .font(.system(size: 11.5))
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                     .lineLimit(2)
                                 LiquidGlassGroup(spacing: 6) {
                                     HStack(spacing: 6) {
@@ -174,13 +176,13 @@ public struct MacMenuBarHUDView: View {
                 Text("ACTIVE SESSIONS")
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(0.5)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
                 let visible = Array(store.orderedVisibleSessions.prefix(5))
                 if visible.isEmpty {
                     Text("No active sessions")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         .padding(.vertical, 3)
                 } else {
                     ForEach(visible) { sess in
@@ -194,7 +196,7 @@ public struct MacMenuBarHUDView: View {
                                 StatusDotView(status: st, size: 5.5)
                                 Text(sess.isRoot ? projName : "\(projName) · \(sess.branch.isEmpty ? sess.id : sess.branch)")
                                     .font(.system(size: 12, weight: sess.id == store.selectedSessionId ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Spacer(minLength: 4)
@@ -223,9 +225,10 @@ public struct MacMenuBarHUDView: View {
                         HStack {
                             Image(systemName: "gauge.with.dots.needle.67percent")
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             Text(acc.label.isEmpty ? acc.provider.cliLabel : acc.label)
                                 .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                             Spacer()
                             Text("\(acc.fiveHourPercent)% 5h")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -286,6 +289,7 @@ public struct MacMenuBarHUDView: View {
         }
         .padding(14)
         .frame(width: 332)
+        .preferredColorScheme(store.appAppearance.colorScheme)
     }
 
     private var statusSubtitle: String {

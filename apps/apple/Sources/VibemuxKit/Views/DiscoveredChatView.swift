@@ -80,6 +80,78 @@ public enum ChatMarkdownParser {
     }
 }
 
+// MARK: - Bounded LRU Cache for Chat Markdown Parsing (Zero Per-Keystroke Re-Parse)
+
+@MainActor
+private final class ChatMarkdownCache {
+    static let shared = ChatMarkdownCache()
+
+    private struct Key: Hashable {
+        let utf8Count: Int
+        let hash: Int
+    }
+
+    private struct SegmentEntry {
+        let text: String
+        let segments: [ChatMarkdownSegment]
+        var lastUsedTick: UInt64
+    }
+
+    private struct InlineEntry {
+        let line: String
+        let attributed: AttributedString?
+        var lastUsedTick: UInt64
+    }
+
+    private static let maxSegmentEntries = 256
+    private static let maxInlineEntries = 512
+
+    private var tick: UInt64 = 0
+    private var segmentCache: [Key: SegmentEntry] = [:]
+    private var inlineCache: [Key: InlineEntry] = [:]
+
+    func segments(for text: String) -> [ChatMarkdownSegment] {
+        guard !text.isEmpty else { return [] }
+        let key = Key(utf8Count: text.utf8.count, hash: text.hashValue)
+        tick &+= 1
+        if var cached = segmentCache[key], cached.text == text {
+            cached.lastUsedTick = tick
+            segmentCache[key] = cached
+            return cached.segments
+        }
+        let parsed = ChatMarkdownParser.parse(text)
+        segmentCache[key] = SegmentEntry(text: text, segments: parsed, lastUsedTick: tick)
+        if segmentCache.count > Self.maxSegmentEntries,
+           let oldest = segmentCache.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key
+        {
+            segmentCache.removeValue(forKey: oldest)
+        }
+        return parsed
+    }
+
+    func inlineMarkdown(for line: String) -> AttributedString? {
+        guard !line.isEmpty else { return nil }
+        let key = Key(utf8Count: line.utf8.count, hash: line.hashValue)
+        tick &+= 1
+        if var cached = inlineCache[key], cached.line == line {
+            cached.lastUsedTick = tick
+            inlineCache[key] = cached
+            return cached.attributed
+        }
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        let parsed = try? AttributedString(markdown: line, options: opts)
+        inlineCache[key] = InlineEntry(line: line, attributed: parsed, lastUsedTick: tick)
+        if inlineCache.count > Self.maxInlineEntries,
+           let oldest = inlineCache.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key
+        {
+            inlineCache.removeValue(forKey: oldest)
+        }
+        return parsed
+    }
+}
+
 // MARK: - Discovered Local Chat Transcript View (Live Tailing + Markdown + Inline Continue/Handoff)
 
 public struct DiscoveredChatView: View {
@@ -172,7 +244,15 @@ public struct DiscoveredChatView: View {
     }
 
     public var body: some View {
-        ZStack {
+        let matches = store.showInChatFind ? currentMatches : []
+        let activeMatchId: String? = {
+            guard !matches.isEmpty else { return nil }
+            let idx = min(max(activeMatchIndex, 0), matches.count - 1)
+            return matches[idx].targetId
+        }()
+        let matchedIds = matches.isEmpty ? Set<String>() : Set(matches.map(\.targetId))
+
+        return ZStack {
             VibemuxTheme.canvasBackground(for: colorScheme)
                 .ignoresSafeArea()
 
@@ -190,10 +270,10 @@ public struct DiscoveredChatView: View {
                         query: $findQuery,
                         focusTrigger: store.inChatFindFocusTrigger,
                         activeMatchIndex: activeMatchIndex,
-                        totalMatches: currentMatches.count,
+                        totalMatches: matches.count,
                         placeholder: "Find in chat transcript…",
-                        onPrevious: { stepMatch(delta: -1) },
-                        onNext: { stepMatch(delta: 1) },
+                        onPrevious: { stepMatch(delta: -1, total: matches.count) },
+                        onNext: { stepMatch(delta: 1, total: matches.count) },
                         onDismiss: { dismissFindBar() }
                     )
                     .padding(.horizontal, 16)
@@ -205,7 +285,7 @@ public struct DiscoveredChatView: View {
                 Divider()
                     .opacity(0.28)
 
-                transcriptBody
+                transcriptBody(matchedIds: matchedIds, activeMatchTargetId: activeMatchId)
 
                 Divider()
                     .opacity(0.28)
@@ -257,15 +337,7 @@ public struct DiscoveredChatView: View {
         return InChatSearchMatcher.matchItems(items, query: findQuery)
     }
 
-    private var activeMatchTargetId: String? {
-        let matches = currentMatches
-        guard !matches.isEmpty else { return nil }
-        let idx = min(max(activeMatchIndex, 0), matches.count - 1)
-        return matches[idx].targetId
-    }
-
-    private func stepMatch(delta: Int) {
-        let total = currentMatches.count
+    private func stepMatch(delta: Int, total: Int) {
         guard total > 0 else { return }
         activeMatchIndex = InChatSearchMatcher.steppedIndex(current: activeMatchIndex, delta: delta, total: total)
     }
@@ -609,14 +681,17 @@ public struct DiscoveredChatView: View {
     // MARK: - Conversation Transcript (Pinned-to-Bottom + Live Auto-Follow + Floating ↓ Latest Pill)
 
     @ViewBuilder
-    private var transcriptBody: some View {
+    private func transcriptBody(
+        matchedIds: Set<String>,
+        activeMatchTargetId: String?
+    ) -> some View {
         if isLoading && detail == nil {
             VStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.small)
                 Text("Loading \(chat.source.displayName) transcript…")
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = activeError, detail == nil {
@@ -626,9 +701,10 @@ public struct DiscoveredChatView: View {
                     .foregroundStyle(VibemuxTheme.amber)
                 Text("Unable to load chat transcript")
                     .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 Text(error)
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
                 VibemuxGlassButton("Retry", systemImage: "arrow.clockwise") {
@@ -652,7 +728,7 @@ public struct DiscoveredChatView: View {
                                     Text("Showing latest \(loaded.messages.count) messages (secret-scrubbed)")
                                         .font(.system(size: 11))
                                 }
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(VibemuxTheme.subtleFill(for: colorScheme), in: Capsule())
@@ -664,25 +740,23 @@ public struct DiscoveredChatView: View {
                                 VStack(spacing: 8) {
                                     Text("No text messages found in this chat log.")
                                         .font(.system(size: 13))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                     if !loaded.summary.preview.isEmpty {
                                         Text(loaded.summary.preview)
                                             .font(.system(size: 12.5))
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                             .multilineTextAlignment(.center)
                                     }
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 40)
                             } else {
-                                let matchedIds = Set(currentMatches.map(\.targetId))
-                                let activeId = activeMatchTargetId
                                 ForEach(Array(loaded.messages.enumerated()), id: \.offset) { idx, message in
                                     let rowId = "msg-\(idx)"
                                     messageBubble(
                                         message,
                                         isSearchMatch: matchedIds.contains(rowId),
-                                        isActiveSearchMatch: activeId == rowId
+                                        isActiveSearchMatch: activeMatchTargetId == rowId
                                     )
                                     .id(rowId)
                                 }
@@ -795,7 +869,7 @@ public struct DiscoveredChatView: View {
             VStack(spacing: 10) {
                 Text(chat.preview.isEmpty ? "Select a chat to read its messages." : chat.preview)
                     .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
             }
@@ -812,7 +886,7 @@ public struct DiscoveredChatView: View {
     ) -> some View {
         let isUser = message.isUser
         let bubbleShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let segments = ChatMarkdownParser.parse(message.text)
+        let segments = ChatMarkdownCache.shared.segments(for: message.text)
 
         return HStack(alignment: .top, spacing: 10) {
             if isUser {
@@ -831,23 +905,23 @@ public struct DiscoveredChatView: View {
                     } else if let caption = message.attributionCaption {
                         Text("You")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         Text("·")
                             .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         Text(caption)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     } else {
                         Text("You")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
 
                     if let ts = message.timestamp, ts > 0 {
                         Text(VibemuxFormat.relativeTime(fromEpochMs: ts))
                             .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                     }
 
                     if isActiveSearchMatch {
@@ -866,7 +940,8 @@ public struct DiscoveredChatView: View {
                         Text(message.text)
                             .font(.system(size: 13))
                             .lineSpacing(3.5)
-                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     } else {
                         ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
@@ -1023,6 +1098,7 @@ public struct DiscoveredChatView: View {
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .lineLimit(1 ... 4)
                     .focused($composerFocused)
                     .disabled(!isEligible || agDraft.isSending || store.isContinuingAntigravityChat)
@@ -1111,6 +1187,7 @@ public struct DiscoveredChatView: View {
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1 ... 4)
                 .focused($composerFocused)
                 .disabled(busy)
@@ -1192,6 +1269,7 @@ public struct DiscoveredChatView: View {
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1 ... 3)
                 .focused($composerFocused)
                 .disabled(busy)
@@ -1265,6 +1343,8 @@ private struct MarkdownProseBlockView: View {
 
     var body: some View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let primaryInk = VibemuxTheme.primaryInk(for: colorScheme)
+        let bodyInk = colorScheme == .dark ? primaryInk.opacity(0.95) : primaryInk.opacity(0.92)
         VStack(alignment: .leading, spacing: 5) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1273,31 +1353,43 @@ private struct MarkdownProseBlockView: View {
                 } else if trimmed.hasPrefix("### ") {
                     inlineMarkdownText(String(trimmed.dropFirst(4)))
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(primaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if trimmed.hasPrefix("## ") {
                     inlineMarkdownText(String(trimmed.dropFirst(3)))
                         .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(primaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if trimmed.hasPrefix("# ") {
                     inlineMarkdownText(String(trimmed.dropFirst(2)))
                         .font(.system(size: 15.5, weight: .bold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(primaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if trimmed.hasPrefix("|") && trimmed.filter({ $0 == "|" }).count >= 2 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(rawLine)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(bodyInk)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text("•")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         inlineMarkdownText(String(trimmed.dropFirst(2)))
                             .font(.system(size: 13))
                             .lineSpacing(3.5)
-                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                            .foregroundStyle(bodyInk)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, 4)
                 } else {
                     inlineMarkdownText(rawLine)
                         .font(.system(size: 13))
                         .lineSpacing(3.5)
-                        .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.90))
+                        .foregroundStyle(bodyInk)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -1307,10 +1399,7 @@ private struct MarkdownProseBlockView: View {
 
     @ViewBuilder
     private func inlineMarkdownText(_ line: String) -> some View {
-        let opts = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: line, options: opts) {
+        if let attributed = ChatMarkdownCache.shared.inlineMarkdown(for: line) {
             Text(attributed)
         } else {
             Text(line)
@@ -1327,8 +1416,8 @@ private struct CopyableCodeCardView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let cardFill = colorScheme == .dark
-            ? Color(red: 0.055, green: 0.062, blue: 0.088)
-            : Color(red: 0.09, green: 0.10, blue: 0.13)
+            ? VibemuxTheme.obsidianCanvas
+            : Color(red: 0.09, green: 0.10, blue: 0.12)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1358,7 +1447,7 @@ private struct CopyableCodeCardView: View {
                         Text(copied ? "Copied" : "Copy")
                             .font(.system(size: 10.5, weight: .medium))
                     }
-                    .foregroundStyle(copied ? VibemuxTheme.emerald : Color.white.opacity(0.75))
+                    .foregroundStyle(copied ? VibemuxTheme.emerald : Color.white.opacity(0.78))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3.5)
                     .background(Color.white.opacity(0.08), in: Capsule())
@@ -1375,9 +1464,10 @@ private struct CopyableCodeCardView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.89, green: 0.92, blue: 0.97))
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(Color(red: 236.0 / 255.0, green: 238.0 / 255.0, blue: 242.0 / 255.0))
                     .lineSpacing(3.5)
+                    .fixedSize(horizontal: true, vertical: false)
                     .textSelection(.enabled)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -1441,11 +1531,12 @@ public struct InChatFindBarView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(hasQuery ? VibemuxTheme.amber : .secondary)
+                    .foregroundStyle(hasQuery ? VibemuxTheme.amber : VibemuxTheme.secondaryInk(for: colorScheme))
 
                 TextField(placeholder, text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .focused($isFieldFocused)
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -1497,7 +1588,7 @@ public struct InChatFindBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(totalMatches == 0)
-                .foregroundStyle(totalMatches > 0 ? .primary : .tertiary)
+                .foregroundStyle(totalMatches > 0 ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.tertiaryInk(for: colorScheme))
                 .help("Previous Match")
                 .accessibilityLabel("Previous Match")
 
@@ -1512,7 +1603,7 @@ public struct InChatFindBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(totalMatches == 0)
-                .foregroundStyle(totalMatches > 0 ? .primary : .tertiary)
+                .foregroundStyle(totalMatches > 0 ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.tertiaryInk(for: colorScheme))
                 .help("Next Match")
                 .accessibilityLabel("Next Match")
 
@@ -1522,7 +1613,7 @@ public struct InChatFindBarView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }

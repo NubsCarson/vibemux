@@ -7,6 +7,7 @@ public struct QuotasSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showAddForm = false
+    @State private var showProjectPinning = false
     @State private var accountId = ""
     @State private var provider: ProviderId = .anthropic
     @State private var label = ""
@@ -27,7 +28,7 @@ public struct QuotasSheetView: View {
             #if os(macOS)
             VibemuxSheetHeader(
                 "Quotas & Failover",
-                subtitle: "Official CLI profile pools & 5h / weekly caps",
+                subtitle: "Usage limits and automatic failover",
                 showCloseButton: !isPopover
             ) {
                 VibemuxGlassButton(
@@ -53,7 +54,7 @@ public struct QuotasSheetView: View {
                     if store.accounts.isEmpty {
                         emptyState
                     } else {
-                        VibemuxGlassSection("CLI Profiles (\(store.accounts.count))", icon: "person.2", card: false) {
+                        VibemuxGlassSection("Accounts (\(store.accounts.count))", icon: "person.2", card: false) {
                             VStack(spacing: 8) {
                                 ForEach(store.accounts) { account in
                                     accountRow(account)
@@ -68,10 +69,11 @@ public struct QuotasSheetView: View {
                 }
                 .padding(16)
             }
+            .clipped()
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: isPopover ? 492 : 580, height: isPopover ? 470 : 530)
+        .frame(width: isPopover ? 484 : 560, height: isPopover ? 460 : 520)
         #else
         .navigationTitle("Quotas & Failover")
         .navigationBarTitleDisplayMode(.inline)
@@ -90,13 +92,16 @@ public struct QuotasSheetView: View {
             await store.fetchAccountAuthProfiles(silent: true)
         }
         .sheet(item: $reauthTargetAccount) { target in
-            #if os(iOS)
-            NavigationStack {
+            Group {
+                #if os(iOS)
+                NavigationStack {
+                    AccountReauthSheetView(store: store, accountId: target.id)
+                }
+                #else
                 AccountReauthSheetView(store: store, accountId: target.id)
+                #endif
             }
-            #else
-            AccountReauthSheetView(store: store, accountId: target.id)
-            #endif
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -108,7 +113,7 @@ public struct QuotasSheetView: View {
                         Text("Cross-Provider Failover")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        Text("Allow switching between Claude, Codex, and Antigravity when all same-provider accounts hit cooldown.")
+                        Text("Switch between Claude, Codex, and Antigravity when all accounts hit rate limits.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .fixedSize(horizontal: false, vertical: true)
@@ -130,7 +135,7 @@ public struct QuotasSheetView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(VibemuxTheme.amber)
-                        Text("Blocked: \(policy.blockedReason)")
+                        Text("Paused: \(policy.blockedReason)")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(VibemuxTheme.amber)
                             .fixedSize(horizontal: false, vertical: true)
@@ -138,7 +143,7 @@ public struct QuotasSheetView: View {
                 }
 
                 HStack(spacing: 8) {
-                    VibemuxGlassBadge("Failovers: \(policy.failoverCount)")
+                    VibemuxGlassBadge("Failovers: \(policy.failoverCount)", monospaced: false)
                     if !policy.activeAccountId.isEmpty {
                         VibemuxGlassBadge("Active: \(policy.activeAccountId)", dotColor: VibemuxTheme.emerald)
                     }
@@ -167,10 +172,10 @@ public struct QuotasSheetView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    VibemuxGlassBadge(account.provider.cliLabel)
+                    VibemuxGlassBadge(account.provider.cliLabel, monospaced: false)
 
                     if account.active {
-                        VibemuxGlassBadge("ACTIVE", tint: VibemuxTheme.emerald)
+                        VibemuxGlassBadge("Active", tint: VibemuxTheme.emerald, monospaced: false)
                     }
 
                     Spacer(minLength: 6)
@@ -178,20 +183,21 @@ public struct QuotasSheetView: View {
                     if inCooldown {
                         VibemuxGlassBadge("Cooldown \(remainingSec)s", tint: VibemuxTheme.amber)
                     } else {
-                        Button("Rate-Limit 60s") {
+                        Button("Pause 60s") {
                             Task { await store.markAccountRateLimited(account.id, cooldownSeconds: 60, window: .fiveHour) }
                         }
                         .vibemuxPillButton(compact: true)
+                        .help("Temporarily mark this account rate-limited for 60 seconds")
                         .fixedSize()
                     }
                 }
 
-                // Live auth status badge + isolated browser profile UUID pill + Re-Auth trigger
                 HStack(spacing: 6) {
                     VibemuxGlassBadge(
                         authState.label,
                         icon: authState.systemImage,
-                        tint: authState.tintColor
+                        tint: authState.tintColor,
+                        monospaced: false
                     )
                     .accessibilityIdentifier("account.authState.\(account.id)")
 
@@ -199,7 +205,7 @@ public struct QuotasSheetView: View {
                         shortUUID,
                         icon: "lock.rectangle.stack"
                     )
-                    .help("Isolated local browser profile UUID: \(authProfile.browserProfileUuid)")
+                    .help("Isolated browser profile: \(authProfile.browserProfileUuid)")
                     .accessibilityIdentifier("account.profileUuid.\(account.id)")
 
                     Spacer(minLength: 6)
@@ -264,7 +270,7 @@ public struct QuotasSheetView: View {
     }
 
     private var addAccountDisclosure: some View {
-        VibemuxGlassSection("Register CLI Profile", icon: "person.badge.plus") {
+        VibemuxGlassSection("Add Account", icon: "person.badge.plus") {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
                     Text("ID")
@@ -289,13 +295,13 @@ public struct QuotasSheetView: View {
                     .pickerStyle(.menu)
                 }
                 GridRow {
-                    Text("Label")
+                    Text("Name")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    VibemuxGlassTextField("e.g. Claude Max Work", text: $label, compact: true)
+                    VibemuxGlassTextField("e.g. Claude Work", text: $label, compact: true)
                 }
                 GridRow {
-                    Text("Profile Dir")
+                    Text("Config Folder")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     VibemuxGlassTextField("Optional config directory", text: $profileDir, monospaced: true, compact: true)
@@ -305,12 +311,12 @@ public struct QuotasSheetView: View {
                         #endif
                 }
                 GridRow {
-                    Text("Caps (5h / wk)")
+                    Text("Limits (5h / wk)")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     HStack(spacing: 8) {
-                        VibemuxGlassTextField("5h cap", text: $cap5hText, monospaced: true, compact: true)
-                        VibemuxGlassTextField("Weekly cap", text: $capWeeklyText, monospaced: true, compact: true)
+                        VibemuxGlassTextField("5h limit", text: $cap5hText, monospaced: true, compact: true)
+                        VibemuxGlassTextField("Weekly limit", text: $capWeeklyText, monospaced: true, compact: true)
                     }
                 }
             }
@@ -322,7 +328,7 @@ public struct QuotasSheetView: View {
                 }
                 .vibemuxPillButton(compact: true)
 
-                Button(isSubmitting ? "Registering…" : "Register") {
+                Button(isSubmitting ? "Adding…" : "Add Account") {
                     Task {
                         isSubmitting = true
                         let ok = await store.registerAccount(
@@ -351,40 +357,45 @@ public struct QuotasSheetView: View {
     }
 
     private var projectAccountPinningSection: some View {
-        VibemuxGlassSection("Per-Project Account Pinning", icon: "pin", card: false) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Optionally pin a project to a specific CLI profile. Falls back to the quota pool if disabled or in cooldown.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
+        let pinnedCount = store.projects.filter {
+            guard let id = $0.pinnedAccountId else { return false }
+            return !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
 
-                VStack(spacing: 6) {
-                    ForEach(store.projects) { project in
-                        let selectionBinding = Binding<String>(
-                            get: { project.pinnedAccountId ?? "" },
-                            set: { next in
-                                let current = project.pinnedAccountId ?? ""
-                                guard next != current else { return }
-                                Task {
-                                    pinningProjectId = project.id
-                                    _ = await store.setProjectPinnedAccount(
-                                        projectId: project.id,
-                                        accountId: next.isEmpty ? nil : next
-                                    )
-                                    pinningProjectId = nil
+        return VibemuxGlassCard(cornerRadius: 12, padding: 12) {
+            DisclosureGroup(isExpanded: $showProjectPinning) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Assign a specific account to any project. Falls back automatically when rate-limited.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(spacing: 6) {
+                        ForEach(store.projects) { project in
+                            let selectionBinding = Binding<String>(
+                                get: { project.pinnedAccountId ?? "" },
+                                set: { next in
+                                    let current = project.pinnedAccountId ?? ""
+                                    guard next != current else { return }
+                                    Task {
+                                        pinningProjectId = project.id
+                                        _ = await store.setProjectPinnedAccount(
+                                            projectId: project.id,
+                                            accountId: next.isEmpty ? nil : next
+                                        )
+                                        pinningProjectId = nil
+                                    }
                                 }
-                            }
-                        )
+                            )
 
-                        VibemuxGlassCard(cornerRadius: 11, padding: 10) {
                             HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 1.5) {
                                     Text(project.name)
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                         .lineLimit(1)
                                     Text(project.defaultBranch)
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                         .lineLimit(1)
                                 }
@@ -396,7 +407,7 @@ public struct QuotasSheetView: View {
                                 }
 
                                 Picker("Pinned Account", selection: selectionBinding) {
-                                    Text("Auto (Quota Pool)").tag("")
+                                    Text("Auto").tag("")
                                     if let pinnedId = project.pinnedAccountId,
                                        !pinnedId.isEmpty,
                                        !store.accounts.contains(where: { $0.id == pinnedId })
@@ -414,10 +425,30 @@ public struct QuotasSheetView: View {
                                 .disabled(pinningProjectId == project.id || store.accounts.isEmpty)
                                 .accessibilityIdentifier("project.accountPin.\(project.id)")
                             }
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .background(VibemuxTheme.subtleFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                     }
                 }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "pin")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    Text("Pin Project Account")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    Spacer(minLength: 6)
+                    VibemuxGlassBadge(
+                        pinnedCount > 0 ? "\(pinnedCount) pinned" : "Auto",
+                        tint: pinnedCount > 0 ? VibemuxTheme.emerald : nil,
+                        monospaced: false
+                    )
+                }
             }
+            .tint(VibemuxTheme.secondaryInk(for: colorScheme))
         }
     }
 
@@ -427,10 +458,10 @@ public struct QuotasSheetView: View {
                 Image(systemName: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 24, weight: .light))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                Text("No quota profiles registered")
+                Text("No accounts added")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                Text("Add official CLI profiles (Claude, Codex, Antigravity) to track 5h/weekly caps and automatic failover.")
+                Text("Add Claude, Codex, or Antigravity accounts to track usage limits and automatic failover.")
                     .font(.system(size: 12))
                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .multilineTextAlignment(.center)

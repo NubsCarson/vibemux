@@ -61,23 +61,21 @@ public struct VibemuxGlassSegmentedControl<Option: Hashable & Identifiable>: Vie
     }
 
     public var body: some View {
-        LiquidGlassGroup(spacing: 2) {
-            HStack(spacing: 2) {
-                ForEach(options) { option in
-                    segmentButton(for: option)
-                }
+        HStack(spacing: 2) {
+            ForEach(options) { option in
+                segmentButton(for: option)
             }
-            .padding(trackPadding)
-            .background(
-                Capsule()
-                    .fill(VibemuxTheme.segmentedTrackFill(for: colorScheme))
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
-                    .allowsHitTesting(false)
-            )
         }
+        .padding(trackPadding)
+        .background(
+            Capsule()
+                .fill(VibemuxTheme.segmentedTrackFill(for: colorScheme))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(VibemuxTheme.hairline(for: colorScheme), lineWidth: 1)
+                .allowsHitTesting(false)
+        )
         .fixedSize(horizontal: !fullWidth, vertical: true)
         .opacity(isEnabled ? 1.0 : 0.5)
     }
@@ -98,13 +96,13 @@ public struct VibemuxGlassSegmentedControl<Option: Hashable & Identifiable>: Vie
             HStack(spacing: 4) {
                 if let symbolName {
                     Image(systemName: symbolName)
-                        .font(.system(size: fontSize - 1, weight: isSelected ? .semibold : .medium))
+                        .font(.system(size: fontSize - 1, weight: isSelected ? .bold : .medium))
                 }
                 Text(title(option))
                     .font(
                         .system(
                             size: fontSize,
-                            weight: isSelected ? .semibold : .medium,
+                            weight: isSelected ? .bold : .medium,
                             design: monospaced ? .monospaced : .default
                         )
                     )
@@ -121,7 +119,7 @@ public struct VibemuxGlassSegmentedControl<Option: Hashable & Identifiable>: Vie
                         .matchedGeometryEffect(id: "vibemux.segmented.activePill", in: activePillNamespace)
                 } else if isHovered {
                     Capsule()
-                        .fill(VibemuxTheme.hoverSurface(for: colorScheme).opacity(0.60))
+                        .fill(VibemuxTheme.hoverSurface(for: colorScheme).opacity(0.70))
                 }
             }
             .contentShape(Capsule())
@@ -148,45 +146,33 @@ public struct VibemuxGlassSegmentedControl<Option: Hashable & Identifiable>: Vie
             return VibemuxTheme.primaryInk(for: colorScheme)
         }
         if isHovered {
-            return VibemuxTheme.primaryInk(for: colorScheme).opacity(0.90)
+            return VibemuxTheme.primaryInk(for: colorScheme).opacity(0.92)
         }
         return VibemuxTheme.secondaryInk(for: colorScheme)
     }
 
     @ViewBuilder
     private func activePillBackground(activeTint: Color?) -> some View {
-        let fill: Color = if let activeTint {
-            activeTint.opacity(colorScheme == .dark ? 0.22 : 0.16)
-        } else {
-            VibemuxTheme.segmentedPillFill(for: colorScheme)
-        }
         let borderStyle: AnyShapeStyle = if let activeTint {
-            AnyShapeStyle(activeTint.opacity(colorScheme == .dark ? 0.48 : 0.42))
+            AnyShapeStyle(activeTint.opacity(colorScheme == .dark ? 0.52 : 0.44))
         } else {
             AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
         }
 
-        if #available(macOS 26.0, iOS 26.0, *) {
-            let glass: Glass = activeTint.map { .regular.tint($0.opacity(0.24)) } ?? .regular
+        ZStack {
             Capsule()
-                .fill(fill)
-                .glassEffect(glass, in: .capsule)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 1)
-                        .allowsHitTesting(false)
-                )
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 3, y: 1)
-        } else {
-            Capsule()
-                .fill(fill)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 1)
-                        .allowsHitTesting(false)
-                )
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 3, y: 1)
+                .fill(VibemuxTheme.segmentedPillFill(for: colorScheme))
+            if let activeTint {
+                Capsule()
+                    .fill(activeTint.opacity(colorScheme == .dark ? 0.20 : 0.14))
+            }
         }
+        .overlay(
+            Capsule()
+                .strokeBorder(borderStyle, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.10), radius: 3.5, y: 1.5)
     }
 }
 
@@ -272,11 +258,13 @@ public struct VibemuxLiquidButtonStyle: ButtonStyle {
                 if prominent {
                     return Color.white
                 }
-                return VibemuxTheme.rose
+                return colorScheme == .dark
+                    ? VibemuxTheme.rose
+                    : VibemuxTheme.diffDeletionForeground(for: .light)
             }
             if prominent {
                 if tint != nil {
-                    return colorScheme == .dark ? Color.white : VibemuxTheme.obsidianCanvas
+                    return Color.white
                 }
                 return colorScheme == .dark ? VibemuxTheme.obsidianCanvas : Color.white
             }
@@ -286,109 +274,90 @@ public struct VibemuxLiquidButtonStyle: ButtonStyle {
             return VibemuxTheme.primaryInk(for: colorScheme)
         }
 
-        private var baseFill: Color {
-            if destructive {
-                if prominent {
-                    return VibemuxTheme.rose.opacity(isHovered ? 0.94 : 0.84)
-                }
-                return VibemuxTheme.rose.opacity(
-                    colorScheme == .dark
-                        ? (isHovered ? 0.22 : 0.13)
-                        : (isHovered ? 0.16 : 0.10)
-                )
-            }
-            if prominent {
-                if let tint {
-                    return tint.opacity(
-                        colorScheme == .dark
-                            ? (isHovered ? 0.34 : 0.25)
-                            : (isHovered ? 0.24 : 0.17)
-                    )
-                }
-                return colorScheme == .dark
-                    ? Color.white.opacity(isHovered ? 0.96 : 0.89)
-                    : VibemuxTheme.obsidianSurface.opacity(isHovered ? 0.96 : 0.90)
-            }
-            if let tint {
-                return tint.opacity(
-                    colorScheme == .dark
-                        ? (isHovered ? 0.18 : 0.11)
-                        : (isHovered ? 0.14 : 0.08)
-                )
-            }
-            return isHovered
-                ? VibemuxTheme.hoverSurface(for: colorScheme)
-                : VibemuxTheme.smokedGlassFill(for: colorScheme)
+        private var secondaryDarkSurface: Color {
+            isHovered
+                ? Color(red: 38.0 / 255.0, green: 42.0 / 255.0, blue: 52.0 / 255.0)
+                : Color(red: 28.0 / 255.0, green: 31.0 / 255.0, blue: 38.0 / 255.0)
         }
 
         private var borderStyle: AnyShapeStyle {
             if destructive {
                 return AnyShapeStyle(
                     prominent
-                        ? Color.white.opacity(0.24)
-                        : VibemuxTheme.rose.opacity(isHovered ? 0.50 : 0.34)
+                        ? Color.white.opacity(isHovered ? 0.32 : 0.22)
+                        : VibemuxTheme.rose.opacity(isHovered ? 0.54 : 0.36)
                 )
             }
             if prominent {
-                if let tint {
-                    return AnyShapeStyle(tint.opacity(isHovered ? 0.65 : 0.48))
+                if tint != nil {
+                    return AnyShapeStyle(Color.white.opacity(isHovered ? 0.32 : 0.22))
                 }
                 return AnyShapeStyle(
                     colorScheme == .dark
-                        ? Color.white.opacity(0.32)
-                        : Color.white.opacity(0.18)
+                        ? Color.white.opacity(0.42)
+                        : Color.white.opacity(0.14)
                 )
             }
             if let tint {
-                return AnyShapeStyle(tint.opacity(isHovered ? 0.46 : 0.30))
+                return AnyShapeStyle(tint.opacity(isHovered ? 0.50 : 0.34))
             }
             return AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
         }
 
-        private var glassTint: Color? {
-            if destructive {
-                return VibemuxTheme.rose.opacity(prominent ? 0.42 : 0.20)
+        private var shadowOpacity: Double {
+            if prominent {
+                return colorScheme == .dark ? 0.28 : 0.16
             }
-            if let tint {
-                return tint.opacity(prominent ? 0.34 : 0.16)
-            }
-            return nil
+            return colorScheme == .dark ? 0.22 : 0.04
         }
 
         @ViewBuilder
         private var pillBackground: some View {
-            if #available(macOS 26.0, iOS 26.0, *) {
-                let glass: Glass = {
-                    let base = Glass.regular.interactive()
-                    return glassTint.map { base.tint($0) } ?? base
-                }()
-                ZStack {
-                    if prominent && tint != nil {
-                        Capsule().fill(VibemuxTheme.smokedGlassFill(for: colorScheme))
+            ZStack {
+                if destructive {
+                    if prominent {
+                        Capsule().fill(VibemuxTheme.obsidianCanvas)
+                        Capsule().fill(VibemuxTheme.rose.opacity(isHovered ? 1.0 : 0.90))
+                    } else if colorScheme == .dark {
+                        Capsule().fill(secondaryDarkSurface)
+                        Capsule().fill(VibemuxTheme.rose.opacity(isHovered ? 0.22 : 0.13))
+                    } else {
+                        Capsule().fill(VibemuxTheme.rose.opacity(isHovered ? 0.17 : 0.10))
                     }
-                    Capsule().fill(baseFill)
-                }
-                .glassEffect(glass, in: .capsule)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 1)
-                        .allowsHitTesting(false)
-                )
-            } else {
-                ZStack {
-                    if !prominent {
-                        Capsule().fill(.ultraThinMaterial)
-                    } else if tint != nil {
-                        Capsule().fill(VibemuxTheme.smokedGlassFill(for: colorScheme))
+                } else if prominent {
+                    if let tint {
+                        Capsule().fill(VibemuxTheme.obsidianCanvas)
+                        Capsule().fill(tint.opacity(isHovered ? 1.0 : 0.90))
+                    } else if colorScheme == .dark {
+                        Capsule().fill(isHovered ? Color.white : Color(white: 0.95))
+                    } else {
+                        Capsule().fill(
+                            isHovered
+                                ? VibemuxTheme.obsidianCanvas
+                                : Color(red: 20.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0)
+                        )
                     }
-                    Capsule().fill(baseFill)
+                } else if let tint {
+                    if colorScheme == .dark {
+                        Capsule().fill(secondaryDarkSurface)
+                        Capsule().fill(tint.opacity(isHovered ? 0.22 : 0.13))
+                    } else {
+                        Capsule().fill(tint.opacity(isHovered ? 0.16 : 0.10))
+                    }
+                } else {
+                    Capsule().fill(
+                        colorScheme == .dark
+                            ? secondaryDarkSurface
+                            : Color.black.opacity(isHovered ? 0.10 : 0.06)
+                    )
                 }
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 1)
-                        .allowsHitTesting(false)
-                )
             }
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderStyle, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(shadowOpacity), radius: prominent ? 4.5 : 2.5, y: prominent ? 1.5 : 1)
         }
     }
 }
@@ -518,9 +487,7 @@ public struct VibemuxGlassIconButton: View {
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(
-                    tint ?? (isHovered ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
-                )
+                .foregroundStyle(glyphForeground)
                 .frame(width: size, height: size)
                 .background { circleBackground }
                 .contentShape(Circle())
@@ -535,29 +502,37 @@ public struct VibemuxGlassIconButton: View {
         .accessibilityLabel(accessibilityLabelText ?? systemImage)
     }
 
+    private var glyphForeground: Color {
+        if let tint {
+            return tint
+        }
+        if colorScheme == .dark {
+            return isHovered
+                ? VibemuxTheme.primaryInk(for: .dark)
+                : Color(red: 216.0 / 255.0, green: 220.0 / 255.0, blue: 230.0 / 255.0)
+        }
+        return isHovered
+            ? VibemuxTheme.primaryInk(for: .light)
+            : VibemuxTheme.secondaryInk(for: .light)
+    }
+
     @ViewBuilder
     private var circleBackground: some View {
-        let fill = isHovered
-            ? VibemuxTheme.hoverSurface(for: colorScheme)
-            : VibemuxTheme.subtleFill(for: colorScheme)
-        if #available(macOS 26.0, iOS 26.0, *) {
-            Circle()
-                .fill(fill)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .overlay(
-                    Circle()
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
-                        .allowsHitTesting(false)
-                )
+        let fill: Color = if colorScheme == .dark {
+            isHovered
+                ? Color(red: 40.0 / 255.0, green: 45.0 / 255.0, blue: 56.0 / 255.0)
+                : Color(red: 28.0 / 255.0, green: 31.0 / 255.0, blue: 39.0 / 255.0)
         } else {
-            Circle()
-                .fill(fill)
-                .overlay(
-                    Circle()
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
-                        .allowsHitTesting(false)
-                )
+            Color.black.opacity(isHovered ? 0.11 : 0.06)
         }
+        Circle()
+            .fill(fill)
+            .overlay(
+                Circle()
+                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.05), radius: 2.5, y: 1)
     }
 }
 
@@ -611,13 +586,25 @@ public struct VibemuxGlassTextField: View {
 
             Group {
                 if isSecure {
-                    SecureField(placeholder, text: $text)
+                    SecureField(
+                        placeholder,
+                        text: $text,
+                        prompt: Text(placeholder)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    )
                 } else {
-                    TextField(placeholder, text: $text)
+                    TextField(
+                        placeholder,
+                        text: $text,
+                        prompt: Text(placeholder)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                    )
                 }
             }
             .textFieldStyle(.plain)
             .font(.system(size: compact ? 11.5 : 12.5, design: monospaced ? .monospaced : .default))
+            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            .tint(VibemuxTheme.primaryInk(for: colorScheme))
             .focused($isFocused)
             .onSubmit {
                 onSubmit?()
@@ -670,6 +657,19 @@ public struct VibemuxGlassTextEditor: View {
 
     public var body: some View {
         ZStack(alignment: .topLeading) {
+            TextEditor(text: $text)
+                .font(.system(size: 12, design: monospaced ? .monospaced : .default))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .tint(VibemuxTheme.primaryInk(for: colorScheme))
+                .scrollContentBackground(.hidden)
+                .focused($isFocused)
+                .vibemuxGlassTextEditor(
+                    colorScheme: colorScheme,
+                    cornerRadius: cornerRadius,
+                    isFocused: isFocused,
+                    minHeight: minHeight
+                )
+
             if text.isEmpty && !placeholder.isEmpty {
                 Text(placeholder)
                     .font(.system(size: 12, design: monospaced ? .monospaced : .default))
@@ -678,16 +678,6 @@ public struct VibemuxGlassTextEditor: View {
                     .padding(.vertical, 10)
                     .allowsHitTesting(false)
             }
-
-            TextEditor(text: $text)
-                .font(.system(size: 12, design: monospaced ? .monospaced : .default))
-                .focused($isFocused)
-                .vibemuxGlassTextEditor(
-                    colorScheme: colorScheme,
-                    cornerRadius: cornerRadius,
-                    isFocused: isFocused,
-                    minHeight: minHeight
-                )
         }
     }
 }
@@ -1029,6 +1019,8 @@ public extension View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         return self
             .textFieldStyle(.plain)
+            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            .tint(VibemuxTheme.primaryInk(for: colorScheme))
             .padding(.horizontal, compact ? 9 : 11)
             .padding(.vertical, compact ? 6 : 8)
             .background(shape.fill(VibemuxTheme.fieldSurface(for: colorScheme)))
@@ -1053,6 +1045,8 @@ public extension View {
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         return self
+            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+            .tint(VibemuxTheme.primaryInk(for: colorScheme))
             .scrollContentBackground(.hidden)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)

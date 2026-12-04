@@ -20,7 +20,7 @@ public struct WorktreesSheetView: View {
             #if os(macOS)
             VibemuxSheetHeader(
                 "Worktrees & Disk",
-                subtitle: "Zero-data-loss verification, attic backup, merge & prune",
+                subtitle: "Branch backups, verification, merge & cleanup",
                 showCloseButton: !isPopover
             ) {
                 VibemuxGlassButton(
@@ -75,10 +75,10 @@ public struct WorktreesSheetView: View {
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 24, weight: .light))
                                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Text("No worktrees tracked")
+                                Text("No worktrees found")
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                                Text("Run Scan to inspect managed and external git worktrees.")
+                                Text("Run Scan to inspect git worktrees for your projects.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                     .multilineTextAlignment(.center)
@@ -97,6 +97,7 @@ public struct WorktreesSheetView: View {
                 }
                 .padding(16)
             }
+            .clipped()
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
@@ -124,10 +125,10 @@ public struct WorktreesSheetView: View {
 
     private func diskSummaryBar(_ disk: DiskSnapshot) -> some View {
         HStack(spacing: 8) {
-            metricTile("Free Disk", value: disk.freeDiskFormatted, accent: disk.isLowDisk ? VibemuxTheme.amber : VibemuxTheme.emerald)
+            metricTile("Free", value: disk.freeDiskFormatted, accent: disk.isLowDisk ? VibemuxTheme.amber : VibemuxTheme.emerald)
             metricTile("Used", value: VibemuxFormat.megabytes(disk.totalUsedMb), accent: VibemuxTheme.primaryInk(for: colorScheme))
             metricTile("Reclaimed", value: VibemuxFormat.megabytes(disk.reclaimedMb), accent: VibemuxTheme.workingBlue)
-            metricTile("Min Floor", value: VibemuxFormat.megabytes(disk.minFreeDiskMb), accent: VibemuxTheme.secondaryInk(for: colorScheme))
+            metricTile("Min Free", value: VibemuxFormat.megabytes(disk.minFreeDiskMb), accent: VibemuxTheme.secondaryInk(for: colorScheme))
         }
     }
 
@@ -226,6 +227,7 @@ public struct WorktreesSheetView: View {
                                 }
                             }
                             .vibemuxPillButton(compact: true)
+                            .help("Create a safe git backup before cleanup")
                             .disabled(isBusy)
 
                             Button("Merge") {
@@ -236,6 +238,7 @@ public struct WorktreesSheetView: View {
                                 }
                             }
                             .vibemuxPillButton(compact: true)
+                            .help("Merge verified branch into the default branch")
                             .disabled(isBusy || wt.dirty || !wt.testsPassed)
 
                             Spacer()
@@ -250,6 +253,7 @@ public struct WorktreesSheetView: View {
                                 }
                             }
                             .vibemuxPillButton(destructive: true, compact: true)
+                            .help("Remove this worktree folder safely")
                             .disabled(isBusy)
                         }
                     }

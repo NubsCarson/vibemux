@@ -113,8 +113,8 @@ public struct MeshSheetView: View {
         VStack(spacing: 0) {
             #if os(macOS)
             VibemuxSheetHeader(
-                "Devices, SSH & Approvals",
-                subtitle: "Multi-Mac, PC, Linux VPS, SSH machines & human approvals",
+                "Devices & Approvals",
+                subtitle: "Remote Macs, SSH hosts, MCP tools & safety approvals",
                 showCloseButton: !isPopover
             ) {
                 addActionMenu
@@ -149,11 +149,11 @@ public struct MeshSheetView: View {
                         }
                     }
 
-                    // Mesh Nodes / Devices
-                    VibemuxGlassSection("Devices & Mesh Nodes (\(store.nodes.count))", icon: "network", card: false) {
+                    // Remote Devices
+                    VibemuxGlassSection("Remote Devices (\(store.nodes.count))", icon: "network", card: false) {
                         if store.nodes.isEmpty {
                             VibemuxGlassCard(cornerRadius: 12, padding: 14) {
-                                Text("No remote devices added yet. Pair another Mac or click Add → Add Device to connect a PC, Linux VPS, Raspberry Pi, or SSH host.")
+                                Text("No remote devices added yet. Pair another Mac or use Add to connect an SSH machine or server.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -168,7 +168,7 @@ public struct MeshSheetView: View {
                     } trailing: {
                         LiquidGlassGroup(spacing: 6) {
                             HStack(spacing: 6) {
-                                VibemuxGlassButton("Pair Peer Mac", systemImage: "laptopcomputer.and.arrow.down", compact: true) {
+                                VibemuxGlassButton("Pair Mac", systemImage: "laptopcomputer.and.arrow.down", compact: true) {
                                     withAnimation(VibemuxMotion.panelSpring) {
                                         showPairPeerMac.toggle()
                                         if showPairPeerMac {
@@ -201,8 +201,8 @@ public struct MeshSheetView: View {
                         }
                     }
 
-                    // Auto-discovered SSH Hosts (~/.ssh/config)
-                    VibemuxGlassSection("SSH Machines (~/.ssh/config)", icon: "apple.terminal", card: false) {
+                    // Auto-discovered SSH Hosts
+                    VibemuxGlassSection("SSH Hosts", icon: "apple.terminal", card: false) {
                         if store.sshHosts.isEmpty {
                             VibemuxGlassCard(cornerRadius: 12, padding: 12) {
                                 Text("No hosts found in ~/.ssh/config.")
@@ -224,7 +224,7 @@ public struct MeshSheetView: View {
                             VibemuxGlassIconButton(
                                 systemImage: "arrow.clockwise",
                                 size: 22,
-                                accessibilityLabel: "Rescan ~/.ssh/config"
+                                accessibilityLabel: "Rescan SSH hosts"
                             ) {
                                 Task { await store.refreshSshHosts() }
                             }
@@ -232,11 +232,11 @@ public struct MeshSheetView: View {
                         }
                     }
 
-                    // Attached MCP Servers (Bluebox, Nubstack, Smthrs, Custom)
+                    // Connected MCP Servers
                     VibemuxGlassSection("MCP Servers (\(store.mcpAttachments.count))", icon: "waveform", card: false) {
                         if store.mcpAttachments.isEmpty {
                             VibemuxGlassCard(cornerRadius: 12, padding: 12) {
-                                Text("No MCP servers attached. Attach Bluebox (:4290), Nubstack, or Smthrs.")
+                                Text("No MCP servers connected yet.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -250,10 +250,10 @@ public struct MeshSheetView: View {
                         }
                     }
 
-                    // Bridge Tasks History
+                    // Recent Remote Tasks
                     let otherTasks = store.tasks.filter { $0.status != .pendingApproval }
                     if !otherTasks.isEmpty {
-                        VibemuxGlassSection("Recent Bridge Tasks", icon: "arrow.left.arrow.right", card: false) {
+                        VibemuxGlassSection("Recent Tasks", icon: "arrow.left.arrow.right", card: false) {
                             VStack(spacing: 8) {
                                 ForEach(otherTasks.prefix(20)) { task in
                                     taskRow(task, highlightApproval: false)
@@ -264,12 +264,13 @@ public struct MeshSheetView: View {
                 }
                 .padding(16)
             }
+            .clipped()
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
         .frame(width: isPopover ? 536 : 656, height: isPopover ? 520 : 600)
         #else
-        .navigationTitle("Devices & SSH")
+        .navigationTitle("Devices & Approvals")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -292,21 +293,24 @@ public struct MeshSheetView: View {
             }
         }
         .sheet(isPresented: $showBootstrapSheet) {
-            #if os(iOS)
-            NavigationStack {
+            Group {
+                #if os(iOS)
+                NavigationStack {
+                    NodeBootstrapScriptSheetView(
+                        store: store,
+                        initialHost: bootstrapTargetHost,
+                        initialKind: bootstrapTargetKind
+                    )
+                }
+                #else
                 NodeBootstrapScriptSheetView(
                     store: store,
                     initialHost: bootstrapTargetHost,
                     initialKind: bootstrapTargetKind
                 )
+                #endif
             }
-            #else
-            NodeBootstrapScriptSheetView(
-                store: store,
-                initialHost: bootstrapTargetHost,
-                initialKind: bootstrapTargetKind
-            )
-            #endif
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -379,7 +383,7 @@ public struct MeshSheetView: View {
                     }
                 }
             } label: {
-                Label("Pair Peer Mac", systemImage: "laptopcomputer.and.arrow.down")
+                Label("Pair Another Mac", systemImage: "laptopcomputer.and.arrow.down")
             }
 
             Button {
@@ -392,7 +396,7 @@ public struct MeshSheetView: View {
                     }
                 }
             } label: {
-                Label("Add Device / SSH Machine", systemImage: "laptopcomputer.badge.plus")
+                Label("Add Device or SSH Host", systemImage: "laptopcomputer.badge.plus")
             }
 
             Button {
@@ -406,7 +410,7 @@ public struct MeshSheetView: View {
                     }
                 }
             } label: {
-                Label("Dispatch Remote Prompt", systemImage: "paperplane")
+                Label("Run Remote Task", systemImage: "paperplane")
             }
 
             Button {
@@ -493,11 +497,11 @@ public struct MeshSheetView: View {
             return bonjourUrlReady ?? ""
         }()
 
-        return VibemuxGlassSection("Pair Peer Mac", icon: "laptopcomputer.and.arrow.down") {
+        return VibemuxGlassSection("Pair Another Mac", icon: "laptopcomputer.and.arrow.down") {
             // Tap a Bonjour-discovered Mac to pair it directly
             if !store.bonjour.discoveredMacs.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("NEARBY MACS ON WI-FI (TAP TO SELECT)")
+                    Text("NEARBY MACS ON WI-FI")
                         .font(.system(size: 9.5, weight: .semibold))
                         .tracking(0.5)
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
@@ -568,7 +572,7 @@ public struct MeshSheetView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Or paste Peer Mac Pairing URL")
+                    Text("Or paste a pairing link")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     Spacer()
@@ -582,7 +586,7 @@ public struct MeshSheetView: View {
                 }
 
                 VibemuxGlassTextField(
-                    "http://100.x.y.z:4390/#pair=… or vibemux://pair#pair=…",
+                    "Paste pairing link…",
                     text: $peerPairingUrl,
                     icon: "link",
                     monospaced: true,
@@ -690,13 +694,14 @@ public struct MeshSheetView: View {
 
                 LiquidGlassGroup(spacing: 6) {
                     HStack(spacing: 6) {
-                        VibemuxGlassButton("Setup Script", systemImage: "doc.text", compact: true) {
+                        VibemuxGlassButton("Setup", systemImage: "doc.text", compact: true) {
                             openBootstrapScript(host: host.alias, kind: .linuxVps)
                         }
+                        .help("Show setup command for \(host.alias)")
                         .fixedSize()
 
                         if !alreadyAdded {
-                            Button("Add Device") {
+                            Button("Add") {
                                 PlatformHaptics.lightImpact()
                                 withAnimation(VibemuxMotion.panelSpring) {
                                     devicePreset = .sshMachine
@@ -729,7 +734,7 @@ public struct MeshSheetView: View {
                             if isOpening {
                                 ProgressView().controlSize(.mini)
                             } else {
-                                Label("Open SSH", systemImage: "terminal")
+                                Label("SSH", systemImage: "terminal")
                                     .lineLimit(1)
                             }
                         }
@@ -890,9 +895,10 @@ public struct MeshSheetView: View {
                             case .mac: .mac
                             default: .linuxVps
                             }
-                            VibemuxGlassButton("Setup Script", systemImage: "doc.text", compact: true) {
+                            VibemuxGlassButton("Setup", systemImage: "doc.text", compact: true) {
                                 openBootstrapScript(host: hostArg, kind: bootstrapKind)
                             }
+                            .help("Show setup command")
                             .fixedSize()
                         }
 
@@ -966,7 +972,7 @@ public struct MeshSheetView: View {
                     Image(systemName: "display")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Text("REMOTE SCREEN URL (VNC:// OR HTTP(S):// NOVNC)")
+                    Text("REMOTE SCREEN URL")
                         .font(.system(size: 9.5, weight: .semibold))
                         .tracking(0.5)
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
@@ -974,7 +980,7 @@ public struct MeshSheetView: View {
 
                 HStack(spacing: 6) {
                     VibemuxGlassTextField(
-                        "vnc://mac-studio.local or http://100.x.y.z:6080/vnc.html",
+                        "vnc://host.local or https://host/vnc.html",
                         text: $screenUrlDraft,
                         icon: "display",
                         monospaced: true,
@@ -1019,7 +1025,7 @@ public struct MeshSheetView: View {
                 }
 
                 if !isValidOrEmpty {
-                    Text("URL must start with vnc://, http://, or https://")
+                    Text("Use a vnc://, http://, or https:// address.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(VibemuxTheme.amber)
                 }
@@ -1181,23 +1187,13 @@ public struct MeshSheetView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    Text("Device ID")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    VibemuxGlassTextField("e.g. mac-studio or dev-vps", text: $nodeId, monospaced: true, compact: true)
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
-                }
-                GridRow {
                     Text("Name")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    VibemuxGlassTextField("e.g. Mac Studio / Linux VPS", text: $nodeName, compact: true)
+                    VibemuxGlassTextField("e.g. Mac Studio or Linux VPS", text: $nodeName, compact: true)
                 }
                 GridRow {
-                    Text("Endpoint")
+                    Text("Address")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     VibemuxGlassTextField(devicePreset.endpointPlaceholder, text: $nodeEndpoint, monospaced: true, compact: true)
@@ -1207,7 +1203,17 @@ public struct MeshSheetView: View {
                         #endif
                 }
                 GridRow {
-                    Text("Harnesses")
+                    Text("ID (optional)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    VibemuxGlassTextField("Auto-generated from name", text: $nodeId, monospaced: true, compact: true)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                }
+                GridRow {
+                    Text("Agents")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     VibemuxGlassTextField("claude,codex,shell", text: $nodeCapabilities, monospaced: true, compact: true)
@@ -1246,8 +1252,9 @@ public struct MeshSheetView: View {
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
-                    let cleanedId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanedName = nodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanedId = rawId.isEmpty ? Self.slugifyNodeId(cleanedName) : rawId
                     let cleanedEndpoint: String = {
                         let raw = nodeEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
                         if devicePreset == .sshMachine && !raw.isEmpty && !raw.contains("://") {
@@ -1274,23 +1281,26 @@ public struct MeshSheetView: View {
                     }
                 }
                 .vibemuxPillButton(prominent: true, compact: true)
-                .disabled(nodeId.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(
+                    nodeId.trimmingCharacters(in: .whitespaces).isEmpty
+                        && nodeName.trimmingCharacters(in: .whitespaces).isEmpty
+                )
             }
             .padding(.top, 2)
         }
     }
 
     private var dispatchCard: some View {
-        VibemuxGlassSection("Dispatch Cross-Machine Prompt", icon: "paperplane") {
+        VibemuxGlassSection("Run Remote Task", icon: "paperplane") {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    Text("Target Node")
+                    Text("Device")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     if store.nodes.isEmpty {
-                        VibemuxGlassTextField("node-id", text: $targetNodeId, monospaced: true, compact: true)
+                        VibemuxGlassTextField("device-id", text: $targetNodeId, monospaced: true, compact: true)
                     } else {
-                        Picker("Node", selection: $targetNodeId) {
+                        Picker("Device", selection: $targetNodeId) {
                             ForEach(store.nodes) { n in Text("\(n.name) (\(n.id))").tag(n.id) }
                         }
                         .labelsHidden()
@@ -1298,23 +1308,24 @@ public struct MeshSheetView: View {
                     }
                 }
                 GridRow {
-                    Text("Harness")
+                    Text("Agent")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     VibemuxGlassTextField("codex / claude / agy", text: $targetHarness, monospaced: true, compact: true)
                 }
                 GridRow {
-                    Text("Prompt")
+                    Text("Task")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    VibemuxGlassTextField("Instruction to execute remotely…", text: $dispatchPrompt, compact: true)
+                    VibemuxGlassTextField("Instruction to run remotely…", text: $dispatchPrompt, compact: true)
                 }
                 GridRow {
                     Text("Approval")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    Toggle("Require human approval before dispatch", isOn: $requiresApproval)
+                    Toggle("Ask before running", isOn: $requiresApproval)
                         .font(.system(size: 12))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 }
             }
 
@@ -1469,8 +1480,8 @@ private struct NodeBootstrapScriptSheetView: View {
         VStack(spacing: 0) {
             #if os(macOS)
             VibemuxSheetHeader(
-                "Setup Script · \(initialHost)",
-                subtitle: "Read-only install command & service unit for remote node setup"
+                "Setup · \(initialHost)",
+                subtitle: "Copy-and-paste install command for this machine"
             )
             #endif
 
@@ -1498,7 +1509,7 @@ private struct NodeBootstrapScriptSheetView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                         }
                     } else if let script {
-                        VibemuxGlassSection("1-Line Install Command", icon: "terminal") {
+                        VibemuxGlassSection("Install Command", icon: "terminal") {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 Text(script.installCommand)
                                     .font(.system(size: 11.5, design: .monospaced))
@@ -1531,7 +1542,7 @@ private struct NodeBootstrapScriptSheetView: View {
                             )
                         }
 
-                        VibemuxGlassSection("Service Unit · \(script.serviceFileName)", icon: "doc.text") {
+                        VibemuxGlassSection("Service File · \(script.serviceFileName)", icon: "doc.text") {
                             ScrollView([.horizontal, .vertical], showsIndicators: true) {
                                 Text(script.serviceContent)
                                     .font(.system(size: 11, design: .monospaced))

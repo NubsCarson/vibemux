@@ -126,6 +126,20 @@ public struct TerminalDeltaTracker: Sendable {
             lastText = fullText
             return .feedDelta(fullText)
         }
+        let prevUTF8Count = lastText.utf8.count
+        let nextUTF8Count = fullText.utf8.count
+        if nextUTF8Count > prevUTF8Count,
+           let splitIdx = fullText.utf8.index(
+               fullText.utf8.startIndex,
+               offsetBy: prevUTF8Count,
+               limitedBy: fullText.utf8.endIndex
+           ),
+           fullText[..<splitIdx] == lastText
+        {
+            let delta = String(fullText[splitIdx...])
+            lastText = fullText
+            return delta.isEmpty ? .none : .feedDelta(delta)
+        }
         if fullText.hasPrefix(lastText) {
             let delta = String(fullText.dropFirst(lastText.count))
             lastText = fullText
@@ -218,23 +232,24 @@ private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
 
     func applyTerminalTheme(colorScheme: ColorScheme, fontSize: CGFloat) {
         guard let terminalView else { return }
-        if appliedScheme == colorScheme && abs(appliedFontSize - fontSize) < 0.1 {
+        let clampedFontSize = min(max(fontSize, 9), 32)
+        if appliedScheme == colorScheme && abs(appliedFontSize - clampedFontSize) < 0.1 {
             return
         }
         appliedScheme = colorScheme
-        appliedFontSize = fontSize
+        appliedFontSize = clampedFontSize
 
         #if os(macOS)
         let bg = colorScheme == .dark
-            ? NSColor(red: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+            ? NSColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0, alpha: 1.0)
             : NSColor(red: 0.973, green: 0.978, blue: 0.988, alpha: 1.0)
         let fg = colorScheme == .dark
-            ? NSColor(red: 0.875, green: 0.895, blue: 0.935, alpha: 1.0)
+            ? NSColor(red: 236.0 / 255.0, green: 238.0 / 255.0, blue: 242.0 / 255.0, alpha: 1.0)
             : NSColor(red: 0.118, green: 0.137, blue: 0.176, alpha: 1.0)
         let caret = colorScheme == .dark
             ? NSColor(red: 0.28, green: 0.84, blue: 0.62, alpha: 1.0)
             : NSColor(red: 0.14, green: 0.45, blue: 0.88, alpha: 1.0)
-        terminalView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        terminalView.font = NSFont.monospacedSystemFont(ofSize: clampedFontSize, weight: .regular)
         terminalView.nativeBackgroundColor = bg
         terminalView.nativeForegroundColor = fg
         terminalView.caretColor = caret
@@ -243,15 +258,15 @@ private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
             : NSColor(red: 0.24, green: 0.52, blue: 0.92, alpha: 0.26)
         #elseif os(iOS)
         let bg = colorScheme == .dark
-            ? UIColor(red: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+            ? UIColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0, alpha: 1.0)
             : UIColor(red: 0.973, green: 0.978, blue: 0.988, alpha: 1.0)
         let fg = colorScheme == .dark
-            ? UIColor(red: 0.875, green: 0.895, blue: 0.935, alpha: 1.0)
+            ? UIColor(red: 236.0 / 255.0, green: 238.0 / 255.0, blue: 242.0 / 255.0, alpha: 1.0)
             : UIColor(red: 0.118, green: 0.137, blue: 0.176, alpha: 1.0)
         let caret = colorScheme == .dark
             ? UIColor(red: 0.28, green: 0.84, blue: 0.62, alpha: 1.0)
             : UIColor(red: 0.14, green: 0.45, blue: 0.88, alpha: 1.0)
-        terminalView.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        terminalView.font = UIFont.monospacedSystemFont(ofSize: clampedFontSize, weight: .regular)
         terminalView.nativeBackgroundColor = bg
         terminalView.nativeForegroundColor = fg
         terminalView.caretColor = caret
@@ -271,9 +286,15 @@ private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
         #endif
     }
 
-    private static func normalizeForVT100(_ input: String) -> String {
+    static func normalizeForVT100(_ input: String) -> String {
         guard input.contains("\n") else { return input }
-        // Only insert CR before bare LF (never double-CR an existing CRLF)
+        // Real PTY streams (node-pty ONLCR) already emit CRLF, and interactive TUIs
+        // (Claude Code / Codex) intentionally emit bare LF (cursor-down without CR)
+        // alongside ANSI CSI sequences to draw aligned boxes and columns.
+        if input.contains("\r\n") || input.contains("\u{1B}[") {
+            return input
+        }
+        // Plain non-ANSI, non-CR snapshot: convert bare LF -> CRLF for VT100 display.
         var result = String()
         result.reserveCapacity(input.count + 32)
         var prevWasCR = false
@@ -292,14 +313,27 @@ private final class SwiftTermSurfaceAdapter: TerminalSurfaceProtocol {
 
 @MainActor
 public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegate {
+    private static let resizeDebounceNanoseconds: UInt64 = 80_000_000
+    private static let initialLayoutFallbackNanoseconds: UInt64 = 120_000_000
+
     var sessionId: String
     var isReadOnlyWatchMode: Bool
     var onSendRaw: (String) -> Void
     var onResize: (Int, Int) -> Void
     var deltaTracker = TerminalDeltaTracker()
     fileprivate var surface: SwiftTermSurfaceAdapter?
+
     private var lastReportedCols = 0
     private var lastReportedRows = 0
+    private var lastObservedCols = 0
+    private var lastObservedRows = 0
+    private var pendingResizeCols = 0
+    private var pendingResizeRows = 0
+    private var resizeDebounceTask: Task<Void, Never>?
+
+    private var hasCompletedInitialLayout = false
+    private var pendingInitialSync: (sessionId: String, epoch: Int, fullText: String)?
+    private var initialLayoutFallbackTask: Task<Void, Never>?
 
     init(
         sessionId: String,
@@ -323,13 +357,78 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
         onSendRaw: @escaping (String) -> Void,
         onResize: @escaping (Int, Int) -> Void
     ) {
+        let sessionChanged = self.sessionId != sessionId
+        let exitedWatchMode = self.isReadOnlyWatchMode && !isReadOnlyWatchMode
+
         self.sessionId = sessionId
         self.isReadOnlyWatchMode = isReadOnlyWatchMode
         self.onSendRaw = onSendRaw
         self.onResize = onResize
 
+        if isReadOnlyWatchMode {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+        } else if sessionChanged || exitedWatchMode {
+            lastReportedCols = 0
+            lastReportedRows = 0
+            pendingResizeCols = 0
+            pendingResizeRows = 0
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+            if hasCompletedInitialLayout, lastObservedCols >= 20, lastObservedRows >= 5 {
+                scheduleDebouncedResize(cols: lastObservedCols, rows: lastObservedRows)
+            }
+        }
+
+        // Apply theme & font metrics immediately so SwiftTerm calculates exact column counts on layout.
         surface?.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
 
+        if !hasCompletedInitialLayout {
+            if let bounds = surface?.terminalView?.bounds, bounds.width >= 40, bounds.height >= 40 {
+                hasCompletedInitialLayout = true
+                initialLayoutFallbackTask?.cancel()
+                initialLayoutFallbackTask = nil
+                pendingInitialSync = nil
+            } else {
+                pendingInitialSync = (sessionId, epoch, fullText)
+                scheduleInitialLayoutFallbackIfNeeded()
+                return
+            }
+        }
+
+        applyDeltaSync(sessionId: sessionId, epoch: epoch, fullText: fullText)
+    }
+
+    func markLayoutReadyAndFlush() {
+        guard !hasCompletedInitialLayout else { return }
+        hasCompletedInitialLayout = true
+        initialLayoutFallbackTask?.cancel()
+        initialLayoutFallbackTask = nil
+        if let pending = pendingInitialSync {
+            pendingInitialSync = nil
+            applyDeltaSync(sessionId: pending.sessionId, epoch: pending.epoch, fullText: pending.fullText)
+        }
+    }
+
+    func tearDown() {
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+        initialLayoutFallbackTask?.cancel()
+        initialLayoutFallbackTask = nil
+        pendingInitialSync = nil
+    }
+
+    private func scheduleInitialLayoutFallbackIfNeeded() {
+        guard initialLayoutFallbackTask == nil else { return }
+        initialLayoutFallbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.initialLayoutFallbackNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.initialLayoutFallbackTask = nil
+            self.markLayoutReadyAndFlush()
+        }
+    }
+
+    private func applyDeltaSync(sessionId: String, epoch: Int, fullText: String) {
         let update = deltaTracker.computeUpdate(
             sessionId: sessionId,
             epoch: epoch,
@@ -346,16 +445,58 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
         }
     }
 
+    private func scheduleDebouncedResize(cols: Int, rows: Int) {
+        // HARD INVARIANT: Watch mode NEVER emits PTY resize requests.
+        guard !isReadOnlyWatchMode else {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+            return
+        }
+        guard cols >= 20, rows >= 5 else { return }
+        if cols == lastReportedCols && rows == lastReportedRows && resizeDebounceTask == nil {
+            return
+        }
+        if cols == pendingResizeCols && rows == pendingResizeRows && resizeDebounceTask != nil {
+            return
+        }
+
+        pendingResizeCols = cols
+        pendingResizeRows = rows
+        resizeDebounceTask?.cancel()
+        let targetSessionId = sessionId
+        resizeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.resizeDebounceNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.resizeDebounceTask = nil
+            guard !self.isReadOnlyWatchMode, self.sessionId == targetSessionId else { return }
+            let finalCols = self.pendingResizeCols
+            let finalRows = self.pendingResizeRows
+            guard finalCols >= 20, finalRows >= 5 else { return }
+            guard finalCols != self.lastReportedCols || finalRows != self.lastReportedRows else { return }
+            self.lastReportedCols = finalCols
+            self.lastReportedRows = finalRows
+            self.onResize(finalCols, finalRows)
+        }
+    }
+
     // MARK: - TerminalViewDelegate
 
     public func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+        if newCols >= 20, newRows >= 5 {
+            lastObservedCols = newCols
+            lastObservedRows = newRows
+        }
+        if !hasCompletedInitialLayout, source.bounds.width >= 40, source.bounds.height >= 40 {
+            markLayoutReadyAndFlush()
+        }
         // HARD INVARIANT: Watch mode NEVER emits PTY resize requests.
-        guard !isReadOnlyWatchMode else { return }
+        guard !isReadOnlyWatchMode else {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+            return
+        }
         guard newCols >= 20, newRows >= 5 else { return }
-        guard newCols != lastReportedCols || newRows != lastReportedRows else { return }
-        lastReportedCols = newCols
-        lastReportedRows = newRows
-        onResize(newCols, newRows)
+        scheduleDebouncedResize(cols: newCols, rows: newRows)
     }
 
     public func setTerminalTitle(source: SwiftTerm.TerminalView, title: String) {}
@@ -387,6 +528,27 @@ public final class InteractiveTerminalCoordinator: NSObject, TerminalViewDelegat
 // MARK: - Platform SwiftUI Representable Wrappers
 
 #if os(macOS)
+private final class VibemuxMacTerminalView: SwiftTerm.TerminalView {
+    var onValidBoundsLaidOut: (() -> Void)?
+    private var didNotifyValidLayout = false
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        notifyValidLayoutIfNeeded(size: newSize)
+    }
+
+    override func layout() {
+        super.layout()
+        notifyValidLayoutIfNeeded(size: bounds.size)
+    }
+
+    private func notifyValidLayoutIfNeeded(size: CGSize) {
+        guard !didNotifyValidLayout, size.width >= 40, size.height >= 40 else { return }
+        didNotifyValidLayout = true
+        onValidBoundsLaidOut?()
+    }
+}
+
 private struct SwiftTermPlatformView: NSViewRepresentable {
     let sessionId: String
     let bufferEpoch: Int
@@ -407,14 +569,19 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
         )
     }
 
-    func makeNSView(context: Context) -> SwiftTerm.TerminalView {
-        let view = SwiftTerm.TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+    func makeNSView(context: Context) -> VibemuxMacTerminalView {
+        let view = VibemuxMacTerminalView(frame: .zero)
+        view.autoresizingMask = [.width, .height]
         view.terminalDelegate = context.coordinator
         view.optionAsMetaKey = true
         view.allowMouseReporting = true
         let adapter = SwiftTermSurfaceAdapter(terminalView: view)
         context.coordinator.surface = adapter
-        context.coordinator.sync(
+        let coordinator = context.coordinator
+        view.onValidBoundsLaidOut = { [weak coordinator] in
+            coordinator?.markLayoutReadyAndFlush()
+        }
+        coordinator.sync(
             sessionId: sessionId,
             epoch: bufferEpoch,
             fullText: fullText,
@@ -427,7 +594,7 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: SwiftTerm.TerminalView, context: Context) {
+    func updateNSView(_ nsView: VibemuxMacTerminalView, context: Context) {
         context.coordinator.sync(
             sessionId: sessionId,
             epoch: bufferEpoch,
@@ -442,8 +609,25 @@ private struct SwiftTermPlatformView: NSViewRepresentable {
             context.coordinator.surface?.focusTerminalSurface()
         }
     }
+
+    static func dismantleNSView(_ nsView: VibemuxMacTerminalView, coordinator: InteractiveTerminalCoordinator) {
+        nsView.onValidBoundsLaidOut = nil
+        coordinator.tearDown()
+    }
 }
 #elseif os(iOS)
+private final class VibemuxIOSTerminalView: SwiftTerm.TerminalView {
+    var onValidBoundsLaidOut: (() -> Void)?
+    private var didNotifyValidLayout = false
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard !didNotifyValidLayout, bounds.width >= 40, bounds.height >= 40 else { return }
+        didNotifyValidLayout = true
+        onValidBoundsLaidOut?()
+    }
+}
+
 private struct SwiftTermPlatformView: UIViewRepresentable {
     let sessionId: String
     let bufferEpoch: Int
@@ -464,14 +648,19 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
         )
     }
 
-    func makeUIView(context: Context) -> SwiftTerm.TerminalView {
-        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+    func makeUIView(context: Context) -> VibemuxIOSTerminalView {
+        let view = VibemuxIOSTerminalView(frame: .zero)
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.terminalDelegate = context.coordinator
         view.optionAsMetaKey = true
         view.isUserInteractionEnabled = !isReadOnlyWatchMode
         let adapter = SwiftTermSurfaceAdapter(terminalView: view)
         context.coordinator.surface = adapter
-        context.coordinator.sync(
+        let coordinator = context.coordinator
+        view.onValidBoundsLaidOut = { [weak coordinator] in
+            coordinator?.markLayoutReadyAndFlush()
+        }
+        coordinator.sync(
             sessionId: sessionId,
             epoch: bufferEpoch,
             fullText: fullText,
@@ -484,11 +673,11 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: SwiftTerm.TerminalView, context: Context) {
+    func updateUIView(_ uiView: VibemuxIOSTerminalView, context: Context) {
         if uiView.isUserInteractionEnabled == isReadOnlyWatchMode {
             uiView.isUserInteractionEnabled = !isReadOnlyWatchMode
             if isReadOnlyWatchMode && uiView.isFirstResponder {
-                uiView.resignFirstResponder()
+                _ = uiView.resignFirstResponder()
             }
         }
         context.coordinator.sync(
@@ -501,6 +690,11 @@ private struct SwiftTermPlatformView: UIViewRepresentable {
             onSendRaw: onSendRaw,
             onResize: onResize
         )
+    }
+
+    static func dismantleUIView(_ uiView: VibemuxIOSTerminalView, coordinator: InteractiveTerminalCoordinator) {
+        uiView.onValidBoundsLaidOut = nil
+        coordinator.tearDown()
     }
 }
 #endif
@@ -784,7 +978,8 @@ public struct GhosttyMetalTerminalView: NSViewRepresentable {
     }
 
     public func makeNSView(context: Context) -> GhosttyMetalHostNSView {
-        let view = GhosttyMetalHostNSView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        let view = GhosttyMetalHostNSView(frame: .zero)
+        view.autoresizingMask = [.width, .height]
         context.coordinator.attachSurface(
             to: view,
             sessionId: sessionId,
@@ -989,7 +1184,7 @@ public struct InteractiveTerminalView: View {
         sessionId: String,
         bufferEpoch: Int = 0,
         fullText: String,
-        fontSize: CGFloat = 12.5,
+        fontSize: CGFloat = 13,
         isFocusedPane: Bool = true,
         isReadOnlyWatchMode: Bool = false,
         hostCols: Int = 120,
@@ -1023,7 +1218,7 @@ public struct InteractiveTerminalView: View {
 
     private var terminalBackgroundColor: SwiftUI.Color {
         colorScheme == .dark
-            ? SwiftUI.Color(red: 0.055, green: 0.067, blue: 0.090)
+            ? VibemuxTheme.obsidianCanvas
             : SwiftUI.Color(red: 0.973, green: 0.978, blue: 0.988)
     }
 
@@ -1034,12 +1229,16 @@ public struct InteractiveTerminalView: View {
                 iosWatchModeZoomableCanvas
             } else {
                 interactiveTerminalSurface
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(terminalBackgroundColor)
                 iosTerminalQuickKeysBar
             }
             #else
             interactiveTerminalSurface
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(terminalBackgroundColor)
             #endif
@@ -1116,6 +1315,8 @@ public struct InteractiveTerminalView: View {
                         onSendRaw: { _ in },
                         onResize: { _, _ in }
                     )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .frame(width: baseWidth, height: baseHeight)
                     .scaleEffect(scale, anchor: .topLeading)
                     .frame(
@@ -1234,7 +1435,7 @@ public struct InteractiveTerminalView: View {
         } label: {
             Text(title)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(tint ?? .primary)
+                .foregroundStyle(tint ?? VibemuxTheme.primaryInk(for: colorScheme))
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(

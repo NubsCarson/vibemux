@@ -129,6 +129,7 @@ public struct SidebarView: View {
                 } header: {
                     HStack {
                         Text("Workspaces")
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         Spacer()
                         if store.connectionState.isOnline {
                             Button {
@@ -136,7 +137,7 @@ public struct SidebarView: View {
                             } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             }
                             .buttonStyle(.plain)
                             .help("Add Workspace (⌘N)")
@@ -157,7 +158,7 @@ public struct SidebarView: View {
                                 systemImage: store.showArchivedSessions ? "eye.slash" : "archivebox"
                             )
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         }
                         .buttonStyle(.plain)
                     }
@@ -293,7 +294,7 @@ public struct SidebarView: View {
                         .controlSize(.mini)
                     Text("Scanning local chats…")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
                 .padding(.vertical, 2)
             } else if store.discoveredChats.isEmpty {
@@ -302,7 +303,7 @@ public struct SidebarView: View {
                 } label: {
                     Label("New Antigravity Chat…", systemImage: "sparkles")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
                 .buttonStyle(.plain)
                 .padding(.vertical, 2)
@@ -376,6 +377,7 @@ public struct SidebarView: View {
         } header: {
             HStack(spacing: 6) {
                 Text("Recent Chats")
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 Spacer()
                 if store.connectionState.isOnline {
                     Button {
@@ -383,7 +385,7 @@ public struct SidebarView: View {
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     }
                     .buttonStyle(.plain)
                     .help("New Antigravity Chat")
@@ -393,7 +395,7 @@ public struct SidebarView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
                 .buttonStyle(.plain)
                 .help("Rescan Antigravity, Claude Code & Codex chats")
@@ -451,7 +453,7 @@ public struct SidebarView: View {
 
                     if chat.resumable {
                         Text("·")
-                            .foregroundStyle(.quaternary)
+                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                         Text(chat.source.displayName)
                             .font(.system(size: 10))
                             .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
@@ -496,16 +498,17 @@ public struct SidebarView: View {
             HStack(spacing: 7) {
                 Image(systemName: "folder")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .frame(width: 15)
                 Text(project.name)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .lineLimit(1)
                 Spacer()
                 if !project.defaultBranch.isEmpty {
                     Text(project.defaultBranch)
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
             }
             .contextMenu {
@@ -553,11 +556,16 @@ public struct SidebarView: View {
         return HStack(spacing: 7) {
             Image(systemName: status == .working ? "terminal.fill" : "folder")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(status == .working || status == .blocked ? VibemuxTheme.statusColor(for: status) : .secondary)
+                .foregroundStyle(
+                    status == .working || status == .blocked
+                        ? VibemuxTheme.statusColor(for: status)
+                        : VibemuxTheme.secondaryInk(for: colorScheme)
+                )
                 .frame(width: 15)
 
             Text(project.name)
                 .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
@@ -575,7 +583,7 @@ public struct SidebarView: View {
             if !branch.isEmpty {
                 Text(branch)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -591,13 +599,17 @@ public struct SidebarView: View {
         return HStack(spacing: 6) {
             Text("↳")
                 .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.quaternary)
+                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
 
             StatusDotView(status: status, size: 5)
 
             Text(label)
                 .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(session.archived ? .tertiary : .primary)
+                .foregroundStyle(
+                    session.archived
+                        ? VibemuxTheme.tertiaryInk(for: colorScheme)
+                        : VibemuxTheme.primaryInk(for: colorScheme)
+                )
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -606,7 +618,7 @@ public struct SidebarView: View {
             if !session.queuedPrompts.isEmpty {
                 Text("\(session.queuedPrompts.count)")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     .fixedSize()
             }
         }
@@ -658,7 +670,7 @@ public struct SidebarView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(store.connectionState.isOnline ? "No workspaces yet" : "Daemon offline")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
             if store.connectionState.isOnline {
                 VibemuxGlassButton(
                     "Add Workspace",
@@ -682,13 +694,11 @@ public struct SidebarView: View {
                 .frame(height: 1)
 
             VStack(spacing: 5) {
-                // Row 1: Single compact interactive Liquid Glass pill strip (Quotas · Worktrees · Mesh)
-                LiquidGlassGroup(spacing: 5) {
-                    HStack(spacing: 5) {
-                        quotasDockChip
-                        worktreesDockChip
-                        meshDockChip
-                    }
+                // Row 1: Single compact interactive Obsidian pill strip (Quotas · Worktrees · Mesh)
+                HStack(spacing: 5) {
+                    quotasDockChip
+                    worktreesDockChip
+                    meshDockChip
                 }
 
                 // Row 2: Slim connection utility bar + Settings gear (⌘,)
@@ -774,6 +784,7 @@ public struct SidebarView: View {
         }
         .popover(isPresented: $showQuotasPopover, arrowEdge: .trailing) {
             QuotasSheetView(store: store, isPopover: true)
+                .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -814,6 +825,7 @@ public struct SidebarView: View {
         }
         .popover(isPresented: $showWorktreesPopover, arrowEdge: .trailing) {
             WorktreesSheetView(store: store, isPopover: true)
+                .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -855,6 +867,7 @@ public struct SidebarView: View {
         }
         .popover(isPresented: $showMeshPopover, arrowEdge: .trailing) {
             MeshSheetView(store: store, isPopover: true)
+                .preferredColorScheme(store.appAppearance.colorScheme)
         }
     }
 
@@ -866,10 +879,12 @@ public struct SidebarView: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         let isHovered = (hoveredChip == chip)
-        let fill: Color = if isActive || isHovered {
-            VibemuxTheme.hoverSurface(for: colorScheme)
+        let fill: Color = if colorScheme == .dark {
+            (isActive || isHovered)
+                ? Color(red: 38.0 / 255.0, green: 42.0 / 255.0, blue: 52.0 / 255.0)
+                : Color(red: 28.0 / 255.0, green: 31.0 / 255.0, blue: 38.0 / 255.0)
         } else {
-            VibemuxTheme.smokedGlassFill(for: colorScheme)
+            Color.black.opacity((isActive || isHovered) ? 0.10 : 0.06)
         }
 
         return Button(action: action) {
@@ -898,24 +913,14 @@ public struct SidebarView: View {
             ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.20))
             : AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme))
 
-        if #available(macOS 26.0, *) {
-            Capsule()
-                .fill(fill)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 0.9)
-                        .allowsHitTesting(false)
-                )
-        } else {
-            Capsule()
-                .fill(fill)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderStyle, lineWidth: 0.9)
-                        .allowsHitTesting(false)
-                )
-        }
+        Capsule()
+            .fill(fill)
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderStyle, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.04), radius: 2, y: 1)
     }
 
     private var connectionDotColor: Color {

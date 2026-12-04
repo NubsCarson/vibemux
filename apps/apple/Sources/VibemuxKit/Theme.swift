@@ -62,23 +62,23 @@ public enum VibemuxTheme {
     public static let obsidianSurface = Color(red: 17.0 / 255.0, green: 18.0 / 255.0, blue: 21.0 / 255.0)
     public static let obsidianElevated = Color(red: 23.0 / 255.0, green: 25.0 / 255.0, blue: 29.0 / 255.0)
 
-    // Clean Neutral Ink Hierarchy (#F4F5F7 / #8E929B / #5C606A)
+    // Clean Neutral Ink Hierarchy (Dark: #F4F5F7 / #9BA1AE / #787E8C; Light: #111215 / #525866 / #6E7482)
     public static func primaryInk(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 244.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
-            : Color.primary
+            : Color(red: 17.0 / 255.0, green: 18.0 / 255.0, blue: 21.0 / 255.0)
     }
 
     public static func secondaryInk(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 142.0 / 255.0, green: 146.0 / 255.0, blue: 155.0 / 255.0)
-            : Color.secondary
+            ? Color(red: 155.0 / 255.0, green: 161.0 / 255.0, blue: 174.0 / 255.0)
+            : Color(red: 82.0 / 255.0, green: 88.0 / 255.0, blue: 102.0 / 255.0)
     }
 
     public static func tertiaryInk(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 92.0 / 255.0, green: 96.0 / 255.0, blue: 106.0 / 255.0)
-            : Color.secondary.opacity(0.68)
+            ? Color(red: 120.0 / 255.0, green: 126.0 / 255.0, blue: 140.0 / 255.0)
+            : Color(red: 110.0 / 255.0, green: 116.0 / 255.0, blue: 130.0 / 255.0)
     }
 
     /// Deep obsidian window canvas in dark mode; native system surface in light mode.
@@ -206,18 +206,18 @@ public enum VibemuxTheme {
             : Color.black.opacity(0.28)
     }
 
-    /// Recessed smoked capsule track behind sliding Liquid Glass segmented controls.
+    /// Recessed smoked capsule track behind sliding segmented controls (#121419 dark / 6% black light).
     public static func segmentedTrackFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? obsidianCanvas.opacity(0.86)
+            ? Color(red: 18.0 / 255.0, green: 20.0 / 255.0, blue: 25.0 / 255.0)
             : Color.black.opacity(0.06)
     }
 
-    /// Elevated active pill backing inside Liquid Glass segmented controls.
+    /// Elevated active pill backing inside segmented controls (#252933 dark / pure white light).
     public static func segmentedPillFill(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? obsidianElevated
-            : Color.white.opacity(0.95)
+            ? Color(red: 37.0 / 255.0, green: 41.0 / 255.0, blue: 51.0 / 255.0)
+            : Color.white
     }
 
     // Earned Semantic Colors ONLY: Emerald (Live/Connected/Passed), Amber (Blocked/Approval/Warning), Rose (Failed/Error/Destructive)
@@ -341,7 +341,7 @@ public extension View {
         }
     }
 
-    /// Applies smoked obsidian/light backing layered cleanly with Liquid Glass and a 1pt top-lit specular rim.
+    /// Applies tinted smoked obsidian/light Liquid Glass with a 1pt top-lit specular rim and guaranteed ink contrast.
     @ViewBuilder
     func vibemuxSmokedGlassSurface(
         cornerRadius: CGFloat = 22,
@@ -351,18 +351,24 @@ public extension View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let fill = VibemuxTheme.smokedGlassFill(for: colorScheme)
         if #available(macOS 26.0, iOS 26.0, *) {
-            let base: Glass = interactive ? .regular.interactive() : .regular
+            let tint = colorScheme == .dark
+                ? VibemuxTheme.obsidianSurface.opacity(0.78)
+                : Color.white.opacity(0.78)
+            let styled: Glass = interactive
+                ? .regular.tint(tint).interactive()
+                : .regular.tint(tint)
             self
-                .background(shape.fill(fill))
-                .glassEffect(base, in: shape)
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .glassEffect(styled, in: shape)
                 .overlay(
                     shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
         } else {
             self
-                .background(.ultraThinMaterial, in: shape)
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .background(shape.fill(fill))
+                .background(.ultraThinMaterial, in: shape)
                 .overlay(
                     shape.strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
                         .allowsHitTesting(false)
@@ -370,7 +376,7 @@ public extension View {
         }
     }
 
-    /// Applies smoked obsidian/light capsule backing layered cleanly with Liquid Glass and a 1pt top-lit specular rim.
+    /// Applies tinted smoked obsidian/light capsule Liquid Glass with a 1pt top-lit specular rim and guaranteed ink contrast.
     @ViewBuilder
     func vibemuxSmokedGlassCapsule(
         colorScheme: ColorScheme,
@@ -378,10 +384,15 @@ public extension View {
     ) -> some View {
         let fill = VibemuxTheme.smokedGlassFill(for: colorScheme)
         if #available(macOS 26.0, iOS 26.0, *) {
-            let base: Glass = interactive ? .regular.interactive() : .regular
+            let tint = colorScheme == .dark
+                ? VibemuxTheme.obsidianSurface.opacity(0.78)
+                : Color.white.opacity(0.78)
+            let styled: Glass = interactive
+                ? .regular.tint(tint).interactive()
+                : .regular.tint(tint)
             self
-                .background(Capsule().fill(fill))
-                .glassEffect(base, in: .capsule)
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .glassEffect(styled, in: .capsule)
                 .overlay(
                     Capsule()
                         .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
@@ -389,8 +400,9 @@ public extension View {
                 )
         } else {
             self
-                .background(.ultraThinMaterial, in: Capsule())
+                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                 .background(Capsule().fill(fill))
+                .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)

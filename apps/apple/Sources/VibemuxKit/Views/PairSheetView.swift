@@ -5,6 +5,13 @@ public struct PairSheetView: View {
         case share = "Share QR"
         case connect = "Connect (#pair=)"
         public var id: String { rawValue }
+
+        var displayTitle: String {
+            switch self {
+            case .share: "Share QR"
+            case .connect: "Connect"
+            }
+        }
     }
 
     @Bindable var store: VibemuxStore
@@ -43,7 +50,8 @@ public struct PairSheetView: View {
             #if os(macOS)
             VibemuxSheetHeader(
                 "Pair Device",
-                subtitle: "One-time code exchanged for a scoped vbm_ Bearer token"
+                subtitle: "Connect an iPhone, iPad, or another Mac",
+                showDivider: false
             )
             #endif
 
@@ -51,9 +59,13 @@ public struct PairSheetView: View {
                 options: Mode.allCases,
                 selection: $mode,
                 fullWidth: true
-            ) { $0.rawValue }
+            ) { $0.displayTitle }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            #if os(iOS)
+            .padding(.top, 10)
+            #endif
+            .padding(.bottom, 10)
+            .background(VibemuxTheme.canvasBackground(for: colorScheme))
 
             Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
 
@@ -69,7 +81,7 @@ public struct PairSheetView: View {
         }
         .background(VibemuxTheme.canvasBackground(for: colorScheme))
         #if os(macOS)
-        .frame(width: 480, height: 576)
+        .frame(width: 460, height: 556)
         #else
         .navigationTitle("Pair Device")
         .navigationBarTitleDisplayMode(.inline)
@@ -85,6 +97,7 @@ public struct PairSheetView: View {
                     Task { await redeemCurrentInput() }
                 }
             }
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
         #endif
         .task {
@@ -126,10 +139,10 @@ public struct PairSheetView: View {
                         Image(systemName: "bolt.horizontal.circle")
                             .font(.system(size: 28, weight: .light))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                        Text("Daemon offline")
+                        Text("Vibemux is offline")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                        Text("Start the Vibemux daemon on this Mac to mint a single-use Tailscale or LAN pairing QR code.")
+                        Text("Start Vibemux on this Mac to create a pairing QR code.")
                             .font(.system(size: 12))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .multilineTextAlignment(.center)
@@ -138,8 +151,9 @@ public struct PairSheetView: View {
                 }
             } else if store.isLoadingPairing {
                 VibemuxGlassCard(cornerRadius: 14, padding: 36) {
-                    ProgressView("Auto-detecting Tailscale / LAN & minting QR…")
+                    ProgressView("Creating pairing QR code…")
                         .font(.system(size: 12))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .frame(maxWidth: .infinity)
                 }
             } else if let pairing = store.activePairing {
@@ -152,14 +166,15 @@ public struct PairSheetView: View {
                 let isTLSPinned = isHTTPS && HostTLSCertificatePinner.isValidSHA256Fingerprint(pinnedFingerprint)
                 let schemePrefix = isHTTPS ? "https" : "http"
 
-                QRCodeImageView(payload: pairing.fragmentUrl, dimension: 196)
+                QRCodeImageView(payload: pairing.fragmentUrl, dimension: 192)
                     .padding(.top, 4)
 
                 HStack(spacing: 8) {
                     VibemuxGlassBadge(
                         pairing.network.preferredKind.displayName,
                         dotColor: badgeColor,
-                        tint: badgeColor
+                        tint: badgeColor,
+                        monospaced: false
                     )
 
                     Text(pairing.network.baseUrl)
@@ -171,30 +186,20 @@ public struct PairSheetView: View {
                 }
 
                 if isTLSPinned, let shortPinnedFingerprint {
-                    VibemuxGlassCard(cornerRadius: 11, padding: 10, tint: VibemuxTheme.emerald) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "lock.shield.fill")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.emerald)
-                                Text("TLS Cert-Pinned (Mullvad-Friendly LAN)")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(VibemuxTheme.emerald)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            Text("SHA-256: \(shortPinnedFingerprint)…")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                            if let postureSummary = pairing.network.lanPosture?.summary, !postureSummary.isEmpty {
-                                Text(postureSummary)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    let postureTooltip = pairing.network.lanPosture?.summary
+                    HStack(spacing: 8) {
+                        VibemuxGlassBadge(
+                            "Encrypted · Cert-Pinned",
+                            icon: "lock.shield.fill",
+                            tint: VibemuxTheme.emerald,
+                            monospaced: false
+                        )
+                        Text("SHA-256 \(shortPinnedFingerprint)…")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .lineLimit(1)
                     }
+                    .help(postureTooltip?.isEmpty == false ? postureTooltip! : "Pinned TLS leaf certificate SHA-256: \(shortPinnedFingerprint)…")
                     .accessibilityIdentifier("pair.tlsPinnedStatus")
                 }
 
@@ -205,7 +210,7 @@ public struct PairSheetView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(VibemuxTheme.amber)
                                 .padding(.top, 1)
-                            Text("Loopback address isn't reachable from iPhone. Connect Wi-Fi or Tailscale, or enter your Mac's LAN/Tailscale URL below.")
+                            Text("Localhost isn't reachable from another device. Connect Wi-Fi or Tailscale, or enter a custom URL below.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -278,11 +283,11 @@ public struct PairSheetView: View {
                             Button {
                                 Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
                             } label: {
-                                Label("Refresh", systemImage: "arrow.clockwise")
+                                Label("New Code", systemImage: "arrow.clockwise")
                                     .lineLimit(1)
                             }
                             .vibemuxPillButton(compact: true)
-                            .help("Generate new single-use pairing code")
+                            .help("Create a new one-time pairing code")
                         }
                     }
                 }
@@ -292,7 +297,7 @@ public struct PairSheetView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 VibemuxGlassTextField(
-                                    "Auto-detect Tailscale / LAN URL",
+                                    "Auto-detect Wi-Fi or Tailscale",
                                     text: $overrideBaseURL,
                                     icon: "link",
                                     monospaced: true,
@@ -311,13 +316,13 @@ public struct PairSheetView: View {
                             }
 
                             if !trimmedOverride.isEmpty {
-                                Button("Use Daemon Auto-Detect") {
+                                Button("Use Auto-Detect") {
                                     overrideBaseURL = ""
                                     Task { await store.generatePairingCode(overrideBaseURL: nil) }
                                 }
                                 .vibemuxPillButton(compact: true)
                             } else {
-                                Text("Leave blank to let the daemon auto-detect your Tailscale or Wi-Fi LAN address for 1-scan iPhone pairing.")
+                                Text("Leave blank to auto-detect your Wi-Fi or Tailscale address.")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                     .fixedSize(horizontal: false, vertical: true)
@@ -331,11 +336,11 @@ public struct PairSheetView: View {
             } else {
                 VibemuxGlassCard(cornerRadius: 14, padding: 28) {
                     VStack(spacing: 12) {
-                        Text("Generate a one-time pairing QR code for iPhone, iPad, or another Mac. The daemon automatically detects your Tailscale or Wi-Fi LAN address.")
+                        Text("Create a one-time QR code to pair an iPhone, iPad, or another Mac.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             .multilineTextAlignment(.center)
-                        VibemuxGlassButton("Generate QR Code", systemImage: "qrcode", prominent: true) {
+                        VibemuxGlassButton("Create QR Code", systemImage: "qrcode", prominent: true) {
                             Task { await store.generatePairingCode(overrideBaseURL: effectiveOverride) }
                         }
                     }
@@ -346,7 +351,7 @@ public struct PairSheetView: View {
         .padding(16)
     }
 
-    // MARK: - Redeem #pair= Fragment, vibemux://pair, or Bonjour Mac + Code
+    // MARK: - Connect to Host
 
     private var resolvedLinkInput: String {
         let trimmedInput = rawPairInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,7 +383,6 @@ public struct PairSheetView: View {
         let parsed = try? PairingFragmentPayload.decode(from: effectiveLink)
 
         return VStack(alignment: .leading, spacing: 14) {
-            // Same-Owner iCloud Keychain Bootstrap (Shown ONLY when capability is .ready AND a valid synced record exists)
             if let pending = store.activePendingBootstrapEnrollment {
                 VibemuxGlassCard(cornerRadius: 13, padding: 12, useGlass: true) {
                     VStack(alignment: .leading, spacing: 9) {
@@ -395,10 +399,10 @@ public struct PairSheetView: View {
                         }
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Confirm this 6-digit code in Vibemux Settings on your Mac:")
-                                    .font(.system(size: 11))
+                                Text("Confirm this code in Settings → Devices on your Mac:")
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                                Text("Key: \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
+                                Text("Key \(pending.deviceKeyFingerprint) · \(BootstrapTransportSecurity.displayLabel(forServerValue: pending.transportSecurity))")
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
                                     .fixedSize(horizontal: false, vertical: true)
@@ -418,7 +422,7 @@ public struct PairSheetView: View {
                                 .font(.system(size: 15))
                                 .foregroundStyle(VibemuxTheme.emerald)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Same-Owner Mac Found in iCloud Keychain")
+                                Text("Mac Found via iCloud")
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                 Text("\(synced.hostName) · \(synced.primaryEndpoint ?? "")")
@@ -427,8 +431,8 @@ public struct PairSheetView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 if synced.isTLSCertPinned, let shortFP = synced.shortTLSFingerprint {
-                                    Label("TLS Cert-Pinned (Mullvad-Friendly LAN) · \(shortFP)…", systemImage: "lock.shield.fill")
-                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    Label("Encrypted · Cert-Pinned · \(shortFP)…", systemImage: "lock.shield.fill")
+                                        .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(VibemuxTheme.emerald)
                                         .lineLimit(1)
                                 }
@@ -443,7 +447,7 @@ public struct PairSheetView: View {
                             }
                         } label: {
                             Label(
-                                store.isRedeemingCloudBootstrap ? "Requesting Mac Approval…" : "Connect via iCloud Keychain",
+                                store.isRedeemingCloudBootstrap ? "Waiting for Mac…" : "Connect via iCloud",
                                 systemImage: "key.icloud"
                             )
                         }
@@ -477,9 +481,9 @@ public struct PairSheetView: View {
             }
             #endif
 
-            // Nearby Macs via Bonjour (_vibemux._tcp)
+            // Nearby Macs via Bonjour
             if !store.bonjour.discoveredMacs.isEmpty {
-                VibemuxGlassSection("Nearby Macs on Wi-Fi", icon: "wifi", card: false) {
+                VibemuxGlassSection("Nearby Macs", icon: "wifi", card: false) {
                     VStack(spacing: 6) {
                         ForEach(store.bonjour.discoveredMacs) { mac in
                             let isSelected = mac.baseURL != nil && manualHostURL == mac.baseURL
@@ -507,7 +511,7 @@ public struct PairSheetView: View {
                                                 .font(.system(size: 12.5, weight: .semibold))
                                                 .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                                                 .lineLimit(1)
-                                            Text(mac.baseURL ?? "Resolving local address…")
+                                            Text(mac.baseURL ?? "Resolving address…")
                                                 .font(.system(size: 11, design: .monospaced))
                                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                                                 .lineLimit(1)
@@ -532,7 +536,7 @@ public struct PairSheetView: View {
                 if !manualHostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text(store.prefilledPairMacName.map { "Selected Mac: \($0)" } ?? "Target Mac URL")
+                            Text(store.prefilledPairMacName.map { "Selected Mac: \($0)" } ?? "Host Address")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                             Spacer()
@@ -553,18 +557,19 @@ public struct PairSheetView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(manualHostURL.isEmpty ? "Pairing Link (#pair= or vibemux://pair)" : "Pairing Code or #pair= Link")
+                    Text(manualHostURL.isEmpty ? "Pairing Link" : "Pairing Code or Link")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
 
                     TextField(
                         manualHostURL.isEmpty
-                            ? "Paste #pair= or vibemux://pair link…"
-                            : "Enter pairing code (VBM-…) or paste #pair= link…",
+                            ? "Paste pairing link…"
+                            : "Enter code (VBM-…) or paste link…",
                         text: $rawPairInput,
                         axis: .vertical
                     )
                     .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                     .lineLimit(2 ... 4)
                     .focused($pairInputFocused)
                     .vibemuxGlassField(colorScheme: colorScheme, isFocused: pairInputFocused)
@@ -575,7 +580,7 @@ public struct PairSheetView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Device Label")
+                    Text("Device Name")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                     VibemuxGlassTextField("vibemux-ios", text: $deviceLabel, icon: "iphone")
@@ -588,15 +593,15 @@ public struct PairSheetView: View {
                         HStack(spacing: 6) {
                             Image(systemName: parsed.isTLSCertPinned ? "lock.shield.fill" : "checkmark.circle.fill")
                                 .foregroundStyle(VibemuxTheme.emerald)
-                            Text(parsed.isTLSCertPinned ? "TLS Cert-Pinned (Mullvad-Friendly LAN)" : "Ready to pair")
+                            Text(parsed.isTLSCertPinned ? "Encrypted · Cert-Pinned" : "Ready to connect")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
                         }
-                        Text("Daemon: \(parsed.url)")
+                        Text("Host: \(parsed.url)")
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         if let shortFP = parsed.shortTLSFingerprint {
-                            Text("Cert SHA-256: \(shortFP)…")
+                            Text("SHA-256: \(shortFP)…")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(VibemuxTheme.emerald)
                         }
@@ -640,7 +645,7 @@ public struct PairSheetView: View {
 
             HStack {
                 Spacer()
-                Button(isRedeeming ? "Connecting…" : "Redeem & Connect") {
+                Button(isRedeeming ? "Connecting…" : "Connect") {
                     Task { await redeemCurrentInput() }
                 }
                 .vibemuxPillButton(prominent: true)
