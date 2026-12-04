@@ -262,18 +262,11 @@ public struct CommandPaletteView: View {
             store.selectCoordinator()
             dismiss()
         } label: {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                        .frame(width: 26, height: 26)
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.85)
-                        .frame(width: 26, height: 26)
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                }
+            HStack(spacing: 9) {
+                Image(systemName: "command")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
@@ -294,17 +287,12 @@ public struct CommandPaletteView: View {
                 VibemuxGlassBadge("⌘0")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8.5)
+            .padding(.vertical, 8)
             .background(
-                isHovered ? VibemuxTheme.hoverSurface(for: colorScheme) : VibemuxTheme.cardSurface(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                rowBackground(isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 0.9)
-                    .allowsHitTesting(false)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         #if os(macOS)
@@ -571,7 +559,7 @@ public struct CommandPaletteView: View {
                 id: "open-coordinator",
                 title: "Open Vibe Coordinator",
                 subtitle: "Jump to the pinned master chat across all repos & devices",
-                symbol: "sparkles",
+                symbol: "command",
                 shortcut: "⌘0",
                 action: { store.selectCoordinator() }
             ),
@@ -670,7 +658,7 @@ public struct CommandPaletteView: View {
                 id: "new-antigravity",
                 title: "New Antigravity Chat",
                 subtitle: "Start a local Antigravity conversation with Flash, Pro, or Flash Lite",
-                symbol: "sparkles",
+                symbol: "square.and.pencil",
                 shortcut: nil,
                 action: { store.activeSheet = .newAntigravityChat }
             ),

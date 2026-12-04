@@ -266,7 +266,7 @@ public struct VoiceModeOverlayView: View {
                 .controlSize(.small)
                 .tint(colorScheme == .dark ? .white : accentPrimary)
         case .waitingForAgent:
-            Image(systemName: "sparkles")
+            Image(systemName: "ellipsis.bubble")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(colorScheme == .dark ? Color.white : accentPrimary)
         case .speaking:
@@ -706,7 +706,7 @@ public struct VoiceModeOverlayView: View {
                     if option.id == voice.selectedVoiceId {
                         Label(label, systemImage: "checkmark")
                     } else {
-                        Label(label, systemImage: option.cloned == true ? "sparkles" : "waveform")
+                        Label(label, systemImage: option.cloned == true ? "person.wave.2" : "waveform")
                     }
                 }
             }
@@ -768,7 +768,7 @@ public struct VoiceModeOverlayView: View {
                             showVoicePicker = false
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: option.cloned == true ? "sparkles" : "waveform")
+                                Image(systemName: option.cloned == true ? "person.wave.2" : "waveform")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(isSelected ? VibemuxTheme.cyan : .secondary)
                                     .frame(width: 15)
@@ -841,7 +841,7 @@ public struct VoiceModeOverlayView: View {
                         voice.selectedTtsModel = modelId
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: isFast ? "bolt.fill" : "sparkles")
+                            Image(systemName: isFast ? "bolt.fill" : "waveform")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(isSelected ? selectedTint : tertiaryInk)
                             Text(VoiceModeController.friendlyModelLabel(for: modelId))
@@ -1178,7 +1178,7 @@ public struct IOSLiveVoiceSheetView: View {
                                     if option.id == voice.selectedVoiceId {
                                         Label(title, systemImage: "checkmark")
                                     } else {
-                                        Label(title, systemImage: option.cloned == true ? "sparkles" : "waveform")
+                                        Label(title, systemImage: option.cloned == true ? "person.wave.2" : "waveform")
                                     }
                                 }
                             }
@@ -1291,7 +1291,7 @@ public struct IOSLiveVoiceSheetView: View {
                         .controlSize(.large)
                         .tint(.white)
                 case .waitingForAgent:
-                    Image(systemName: "sparkles")
+                    Image(systemName: "ellipsis.bubble")
                         .font(.system(size: 36, weight: .semibold))
                         .foregroundStyle(.white)
                 case .speaking:

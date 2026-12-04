@@ -258,7 +258,7 @@ public struct IOSRootView: View {
                                     if store.isLoadingDiscoveredChats {
                                         ProgressView().controlSize(.mini)
                                     } else if store.connectionState.isOnline {
-                                        VibemuxGlassButton("New", systemImage: "sparkles", compact: true) {
+                                        VibemuxGlassButton("New", systemImage: "square.and.pencil", compact: true) {
                                             store.activeSheet = .newAntigravityChat
                                         }
                                     }
@@ -417,7 +417,7 @@ public struct IOSRootView: View {
                             Button {
                                 store.activeSheet = .newAntigravityChat
                             } label: {
-                                Label("New Antigravity Chat", systemImage: "sparkles")
+                                Label("New Antigravity Chat", systemImage: "square.and.pencil")
                             }
                             Button {
                                 store.activeSheet = .newProject
@@ -681,44 +681,37 @@ public struct IOSRootView: View {
             return parts.joined(separator: " · ")
         }()
 
-        return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                    .frame(width: 40, height: 40)
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
-                    .frame(width: 40, height: 40)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 16, weight: .semibold))
+        return VibemuxGlassCard(cornerRadius: 14, padding: 13) {
+            HStack(spacing: 11) {
+                Image(systemName: "command")
+                    .font(.system(size: 15.5, weight: .semibold))
                     .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-            }
+                    .frame(width: 24)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("Vibe Coordinator")
-                        .font(.headline)
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 6) {
+                        Text("Vibe Coordinator")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                            .lineLimit(1)
+                        StatusDotView(status: status, size: 5.5)
+                    }
+
+                    Text(subtitle)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
-                    StatusDotView(status: status, size: 6)
+                        .truncationMode(.tail)
                 }
 
-                Text(subtitle)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
             }
-
-            Spacer(minLength: 4)
-
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .vibemuxSmokedGlassSurface(cornerRadius: 16, colorScheme: colorScheme, interactive: true)
     }
 
     private func iosDiscoveredChatRow(_ chat: DiscoveredChatSummary) -> some View {

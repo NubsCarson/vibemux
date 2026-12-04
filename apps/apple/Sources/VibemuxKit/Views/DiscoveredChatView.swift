@@ -1207,7 +1207,7 @@ public struct DiscoveredChatView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "command")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                         .frame(width: 28, height: 28)
@@ -1287,7 +1287,7 @@ public struct DiscoveredChatView: View {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
-                            Image(systemName: "sparkles")
+                            Image(systemName: "command")
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         Text(busy ? "Handing off…" : "Continue in Vibe Coordinator")

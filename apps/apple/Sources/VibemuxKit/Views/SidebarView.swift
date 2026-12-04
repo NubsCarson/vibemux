@@ -20,6 +20,7 @@ public struct SidebarView: View {
     @Bindable var store: VibemuxStore
     public let onRemoveWorkspace: ((ProjectRecord) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var hoveredChip: FooterChip?
     @State private var showQuotasPopover = false
     @State private var showWorktreesPopover = false
@@ -73,11 +74,10 @@ public struct SidebarView: View {
     public var body: some View {
         VStack(spacing: 0) {
             List(selection: selectionBinding) {
-                // Section 0: Pinned Top-Level Vibe Coordinator Master Chat (⌘0) + Automations
+                // Section 0: Vibe Coordinator (⌘0) + Automations
                 Section {
-                    coordinatorPinnedCard
+                    coordinatorSidebarRow
                         .tag(SidebarItem.coordinator)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6))
                         .listRowSeparator(.hidden)
                         .contextMenu {
                             Menu("Switch Brain") {
@@ -190,31 +190,39 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Pinned Top-Level Vibe Coordinator Obsidian Glass Card (⌘0)
+    // MARK: - Selection Helpers
 
-    private var coordinatorPinnedCard: some View {
-        let isSelected = store.isCoordinatorSelected
+    private func isRowSelected(_ item: SidebarItem) -> Bool {
+        selectionBinding.wrappedValue == item
+    }
+
+    private func usesActiveSelectionInk(for item: SidebarItem) -> Bool {
+        isRowSelected(item) && controlActiveState != .inactive
+    }
+
+    // MARK: - Vibe Coordinator Sidebar Row (⌘0)
+
+    private var coordinatorSidebarRow: some View {
+        let isSelected = isRowSelected(.coordinator)
+        let highlightInk = usesActiveSelectionInk(for: .coordinator)
         let status = store.coordinatorSession.map { store.effectiveStatus(for: $0) } ?? .idle
-        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
-        return HStack(spacing: 9) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                    .frame(width: 28, height: 28)
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
-                    .frame(width: 28, height: 28)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-            }
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "command")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(
+                    highlightInk
+                        ? Color.white
+                        : (isSelected ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                )
+                .frame(width: 15, height: 15)
+                .padding(.top, 1.5)
 
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
                     Text("Vibe Coordinator")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .layoutPriority(1)
 
@@ -222,7 +230,7 @@ public struct SidebarView: View {
 
                     Text("⌘0")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        .foregroundStyle(highlightInk ? Color.white.opacity(0.76) : VibemuxTheme.tertiaryInk(for: colorScheme))
                         .fixedSize()
                 }
 
@@ -230,45 +238,34 @@ public struct SidebarView: View {
                     StatusDotView(status: status, size: 5)
                     Text(store.coordinatorBrainBadge)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                        .foregroundStyle(highlightInk ? Color.white.opacity(0.84) : VibemuxTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 8)
-        .background(
-            cardShape.fill(
-                isSelected
-                    ? VibemuxTheme.hoverSurface(for: colorScheme)
-                    : VibemuxTheme.smokedGlassFill(for: colorScheme).opacity(colorScheme == .dark ? 0.72 : 0.80)
-            )
-        )
-        .overlay(
-            cardShape.strokeBorder(
-                isSelected
-                    ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16))
-                    : AnyShapeStyle(VibemuxTheme.specularBorder(for: colorScheme)),
-                lineWidth: 1.0
-            )
-            .allowsHitTesting(false)
-        )
+        .padding(.vertical, 2)
     }
 
     // MARK: - Automations Sidebar Row
 
     private var automationsSidebarRow: some View {
+        let isSelected = isRowSelected(.automations)
+        let highlightInk = usesActiveSelectionInk(for: .automations)
         let activeTriggers = store.currentAutomationsResponse()?.triggers.filter(\.enabled).count ?? 0
         return HStack(spacing: 8) {
             Image(systemName: "calendar.badge.clock")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(store.showAutomations ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                .foregroundStyle(
+                    highlightInk
+                        ? Color.white
+                        : (isSelected ? VibemuxTheme.primaryInk(for: colorScheme) : VibemuxTheme.secondaryInk(for: colorScheme))
+                )
                 .frame(width: 15)
 
             Text("Automations")
-                .font(.system(size: 12.5, weight: store.showAutomations ? .semibold : .medium))
-                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1)
 
             Spacer(minLength: 4)
@@ -301,7 +298,7 @@ public struct SidebarView: View {
                 Button {
                     store.activeSheet = .newAntigravityChat
                 } label: {
-                    Label("New Antigravity Chat…", systemImage: "sparkles")
+                    Label("New Antigravity Chat…", systemImage: "square.and.pencil")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
                 }
@@ -404,12 +401,13 @@ public struct SidebarView: View {
     }
 
     private func recentChatRow(_ chat: DiscoveredChatSummary) -> some View {
+        let highlightInk = usesActiveSelectionInk(for: .discoveredChat(chat.compositeId))
         let isLive = ChatMarkdownParser.isRecentlyActive(updatedAtMs: chat.updatedAt, runState: chat.runState)
 
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: chat.source.sfSymbol)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.secondaryInk(for: colorScheme))
                 .frame(width: 15, height: 15)
                 .padding(.top, 1.5)
 
@@ -417,7 +415,7 @@ public struct SidebarView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(chat.cleanTitle)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.primaryInk(for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(1)
@@ -432,7 +430,7 @@ public struct SidebarView: View {
 
                     Text(VibemuxFormat.relativeTime(fromEpochMs: chat.updatedAt))
                         .font(.system(size: 10))
-                        .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                        .foregroundStyle(highlightInk ? Color.white.opacity(0.76) : VibemuxTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -441,22 +439,22 @@ public struct SidebarView: View {
                     if let proj = chat.subtitleLabel {
                         Text(proj)
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .foregroundStyle(highlightInk ? Color.white.opacity(0.84) : VibemuxTheme.secondaryInk(for: colorScheme))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     } else {
                         Text(chat.source.displayName)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                            .foregroundStyle(highlightInk ? Color.white.opacity(0.84) : VibemuxTheme.secondaryInk(for: colorScheme))
                             .lineLimit(1)
                     }
 
                     if chat.resumable {
                         Text("·")
-                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            .foregroundStyle(highlightInk ? Color.white.opacity(0.68) : VibemuxTheme.tertiaryInk(for: colorScheme))
                         Text(chat.source.displayName)
                             .font(.system(size: 10))
-                            .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                            .foregroundStyle(highlightInk ? Color.white.opacity(0.76) : VibemuxTheme.tertiaryInk(for: colorScheme))
                             .lineLimit(1)
                     }
                 }
@@ -550,22 +548,25 @@ public struct SidebarView: View {
     }
 
     private func workspaceRootRow(project: ProjectRecord, root: SessionRecord) -> some View {
+        let highlightInk = usesActiveSelectionInk(for: .session(root.id))
         let status = store.effectiveStatus(for: root)
         let branch = root.branch.isEmpty ? project.defaultBranch : root.branch
 
-        return HStack(spacing: 7) {
+        return HStack(spacing: 8) {
             Image(systemName: status == .working ? "terminal.fill" : "folder")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(
-                    status == .working || status == .blocked
-                        ? VibemuxTheme.statusColor(for: status)
-                        : VibemuxTheme.secondaryInk(for: colorScheme)
+                    highlightInk
+                        ? Color.white
+                        : (status == .working || status == .blocked
+                            ? VibemuxTheme.statusColor(for: status)
+                            : VibemuxTheme.secondaryInk(for: colorScheme))
                 )
                 .frame(width: 15)
 
             Text(project.name)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.primaryInk(for: colorScheme))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
@@ -583,7 +584,7 @@ public struct SidebarView: View {
             if !branch.isEmpty {
                 Text(branch)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .foregroundStyle(highlightInk ? Color.white.opacity(0.82) : VibemuxTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -592,6 +593,7 @@ public struct SidebarView: View {
     }
 
     private func childSessionRow(_ session: SessionRecord, siblings: [SessionRecord]) -> some View {
+        let highlightInk = usesActiveSelectionInk(for: .session(session.id))
         let status = store.effectiveStatus(for: session)
         let label = Self.childDisplayLabel(for: session, siblings: siblings)
         let branchSummary = session.branch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -599,16 +601,18 @@ public struct SidebarView: View {
         return HStack(spacing: 6) {
             Text("↳")
                 .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                .foregroundStyle(highlightInk ? Color.white.opacity(0.72) : VibemuxTheme.tertiaryInk(for: colorScheme))
 
             StatusDotView(status: status, size: 5)
 
             Text(label)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(
-                    session.archived
-                        ? VibemuxTheme.tertiaryInk(for: colorScheme)
-                        : VibemuxTheme.primaryInk(for: colorScheme)
+                    highlightInk
+                        ? Color.white
+                        : (session.archived
+                            ? VibemuxTheme.tertiaryInk(for: colorScheme)
+                            : VibemuxTheme.primaryInk(for: colorScheme))
                 )
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -618,7 +622,7 @@ public struct SidebarView: View {
             if !session.queuedPrompts.isEmpty {
                 Text("\(session.queuedPrompts.count)")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .foregroundStyle(highlightInk ? Color.white.opacity(0.84) : VibemuxTheme.secondaryInk(for: colorScheme))
                     .fixedSize()
             }
         }

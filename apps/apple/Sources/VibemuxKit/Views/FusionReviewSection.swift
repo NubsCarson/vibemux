@@ -178,7 +178,7 @@ private struct FusionReviewControls: View {
                 if model.starting {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 Text(model.starting ? "Starting review…" : "Review with Claude + Codex")

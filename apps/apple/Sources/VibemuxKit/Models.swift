@@ -247,7 +247,7 @@ public enum TerminalRenderMode: String, Codable, Sendable, CaseIterable, Hashabl
 
     public var sfSymbol: String {
         switch self {
-        case .clean: "sparkles.rectangle.stack"
+        case .clean: "rectangle.stack"
         case .raw: "doc.plaintext"
         case .terminal: "apple.terminal"
         }
@@ -1636,7 +1636,7 @@ public enum DiscoveredChatSource: String, Codable, Sendable, CaseIterable, Hasha
 
     public var sfSymbol: String {
         switch self {
-        case .antigravity: "sparkles"
+        case .antigravity: "cpu"
         case .claude: "bubble.left.and.text.bubble.right"
         case .codex: "chevron.left.forwardslash.chevron.right"
         }
@@ -2684,7 +2684,7 @@ public enum CoordinatorBrain: String, Codable, Sendable, CaseIterable, Hashable,
 
     public var sfSymbol: String {
         switch self {
-        case .auto: "sparkles"
+        case .auto: "cpu"
         case .claude: "bubble.left.and.text.bubble.right"
         case .codex: "chevron.left.forwardslash.chevron.right"
         }

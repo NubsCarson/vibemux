@@ -505,7 +505,7 @@ public struct WorkspaceCanvasView: View {
                         id: coord.id,
                         title: "Vibe Coordinator",
                         detail: store.coordinatorBrainBadge,
-                        symbol: "sparkles",
+                        symbol: "command",
                         isSelected: coord.id == currentSession.id
                     ) {
                         store.assignSession(coord.id, toPane: paneId)
@@ -853,17 +853,10 @@ public struct WorkspaceCanvasView: View {
 
         return HStack(alignment: .center, spacing: 10) {
             HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                        .frame(width: 28, height: 28)
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                }
+                Image(systemName: "command")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -2290,7 +2283,7 @@ public struct WorkspaceCanvasView: View {
                         if selectedRoute == route {
                             Label(h.launchLabel, systemImage: "checkmark")
                         } else {
-                            Label(h.launchLabel, systemImage: h == .shell ? "apple.terminal" : "sparkles")
+                            Label(h.launchLabel, systemImage: routeHarnessSymbol(for: h))
                         }
                     }
                 }
@@ -2411,7 +2404,7 @@ public struct WorkspaceCanvasView: View {
                         route: .harness(h),
                         title: h.launchLabel,
                         detail: h.mentionTag,
-                        symbol: h == .shell ? "apple.terminal" : "sparkles",
+                        symbol: routeHarnessSymbol(for: h),
                         onlineDot: nil
                     )
                 }
@@ -2454,7 +2447,7 @@ public struct WorkspaceCanvasView: View {
                                     route: .nodeHarness(nodeId: node.id, harness: h),
                                     title: "\(node.id) · \(h.displayName)",
                                     detail: "@\(node.id):\(h.rawValue)",
-                                    symbol: h == .shell ? "apple.terminal" : "sparkles",
+                                    symbol: routeHarnessSymbol(for: h),
                                     onlineDot: nil
                                 )
                             }
@@ -2466,6 +2459,17 @@ public struct WorkspaceCanvasView: View {
         }
         .frame(width: 268)
         .frame(maxHeight: 380)
+    }
+
+    private func routeHarnessSymbol(for harness: HarnessId) -> String {
+        switch harness {
+        case .claude: "bubble.left.and.text.bubble.right"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .opencode: "terminal"
+        case .agy: "cpu"
+        case .shell: "apple.terminal"
+        case .docker: "shippingbox"
+        }
     }
 
     private func routeOptionRow(

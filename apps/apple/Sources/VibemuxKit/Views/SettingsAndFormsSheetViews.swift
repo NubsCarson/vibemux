@@ -903,7 +903,7 @@ public struct SettingsSheetView: View {
         } trailing: {
             VibemuxGlassBadge(
                 engineCaps.activeEngineLabel,
-                icon: isMetal ? "sparkles" : "apple.terminal",
+                icon: isMetal ? "bolt.fill" : "apple.terminal",
                 tint: badgeTint
             )
         }
@@ -1444,7 +1444,7 @@ public struct NewAntigravityChatSheetView: View {
                         }
                     }
 
-                    VibemuxGlassSection("Model", icon: "sparkles") {
+                    VibemuxGlassSection("Model", icon: "cpu") {
                         VibemuxGlassSegmentedControl(
                             options: AntigravityModelTier.allCases,
                             selection: $modelTier,
@@ -1521,7 +1521,7 @@ public struct NewAntigravityChatSheetView: View {
                         if store.isCreatingAntigravityChat {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Image(systemName: "sparkles")
+                            Image(systemName: "square.and.pencil")
                         }
                         Text(store.isCreatingAntigravityChat ? "Starting…" : "Start Chat")
                     }

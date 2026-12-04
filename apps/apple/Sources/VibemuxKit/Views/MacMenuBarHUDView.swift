@@ -58,17 +58,10 @@ public struct MacMenuBarHUDView: View {
                 onOpenMainWindow()
             } label: {
                 HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(VibemuxTheme.hoverSurface(for: colorScheme))
-                            .frame(width: 28, height: 28)
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(VibemuxTheme.specularBorder(for: colorScheme), lineWidth: 1)
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
-                    }
+                    Image(systemName: "command")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        .frame(width: 18)
 
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text("Open Vibe Coordinator")
