@@ -108,6 +108,30 @@ import {
 } from "./platform.ts"
 import { WindowGlassManager } from "./windowGlass.ts"
 import {
+  ApprovalRegistry,
+  formatPtyApprovalInput,
+  parseApprovalDecision,
+  validateApprovalResponsePayload,
+  type ApprovalRespondInput,
+  type ApprovalRespondResult,
+  type PendingApprovalRecord,
+} from "./approvals.ts"
+import {
+  getProjectDiffFiles,
+  runProjectDiffFileAction,
+  type DiffFileAction,
+  type DiffFileActionResult,
+  type ProjectDiffFilesResult,
+} from "./gitShip.ts"
+import { PtyHolder } from "./ptyHolder.ts"
+import {
+  AgentStatusEngine,
+  type AgentStatusState,
+  type SessionStatusSnapshot,
+} from "./statusEngine.ts"
+import { HexEmbeddedAdapter, VoiceStateManager } from "./voice.ts"
+import { AgentWaitQueue, type WaitResult, type WaitSpec } from "./waitQueue.ts"
+import {
   InvalidDockerImageError,
   PtySessionHandle,
   assertSafeDockerImage,
@@ -1227,6 +1251,12 @@ export class VibemuxDaemon {
   readonly localNodeId: string
   readonly windowGlass = new WindowGlassManager()
   readonly deviceGrants: DeviceGrantService
+  readonly statusEngine = new AgentStatusEngine()
+  readonly approvalRegistry = new ApprovalRegistry()
+  readonly ptyHolder: PtyHolder
+  readonly voiceState: VoiceStateManager
+  readonly hexAdapter: HexEmbeddedAdapter
+  readonly waitQueue: AgentWaitQueue
   private port: number
   private tlsEnabled = false
   private tlsFingerprintSha256: string | undefined = undefined
@@ -1376,6 +1406,58 @@ export class VibemuxDaemon {
     this.worktreeMachine = boot.worktreeMachine
     this.bridgeMachine = boot.bridgeMachine
     this.harnessesCache = boot.initialHarnesses
+    this.ptyHolder = new PtyHolder({ dataDir: this.store.dataDir })
+    this.voiceState = new VoiceStateManager({ dataDir: this.store.dataDir })
+    this.hexAdapter = new HexEmbeddedAdapter()
+    this.waitQueue = new AgentWaitQueue({
+      statusEngine: this.statusEngine,
+      getSessionInfo: (sid) => {
+        const sess = this.store.getSession(sid)
+        if (!sess) return null
+        const pty = this.ptys.get(sid)
+        const activeTurn = this.activeStructuredTurns.get(sid)
+        const alive = Boolean((pty && pty.isAlive()) || activeTurn !== undefined || !sess.archived)
+        const childIds = this.store
+          .listSessions()
+          .filter((child) => child.projectId === sess.projectId && child.parentId === sid && !child.archived)
+          .map((child) => child.id)
+        return {
+          sessionId: sid,
+          alive,
+          exitCode: null,
+          signal: null,
+          childIds,
+        }
+      },
+    })
+    for (const saved of this.ptyHolder.listSessions()) {
+      this.statusEngine.restoreSession(saved.id, saved.projectId, saved.lastStatus, saved.turn, saved.updatedAt)
+    }
+    this.statusEngine.subscribe((event) => {
+      this.ptyHolder.updateStatus(event.sessionId, event.snapshot.state, event.snapshot.turn)
+      if (event.snapshot.state === "blocked") {
+        const sess = this.store.getSession(event.sessionId)
+        if (event.snapshot.source === "osc7501" || event.snapshot.source === "heuristic") {
+          this.approvalRegistry.upsertSessionStatusApproval({
+            sessionId: event.sessionId,
+            projectId: event.snapshot.projectId ?? sess?.projectId ?? "",
+            source: event.snapshot.source === "osc7501" ? "osc7501" : "pty_heuristic",
+            kind: event.snapshot.kind ?? "permission",
+            title: event.snapshot.title || "Approval required",
+            message: event.snapshot.msg || "Session is blocked waiting for input",
+          })
+          this.emitChange("approvals.updated", event.sessionId)
+        }
+      } else if (event.change.statusChanged) {
+        const removed =
+          this.approvalRegistry.clearForSession(event.sessionId, "osc7501") +
+          this.approvalRegistry.clearForSession(event.sessionId, "pty_heuristic")
+        if (removed > 0) {
+          this.emitChange("approvals.updated", event.sessionId)
+        }
+      }
+      this.emitChange("agent.status", event.sessionId)
+    })
     if (!this.hasHarnessesOverride) {
       this.startBackgroundHarnessProbe()
     }
@@ -3013,11 +3095,26 @@ export class VibemuxDaemon {
           onOutput: (payload) => {
             this.scheduleSessionEvent(sessionId, this.handlePtyOutputEffect(sessionId, projectId, payload))
           },
-          onExit: () => {
-            this.scheduleSessionEvent(sessionId, this.handlePtyExitEffect(sessionId, handle))
+          onExit: (code, sig) => {
+            this.scheduleSessionEvent(sessionId, this.handlePtyExitEffect(sessionId, handle, code, sig))
           },
         }),
     ), () => Effect.sync(() => releaseModelSession(this.store.dataDir, sessionId)))
+    const savedPty = try runSyncStep(() => this.ptyHolder.getSession(sessionId))
+    if (savedPty && savedPty.scrollback.length > 0) {
+      handle.seedScrollback(savedPty.scrollback)
+    }
+    try runSyncStep(() => {
+      this.ptyHolder.registerSession({
+        id: sessionId,
+        projectId,
+        cwd,
+        command: spec.command ?? harness,
+        args: spec.args ?? [],
+        harness,
+      })
+      this.statusEngine.ensureSession(sessionId, projectId, "idle")
+    })
     this.ptys.set(sessionId, handle)
     const current = try runSyncStep(() => this.store.getSession(sessionId))
     if (current) {
@@ -3050,6 +3147,31 @@ export class VibemuxDaemon {
     let nextOscState: Osc7501State = current.oscState
     let nextOscMessage = current.oscMessage
     let oscChanged = false
+
+    if (payload.text.length > 0) {
+      try runSyncStep(() => {
+        this.ptyHolder.appendScrollback(sessionId, payload.text)
+        this.waitQueue.notifyOutput(sessionId, payload.text)
+        this.statusEngine.ingestPtyChunk(sessionId, payload.text, projectId)
+      })
+    }
+    if (payload.oscEvents.length > 0) {
+      try runSyncStep(() => {
+        for (const oscEv of payload.oscEvents) {
+          this.statusEngine.applyReport(
+            sessionId,
+            {
+              state: oscEv.state,
+              id: "",
+              app: "",
+              title: "",
+              msg: scrubSecrets(oscEv.message ?? ""),
+            },
+            projectId,
+          )
+        }
+      })
+    }
 
     if (payload.latestOsc) {
       const coreStatus = oscStateToSessionStatus(payload.latestOsc.state)
@@ -3139,10 +3261,20 @@ export class VibemuxDaemon {
     releaseModelSession(this.store.dataDir, sessionId)
   }
 
-  private effect handlePtyExitEffect(sessionId: string, exitingHandle: PtySessionHandle): void!DaemonError {
+  private effect handlePtyExitEffect(
+    sessionId: string,
+    exitingHandle: PtySessionHandle,
+    exitCode: number | null = null,
+    exitSignal: NodeJS.Signals | null = null,
+  ): void!DaemonError {
     if (this.store.isClosed()) return
     if (this.ptys.get(sessionId) !== exitingHandle) return
     this.detachPty(sessionId)
+    try runSyncStep(() => {
+      this.statusEngine.resetSession(sessionId)
+      this.approvalRegistry.clearForSession(sessionId)
+      this.waitQueue.notifyExit(sessionId, exitCode, exitSignal)
+    })
     this.activeOscWorkingSessions.delete(sessionId)
     if (sessionId === VIBE_COORDINATOR_ID) {
       this.coordinatorBootstrapped = false
@@ -7654,6 +7786,26 @@ export class VibemuxDaemon {
       }
       this.activeStructuredTurnsData.set(merged.id, merged)
       this.store.upsertSessionTurn(merged)
+      const turnSess = this.store.getSession(sessionId)
+      const mappedTurnState: AgentStatusState =
+        merged.status === "running"
+          ? "working"
+          : merged.status === "waiting"
+            ? "blocked"
+            : merged.status === "failed"
+              ? "error"
+              : merged.status === "completed"
+                ? "done"
+                : "idle"
+      this.statusEngine.applyStructuredState(
+        sessionId,
+        {
+          state: mappedTurnState,
+          title: merged.status === "failed" ? "Turn failed" : "",
+          msg: "",
+        },
+        turnSess?.projectId,
+      )
       if (merged.nativeThreadId) {
         this.store.updateSessionStructuredFields(sessionId, { nativeThreadId: merged.nativeThreadId })
       }
@@ -7701,11 +7853,38 @@ export class VibemuxDaemon {
       }
       this.emitStructuredEvent(sessionId, event)
       const reason = scrubSecrets(event.prompt).trim() || "Approval requested"
+      const reqSess = this.store.getSession(sessionId)
+      const reqItem = this.activeStructuredItems.get(event.itemId) ?? this.store.getSessionTurnItem(sessionId, event.itemId)
+      const kind = event.kind === "user_input" ? "question" : "permission"
+      this.approvalRegistry.register({
+        id: event.requestId,
+        requestId: event.requestId,
+        sessionId,
+        projectId: reqSess?.projectId ?? "",
+        source: "structured",
+        kind,
+        title: kind === "question" ? "User input requested" : "Approval requested",
+        message: reason,
+        ...(reqItem && reqItem.type === "approval_request" && reqItem.command ? { commandPreview: reqItem.command } : {}),
+      })
+      this.statusEngine.applyStructuredState(
+        sessionId,
+        {
+          state: "blocked",
+          kind,
+          title: kind === "question" ? "User input requested" : "Approval requested",
+          msg: reason,
+        },
+        reqSess?.projectId,
+      )
+      this.emitChange("approvals.updated", sessionId)
       this.scheduleSessionEvent(sessionId, this.transitionStructuredSessionStatusEffect(sessionId, "SessionBlocked", reason))
       return
     }
     if (event.type === "approval.resolved") {
       this.structuredRequestSessions.delete(event.requestId)
+      this.approvalRegistry.resolveByRequestId(event.requestId)
+      this.emitChange("approvals.updated", sessionId)
       const existingItem =
         this.activeStructuredItems.get(event.itemId) ?? this.store.getSessionTurnItem(sessionId, event.itemId)
       if (existingItem && existingItem.status === "waiting") {
@@ -8774,7 +8953,298 @@ export class VibemuxDaemon {
       Effect.tryPromise(() => handle.stop(800)) catch () => undefined
       this.detachPty(sessionId)
     }
+    Effect.try(() => this.statusEngine.dispose()) catch () => undefined
+    Effect.try(() => this.ptyHolder.dispose()) catch () => undefined
+    Effect.tryPromise(() => this.hexAdapter.close()) catch () => undefined
     Effect.try(() => this.store.close()) catch () => undefined
+  }
+
+  getAgentStatuses(): { readonly ok: true; readonly agents: readonly SessionStatusSnapshot[] } {
+    for (const sess of this.store.listSessions()) {
+      if (sess.archived) continue
+      this.statusEngine.ensureSession(
+        sess.id,
+        sess.projectId,
+        sess.status === "archived" ? "idle" : sess.status,
+      )
+    }
+    return { ok: true, agents: this.statusEngine.listStatuses() }
+  }
+
+  async waitSession(sessionId: string, spec: WaitSpec = {}): Promise<WaitResult> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    this.statusEngine.ensureSession(
+      sess.id,
+      sess.projectId,
+      sess.status === "archived" ? "idle" : sess.status,
+    )
+    return this.waitQueue.wait(sessionId, spec)
+  }
+
+  async putSession(
+    sessionId: string,
+    input: { readonly text: string; readonly submit?: boolean; readonly paste?: boolean; readonly from?: string | null },
+  ): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly turn: number
+    readonly sent: boolean
+    readonly from: string | null
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const turnBefore = this.statusEngine.getTurn(sessionId)
+    const from = input.from ?? null
+    const sendResult = await this.sendToSession(sessionId, {
+      text: input.text,
+      submit: input.submit ?? true,
+      ...(input.paste !== undefined ? { paste: input.paste } : {}),
+      mode: "immediate",
+    })
+    this.statusEngine.markWorking(sessionId, sess.projectId, sess.harness)
+    this.waitQueue.notifyMessage(sessionId, from)
+    return {
+      ok: true,
+      sessionId,
+      turn: turnBefore,
+      sent: sendResult.sent,
+      from,
+    }
+  }
+
+  async peekSession(
+    sessionId: string,
+    maxChars = 16_384,
+  ): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly status: SessionStatusSnapshot
+    readonly output: string
+    readonly pendingApprovals: readonly PendingApprovalRecord[]
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const status = this.statusEngine.ensureSession(
+      sess.id,
+      sess.projectId,
+      sess.status === "archived" ? "idle" : sess.status,
+    )
+    const capture = await this.captureSession(sessionId, maxChars)
+    const fallbackScrollback = this.ptyHolder.getSession(sessionId)?.scrollback ?? ""
+    const output = capture.text.length > 0 ? capture.text : fallbackScrollback.slice(-Math.max(1, maxChars))
+    return {
+      ok: true,
+      sessionId,
+      status,
+      output,
+      pendingApprovals: this.approvalRegistry.list(sessionId),
+    }
+  }
+
+  listPendingApprovals(sessionId?: string): { readonly ok: true; readonly approvals: readonly PendingApprovalRecord[] } {
+    return { ok: true, approvals: this.approvalRegistry.list(sessionId) }
+  }
+
+  async respondSessionApproval(sessionId: string, input: ApprovalRespondInput): Promise<ApprovalRespondResult> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const decision = parseApprovalDecision(input.decision)
+    if (decision === null) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_APPROVAL_DECISION",
+        message: `Unsupported approval decision ${JSON.stringify(input.decision)}; expected approve, deny, or answer`,
+      })
+    }
+
+    const pending = this.approvalRegistry.findForSession(sessionId, input.approvalId)
+    validateApprovalResponsePayload({
+      approvalId: pending?.id ?? input.approvalId ?? null,
+      decision,
+      feedback: input.feedback,
+    })
+    let dispatchedTo: "structured" | "pty" | "status_only" = "status_only"
+
+    if (pending && pending.source === "structured" && pending.requestId) {
+      const mappedDecision = decision === "approve" ? "accept" : decision === "deny" ? "decline" : "accept"
+      const answers =
+        input.answers ??
+        (decision === "answer" && input.feedback !== undefined ? { answer: input.feedback } : undefined)
+      await this.resolveSessionApproval(sessionId, pending.requestId, {
+        decision: mappedDecision,
+        ...(input.feedback !== undefined ? { feedback: input.feedback } : {}),
+        ...(answers !== undefined ? { answers } : {}),
+      })
+      this.approvalRegistry.resolve(pending.id)
+      dispatchedTo = "structured"
+    } else {
+      const pty = this.ptys.get(sessionId)
+      if (pty && pty.isAlive()) {
+        const wireText = formatPtyApprovalInput(decision, input.feedback)
+        pty.writeRawText(wireText)
+        dispatchedTo = "pty"
+      }
+      if (pending) {
+        this.approvalRegistry.resolve(pending.id)
+      } else {
+        this.approvalRegistry.clearForSession(sessionId)
+      }
+      this.statusEngine.applyStructuredState(
+        sessionId,
+        {
+          state: decision === "deny" ? "idle" : "working",
+          title: "",
+          msg: "",
+        },
+        sess.projectId,
+      )
+      const nextDisplayStatus = decision === "deny" ? "idle" : "working"
+      this.store.upsertSession({
+        ...sess,
+        status: nextDisplayStatus,
+        oscState: nextDisplayStatus,
+        oscMessage: "",
+        updatedAt: Date.now(),
+      })
+    }
+
+    this.store.appendAudit(
+      "approval.responded",
+      `Session ${sessionId}: ${decision} (${dispatchedTo})${pending ? ` [${pending.title}]` : ""}`,
+    )
+    this.emitChange("approvals.updated", sessionId)
+    this.emitChange("session.status", sessionId)
+
+    return {
+      ok: true,
+      sessionId,
+      approvalId: pending?.id ?? input.approvalId ?? null,
+      decision,
+      dispatchedTo,
+      resolved: true,
+    }
+  }
+
+  async getProjectDiffFiles(projectId: string): Promise<ProjectDiffFilesResult & { readonly ok: true; readonly projectId: string }> {
+    const project = this.store.getProject(projectId)
+    if (!project) {
+      throw new DaemonError({
+        status: 404,
+        code: "PROJECT_NOT_FOUND",
+        message: `Unknown project ${JSON.stringify(projectId)}`,
+      })
+    }
+    const result = getProjectDiffFiles(project.rootPath)
+    return { ok: true, projectId, ...result }
+  }
+
+  async runProjectDiffFileAction(
+    projectId: string,
+    input: { readonly path: string; readonly action: DiffFileAction },
+  ): Promise<DiffFileActionResult & { readonly projectId: string }> {
+    const project = this.store.getProject(projectId)
+    if (!project) {
+      throw new DaemonError({
+        status: 404,
+        code: "PROJECT_NOT_FOUND",
+        message: `Unknown project ${JSON.stringify(projectId)}`,
+      })
+    }
+    try {
+      const result = runProjectDiffFileAction(project.rootPath, input)
+      this.store.appendAudit("git.diff.file_action", `${projectId}: ${input.action} ${result.path}`)
+      this.emitChange("project.diff", project.rootSessionId)
+      return { ...result, projectId }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const isSecurityOrValidation =
+        message.includes("traversal") ||
+        message.includes("escapes") ||
+        message.includes("Absolute") ||
+        message.includes(".git") ||
+        message.includes("empty") ||
+        message.includes("Unsupported")
+      throw new DaemonError({
+        status: isSecurityOrValidation ? 400 : 409,
+        code: isSecurityOrValidation ? "INVALID_DIFF_PATH" : "GIT_DIFF_ACTION_FAILED",
+        message,
+      })
+    }
+  }
+
+  async restoreSessionCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+    options?: { readonly force?: boolean; readonly rollbackConversation?: boolean },
+  ): Promise<SessionRollbackResponse & { readonly ok: true; readonly checkpointId: string }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const checkpoints = this.store.listCheckpoints(sessionId)
+    const trimmed = checkpointId.trim()
+    const asTurn = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : Number.NaN
+    const matched = checkpoints.find(
+      (cp) =>
+        (Number.isFinite(asTurn) && cp.turn === asTurn) ||
+        cp.refName === trimmed ||
+        cp.commitSha === trimmed ||
+        cp.commitSha.startsWith(trimmed),
+    )
+    if (!matched) {
+      throw new DaemonError({
+        status: 404,
+        code: "CHECKPOINT_NOT_FOUND",
+        message: `Checkpoint ${JSON.stringify(checkpointId)} not found for session ${sessionId}`,
+      })
+    }
+    if (options?.force !== true) {
+      const diffCheck = getProjectDiffFiles(sess.worktreePath)
+      if (diffCheck.isRepo && diffCheck.files.some((f) => f.staged || (f.unstaged && f.status !== "untracked"))) {
+        throw new DaemonError({
+          status: 409,
+          code: "DIRTY_WORKTREE",
+          message: "Worktree has uncommitted changes; pass force=true or commit/revert before restoring checkpoint",
+        })
+      }
+    }
+    const rolled = await this.rollbackSession(sessionId, matched.turn, {
+      ...(options?.rollbackConversation !== undefined ? { rollbackConversation: options.rollbackConversation } : {}),
+    })
+    return {
+      ok: true,
+      checkpointId: trimmed,
+      ...rolled,
+    }
   }
 
   async shutdown(): Promise<void> {

@@ -7,11 +7,7 @@ struct VibemuxMacApp: App {
     @State private var store = VibemuxStore()
 
     private var needsAttentionBadge: Bool {
-        let hasPending = !store.pendingApprovals.isEmpty
-        let hasBlocked = store.sessions.contains {
-            !$0.archived && (store.effectiveStatus(for: $0) == .blocked || store.effectiveOscState(for: $0) == .blocked)
-        }
-        return hasPending || hasBlocked
+        store.blockedAgentCount > 0 || store.totalAttentionApprovalsCount > 0
     }
 
     var body: some Scene {
@@ -208,12 +204,31 @@ struct VibemuxMacApp: App {
         .menuBarExtraStyle(.menu)
     }
 
+    @ViewBuilder
     private var menuBarLabel: some View {
         let isOnline = store.connectionState.isOnline
-        let symbol = !isOnline ? "bolt.slash" : (needsAttentionBadge ? "exclamationmark.triangle" : "terminal")
-        let status = !isOnline ? "offline" : (needsAttentionBadge ? "needs attention" : "online")
-        return Image(systemName: symbol)
-            .accessibilityLabel("Vibemux, \(status)")
+        let blockedCount = store.blockedAgentCount
+        if !isOnline {
+            Image(systemName: "bolt.slash")
+                .accessibilityLabel("Vibemux, offline")
+        } else if blockedCount > 0 {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text("\(blockedCount) Blocked")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+            .accessibilityLabel("Vibemux, \(blockedCount) blocked")
+        } else if needsAttentionBadge {
+            HStack(spacing: 4) {
+                Image(systemName: "hand.raised.fill")
+                Text("\(store.totalAttentionApprovalsCount)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+            .accessibilityLabel("Vibemux, \(store.totalAttentionApprovalsCount) pending approvals")
+        } else {
+            Image(systemName: "terminal")
+                .accessibilityLabel("Vibemux, online")
+        }
     }
 
     private func activateMainWindow() {

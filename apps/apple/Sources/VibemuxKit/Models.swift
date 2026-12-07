@@ -6746,3 +6746,794 @@ public enum StructuredStreamEvent: Codable, Sendable, Equatable, Hashable {
         }
     }
 }
+
+// MARK: - Wave 2B: Agent Status, Inline Approvals, Peek, Diff Files & Voice Engine Models
+
+public enum AgentRunState: String, Codable, Sendable, CaseIterable, Hashable {
+    case idle
+    case working
+    case done
+    case blocked
+    case error
+
+    public var sortPriority: Int {
+        switch self {
+        case .blocked: 0
+        case .error: 1
+        case .working: 2
+        case .done: 3
+        case .idle: 4
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .idle: "Idle"
+        case .working: "Working"
+        case .done: "Done"
+        case .blocked: "Blocked"
+        case .error: "Error"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .blocked: "exclamationmark.bubble.fill"
+        case .error: "xmark.octagon.fill"
+        case .working: "bolt.fill"
+        case .done: "checkmark.circle.fill"
+        case .idle: "circle"
+        }
+    }
+
+    public var needsAttention: Bool {
+        self == .blocked || self == .error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = AgentRunState(rawValue: raw) ?? .idle
+    }
+}
+
+public enum AgentBlockedKind: String, Codable, Sendable, CaseIterable, Hashable {
+    case permission
+    case question
+    case auth
+
+    public var displayName: String {
+        switch self {
+        case .permission: "Permission"
+        case .question: "Question"
+        case .auth: "Auth"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .permission: "hand.raised.fill"
+        case .question: "questionmark.bubble.fill"
+        case .auth: "key.fill"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = AgentBlockedKind(rawValue: raw) ?? .permission
+    }
+}
+
+public struct AgentStatusSnapshot: Codable, Sendable, Hashable, Identifiable {
+    public let sessionId: String
+    public let projectId: String?
+    public let state: AgentRunState
+    public let kind: AgentBlockedKind?
+    public let progress: Double?
+    public let app: String
+    public let title: String
+    public let msg: String
+    public let turn: Int
+    public let reported: Bool
+    public let source: String
+    public let updatedAt: Double
+
+    public var id: String { sessionId }
+
+    public init(
+        sessionId: String,
+        projectId: String? = nil,
+        state: AgentRunState,
+        kind: AgentBlockedKind? = nil,
+        progress: Double? = nil,
+        app: String = "",
+        title: String = "",
+        msg: String = "",
+        turn: Int = 0,
+        reported: Bool = false,
+        source: String = "default",
+        updatedAt: Double = 0
+    ) {
+        self.sessionId = sessionId
+        self.projectId = projectId
+        self.state = state
+        self.kind = kind
+        self.progress = progress
+        self.app = app
+        self.title = title
+        self.msg = msg
+        self.turn = turn
+        self.reported = reported
+        self.source = source
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, projectId, state, kind, progress, app, title, msg, turn, reported, source, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.state = try c.decodeIfPresent(AgentRunState.self, forKey: .state) ?? .idle
+        self.kind = try c.decodeIfPresent(AgentBlockedKind.self, forKey: .kind)
+        self.progress = try c.decodeIfPresent(Double.self, forKey: .progress)
+        self.app = try c.decodeIfPresent(String.self, forKey: .app) ?? ""
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.msg = try c.decodeIfPresent(String.self, forKey: .msg) ?? ""
+        self.turn = try c.decodeIfPresent(Int.self, forKey: .turn) ?? 0
+        self.reported = try c.decodeIfPresent(Bool.self, forKey: .reported) ?? false
+        self.source = try c.decodeIfPresent(String.self, forKey: .source) ?? "default"
+        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+    }
+
+    public static func sortBlockedFirst(_ items: [AgentStatusSnapshot]) -> [AgentStatusSnapshot] {
+        items.sorted { lhs, rhs in
+            if lhs.state.sortPriority != rhs.state.sortPriority {
+                return lhs.state.sortPriority < rhs.state.sortPriority
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.sessionId < rhs.sessionId
+        }
+    }
+}
+
+public struct AgentStatusesResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let agents: [AgentStatusSnapshot]
+
+    public init(ok: Bool = true, agents: [AgentStatusSnapshot]) {
+        self.ok = ok
+        self.agents = agents
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, agents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.agents = try c.decodeIfPresent([AgentStatusSnapshot].self, forKey: .agents) ?? []
+    }
+}
+
+public struct PendingApprovalItem: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let sessionId: String
+    public let projectId: String
+    public let source: String
+    public let kind: AgentBlockedKind
+    public let title: String
+    public let message: String
+    public let toolName: String?
+    public let commandPreview: String?
+    public let options: [String]?
+    public let requestId: String?
+    public let createdAt: Double
+
+    public init(
+        id: String,
+        sessionId: String,
+        projectId: String = "",
+        source: String = "osc7501",
+        kind: AgentBlockedKind = .permission,
+        title: String,
+        message: String,
+        toolName: String? = nil,
+        commandPreview: String? = nil,
+        options: [String]? = nil,
+        requestId: String? = nil,
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.projectId = projectId
+        self.source = source
+        self.kind = kind
+        self.title = title
+        self.message = message
+        self.toolName = toolName
+        self.commandPreview = commandPreview
+        self.options = options
+        self.requestId = requestId
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, sessionId, projectId, source, kind, title, message, toolName, commandPreview, options, requestId, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId) ?? ""
+        self.source = try c.decodeIfPresent(String.self, forKey: .source) ?? "osc7501"
+        self.kind = try c.decodeIfPresent(AgentBlockedKind.self, forKey: .kind) ?? .permission
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Approval Needed"
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        self.toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        self.commandPreview = try c.decodeIfPresent(String.self, forKey: .commandPreview)
+        self.options = try c.decodeIfPresent([String].self, forKey: .options)
+        self.requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+    }
+}
+
+public struct PendingApprovalsResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let approvals: [PendingApprovalItem]
+
+    public init(ok: Bool = true, approvals: [PendingApprovalItem]) {
+        self.ok = ok
+        self.approvals = approvals
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, approvals
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.approvals = try c.decodeIfPresent([PendingApprovalItem].self, forKey: .approvals) ?? []
+    }
+}
+
+public enum ApprovalResponseDecision: String, Codable, Sendable, Hashable {
+    case approve
+    case deny
+    case answer
+}
+
+public struct ApprovalRespondResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let approvalId: String?
+    public let decision: ApprovalResponseDecision
+    public let dispatchedTo: String?
+    public let resolved: Bool
+
+    public init(
+        ok: Bool = true,
+        sessionId: String,
+        approvalId: String? = nil,
+        decision: ApprovalResponseDecision,
+        dispatchedTo: String? = nil,
+        resolved: Bool = true
+    ) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.approvalId = approvalId
+        self.decision = decision
+        self.dispatchedTo = dispatchedTo
+        self.resolved = resolved
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, sessionId, approvalId, decision, dispatchedTo, resolved
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.approvalId = try c.decodeIfPresent(String.self, forKey: .approvalId)
+        self.decision = try c.decodeIfPresent(ApprovalResponseDecision.self, forKey: .decision) ?? .approve
+        self.dispatchedTo = try c.decodeIfPresent(String.self, forKey: .dispatchedTo)
+        self.resolved = try c.decodeIfPresent(Bool.self, forKey: .resolved) ?? true
+    }
+}
+
+public struct AgentPeekResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let status: AgentStatusSnapshot
+    public let output: String
+    public let pendingApprovals: [PendingApprovalItem]
+
+    public init(
+        ok: Bool = true,
+        sessionId: String,
+        status: AgentStatusSnapshot,
+        output: String,
+        pendingApprovals: [PendingApprovalItem] = []
+    ) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.status = status
+        self.output = output
+        self.pendingApprovals = pendingApprovals
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, sessionId, status, output, pendingApprovals
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.status = try c.decode(AgentStatusSnapshot.self, forKey: .status)
+        self.output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        self.pendingApprovals = try c.decodeIfPresent([PendingApprovalItem].self, forKey: .pendingApprovals) ?? []
+    }
+}
+
+public struct AgentPutResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let turn: Int
+    public let sent: Bool
+    public let from: String?
+
+    public init(ok: Bool = true, sessionId: String, turn: Int = 0, sent: Bool = true, from: String? = nil) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.turn = turn
+        self.sent = sent
+        self.from = from
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, sessionId, turn, sent, from
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.turn = try c.decodeIfPresent(Int.self, forKey: .turn) ?? 0
+        self.sent = try c.decodeIfPresent(Bool.self, forKey: .sent) ?? true
+        self.from = try c.decodeIfPresent(String.self, forKey: .from)
+    }
+}
+
+public enum DiffFileActionKind: String, Codable, Sendable, Hashable {
+    case stage
+    case unstage
+    case revert
+}
+
+public struct DiffReviewFile: Codable, Sendable, Hashable, Identifiable {
+    public let path: String
+    public let status: String
+    public let staged: Bool
+    public let unstaged: Bool
+    public let additions: Int
+    public let deletions: Int
+    public let binary: Bool
+    public let truncated: Bool
+    public let diff: String
+    public let hunks: [String]
+
+    public var id: String { path }
+
+    public var fileName: String {
+        (path as NSString).lastPathComponent
+    }
+
+    public var directoryPath: String {
+        let dir = (path as NSString).deletingLastPathComponent
+        return dir == "." ? "" : dir
+    }
+
+    public init(
+        path: String,
+        status: String = "modified",
+        staged: Bool = false,
+        unstaged: Bool = true,
+        additions: Int = 0,
+        deletions: Int = 0,
+        binary: Bool = false,
+        truncated: Bool = false,
+        diff: String = "",
+        hunks: [String] = []
+    ) {
+        self.path = path
+        self.status = status
+        self.staged = staged
+        self.unstaged = unstaged
+        self.additions = additions
+        self.deletions = deletions
+        self.binary = binary
+        self.truncated = truncated
+        self.diff = diff
+        self.hunks = hunks
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case path, status, staged, unstaged, additions, deletions, binary, truncated, diff, hunks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "modified"
+        self.staged = try c.decodeIfPresent(Bool.self, forKey: .staged) ?? false
+        self.unstaged = try c.decodeIfPresent(Bool.self, forKey: .unstaged) ?? false
+        self.additions = try c.decodeIfPresent(Int.self, forKey: .additions) ?? 0
+        self.deletions = try c.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
+        self.binary = try c.decodeIfPresent(Bool.self, forKey: .binary) ?? false
+        self.truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        self.diff = try c.decodeIfPresent(String.self, forKey: .diff) ?? ""
+        self.hunks = try c.decodeIfPresent([String].self, forKey: .hunks) ?? []
+    }
+}
+
+public struct ProjectDiffFilesResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let projectId: String?
+    public let isRepo: Bool
+    public let branch: String
+    public let files: [DiffReviewFile]
+
+    public init(
+        ok: Bool = true,
+        projectId: String? = nil,
+        isRepo: Bool = true,
+        branch: String = "",
+        files: [DiffReviewFile] = []
+    ) {
+        self.ok = ok
+        self.projectId = projectId
+        self.isRepo = isRepo
+        self.branch = branch
+        self.files = files
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, projectId, isRepo, branch, files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.isRepo = try c.decodeIfPresent(Bool.self, forKey: .isRepo) ?? false
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? ""
+        self.files = try c.decodeIfPresent([DiffReviewFile].self, forKey: .files) ?? []
+    }
+}
+
+public struct DiffFileActionResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let path: String
+    public let action: DiffFileActionKind
+    public let files: [DiffReviewFile]
+
+    public init(ok: Bool = true, path: String, action: DiffFileActionKind, files: [DiffReviewFile]) {
+        self.ok = ok
+        self.path = path
+        self.action = action
+        self.files = files
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, path, action, files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        self.action = try c.decodeIfPresent(DiffFileActionKind.self, forKey: .action) ?? .stage
+        self.files = try c.decodeIfPresent([DiffReviewFile].self, forKey: .files) ?? []
+    }
+}
+
+public struct CheckpointRestoreResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let sessionId: String?
+    public let checkpointId: String?
+    public let restored: Bool
+    public let message: String?
+
+    public init(
+        ok: Bool = true,
+        sessionId: String? = nil,
+        checkpointId: String? = nil,
+        restored: Bool = true,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.checkpointId = checkpointId
+        self.restored = restored
+        self.message = message
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, sessionId, checkpointId, restored, message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.checkpointId = try c.decodeIfPresent(String.self, forKey: .checkpointId)
+        self.restored = try c.decodeIfPresent(Bool.self, forKey: .restored) ?? true
+        self.message = try c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+public enum VoiceEngineMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case native
+    case hexLocal = "hex-local"
+    case bluebox
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .native: "Native Apple Speech"
+        case .hexLocal: "Local Hex (Metal)"
+        case .bluebox: "Bluebox"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .native: "Native"
+        case .hexLocal: "Hex Metal"
+        case .bluebox: "Bluebox"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .native: "waveform"
+        case .hexLocal: "cpu"
+        case .bluebox: "server.rack"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = VoiceEngineMode(rawValue: raw) ?? .native
+    }
+}
+
+public struct VoiceCleanupRule: Codable, Sendable, Hashable, Identifiable {
+    public let find: String
+    public let replace: String
+    public let scope: String?
+
+    public var id: String { "\(scope ?? "*")|\(find)|\(replace)" }
+
+    public init(find: String, replace: String, scope: String? = nil) {
+        self.find = find
+        self.replace = replace
+        self.scope = scope
+    }
+}
+
+public struct VoiceConfigSnapshot: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let engine: VoiceEngineMode
+    public let model: String
+    public let vocabulary: [String]
+    public let cleanupRules: [VoiceCleanupRule]
+    public let hexAvailable: Bool
+    public let hexPath: String?
+    public let blueboxUrl: String?
+
+    public static let `default` = VoiceConfigSnapshot(
+        ok: true,
+        engine: .native,
+        model: "whisper-large-v3-turbo",
+        vocabulary: ["vibemux", "SwiftUI", "SwiftTerm", "TypeScript", "Xcode"],
+        cleanupRules: [],
+        hexAvailable: false,
+        hexPath: nil,
+        blueboxUrl: nil
+    )
+
+    public init(
+        ok: Bool = true,
+        engine: VoiceEngineMode = .native,
+        model: String = "whisper-large-v3-turbo",
+        vocabulary: [String] = [],
+        cleanupRules: [VoiceCleanupRule] = [],
+        hexAvailable: Bool = false,
+        hexPath: String? = nil,
+        blueboxUrl: String? = nil
+    ) {
+        self.ok = ok
+        self.engine = engine
+        self.model = model
+        self.vocabulary = vocabulary
+        self.cleanupRules = cleanupRules
+        self.hexAvailable = hexAvailable
+        self.hexPath = hexPath
+        self.blueboxUrl = blueboxUrl
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, engine, model, vocabulary, cleanupRules, hexAvailable, hexPath, blueboxUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.engine = try c.decodeIfPresent(VoiceEngineMode.self, forKey: .engine) ?? .native
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "whisper-large-v3-turbo"
+        self.vocabulary = try c.decodeIfPresent([String].self, forKey: .vocabulary) ?? []
+        self.cleanupRules = try c.decodeIfPresent([VoiceCleanupRule].self, forKey: .cleanupRules) ?? []
+        self.hexAvailable = try c.decodeIfPresent(Bool.self, forKey: .hexAvailable) ?? false
+        self.hexPath = try c.decodeIfPresent(String.self, forKey: .hexPath)
+        self.blueboxUrl = try c.decodeIfPresent(String.self, forKey: .blueboxUrl)
+    }
+
+    /// Applies custom cleanup rules (respecting optional scope) and coding vocabulary casing locally.
+    public func applyTextPipeline(to rawText: String, appOrProject: String = "") -> String {
+        var out = rawText
+        let scopeLower = appOrProject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        for rule in cleanupRules {
+            guard !rule.find.isEmpty else { continue }
+            let ruleScope = rule.scope?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if !ruleScope.isEmpty && scopeLower != ruleScope && !scopeLower.contains(ruleScope) {
+                continue
+            }
+            let escaped = NSRegularExpression.escapedPattern(for: rule.find)
+            if let regex = try? NSRegularExpression(pattern: escaped, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex ..< out.endIndex, in: out)
+                let escapedReplacement = NSRegularExpression.escapedTemplate(for: rule.replace)
+                out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: escapedReplacement)
+            }
+        }
+
+        for term in vocabulary {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let escaped = NSRegularExpression.escapedPattern(for: trimmed)
+            let pattern = "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex ..< out.endIndex, in: out)
+                let escapedReplacement = NSRegularExpression.escapedTemplate(for: trimmed)
+                out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: escapedReplacement)
+            }
+        }
+
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public struct VoiceHistoryEntry: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let text: String
+    public let rawText: String
+    public let engine: String
+    public let appOrProject: String
+    public let durationMs: Double
+    public let createdAt: Double
+
+    public init(
+        id: String,
+        text: String,
+        rawText: String,
+        engine: String = "native",
+        appOrProject: String = "",
+        durationMs: Double = 0,
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.text = text
+        self.rawText = rawText
+        self.engine = engine
+        self.appOrProject = appOrProject
+        self.durationMs = durationMs
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, rawText, engine, appOrProject, durationMs, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.rawText = try c.decodeIfPresent(String.self, forKey: .rawText) ?? self.text
+        self.engine = try c.decodeIfPresent(String.self, forKey: .engine) ?? "native"
+        self.appOrProject = try c.decodeIfPresent(String.self, forKey: .appOrProject) ?? ""
+        self.durationMs = try c.decodeIfPresent(Double.self, forKey: .durationMs) ?? 0
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+    }
+}
+
+public struct VoiceHistoryListResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let history: [VoiceHistoryEntry]
+
+    public init(ok: Bool = true, history: [VoiceHistoryEntry] = []) {
+        self.ok = ok
+        self.history = history
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, history
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.history = try c.decodeIfPresent([VoiceHistoryEntry].self, forKey: .history) ?? []
+    }
+}
+
+public struct VoiceHistoryRecordResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let entry: VoiceHistoryEntry
+
+    public init(ok: Bool = true, entry: VoiceHistoryEntry) {
+        self.ok = ok
+        self.entry = entry
+    }
+}
+
+public struct DaemonVoiceTranscribeResponse: Codable, Sendable, Hashable {
+    public let ok: Bool
+    public let text: String
+    public let rawText: String?
+    public let engine: String?
+    public let durationMs: Double?
+    public let isFinal: Bool
+
+    public init(
+        ok: Bool = true,
+        text: String,
+        rawText: String? = nil,
+        engine: String? = nil,
+        durationMs: Double? = nil,
+        isFinal: Bool = true
+    ) {
+        self.ok = ok
+        self.text = text
+        self.rawText = rawText
+        self.engine = engine
+        self.durationMs = durationMs
+        self.isFinal = isFinal
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, text, rawText, engine, durationMs, isFinal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.rawText = try c.decodeIfPresent(String.self, forKey: .rawText)
+        self.engine = try c.decodeIfPresent(String.self, forKey: .engine)
+        self.durationMs = try c.decodeIfPresent(Double.self, forKey: .durationMs)
+        self.isFinal = try c.decodeIfPresent(Bool.self, forKey: .isFinal) ?? true
+    }
+}

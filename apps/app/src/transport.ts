@@ -1,5 +1,19 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import {
+  fetchAgentStatusesHttp,
+  fetchPendingApprovalsHttp,
+  fetchProjectDiffFilesHttp,
+  fetchVoiceConfigHttp,
+  fetchVoiceHistoryHttp,
+  peekSessionHttp,
+  putSessionHttp,
+  recordVoiceHistoryHttp,
+  respondSessionApprovalHttp,
+  restoreSessionCheckpointHttp,
+  runProjectDiffFileActionHttp,
+  updateVoiceConfigHttp,
+} from "./v2Transport.ts";
+import {
   fetchGitShipStatusHttp,
   fetchProjectScriptsHttp,
   fetchSessionTurnsHttp,
@@ -521,11 +535,15 @@ async function transcribeVoiceHttp(
   auth: HttpAuthContext,
   audioWav: Uint8Array,
   mimeType = "audio/wav",
+  engine?: "native" | "hex-local" | "bluebox",
 ): Promise<VoiceTranscribeOutcome> {
   try {
     const wavCopy = new Uint8Array(audioWav.byteLength);
     wavCopy.set(audioWav);
-    const response = await fetch("/api/voice/transcribe", {
+    const url = engine
+      ? `/api/voice/transcribe?engine=${encodeURIComponent(engine)}`
+      : "/api/voice/transcribe";
+    const response = await fetch(url, {
       method: "POST",
       headers: auth.buildHeaders({
         "content-type": mimeType,
@@ -1455,7 +1473,8 @@ export function createHttpTransport(): ControlPlaneTransport {
     redeemPairing: (code) => redeemPairingHttp(code),
     fetchVoiceHealth: () => fetchVoiceHealthHttp(auth),
     speakVoice: (request) => speakVoiceHttp(auth, request),
-    transcribeVoice: (audioWav, mimeType) => transcribeVoiceHttp(auth, audioWav, mimeType),
+    transcribeVoice: (audioWav, mimeType, engine) =>
+      transcribeVoiceHttp(auth, audioWav, mimeType, engine),
     fetchDiscoveredChats: (options) => fetchDiscoveredChatsHttp(auth, options),
     fetchDiscoveredChatDetail: (source, id, maxMessages) =>
       fetchDiscoveredChatDetailHttp(auth, source, id, maxMessages),
@@ -1489,6 +1508,21 @@ export function createHttpTransport(): ControlPlaneTransport {
     uploadAttachment: (sessionId, request) => uploadAttachmentHttp(auth, sessionId, request),
     sendRawInput: (sessionId, text) => sendRawInputHttp(auth, sessionId, text),
     resizeSession: (sessionId, cols, rows) => resizeSessionHttp(auth, sessionId, cols, rows),
+    fetchAgentStatuses: () => fetchAgentStatusesHttp(auth),
+    putSession: (sessionId, request) => putSessionHttp(auth, sessionId, request),
+    peekSession: (sessionId, maxChars) => peekSessionHttp(auth, sessionId, maxChars),
+    fetchPendingApprovals: (sessionId) => fetchPendingApprovalsHttp(auth, sessionId),
+    respondSessionApproval: (sessionId, request) =>
+      respondSessionApprovalHttp(auth, sessionId, request),
+    fetchProjectDiffFiles: (projectId) => fetchProjectDiffFilesHttp(auth, projectId),
+    runProjectDiffFileAction: (projectId, path, action) =>
+      runProjectDiffFileActionHttp(auth, projectId, path, action),
+    restoreSessionCheckpoint: (sessionId, checkpointId, request) =>
+      restoreSessionCheckpointHttp(auth, sessionId, checkpointId, request),
+    fetchVoiceConfig: () => fetchVoiceConfigHttp(auth),
+    updateVoiceConfig: (patch) => updateVoiceConfigHttp(auth, patch),
+    fetchVoiceHistory: (query, limit) => fetchVoiceHistoryHttp(auth, query, limit),
+    recordVoiceHistory: (input) => recordVoiceHistoryHttp(auth, input),
     subscribeEvents(
       onEvent: (event?: ControlPlaneSseEvent) => void,
       onError?: (status?: number) => void,
@@ -1503,6 +1537,14 @@ export function createHttpTransport(): ControlPlaneTransport {
           }
           if (event === "coordinator.update") {
             onEvent("coordinator.update");
+            return;
+          }
+          if (event === "agent.status") {
+            onEvent("agent.status");
+            return;
+          }
+          if (event === "approvals.updated") {
+            onEvent("approvals.updated");
             return;
           }
           if (

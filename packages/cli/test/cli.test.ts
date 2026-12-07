@@ -74,13 +74,22 @@ describe("project CLI", () => {
     expect(helpPayload.data.commands.slice(0, 3)).toEqual([
       {
         name: "status",
-        summary: "Inspect workspace packages, specs, and generated outputs",
-        usage: "pnpm cli status [--package <name|path>] [--json]",
+        summary: "Inspect workspace packages, specs, generated outputs, or live agent statuses",
+        usage: "pnpm cli status [--agents] [--package <name|path>] [--url <url>] [--json]",
         flags: {
+          agents: {
+            kind: "boolean",
+            short: "a",
+            description: "Query live daemon agent statuses (sorted with blocked first)",
+          },
           package: {
             kind: "string",
             short: "p",
             description: "Filter to one workspace package by name or relative path",
+          },
+          url: {
+            kind: "string",
+            description: "Explicit daemon base URL (used with --agents)",
           },
         },
       },
@@ -142,6 +151,7 @@ describe("project CLI", () => {
       "diff",
       "rollback",
       "wait",
+      "put",
       "ask",
       "search",
       "account",
@@ -168,13 +178,22 @@ describe("project CLI", () => {
       command: "help",
       data: {
         name: "status",
-        summary: "Inspect workspace packages, specs, and generated outputs",
-        usage: "pnpm cli status [--package <name|path>] [--json]",
+        summary: "Inspect workspace packages, specs, generated outputs, or live agent statuses",
+        usage: "pnpm cli status [--agents] [--package <name|path>] [--url <url>] [--json]",
         flags: {
+          agents: {
+            kind: "boolean",
+            short: "a",
+            description: "Query live daemon agent statuses (sorted with blocked first)",
+          },
           package: {
             kind: "string",
             short: "p",
             description: "Filter to one workspace package by name or relative path",
+          },
+          url: {
+            kind: "string",
+            description: "Explicit daemon base URL (used with --agents)",
           },
         },
       },

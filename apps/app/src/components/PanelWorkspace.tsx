@@ -17,6 +17,7 @@ import {
   type QueuedPromptRecord,
   type SendMode,
   type SessionCheckpointRecord,
+  type SessionPeekResponse,
   type SessionRecord,
   type StructuredItem,
   type StructuredTurn,
@@ -26,11 +27,14 @@ import {
   normalizeOscState,
   resolveActiveSession,
 } from "../types.ts";
+import { AgentPeekDrawer } from "./AgentPeekDrawer.tsx";
 import { DeferredInteractiveTerminalPane } from "./DeferredInteractiveTerminalPane.tsx";
 import { DiffCheckpointsDrawer } from "./DiffCheckpointsDrawer.tsx";
+import { InlineApprovalCard } from "./InlineApprovalCard.tsx";
 import { ProjectScriptsMenu } from "./ProjectScriptsMenu.tsx";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
+  AgentsStatusRail,
   HarnessTag,
   OfflinePanelState,
   OscStatusBadge,
@@ -624,6 +628,20 @@ function PrimaryWorkspacePane({
 
       <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6 sm:pb-5">
         <div className="mx-auto w-full max-w-3xl">
+          {state.pendingApprovals
+            .filter((approval) => approval.sessionId === activeSession.id)
+            .map((approval) => (
+              <div key={approval.id} className="mb-2">
+                <InlineApprovalCard
+                  approval={approval}
+                  busy={state.busyAction === `approval:${activeSession.id}:${approval.id}`}
+                  onRespond={(req) => {
+                    void store.respondPendingApproval(activeSession.id, req);
+                  }}
+                />
+              </div>
+            ))}
+
           <PromptQueueStrip
             sessionId={activeSession.id}
             queuedPrompts={queuedPrompts}
@@ -681,7 +699,11 @@ function PrimaryWorkspacePane({
   );
 }
 
-function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneStore) {
+function useWorkspaceDiffHandlers(
+  activeSessionId: string,
+  activeProjectId: string,
+  store: ControlPlaneStore,
+) {
   const onRefresh = useCallback(
     (fromTurn?: number, toTurn?: number, scope?: GitDiffScope) => {
       if (!activeSessionId) return;
@@ -690,9 +712,10 @@ function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneSt
         ...(fromTurn !== undefined ? { fromTurn } : {}),
         ...(toTurn !== undefined ? { toTurn } : {}),
       });
+      if (activeProjectId) void store.loadProjectDiffFiles(activeProjectId);
       void store.loadGitShipStatus(activeSessionId);
     },
-    [activeSessionId, store],
+    [activeProjectId, activeSessionId, store],
   );
 
   const onRollback = useCallback(
@@ -701,6 +724,24 @@ function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneSt
       void store.rollbackSession(activeSessionId, turn, rollbackConversation);
     },
     [activeSessionId, store],
+  );
+
+  const onRestoreCheckpoint = useCallback(
+    (checkpointId: string, rollbackConversation?: boolean) => {
+      if (!activeSessionId) return;
+      void store.restoreSessionCheckpoint(activeSessionId, checkpointId, {
+        ...(rollbackConversation !== undefined ? { rollbackConversation } : {}),
+      });
+    },
+    [activeSessionId, store],
+  );
+
+  const onRunFileAction = useCallback(
+    (path: string, action: "stage" | "unstage" | "revert") => {
+      if (!activeProjectId) return;
+      void store.runProjectDiffFileAction(activeProjectId, path, action);
+    },
+    [activeProjectId, store],
   );
 
   const onSendReviewPrompt = useCallback(
@@ -728,7 +769,15 @@ function useWorkspaceDiffHandlers(activeSessionId: string, store: ControlPlaneSt
     [activeSessionId, store],
   );
 
-  return { onRefresh, onRollback, onSendReviewPrompt, onGenerateGitMessage, onRunGitShip };
+  return {
+    onRefresh,
+    onRollback,
+    onRestoreCheckpoint,
+    onRunFileAction,
+    onSendReviewPrompt,
+    onGenerateGitMessage,
+    onRunGitShip,
+  };
 }
 
 function WorkspaceDiffInspector({
@@ -744,6 +793,7 @@ function WorkspaceDiffInspector({
 }) {
   const checkpoints = state.checkpointsBySession[activeSession.id] ?? EMPTY_CHECKPOINTS;
   const sessionDiff = state.diffBySession[activeSession.id] ?? null;
+  const projectDiffFiles = state.projectDiffFilesByProject[activeSession.projectId]?.files;
   const diffScope = state.diffScopeBySession[activeSession.id] ?? sessionDiff?.scope ?? "unstaged";
   const gitShipStatus = state.gitShipStatusBySession[activeSession.id] ?? null;
   const gitShipLoading = state.gitShipLoadingBySession[activeSession.id] === true;
@@ -754,11 +804,13 @@ function WorkspaceDiffInspector({
     <DiffCheckpointsDrawer
       key={activeSession.id}
       sessionId={activeSession.id}
+      projectId={activeSession.projectId}
       checkpoints={checkpoints}
       diff={sessionDiff}
+      {...(projectDiffFiles ? { projectDiffFiles } : {})}
       diffScope={diffScope}
       isStructuredSession={activeSession.runnerMode === "structured"}
-      loading={state.diffLoading}
+      loading={state.diffLoading || state.projectDiffFilesLoading}
       busyAction={state.busyAction}
       rollbackError={state.rollbackError}
       gitShipStatus={gitShipStatus}
@@ -768,6 +820,8 @@ function WorkspaceDiffInspector({
       gitShipError={gitShipError}
       onRefresh={diffHandlers.onRefresh}
       onRollback={diffHandlers.onRollback}
+      onRestoreCheckpoint={diffHandlers.onRestoreCheckpoint}
+      onRunFileAction={diffHandlers.onRunFileAction}
       onSendReviewPrompt={diffHandlers.onSendReviewPrompt}
       onGenerateGitMessage={diffHandlers.onGenerateGitMessage}
       onRunGitShip={diffHandlers.onRunGitShip}
@@ -799,6 +853,84 @@ function WorkspaceOscBanner({
   );
 }
 
+function useWorkspacePeek(store: ControlPlaneStore) {
+  const [peekSessionId, setPeekSessionId] = useState<string | null>(null);
+  const [peekData, setPeekData] = useState<SessionPeekResponse | null>(null);
+  const [peekLoading, setPeekLoading] = useState(false);
+
+  const loadPeek = useCallback(
+    (targetId: string) => {
+      setPeekLoading(true);
+      void store.peekSession(targetId).then((res) => {
+        setPeekData(res);
+        setPeekLoading(false);
+      });
+    },
+    [store],
+  );
+
+  const openPeek = useCallback(
+    (targetId: string) => {
+      setPeekSessionId(targetId);
+      setPeekData(null);
+      loadPeek(targetId);
+    },
+    [loadPeek],
+  );
+
+  const closePeek = useCallback(() => {
+    setPeekSessionId(null);
+    setPeekData(null);
+    setPeekLoading(false);
+  }, []);
+
+  return { peekSessionId, peekData, peekLoading, openPeek, loadPeek, closePeek };
+}
+
+function useWorkspaceFindShortcut(
+  setViewMode: (updater: (current: TerminalViewMode) => TerminalViewMode) => void,
+  setSearchOpen: (open: boolean) => void,
+) {
+  return useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node || typeof window === "undefined") return;
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+          event.preventDefault();
+          setViewMode((current) => (current === "terminal" ? "clean" : current));
+          setSearchOpen(true);
+        }
+      };
+      window.addEventListener("keydown", handleKeyDown);
+      return () => {
+        window.removeEventListener("keydown", handleKeyDown);
+      };
+    },
+    [setSearchOpen, setViewMode],
+  );
+}
+
+function WorkspaceEmptyProjectState({ onOpenAddProject }: { readonly onOpenAddProject: () => void }) {
+  return (
+    <div className="flex flex-1 items-center justify-center p-6">
+      <EmptyState
+        title="Select or create a project to open its root session"
+        className="rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md"
+      >
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          className="min-h-11 rounded-full px-4 sm:min-h-8"
+          onClick={onOpenAddProject}
+        >
+          New Project
+        </Button>
+      </EmptyState>
+    </div>
+  );
+}
+
 export function PanelWorkspace({
   appState,
   state,
@@ -812,44 +944,41 @@ export function PanelWorkspace({
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [viewMode, setViewMode] = useState<TerminalViewMode>("clean");
   const [searchOpen, setSearchOpen] = useState(false);
-
-  const findShortcutRef = useCallback((node: HTMLDivElement | null) => {
-    if (!node || typeof window === "undefined") return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
-        event.preventDefault();
-        setViewMode((current) => (current === "terminal" ? "clean" : current));
-        setSearchOpen(true);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, []);
+  const peek = useWorkspacePeek(store);
+  const findShortcutRef = useWorkspaceFindShortcut(setViewMode, setSearchOpen);
 
   const activeSession = state.snapshot.connected
     ? resolveActiveSession(state.snapshot, state.selectedSessionId, selectedProjectId)
     : undefined;
   const activeSessionId = activeSession?.id ?? "";
+  const activeProjectId = activeSession?.projectId ?? "";
 
   const handleCloseSearch = useCallback(() => {
     setSearchOpen(false);
   }, []);
 
-  const diffHandlers = useWorkspaceDiffHandlers(activeSessionId, store);
+  const diffHandlers = useWorkspaceDiffHandlers(activeSessionId, activeProjectId, store);
+
+  const handleToggleDiff = useCallback(() => {
+    const nextOpen = !showDiff;
+    onToggleDiff();
+    if (nextOpen && activeProjectId) {
+      void store.loadProjectDiffFiles(activeProjectId);
+    }
+  }, [activeProjectId, onToggleDiff, showDiff, store]);
 
   const handleOpenFileDiff = useCallback(
     (checkpointTurn?: number) => {
       if (!activeSessionId) return;
       if (!showDiff) onToggleDiff();
+      if (activeProjectId) void store.loadProjectDiffFiles(activeProjectId);
       void store.loadSessionDiff(activeSessionId, {
         scope: checkpointTurn !== undefined ? "turn" : "unstaged",
         ...(checkpointTurn !== undefined ? { toTurn: checkpointTurn } : {}),
       });
       void store.loadGitShipStatus(activeSessionId);
     },
-    [activeSessionId, onToggleDiff, showDiff, store],
+    [activeProjectId, activeSessionId, onToggleDiff, showDiff, store],
   );
 
   if (!state.snapshot.connected) {
@@ -868,24 +997,7 @@ export function PanelWorkspace({
   const snapshot = state.snapshot;
 
   if (!activeSession) {
-    return (
-      <div className="flex flex-1 items-center justify-center p-6">
-        <EmptyState
-          title="Select or create a project to open its root session"
-          className="rounded-xl border border-foreground/10 bg-card/60 shadow-sm backdrop-blur-md"
-        >
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            className="min-h-11 rounded-full px-4 sm:min-h-8"
-            onClick={onOpenAddProject}
-          >
-            New Project
-          </Button>
-        </EmptyState>
-      </div>
-    );
+    return <WorkspaceEmptyProjectState onOpenAddProject={onOpenAddProject} />;
   }
 
   const activeProject = snapshot.projects.find((p) => p.id === activeSession.projectId);
@@ -936,7 +1048,7 @@ export function PanelWorkspace({
           else store.openSplit();
         }}
         onTogglePreview={() => store.togglePreview(activeSession.id)}
-        onToggleDiff={onToggleDiff}
+        onToggleDiff={handleToggleDiff}
         onLoadProjectScripts={() => {
           void store.loadProjectScripts(activeSession.projectId);
         }}
@@ -960,6 +1072,12 @@ export function PanelWorkspace({
             `Archived session ${activeSession.id}`,
           );
         }}
+      />
+
+      <AgentsStatusRail
+        agents={state.agentStatuses}
+        activeSessionId={activeSession.id}
+        onPeekAgent={peek.openPeek}
       />
 
       <WorkspaceOscBanner oscMessage={activeSession.oscMessage} oscState={oscState} />
@@ -1028,29 +1146,47 @@ export function PanelWorkspace({
         ) : null}
       </div>
 
+      <AgentPeekDrawer
+        sessionId={peek.peekSessionId}
+        initialStatus={
+          peek.peekSessionId
+            ? (state.agentStatuses.find((a) => a.sessionId === peek.peekSessionId) ?? null)
+            : null
+        }
+        peekData={peek.peekData}
+        loading={peek.peekLoading}
+        busyAction={state.busyAction}
+        onRefreshPeek={peek.loadPeek}
+        onPutPrompt={async (targetId, text) => (await store.putSessionPrompt(targetId, text, true)).ok}
+        onRespondApproval={async (targetId, req) => (await store.respondPendingApproval(targetId, req)).ok}
+        onFocusInMain={(targetId) => store.selectSession(targetId)}
+        onClose={peek.closePeek}
+      />
+
       <SpawnSubAgentDialog
         open={spawnOpen}
         onOpenChange={setSpawnOpen}
         snapshot={snapshot}
         busy={state.busyAction === `spawn:${activeSession.projectId}`}
         loadModelConnections={store.loadModelConnections}
-        onSubmit={async (harness, mode, accountId, worktreePath, modelConnectionId) => {
-          const res = await store.runAction(
-            `spawn:${activeSession.projectId}`,
-            "/api/sessions",
-            {
-              projectId: activeSession.projectId,
-              parentId: activeSession.rootId || activeSession.id,
-              harness,
-              permissionMode: mode,
-              ...(accountId ? { accountId } : {}),
-              ...(modelConnectionId ? { modelConnectionId } : {}),
-              ...(worktreePath ? { worktreePath } : {}),
-            },
-            `Spawned ${harness} sub-agent (${mode})`,
-          );
-          return res.ok;
-        }}
+        onSubmit={async (harness, mode, accountId, worktreePath, modelConnectionId) =>
+          (
+            await store.runAction(
+              `spawn:${activeSession.projectId}`,
+              "/api/sessions",
+              {
+                projectId: activeSession.projectId,
+                parentId: activeSession.rootId || activeSession.id,
+                harness,
+                permissionMode: mode,
+                ...(accountId ? { accountId } : {}),
+                ...(modelConnectionId ? { modelConnectionId } : {}),
+                ...(worktreePath ? { worktreePath } : {}),
+              },
+              `Spawned ${harness} sub-agent (${mode})`,
+            )
+          ).ok
+        }
       />
     </div>
   );

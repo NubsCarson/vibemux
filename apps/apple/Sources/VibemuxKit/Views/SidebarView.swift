@@ -26,6 +26,7 @@ public struct SidebarView: View {
     @State private var showWorktreesPopover = false
     @State private var showMeshPopover = false
     @State private var showAllRecentChats = false
+    @State private var showToolsGroup = false
     @State private var pendingRemovalProject: ProjectRecord?
 
     public init(
@@ -74,7 +75,12 @@ public struct SidebarView: View {
     public var body: some View {
         VStack(spacing: 0) {
             List(selection: selectionBinding) {
-                // Section 0: Vibe Coordinator (⌘0) + Automations
+                // Section -1: Needs Attention / Blocked Agents (pinned at very top whenever any agent is blocked)
+                if store.blockedAgentCount > 0 {
+                    needsAttentionSection
+                }
+
+                // Section 0: Vibe Coordinator (⌘0)
                 Section {
                     coordinatorSidebarRow
                         .tag(SidebarItem.coordinator)
@@ -106,10 +112,6 @@ public struct SidebarView: View {
                                 }
                             }
                         }
-
-                    automationsSidebarRow
-                        .tag(SidebarItem.automations)
-                        .listRowSeparator(.hidden)
                 }
 
                 // Section 1: Real Local Recent Chats (Antigravity, Claude Code, Codex)
@@ -144,6 +146,9 @@ public struct SidebarView: View {
                         }
                     }
                 }
+
+                // Section 3: Collapsible Workspace Tools (Automations, Mesh, Quotas, Window Glass)
+                toolsDisclosureSection
 
                 let archivedCount = store.sessions.filter(\.archived).count
                 if archivedCount > 0 {
@@ -198,6 +203,255 @@ public struct SidebarView: View {
 
     private func usesActiveSelectionInk(for item: SidebarItem) -> Bool {
         isRowSelected(item) && controlActiveState != .inactive
+    }
+
+    // MARK: - Needs Attention / Blocked Agents Section
+
+    private var needsAttentionSection: some View {
+        let blockedList: [AgentStatusSnapshot] = {
+            var seen = Set<String>()
+            var result: [AgentStatusSnapshot] = []
+            for item in store.blockedAgentStatuses {
+                if seen.insert(item.sessionId).inserted {
+                    result.append(item)
+                }
+            }
+            for approval in store.agentPendingApprovals where seen.insert(approval.sessionId).inserted {
+                result.append(
+                    AgentStatusSnapshot(
+                        sessionId: approval.sessionId,
+                        projectId: approval.projectId,
+                        state: .blocked,
+                        kind: approval.kind,
+                        title: approval.title,
+                        msg: approval.message,
+                        updatedAt: approval.createdAt
+                    )
+                )
+            }
+            for sess in store.orderedVisibleSessions where !sess.archived {
+                if (store.effectiveStatus(for: sess) == .blocked || store.effectiveOscState(for: sess) == .blocked),
+                   seen.insert(sess.id).inserted
+                {
+                    result.append(
+                        AgentStatusSnapshot(
+                            sessionId: sess.id,
+                            projectId: sess.projectId,
+                            state: .blocked,
+                            kind: .permission,
+                            title: store.displayTitle(for: sess),
+                            msg: store.effectiveOscMessage(for: sess),
+                            updatedAt: sess.updatedAt
+                        )
+                    )
+                }
+            }
+            return result
+        }()
+
+        return Section {
+            ForEach(blockedList) { item in
+                blockedAgentRow(item)
+                    .tag(SidebarItem.session(item.sessionId))
+                    .listRowSeparator(.hidden)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(VibemuxTheme.amber)
+                    .frame(width: 6, height: 6)
+                Text("Needs Attention")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.amber)
+                Spacer()
+                Text("\(store.blockedAgentCount)")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(VibemuxTheme.amber)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+            }
+        }
+    }
+
+    private func blockedAgentRow(_ item: AgentStatusSnapshot) -> some View {
+        let highlightInk = usesActiveSelectionInk(for: .session(item.sessionId))
+        let session = store.sessions.first(where: { $0.id == item.sessionId })
+        let title: String = {
+            if let session {
+                return store.displayTitle(for: session)
+            }
+            return item.title.isEmpty ? item.sessionId : item.title
+        }()
+        let badgeKind = item.kind ?? store.agentPendingApprovals(for: item.sessionId).first?.kind ?? .permission
+        let tint: Color = item.state == .error ? VibemuxTheme.rose : VibemuxTheme.amber
+
+        return HStack(spacing: 7) {
+            Image(systemName: badgeKind.sfSymbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(highlightInk ? Color.white : tint)
+                .frame(width: 15)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(highlightInk ? Color.white : VibemuxTheme.primaryInk(for: colorScheme))
+                        .lineLimit(1)
+
+                    Text(badgeKind.displayName.lowercased())
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(highlightInk ? Color.white : tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (highlightInk ? Color.white.opacity(0.22) : tint.opacity(0.16)),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                }
+
+                if !item.msg.isEmpty {
+                    Text(item.msg)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(highlightInk ? Color.white.opacity(0.82) : VibemuxTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.activeSheet = .agentPeek(sessionId: item.sessionId)
+            } label: {
+                Text("Peek")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(highlightInk ? Color.white : tint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        (highlightInk ? Color.white.opacity(0.22) : tint.opacity(0.14)),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Quick Peek & Approve")
+        }
+        .padding(.vertical, 2.5)
+    }
+
+    // MARK: - Collapsible Tools Section
+
+    private var toolsDisclosureSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $showToolsGroup) {
+                automationsSidebarRow
+                    .tag(SidebarItem.automations)
+                    .listRowSeparator(.hidden)
+
+                toolActionRow(
+                    title: "Mesh & Approvals",
+                    systemImage: "network",
+                    badge: store.totalAttentionApprovalsCount > 0 ? "\(store.totalAttentionApprovalsCount)" : nil
+                ) {
+                    store.activeSheet = .mesh
+                }
+
+                toolActionRow(
+                    title: "Quotas & Failover",
+                    systemImage: "gauge.with.dots.needle.67percent",
+                    badge: store.activeAccount.map { "\($0.fiveHourPercent)%" }
+                ) {
+                    store.activeSheet = .quotas
+                }
+
+                toolActionRow(
+                    title: "Window Glass",
+                    systemImage: "macwindow.on.rectangle",
+                    badge: nil
+                ) {
+                    store.activeSheet = .windowGlass
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    Text("Tools")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                }
+            }
+        }
+    }
+
+    private func toolActionRow(
+        title: String,
+        systemImage: String,
+        badge: String?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 15)
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let badge {
+                    VibemuxGlassBadge(badge)
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowSeparator(.hidden)
+    }
+
+    // MARK: - Live Agent Status Indicator
+
+    @ViewBuilder
+    private func liveStatusIndicator(for session: SessionRecord, highlightInk: Bool) -> some View {
+        let liveState = store.agentStatus(for: session.id)?.state
+        let displayStatus = store.effectiveStatus(for: session)
+        let effectiveRunState: AgentRunState = {
+            if let liveState { return liveState }
+            switch displayStatus {
+            case .blocked: return .blocked
+            case .working: return .working
+            case .done: return .done
+            case .idle, .archived: return .idle
+            }
+        }()
+
+        switch effectiveRunState {
+        case .blocked:
+            Circle()
+                .fill(highlightInk ? Color.white : VibemuxTheme.amber)
+                .frame(width: 6, height: 6)
+        case .error:
+            Circle()
+                .fill(highlightInk ? Color.white : VibemuxTheme.rose)
+                .frame(width: 6, height: 6)
+        case .working:
+            Circle()
+                .fill(highlightInk ? Color.white : VibemuxTheme.emerald)
+                .frame(width: 6, height: 6)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(highlightInk ? Color.white.opacity(0.9) : VibemuxTheme.emerald)
+        case .idle:
+            Circle()
+                .fill(highlightInk ? Color.white.opacity(0.45) : VibemuxTheme.slate.opacity(0.45))
+                .frame(width: 5, height: 5)
+        }
     }
 
     // MARK: - Vibe Coordinator Sidebar Row (⌘0)
@@ -577,9 +831,7 @@ public struct SidebarView: View {
                 VibemuxGlassBadge("\(root.queuedPrompts.count)")
             }
 
-            if status == .working || status == .blocked {
-                StatusDotView(status: status, size: 5.5)
-            }
+            liveStatusIndicator(for: root, highlightInk: highlightInk)
 
             if !branch.isEmpty {
                 Text(branch)
@@ -594,7 +846,6 @@ public struct SidebarView: View {
 
     private func childSessionRow(_ session: SessionRecord, siblings: [SessionRecord]) -> some View {
         let highlightInk = usesActiveSelectionInk(for: .session(session.id))
-        let status = store.effectiveStatus(for: session)
         let label = Self.childDisplayLabel(for: session, siblings: siblings)
         let branchSummary = session.branch.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -603,7 +854,7 @@ public struct SidebarView: View {
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(highlightInk ? Color.white.opacity(0.72) : VibemuxTheme.tertiaryInk(for: colorScheme))
 
-            StatusDotView(status: status, size: 5)
+            liveStatusIndicator(for: session, highlightInk: highlightInk)
 
             Text(label)
                 .font(.system(size: 11.5, design: .monospaced))

@@ -1,4 +1,5 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
+import { Effect } from "effect"
 import { VIBEMUX_VERSION, scrubSecrets } from "@vibemux/core"
 import { DaemonError, type VibemuxDaemon } from "./daemon.vibe"
 import { parseRateLimitWindow } from "./types.vibe"
@@ -197,6 +198,45 @@ export const VIBEMUX_MCP_TOOLS: readonly McpToolDefinition[] = [
         sessionId: { type: "string" },
         turn: { type: "number" },
       },
+    },
+  },
+  {
+    name: "vibemux_wait",
+    description: "Wait race-free for a session to finish its turn, emit matching output, finish child sessions, or receive a message.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        afterTurn: { type: "number" },
+        output: { type: "string" },
+        children: { type: "boolean" },
+        timeoutMs: { type: "number" },
+        waiterSessionId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "vibemux_put",
+    description: "Send a prompt or message to an agent session and wake any active waiter cleanly.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId", "prompt"],
+      properties: {
+        sessionId: { type: "string" },
+        prompt: { type: "string" },
+        text: { type: "string" },
+        submit: { type: "boolean" },
+        from: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "vibemux_agent_status",
+    description: "List live OSC 7501 and heuristic agent statuses across all sessions, sorted with blocked agents first.",
+    inputSchema: {
+      type: "object",
+      properties: {},
     },
   },
 ]
@@ -420,6 +460,49 @@ effect function executeMcpToolEffect(
       throw new DaemonError({ status: 400, code: "INVALID_TURN", message: "Checkpoint turn number is required" })
     }
     return try daemon.rollbackSessionEffect(sessionId, turn)
+  }
+  if (name === "vibemux_agent_status") {
+    return daemon.getAgentStatuses()
+  }
+  if (name === "vibemux_wait") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const afterTurn = readNum(args, "afterTurn")
+    const output = readStr(args, "output")
+    const children = readBool(args, "children")
+    const timeoutMs = readNum(args, "timeoutMs")
+    const waiterSessionId = readStr(args, "waiterSessionId")
+    return try Effect.tryPromise({
+      try: () =>
+        daemon.waitSession(sessionId, {
+          ...(afterTurn !== undefined ? { afterTurn } : {}),
+          ...(output !== undefined ? { output } : {}),
+          ...(children !== undefined ? { children } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(waiterSessionId !== undefined ? { waiterSessionId } : {}),
+        }),
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "WAIT_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
+  }
+  if (name === "vibemux_put") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const text = readStr(args, "prompt") ?? readStr(args, "text") ?? ""
+    const submit = readBool(args, "submit")
+    const from = readStr(args, "from")
+    return try Effect.tryPromise({
+      try: () =>
+        daemon.putSession(sessionId, {
+          text,
+          ...(submit !== undefined ? { submit } : {}),
+          ...(from !== undefined ? { from } : {}),
+        }),
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "PUT_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
   }
   throw new DaemonError({ status: 404, code: "UNKNOWN_TOOL", message: `Unknown MCP tool: ${name}` })
 }

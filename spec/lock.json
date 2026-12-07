@@ -77,6 +77,93 @@
         "098c2348e1b4"
       ]
     },
+    "spec/core/agentStatus.md": {
+      "@document": [
+        "8af3fece699a"
+      ],
+      "## Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection": [
+        "18192c96707c"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Agent status state tracks run lifecycle, monotonic turns, pending approvals, wait evaluation, peek, and voice dictation": [
+        "bf5207ec830f",
+        "337b6d0f82dc"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Reporting OSC 7501 status enforces blocked-kind coupling and bumps turn strictly when leaving working": [
+        "6dad47f49baa",
+        "5fb346d025a7",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Sending a prompt put moves a live non-blocked session into working": [
+        "355a5bba6da4",
+        "4413af26e744",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Only the session owner can resolve pending human approval gates": [
+        "58f846ee9c12",
+        "681515572806",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Evaluating wait checks whether the current turn already ended or children are idle": [
+        "187c00d88a58",
+        "223a708a2d85",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Owner peek toggle and bounded child-busy tracking": [
+        "46dc722edad4",
+        "5e87ea369564",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Owner-only voice engine selection and bounded dictation history": [
+        "c03c2501a11d",
+        "50bf9d68c395",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Sending a prompt exposes POST /api/sessions/:id/put to session owners": [
+        "e3b0c44298fc",
+        "ebe1af03fd66",
+        "d6675c7411dd"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Evaluating a wait exposes POST /api/sessions/:id/wait to peer agents": [
+        "e3b0c44298fc",
+        "4ff88c8c89e9",
+        "d6675c7411dd"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Responding to an approval exposes POST /api/sessions/:id/approvals/respond strictly to session owners": [
+        "e3b0c44298fc",
+        "096ba1e58cd4",
+        "d6675c7411dd"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Toggling peek exposes POST /api/sessions/:id/peek strictly to session owners": [
+        "e3b0c44298fc",
+        "2608778dff17",
+        "d6675c7411dd"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Selecting a voice engine exposes PATCH /api/voice/engine strictly to session owners": [
+        "e3b0c44298fc",
+        "65ac17c767e2",
+        "d6675c7411dd"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Blocked state couples strictly with kind and approval ID, counts stay bounded, and local Hex requires availability": [
+        "e3b0c44298fc",
+        "f46bb9175454",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Turns are monotonic and bump by one strictly when leaving working, and only approval responses resolve gates": [
+        "e3b0c44298fc",
+        "9ff81bc810c7",
+        "6fff9f3510bb"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Universal laws hold for checked approval responses, voice selections, and non-owner refusal": [
+        "e3b0c44298fc",
+        "74059745f7a2",
+        "c971dd825593"
+      ],
+      "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection / Approval flows, monotonic turns, Hex voice selection, peek toggle, and done-wait evaluation are all reachable": [
+        "e3b0c44298fc",
+        "a3cacaa3ed28",
+        "6fff9f3510bb"
+      ]
+    },
     "spec/core/bridge.md": {
       "@document": [
         "f9535966272b"
@@ -173,7 +260,7 @@
     },
     "spec/core/index.md": {
       "@document": [
-        "f2a89ddadd24"
+        "f64cf2e585ac"
       ]
     },
     "spec/core/quota.md": {

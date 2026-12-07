@@ -14,9 +14,23 @@ import {
   applyStructuredStreamEventToState,
   createStructuredStoreSlice,
 } from "./structuredStoreSlice.ts";
+import { createV2StoreSlice } from "./v2StoreSlice.ts";
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
+  type ApprovalRespondRequest,
+  type CheckpointRestoreRequest,
+  type DiffFileAction,
+  type DiffFileActionOutcome,
+  type PendingApprovalRecord,
+  type ProjectDiffFilesResponse,
+  type SessionPeekResponse,
+  type SessionStatusSnapshot,
+  type VoiceEngineConfigPatch,
+  type VoiceEngineConfigResponse,
+  type VoiceEngineMode,
+  type VoiceHistoryEntry,
+  type VoiceHistoryRecordOutcome,
   type AntigravityConversationOutcome,
   type AntigravityCreateRequest,
   type AntigravityUpdateRequest,
@@ -283,6 +297,14 @@ export interface ControlPlaneState {
   readonly gitShipErrorBySession: Readonly<Record<string, string | null>>;
   readonly projectScriptsByProject: Readonly<Record<string, readonly ProjectScript[]>>;
   readonly projectScriptsLoadingByProject: Readonly<Record<string, boolean>>;
+  readonly agentStatuses: readonly SessionStatusSnapshot[];
+  readonly pendingApprovals: readonly PendingApprovalRecord[];
+  readonly projectDiffFilesByProject: Readonly<Record<string, ProjectDiffFilesResponse>>;
+  readonly projectDiffFilesLoading: boolean;
+  readonly voiceEngineConfig: VoiceEngineConfigResponse | null;
+  readonly voiceConfigLoading: boolean;
+  readonly voiceHistory: readonly VoiceHistoryEntry[];
+  readonly voiceHistoryLoading: boolean;
 }
 
 export interface VoiceStoreMethods {
@@ -398,6 +420,36 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     scriptId: string,
     sessionId?: string,
   ) => Promise<RunProjectScriptOutcome>;
+  readonly refreshAgentStatuses: () => Promise<readonly SessionStatusSnapshot[]>;
+  readonly refreshPendingApprovals: (sessionId?: string) => Promise<readonly PendingApprovalRecord[]>;
+  readonly peekSession: (sessionId: string, maxChars?: number) => Promise<SessionPeekResponse | null>;
+  readonly putSessionPrompt: (sessionId: string, text: string, submit?: boolean) => Promise<ActionResult>;
+  readonly respondPendingApproval: (
+    sessionId: string,
+    request: ApprovalRespondRequest,
+  ) => Promise<ActionResult>;
+  readonly loadProjectDiffFiles: (projectId: string) => Promise<ProjectDiffFilesResponse | null>;
+  readonly runProjectDiffFileAction: (
+    projectId: string,
+    path: string,
+    action: DiffFileAction,
+  ) => Promise<DiffFileActionOutcome>;
+  readonly restoreSessionCheckpoint: (
+    sessionId: string,
+    checkpointId: string,
+    request?: CheckpointRestoreRequest,
+  ) => Promise<ActionResult>;
+  readonly loadVoiceEngineConfig: () => Promise<VoiceEngineConfigResponse | null>;
+  readonly updateVoiceEngineConfig: (
+    patch: VoiceEngineConfigPatch,
+  ) => Promise<VoiceEngineConfigResponse | null>;
+  readonly loadVoiceHistory: (query?: string, limit?: number) => Promise<readonly VoiceHistoryEntry[]>;
+  readonly recordVoiceHistoryEntry: (input: {
+    readonly rawText: string;
+    readonly engine?: string;
+    readonly appOrProject?: string;
+    readonly durationMs?: number;
+  }) => Promise<VoiceHistoryRecordOutcome>;
   readonly requestPairing: (baseUrl?: string) => Promise<void>;
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
@@ -709,6 +761,14 @@ function createInitialState(paired: boolean): ControlPlaneState {
     gitShipErrorBySession: {},
     projectScriptsByProject: {},
     projectScriptsLoadingByProject: {},
+    agentStatuses: [],
+    pendingApprovals: [],
+    projectDiffFilesByProject: {},
+    projectDiffFilesLoading: false,
+    voiceEngineConfig: null,
+    voiceConfigLoading: false,
+    voiceHistory: [],
+    voiceHistoryLoading: false,
   };
 }
 
@@ -1106,7 +1166,10 @@ function createVoiceRuntimeCore(host: VoiceSliceHost): VoiceRuntimeCore {
     if (!host.transport.transcribeVoice) {
       return { ok: false, offline: true, error: DEFAULT_OFFLINE_REASON };
     }
-    return host.transport.transcribeVoice(audioWav, mimeType);
+    const cfg = host.getState().voiceEngineConfig;
+    const engine: VoiceEngineMode | undefined =
+      cfg?.engine === "hex-local" && cfg.hexAvailable ? "hex-local" : cfg?.engine;
+    return host.transport.transcribeVoice(audioWav, mimeType, engine);
   }
 
   async function fetchVoiceHealth(): Promise<VoiceHealthResponse> {
@@ -1335,10 +1398,14 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
     transcribeVoice: core.transcribeVoice,
     async startDictation(): Promise<boolean> {
       host.emit({ ...host.getState(), dictateError: null });
-      const health = await core.ensureVoiceHealthReady();
-      if (!health.available) {
-        host.emit({ ...host.getState(), dictateError: health.error ?? "Bluebox voice engine is offline." });
-        return false;
+      const cfg = host.getState().voiceEngineConfig;
+      const useLocalHex = cfg?.engine === "hex-local" && cfg.hexAvailable;
+      if (!useLocalHex) {
+        const health = await core.ensureVoiceHealthReady();
+        if (!health.available) {
+          host.emit({ ...host.getState(), dictateError: health.error ?? "Bluebox voice engine is offline." });
+          return false;
+        }
       }
       if (!(await host.machine.send({ type: "startDictate" })).accepted) return false;
       const capture = await core.controller.startCapture();
@@ -1357,8 +1424,34 @@ function createVoiceStoreSlice(host: VoiceSliceHost): VoiceStoreSlice {
         if (!result.cancelled) host.emit({ ...host.getState(), dictateError: result.error });
         return null;
       }
+      let finalText = result.text;
+      const cfg = host.getState().voiceEngineConfig;
+      if (
+        cfg?.engine === "native" &&
+        host.transport.recordVoiceHistory &&
+        finalText.trim().length > 0
+      ) {
+        const recorded = await host.transport.recordVoiceHistory({
+          rawText: finalText,
+          engine: "native",
+          appOrProject: host.getState().selectedSessionId,
+        });
+        if (recorded.ok) {
+          finalText = recorded.entry.text;
+          const cur = host.getState();
+          host.emit({
+            ...cur,
+            dictateError: null,
+            voiceHistory: [
+              recorded.entry,
+              ...cur.voiceHistory.filter((item) => item.id !== recorded.entry.id),
+            ],
+          });
+          return finalText;
+        }
+      }
       host.emit({ ...host.getState(), dictateError: null });
-      return result.text;
+      return finalText;
     },
     clearDictateError: () => {
       if (host.getState().dictateError !== null) host.emit({ ...host.getState(), dictateError: null });
@@ -3407,6 +3500,40 @@ function hydrateConnectedRefresh(
   }
 }
 
+function dispatchControlPlaneSseEvent(
+  event: ControlPlaneSseEvent,
+  state: ControlPlaneState,
+  transport: ControlPlaneTransport,
+  discovery: DiscoveryStoreSlice,
+  superpowers: SuperpowersStoreSlice["methods"],
+  v2: ReturnType<typeof createV2StoreSlice>,
+  refresh: () => Promise<void>,
+): void {
+  if (event === "chats.update") {
+    void discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true });
+    void discovery.refreshSelectedDiscoveredChatSilently();
+    if (state.coordinatorLoaded && transport.fetchCoordinator) {
+      void superpowers.loadCoordinator({ silent: true });
+    }
+    return;
+  }
+  if (event === "coordinator.update") {
+    if (transport.fetchCoordinator) void superpowers.loadCoordinator({ silent: true });
+    void refresh();
+    return;
+  }
+  if (event === "agent.status") {
+    void v2.refreshAgentStatuses();
+    return;
+  }
+  if (event === "approvals.updated") {
+    void v2.refreshPendingApprovals();
+    void v2.refreshAgentStatuses();
+    return;
+  }
+  void refresh();
+}
+
 export function createControlPlaneStore(
   transport: ControlPlaneTransport,
   options?: ControlPlaneStoreOptions,
@@ -3508,26 +3635,20 @@ export function createControlPlaneStore(
     },
   });
 
+  const v2 = createV2StoreSlice({
+    transport,
+    getState: () => state,
+    emit,
+    getGeneration: () => generation,
+    refresh: () => refresh(),
+    loadDiffAndCheckpoints: utility.loadDiffAndCheckpoints,
+  });
+
   const streams = createStreamController(
     transport,
     (token, event) => {
       if (generation !== token) return;
-      if (event === "chats.update") {
-        void discovery.methods.loadDiscoveredChats(state.discoveredChatFilter, { silent: true });
-        void discovery.refreshSelectedDiscoveredChatSilently();
-        if (state.coordinatorLoaded && transport.fetchCoordinator) {
-          void superpowers.loadCoordinator({ silent: true });
-        }
-        return;
-      }
-      if (event === "coordinator.update") {
-        if (transport.fetchCoordinator) {
-          void superpowers.loadCoordinator({ silent: true });
-        }
-        void refresh();
-        return;
-      }
-      void refresh();
+      dispatchControlPlaneSseEvent(event, state, transport, discovery, superpowers, v2, refresh);
     },
     (token, sessionId, chunk) => {
       if (generation !== token) return;
@@ -3598,6 +3719,8 @@ export function createControlPlaneStore(
         superpowers,
         structured.loadSessionTurns,
       );
+      if (transport.fetchAgentStatuses) void v2.refreshAgentStatuses();
+      if (transport.fetchPendingApprovals) void v2.refreshPendingApprovals();
     }
   }
 
@@ -3628,6 +3751,7 @@ export function createControlPlaneStore(
     ...utility,
     ...superpowers,
     ...structured,
+    ...v2,
     ...sessionPaneMethods,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;

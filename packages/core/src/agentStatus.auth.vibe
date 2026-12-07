@@ -1,0 +1,21 @@
+// spec/core/agentStatus.md, "Only the session owner can resolve pending human approval gates"; spec/core/agentStatus.md, "Owner-only voice engine selection and bounded dictation history"
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type { CallerRole } from "../gen/core__agentStatus.effect.vibe"
+
+export type AgentStatusSender<By extends CallerRole = CallerRole> = Sender<By>
+
+export function authenticateSessionOwner(): Sender<"SessionOwner"> {
+  return authenticated("SessionOwner")
+}
+
+export function authenticatePeerAgent(): Sender<"PeerAgent"> {
+  return authenticated("PeerAgent")
+}
+
+export function authenticateReadOnlyObserver(): Sender<"ReadOnlyObserver"> {
+  return authenticated("ReadOnlyObserver")
+}
+
+export function authenticateCallerRole<const Role extends CallerRole>(role: Role): Sender<Role> {
+  return authenticated(role)
+}

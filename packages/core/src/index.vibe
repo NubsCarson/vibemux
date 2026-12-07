@@ -1,8 +1,32 @@
+export * as AgentStatus from "../gen/core__agentStatus.effect.vibe"
 export * as Bridge from "../gen/core__bridge.effect.vibe"
 export * as Quota from "../gen/core__quota.effect.vibe"
 export * as Session from "../gen/core__session.effect.vibe"
 export * as Turns from "../gen/core__turns.effect.vibe"
 export * as Worktree from "../gen/core__worktree.effect.vibe"
+
+export {
+  authenticateCallerRole,
+  authenticatePeerAgent,
+  authenticateReadOnlyObserver,
+  authenticateSessionOwner,
+  type AgentStatusSender,
+} from "./agentStatus.auth.vibe"
+
+export {
+  validApprovalResponse,
+  validVoiceSelection,
+  type AgentRunState,
+  type AgentStatusState,
+  type ApprovalDecision,
+  type ApprovalResponseInput,
+  type BlockedKind,
+  type CallerRole,
+  type ValidApprovalResponse,
+  type ValidVoiceSelection,
+  type VoiceEngine,
+  type VoiceSelection,
+} from "../gen/core__agentStatus.effect.vibe"
 
 export {
   authenticateAgentBridgeActor,

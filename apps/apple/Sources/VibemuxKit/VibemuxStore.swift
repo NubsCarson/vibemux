@@ -30,6 +30,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     case spawnSubAgent(projectId: String?)
     case newAntigravityChat
     case windowGlass
+    case agentPeek(sessionId: String)
 
     public var id: String {
         switch self {
@@ -43,6 +44,7 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
         case .spawnSubAgent(let pid): "spawnSubAgent-\(pid ?? "default")"
         case .newAntigravityChat: "newAntigravityChat"
         case .windowGlass: "windowGlass"
+        case .agentPeek(let sid): "agentPeek-\(sid)"
         }
     }
 }
@@ -173,6 +175,17 @@ public final class VibemuxStore {
     public var showInChatFind = false
     public var inChatFindFocusTrigger: Int = 0
     public var nodePingResults: [String: NodePingResult] = [:]
+
+    // Wave 2B: Live Agent Statuses, Inline Approvals, Diff Files & Voice Engine Config/History
+    public var agentStatuses: [AgentStatusSnapshot] = []
+    public var agentPendingApprovals: [PendingApprovalItem] = []
+    public var voiceConfig: VoiceConfigSnapshot = .default
+    public var voiceHistory: [VoiceHistoryEntry] = []
+    public var diffReviewFiles: [DiffReviewFile] = []
+    public var diffReviewBranch: String = ""
+    public var isLoadingDiffFiles = false
+    public var busyDiffFilePath: String?
+    public var busyApprovalId: String?
     public var isPingingNodes = false
     public var isPairingPeerNode = false
     public var isLoadingBootstrapScript = false
@@ -833,6 +846,16 @@ public final class VibemuxStore {
             if initial || coordinatorStatus == nil || snap.coordinator?.brain != coordinatorStatus?.brain || snap.coordinator?.activeHarness != coordinatorStatus?.activeHarness {
                 Task { await refreshCoordinatorStatus(silent: true) }
             }
+            Task {
+                await fetchAgentStatuses()
+                await fetchPendingApprovals()
+            }
+            if initial {
+                Task {
+                    await fetchVoiceConfig()
+                    await fetchVoiceHistory()
+                }
+            }
             if let active = selectedSession {
                 voice.handleSessionUpdate(
                     sessionId: active.id,
@@ -1300,6 +1323,14 @@ public final class VibemuxStore {
                             }
                             await self.refreshSnapshot()
                         case .change(let change):
+                            if change.kind == "agent.status" {
+                                Task { await self.fetchAgentStatuses() }
+                            } else if change.kind == "approvals.updated" {
+                                Task {
+                                    await self.fetchPendingApprovals()
+                                    await self.fetchAgentStatuses()
+                                }
+                            }
                             self.scheduleDebouncedRefresh(changedSessionId: change.sessionId)
                         case .chatsUpdate:
                             self.scheduleLiveChatsRefresh()
@@ -1308,6 +1339,13 @@ public final class VibemuxStore {
                             Task { await self.refreshCoordinatorStatus(silent: true) }
                         case .controlUpdate(let update):
                             self.applyControlUpdate(update.control, sessionId: update.sessionId)
+                        case .agentStatus:
+                            Task { await self.fetchAgentStatuses() }
+                        case .approvalsUpdated:
+                            Task {
+                                await self.fetchPendingApprovals()
+                                await self.fetchAgentStatuses()
+                            }
                         }
                     }
                     // Stream closed gracefully — reconnect shortly
@@ -1504,7 +1542,8 @@ public final class VibemuxStore {
             projectName: projectName,
             oscState: oscState,
             oscMessage: oscMsg,
-            pendingApprovals: pendingApprovals.count
+            pendingApprovals: totalAttentionApprovalsCount,
+            blockedCount: blockedAgentCount
         )
         #endif
     }
@@ -4640,5 +4679,303 @@ public final class VibemuxStore {
             showBanner(.error, error.localizedDescription)
             return nil
         }
+    }
+
+    // MARK: - Wave 2B: Agent Statuses, Inline Approvals, Peek, Diff Files & Voice Engine
+
+    public var sortedAgentStatuses: [AgentStatusSnapshot] {
+        AgentStatusSnapshot.sortBlockedFirst(agentStatuses)
+    }
+
+    public var blockedAgentStatuses: [AgentStatusSnapshot] {
+        sortedAgentStatuses.filter { $0.state.needsAttention }
+    }
+
+    public var blockedAgentCount: Int {
+        var ids = Set<String>()
+        for status in agentStatuses where status.state.needsAttention {
+            ids.insert(status.sessionId)
+        }
+        for approval in agentPendingApprovals {
+            ids.insert(approval.sessionId)
+        }
+        for sess in orderedVisibleSessions where !sess.archived {
+            if effectiveStatus(for: sess) == .blocked || effectiveOscState(for: sess) == .blocked {
+                ids.insert(sess.id)
+            }
+        }
+        return ids.count
+    }
+
+    public var totalAttentionApprovalsCount: Int {
+        pendingApprovals.count + agentPendingApprovals.count
+    }
+
+    public func agentStatus(for sessionId: String) -> AgentStatusSnapshot? {
+        agentStatuses.first(where: { $0.sessionId == sessionId })
+    }
+
+    public func agentPendingApprovals(for sessionId: String) -> [PendingApprovalItem] {
+        agentPendingApprovals.filter { $0.sessionId == sessionId }
+    }
+
+    public func fetchAgentStatuses() async {
+        do {
+            let res = try await client.fetchAgentStatuses()
+            self.agentStatuses = AgentStatusSnapshot.sortBlockedFirst(res.agents)
+            syncLiveActivityIfNeeded()
+        } catch {
+            // Silent when daemon is older or offline
+        }
+    }
+
+    public func fetchPendingApprovals(sessionId: String? = nil) async {
+        do {
+            let res = try await client.fetchPendingApprovals(sessionId: sessionId)
+            if let sessionId {
+                let others = self.agentPendingApprovals.filter { $0.sessionId != sessionId }
+                self.agentPendingApprovals = others + res.approvals
+            } else {
+                self.agentPendingApprovals = res.approvals
+            }
+            syncLiveActivityIfNeeded()
+        } catch {
+            // Silent when daemon is older or offline
+        }
+    }
+
+    @discardableResult
+    public func respondToApproval(
+        sessionId: String,
+        approvalId: String? = nil,
+        decision: ApprovalResponseDecision,
+        feedback: String? = nil
+    ) async -> Bool {
+        let busyKey = approvalId ?? sessionId
+        busyApprovalId = busyKey
+        defer {
+            if busyApprovalId == busyKey {
+                busyApprovalId = nil
+            }
+        }
+        do {
+            let cleanFeedback = feedback?.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = try await client.respondToApproval(
+                sessionId: sessionId,
+                approvalId: approvalId,
+                decision: decision,
+                feedback: (cleanFeedback?.isEmpty == false) ? cleanFeedback : nil
+            )
+            if let approvalId {
+                agentPendingApprovals.removeAll { $0.id == approvalId }
+            } else {
+                agentPendingApprovals.removeAll { $0.sessionId == sessionId }
+            }
+            let verb: String = switch decision {
+            case .approve: "Approved"
+            case .deny: "Denied"
+            case .answer: "Sent answer"
+            }
+            showBanner(.success, "\(verb) request for \(sessionId)")
+            await fetchPendingApprovals()
+            await fetchAgentStatuses()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func peekSession(_ sessionId: String, maxChars: Int = 16_384) async -> AgentPeekResponse? {
+        do {
+            let res = try await client.peekSession(sessionId: sessionId, maxChars: maxChars)
+            if let idx = agentStatuses.firstIndex(where: { $0.sessionId == sessionId }) {
+                agentStatuses[idx] = res.status
+            } else {
+                agentStatuses.append(res.status)
+            }
+            agentStatuses = AgentStatusSnapshot.sortBlockedFirst(agentStatuses)
+            let others = agentPendingApprovals.filter { $0.sessionId != sessionId }
+            agentPendingApprovals = others + res.pendingApprovals
+            return res
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func putPrompt(sessionId: String, text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            _ = try await client.putSessionPrompt(sessionId: sessionId, text: trimmed, submit: true)
+            await fetchAgentStatuses()
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func fetchDiffFiles(projectId: String) async {
+        isLoadingDiffFiles = true
+        defer { isLoadingDiffFiles = false }
+        do {
+            let res = try await client.fetchProjectDiffFiles(projectId: projectId)
+            self.diffReviewFiles = res.files
+            self.diffReviewBranch = res.branch
+        } catch {
+            // Keep existing diff view functional if project diff files endpoint is unavailable
+        }
+    }
+
+    @discardableResult
+    public func performDiffFileAction(
+        projectId: String,
+        path: String,
+        action: DiffFileActionKind
+    ) async -> Bool {
+        busyDiffFilePath = path
+        defer {
+            if busyDiffFilePath == path {
+                busyDiffFilePath = nil
+            }
+        }
+        do {
+            let res = try await client.performDiffFileAction(projectId: projectId, path: path, action: action)
+            self.diffReviewFiles = res.files
+            let label: String = switch action {
+            case .stage: "Staged"
+            case .unstage: "Unstaged"
+            case .revert: "Reverted"
+            }
+            showBanner(.success, "\(label) \((path as NSString).lastPathComponent)")
+            await loadDiffAndCheckpoints(silent: true)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func restoreCheckpoint(
+        sessionId: String,
+        checkpointId: String,
+        force: Bool = false,
+        rollbackConversation: Bool = false
+    ) async -> Bool {
+        do {
+            let res = try await client.restoreCheckpoint(
+                sessionId: sessionId,
+                checkpointId: checkpointId,
+                force: force,
+                rollbackConversation: rollbackConversation
+            )
+            showBanner(.success, res.message ?? "Restored checkpoint \(checkpointId)")
+            await loadDiffAndCheckpoints(silent: true)
+            if let projectId = selectedProject?.id {
+                await fetchDiffFiles(projectId: projectId)
+            }
+            await refreshSnapshot()
+            return res.restored
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func fetchVoiceConfig() async {
+        do {
+            let cfg = try await client.fetchVoiceConfig()
+            self.voiceConfig = cfg
+            self.voice.applyVoiceConfig(cfg)
+        } catch {
+            // Keep standalone native voice config when offline
+        }
+    }
+
+    @discardableResult
+    public func updateVoiceConfig(
+        engine: VoiceEngineMode? = nil,
+        model: String? = nil,
+        vocabulary: [String]? = nil,
+        cleanupRules: [VoiceCleanupRule]? = nil
+    ) async -> Bool {
+        do {
+            let updated = try await client.updateVoiceConfig(
+                engine: engine,
+                model: model,
+                vocabulary: vocabulary,
+                cleanupRules: cleanupRules
+            )
+            self.voiceConfig = updated
+            self.voice.applyVoiceConfig(updated)
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    public func fetchVoiceHistory(query: String? = nil, limit: Int? = 100) async {
+        do {
+            let res = try await client.fetchVoiceHistory(query: query, limit: limit)
+            self.voiceHistory = res.history
+        } catch {
+            // Silent when offline
+        }
+    }
+
+    @discardableResult
+    public func logNativeDictation(
+        rawText: String,
+        appOrProject: String = "",
+        durationMs: Double = 0
+    ) async -> VoiceHistoryEntry? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            let res = try await client.recordVoiceHistory(
+                rawText: trimmed,
+                engine: voiceConfig.engine.rawValue,
+                appOrProject: appOrProject,
+                durationMs: durationMs
+            )
+            voiceHistory.removeAll { $0.id == res.entry.id }
+            voiceHistory.insert(res.entry, at: 0)
+            return res.entry
+        } catch {
+            // Fallback local history entry so UI stays responsive even offline
+            let cleaned = voiceConfig.applyTextPipeline(to: trimmed, appOrProject: appOrProject)
+            let local = VoiceHistoryEntry(
+                id: UUID().uuidString,
+                text: cleaned,
+                rawText: trimmed,
+                engine: "native",
+                appOrProject: appOrProject,
+                durationMs: durationMs,
+                createdAt: Date().timeIntervalSince1970 * 1000
+            )
+            voiceHistory.insert(local, at: 0)
+            return local
+        }
+    }
+
+    public func transcribeWithDaemonHex(
+        audioWavData: Data,
+        appOrProject: String = "",
+        durationMs: Double = 0
+    ) async throws -> DaemonVoiceTranscribeResponse {
+        let base64 = audioWavData.base64EncodedString()
+        let res = try await client.transcribeVoiceWithDaemon(
+            audioBase64: base64,
+            engine: voiceConfig.engine == .native ? nil : voiceConfig.engine,
+            appOrProject: appOrProject,
+            durationMs: durationMs
+        )
+        Task { await self.fetchVoiceHistory() }
+        return res
     }
 }

@@ -1,7 +1,12 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
 import { Button, EmptyState, Spinner, cn, focusRing } from "@repo/ui";
 import { type ComponentProps } from "react";
-import { type McpAttachmentKind, type NormalizedOscState } from "../types.ts";
+import {
+  type AgentStatusState,
+  type McpAttachmentKind,
+  type NormalizedOscState,
+  type SessionStatusSnapshot,
+} from "../types.ts";
 
 export type SelectProps = ComponentProps<"select">;
 
@@ -79,6 +84,144 @@ export function OscStatusBadge({ state, dotOnly = false }: OscStatusBadgeProps) 
       <StatusDot tone={meta.tone} label={`Session status ${meta.label}`} pulse={state === "working"} />
       <span>{meta.label}</span>
     </span>
+  );
+}
+
+export interface AgentStatusPillProps {
+  readonly snapshot: SessionStatusSnapshot;
+  readonly active?: boolean;
+  readonly onClick?: () => void;
+}
+
+const AGENT_STATUS_META: Readonly<
+  Record<
+    AgentStatusState,
+    {
+      readonly label: string;
+      readonly tone: StatusDotProps["tone"];
+      readonly pillClass: string;
+    }
+  >
+> = {
+  blocked: {
+    label: "Blocked",
+    tone: "warn",
+    pillClass: "border-warn/35 bg-warn/12 text-warn hover:bg-warn/18",
+  },
+  error: {
+    label: "Error",
+    tone: "destructive",
+    pillClass: "border-destructive/35 bg-destructive/12 text-destructive hover:bg-destructive/18",
+  },
+  working: {
+    label: "Working",
+    tone: "ok",
+    pillClass: "border-ok/25 bg-ok/10 text-foreground hover:bg-ok/15",
+  },
+  done: {
+    label: "Done",
+    tone: "ok",
+    pillClass: "border-foreground/12 bg-foreground/5 text-muted-foreground hover:bg-foreground/10",
+  },
+  idle: {
+    label: "Idle",
+    tone: "muted",
+    pillClass: "border-foreground/10 bg-foreground/4 text-muted-foreground hover:bg-foreground/8",
+  },
+};
+
+function formatAgentStateTag(snapshot: SessionStatusSnapshot): string {
+  const base = AGENT_STATUS_META[snapshot.state].label;
+  if (snapshot.state === "blocked" && snapshot.kind) {
+    return `${base} (${snapshot.kind})`;
+  }
+  if (snapshot.state === "working" && snapshot.progress !== undefined) {
+    return `${base} ${Math.round(snapshot.progress)}%`;
+  }
+  return base;
+}
+
+export function AgentStatusPill({ snapshot, active = false, onClick }: AgentStatusPillProps) {
+  const meta = AGENT_STATUS_META[snapshot.state];
+  const stateTag = formatAgentStateTag(snapshot);
+  const content = (
+    <>
+      <StatusDot
+        tone={meta.tone}
+        label={`${snapshot.sessionId} ${stateTag}`}
+        pulse={snapshot.state === "working" || snapshot.state === "blocked"}
+      />
+      <span className="max-w-28 truncate font-mono font-medium">{snapshot.sessionId}</span>
+      <span className="shrink-0 opacity-85">{stateTag}</span>
+    </>
+  );
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title={snapshot.msg || `${snapshot.sessionId} — ${stateTag}`}
+        className={cn(
+          focusRing,
+          "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs transition-colors",
+          meta.pillClass,
+          active && "ring-1 ring-foreground/30",
+        )}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <span
+      title={snapshot.msg || `${snapshot.sessionId} — ${stateTag}`}
+      className={cn(
+        "inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 text-xs",
+        meta.pillClass,
+      )}
+    >
+      {content}
+    </span>
+  );
+}
+
+export interface AgentsStatusRailProps {
+  readonly agents: readonly SessionStatusSnapshot[];
+  readonly activeSessionId: string;
+  readonly onPeekAgent: (sessionId: string) => void;
+}
+
+export function AgentsStatusRail({
+  agents,
+  activeSessionId,
+  onPeekAgent,
+}: AgentsStatusRailProps) {
+  if (agents.length === 0) return null;
+  const blockedCount = agents.filter((a) => a.state === "blocked" || a.state === "error").length;
+
+  return (
+    <div
+      role="region"
+      aria-label="Live agents status rail"
+      data-testid="agents-status-rail"
+      className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-foreground/8 bg-card/35 px-3 py-1.5"
+    >
+      <span className="shrink-0 font-mono text-xs text-muted-foreground">
+        Agents{blockedCount > 0 ? ` · ${blockedCount} need attention` : ""}
+      </span>
+      <div className="flex items-center gap-1.5">
+        {agents.map((agent) => (
+          <AgentStatusPill
+            key={agent.sessionId}
+            snapshot={agent}
+            active={agent.sessionId === activeSessionId}
+            onClick={() => onPeekAgent(agent.sessionId)}
+          />
+        ))}
+      </div>
+    </div>
   );
 }
 

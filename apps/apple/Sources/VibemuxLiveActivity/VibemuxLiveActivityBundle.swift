@@ -35,11 +35,12 @@ struct VibemuxLiveActivityWidget: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    if context.state.pendingApprovals > 0 {
+                    let attentionCount = max(context.state.blockedCount, context.state.pendingApprovals)
+                    if attentionCount > 0 {
                         HStack(spacing: 4) {
                             Image(systemName: "hand.raised.fill")
                                 .font(.caption2)
-                            Text("\(context.state.pendingApprovals)")
+                            Text(context.state.blockedCount > 0 ? "\(attentionCount) Blocked" : "\(attentionCount)")
                                 .font(.caption.weight(.bold).monospaced())
                         }
                         .foregroundStyle(Color(red: 0.95, green: 0.66, blue: 0.22))
@@ -84,8 +85,9 @@ struct VibemuxLiveActivityWidget: Widget {
                         .foregroundStyle(stateColor(for: context.state.oscState))
                 }
             } compactTrailing: {
-                if context.state.pendingApprovals > 0 {
-                    Text("\(context.state.pendingApprovals)")
+                let attentionCount = max(context.state.blockedCount, context.state.pendingApprovals)
+                if attentionCount > 0 {
+                    Text("\(attentionCount)!")
                         .font(.caption2.weight(.bold).monospaced())
                         .foregroundStyle(Color(red: 0.95, green: 0.66, blue: 0.22))
                 } else {
@@ -131,11 +133,12 @@ struct VibemuxLiveActivityWidget: Widget {
 
                 Spacer(minLength: 4)
 
-                if state.pendingApprovals > 0 {
+                let attentionCount = max(state.blockedCount, state.pendingApprovals)
+                if attentionCount > 0 {
                     HStack(spacing: 3) {
                         Image(systemName: "hand.raised.fill")
                             .font(.caption2)
-                        Text("\(state.pendingApprovals)")
+                        Text(state.blockedCount > 0 ? "\(attentionCount) Blocked" : "\(attentionCount)")
                             .font(.caption.weight(.bold).monospaced())
                     }
                     .foregroundStyle(Color(red: 0.95, green: 0.66, blue: 0.22))

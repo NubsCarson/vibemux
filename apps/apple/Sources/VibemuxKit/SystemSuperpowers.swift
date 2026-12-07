@@ -370,7 +370,8 @@ public final class VibemuxLiveActivityManager {
         projectName: String?,
         oscState: Osc7501State,
         oscMessage: String,
-        pendingApprovals: Int
+        pendingApprovals: Int,
+        blockedCount: Int = 0
     ) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
@@ -379,7 +380,8 @@ public final class VibemuxLiveActivityManager {
             return
         }
 
-        let shouldDisplay = oscState == .working || oscState == .blocked || pendingApprovals > 0
+        let effectiveBlocked = max(blockedCount, oscState == .blocked ? 1 : 0)
+        let shouldDisplay = oscState == .working || oscState == .blocked || pendingApprovals > 0 || effectiveBlocked > 0
         guard shouldDisplay else {
             if activeActivityId != nil {
                 endAll()
@@ -387,29 +389,34 @@ public final class VibemuxLiveActivityManager {
             return
         }
 
-        let progress: Double = switch oscState {
+        let effectiveOscState: Osc7501State = (effectiveBlocked > 0 && oscState != .blocked) ? .blocked : oscState
+        let progress: Double = switch effectiveOscState {
         case .working: 0.62
         case .blocked: 0.85
         case .done: 1.0
-        case .idle: pendingApprovals > 0 ? 0.5 : 0.0
+        case .idle: (pendingApprovals > 0 || effectiveBlocked > 0) ? 0.5 : 0.0
         }
 
         let cleanMessage = oscMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedMessage: String = {
+            if effectiveBlocked > 0 && cleanMessage.isEmpty {
+                return "\(effectiveBlocked) agent\(effectiveBlocked == 1 ? "" : "s") waiting for approval"
+            }
             if !cleanMessage.isEmpty { return cleanMessage }
             if pendingApprovals > 0 {
                 return "\(pendingApprovals) approval\(pendingApprovals == 1 ? "" : "s") waiting"
             }
-            return oscState == .blocked ? "Awaiting confirmation" : "Agent working…"
+            return effectiveOscState == .blocked ? "Awaiting confirmation" : "Agent working…"
         }()
 
         let nextState = VibemuxActivityAttributes.ContentState(
             sessionTitle: projectName ?? session.projectId,
             harness: session.harness.displayName,
-            oscState: oscState,
+            oscState: effectiveOscState,
             oscMessage: resolvedMessage,
             pendingApprovals: pendingApprovals,
-            progress: progress
+            progress: progress,
+            blockedCount: effectiveBlocked
         )
 
         if let existingId = activeActivityId ?? Activity<VibemuxActivityAttributes>.activities.first?.id {

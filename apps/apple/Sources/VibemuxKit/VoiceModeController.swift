@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import Speech
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -766,6 +767,29 @@ public final class VoiceModeController {
         didSet { defaults.set(speechSpeed, forKey: Keys.speechSpeed) }
     }
 
+    // Wave 2B: Voice Engine Config, Custom Vocabulary/Cleanup & Standalone Apple Speech
+    public var voiceConfig: VoiceConfigSnapshot = .default
+    public var selectedEngine: VoiceEngineMode {
+        didSet { defaults.set(selectedEngine.rawValue, forKey: Keys.selectedEngine) }
+    }
+    public var localVoiceHistory: [VoiceHistoryEntry] = []
+
+    public var effectiveVoiceHistory: [VoiceHistoryEntry] {
+        if let store, !store.voiceHistory.isEmpty {
+            return store.voiceHistory
+        }
+        return localVoiceHistory
+    }
+
+    public var availableVoiceEngines: [VoiceEngineMode] {
+        var list: [VoiceEngineMode] = [.native]
+        if voiceConfig.hexAvailable {
+            list.append(.hexLocal)
+        }
+        list.append(.bluebox)
+        return list
+    }
+
     // Internal Dependencies & Tasks
     weak var store: VibemuxStore?
     private let defaults: UserDefaults
@@ -795,6 +819,7 @@ public final class VoiceModeController {
         static let autoSpeakReplies = "dev.vibemux.apple.voice.autoSpeakReplies"
         static let autoSend = "dev.vibemux.apple.voice.autoSend"
         static let speechSpeed = "dev.vibemux.apple.voice.speechSpeed"
+        static let selectedEngine = "dev.vibemux.apple.voice.selectedEngine"
     }
 
     public static let fallbackVoices: [VoiceOption] = [
@@ -820,6 +845,44 @@ public final class VoiceModeController {
         self.autoSend = defaults.object(forKey: Keys.autoSend) as? Bool ?? true
         let savedSpeed = defaults.double(forKey: Keys.speechSpeed)
         self.speechSpeed = savedSpeed > 0 ? savedSpeed : 1.0
+        if let rawEngine = defaults.string(forKey: Keys.selectedEngine),
+           let parsed = VoiceEngineMode(rawValue: rawEngine)
+        {
+            self.selectedEngine = parsed
+        } else {
+            self.selectedEngine = .native
+        }
+    }
+
+    public func applyVoiceConfig(_ config: VoiceConfigSnapshot) {
+        self.voiceConfig = config
+        if config.engine == .hexLocal && !config.hexAvailable {
+            self.selectedEngine = .native
+        } else {
+            self.selectedEngine = config.engine
+        }
+    }
+
+    public func selectVoiceEngine(_ engine: VoiceEngineMode) {
+        if engine == .hexLocal && !voiceConfig.hexAvailable {
+            selectedEngine = .native
+            return
+        }
+        selectedEngine = engine
+        if let store {
+            Task { _ = await store.updateVoiceConfig(engine: engine) }
+        }
+    }
+
+    public func applyLocalVocabularyAndCleanup(to rawText: String, appOrProject: String = "") -> String {
+        voiceConfig.applyTextPipeline(to: rawText, appOrProject: appOrProject)
+    }
+
+    public func fetchHistory(query: String? = nil) async {
+        if let store {
+            await store.fetchVoiceHistory(query: query)
+            self.localVoiceHistory = store.voiceHistory
+        }
     }
 
     // MARK: - Derived Display Properties
@@ -1348,28 +1411,88 @@ public final class VoiceModeController {
     // MARK: - Internal Pipeline
 
     private func runTranscriptionAndDispatch(wavData: Data, mode: VoiceInputMode) async {
-        guard let store else {
-            state = .idle
-            if mode == .dictate { inputMode = .idle }
-            return
-        }
+        let projectLabel = store?.selectedProject?.name ?? store?.selectedSession?.projectId ?? ""
+        let approxDurationMs = Double(max(0, wavData.count - 44)) / (Double(VoiceAudioCodec.targetSampleRate) * 2.0) * 1000.0
+        let startTs = Date()
 
         do {
-            let sttModel = health?.defaultSttModel.nilIfEmpty
-            let response = try await store.client.transcribeVoice(wavData: wavData, model: sttModel)
+            let resolvedText: String
+            switch selectedEngine {
+            case .hexLocal where voiceConfig.hexAvailable:
+                if let store {
+                    do {
+                        let res = try await store.transcribeWithDaemonHex(
+                            audioWavData: wavData,
+                            appOrProject: projectLabel,
+                            durationMs: approxDurationMs
+                        )
+                        self.lastSttEngine = res.engine ?? "hex-local"
+                        self.lastSttLatencyMs = res.durationMs ?? (Date().timeIntervalSince(startTs) * 1000.0)
+                        resolvedText = res.text
+                    } catch {
+                        // Clean fallback to on-device Apple Speech
+                        let nativeRaw = try await transcribeWithAppleSpeech(wavData: wavData)
+                        self.lastSttEngine = "native-fallback"
+                        self.lastSttLatencyMs = Date().timeIntervalSince(startTs) * 1000.0
+                        resolvedText = applyLocalVocabularyAndCleanup(to: nativeRaw, appOrProject: projectLabel)
+                        if !nativeRaw.isEmpty {
+                            if let entry = await store.logNativeDictation(rawText: nativeRaw, appOrProject: projectLabel, durationMs: approxDurationMs) {
+                                localVoiceHistory.insert(entry, at: 0)
+                            }
+                        }
+                    }
+                } else {
+                    let nativeRaw = try await transcribeWithAppleSpeech(wavData: wavData)
+                    self.lastSttEngine = "native"
+                    self.lastSttLatencyMs = Date().timeIntervalSince(startTs) * 1000.0
+                    resolvedText = applyLocalVocabularyAndCleanup(to: nativeRaw, appOrProject: projectLabel)
+                }
+
+            case .bluebox:
+                if let store {
+                    do {
+                        let sttModel = health?.defaultSttModel.nilIfEmpty
+                        let response = try await store.client.transcribeVoice(wavData: wavData, model: sttModel)
+                        self.lastSttEngine = response.engine ?? sttModel ?? "bluebox"
+                        self.lastSttLatencyMs = response.latencyMs
+                        resolvedText = applyLocalVocabularyAndCleanup(to: response.text, appOrProject: projectLabel)
+                    } catch {
+                        let nativeRaw = try await transcribeWithAppleSpeech(wavData: wavData)
+                        self.lastSttEngine = "native-fallback"
+                        self.lastSttLatencyMs = Date().timeIntervalSince(startTs) * 1000.0
+                        resolvedText = applyLocalVocabularyAndCleanup(to: nativeRaw, appOrProject: projectLabel)
+                        if !nativeRaw.isEmpty {
+                            _ = await store.logNativeDictation(rawText: nativeRaw, appOrProject: projectLabel, durationMs: approxDurationMs)
+                        }
+                    }
+                } else {
+                    let nativeRaw = try await transcribeWithAppleSpeech(wavData: wavData)
+                    self.lastSttEngine = "native"
+                    self.lastSttLatencyMs = Date().timeIntervalSince(startTs) * 1000.0
+                    resolvedText = applyLocalVocabularyAndCleanup(to: nativeRaw, appOrProject: projectLabel)
+                }
+
+            case .native, .hexLocal:
+                let nativeRaw = try await transcribeWithAppleSpeech(wavData: wavData)
+                self.lastSttEngine = "native"
+                self.lastSttLatencyMs = Date().timeIntervalSince(startTs) * 1000.0
+                resolvedText = applyLocalVocabularyAndCleanup(to: nativeRaw, appOrProject: projectLabel)
+                if !nativeRaw.isEmpty, let store {
+                    if let entry = await store.logNativeDictation(rawText: nativeRaw, appOrProject: projectLabel, durationMs: approxDurationMs) {
+                        localVoiceHistory.insert(entry, at: 0)
+                    }
+                }
+            }
+
             guard !Task.isCancelled else { return }
-
-            self.lastSttEngine = response.engine ?? sttModel
-            self.lastSttLatencyMs = response.latencyMs
-
-            let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = resolvedText.trimmingCharacters(in: .whitespacesAndNewlines)
             await processTranscribedText(cleaned, mode: mode)
         } catch {
             guard !Task.isCancelled else { return }
             if mode == .dictate {
                 inputMode = .idle
                 state = .idle
-                store.showBanner(.error, error.localizedDescription)
+                store?.showBanner(.error, error.localizedDescription)
                 #if os(iOS)
                 VoiceAudioCaptureSession.deactivateIOSAudioSession()
                 #endif
@@ -1379,9 +1502,61 @@ public final class VoiceModeController {
         }
     }
 
+    /// 100% standalone on-device Apple Speech recognition from a PCM16 WAV buffer (zero external binaries).
+    private func transcribeWithAppleSpeech(wavData: Data) async throws -> String {
+        let authStatus = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard authStatus == .authorized else {
+            throw NSError(
+                domain: "VibemuxVoice",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Speech Recognition permission is required for Native Apple Speech."]
+            )
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibemux-dictate-\(UUID().uuidString).wav")
+        try wavData.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable
+        else {
+            throw NSError(
+                domain: "VibemuxVoice",
+                code: 503,
+                userInfo: [NSLocalizedDescriptionKey: "On-device Apple Speech recognizer is currently unavailable."]
+            )
+        }
+
+        let request = SFSpeechURLRecognitionRequest(url: tempURL)
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
+            recognizer.recognitionTask(with: request) { result, error in
+                guard !resumed else { return }
+                if let error {
+                    resumed = true
+                    continuation.resume(throwing: error)
+                } else if let result, result.isFinal {
+                    resumed = true
+                    continuation.resume(returning: result.bestTranscription.formattedString)
+                }
+            }
+        }
+    }
+
     /// Processes a completed STT transcript strictly according to `VoiceInputMode` (`.dictate` inserts into composer ONLY; `.liveConversation` sends & speaks back).
     public func processTranscribedText(_ rawText: String, mode: VoiceInputMode) async {
-        let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectLabel = store?.selectedProject?.name ?? store?.selectedSession?.projectId ?? ""
+        let cleaned = applyLocalVocabularyAndCleanup(to: rawText, appOrProject: projectLabel)
 
         switch mode {
         case .idle:

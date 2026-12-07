@@ -8,6 +8,9 @@ import {
   parseUnifiedDiffLines,
 } from "../diffReview.ts";
 import {
+  type DiffFileAction,
+  type DiffFileStatusCode,
+  type DiffReviewFile,
   type GitDiffScope,
   type GitShipActionResult,
   type GitShipProgressEvent,
@@ -31,8 +34,10 @@ const EMPTY_PROGRESS: readonly GitShipProgressEvent[] = [];
 
 export interface DiffCheckpointsDrawerProps {
   readonly sessionId: string;
+  readonly projectId?: string;
   readonly checkpoints: readonly SessionCheckpointRecord[];
   readonly diff: SessionDiffResult | null;
+  readonly projectDiffFiles?: readonly DiffReviewFile[];
   readonly diffScope?: GitDiffScope;
   readonly isStructuredSession?: boolean;
   readonly loading: boolean;
@@ -45,10 +50,160 @@ export interface DiffCheckpointsDrawerProps {
   readonly gitShipError?: string | null;
   readonly onRefresh: (fromTurn?: number, toTurn?: number, scope?: GitDiffScope) => void;
   readonly onRollback: (turn: number, rollbackConversation?: boolean) => void;
+  readonly onRestoreCheckpoint?: (
+    checkpointId: string,
+    rollbackConversation?: boolean,
+  ) => void | Promise<void>;
+  readonly onRunFileAction?: (path: string, action: DiffFileAction) => void | Promise<void>;
   readonly onSendReviewPrompt?: (prompt: string) => Promise<boolean>;
   readonly onGenerateGitMessage?: (kind: "commit" | "pr") => Promise<SessionGitGenerateMessageOutcome>;
   readonly onRunGitShip?: (request: GitShipRequest) => Promise<unknown>;
   readonly onClose: () => void;
+}
+
+const FILE_STATUS_LETTER: Readonly<Record<DiffFileStatusCode, { readonly letter: string; readonly cls: string }>> = {
+  modified: { letter: "M", cls: "border-warn/30 bg-warn/12 text-warn" },
+  added: { letter: "A", cls: "border-ok/30 bg-ok/12 text-ok" },
+  deleted: { letter: "D", cls: "border-destructive/30 bg-destructive/12 text-destructive" },
+  renamed: { letter: "R", cls: "border-info/30 bg-info/12 text-info" },
+  copied: { letter: "C", cls: "border-info/30 bg-info/12 text-info" },
+  untracked: { letter: "?", cls: "border-foreground/15 bg-foreground/8 text-muted-foreground" },
+  unmerged: { letter: "U", cls: "border-destructive/30 bg-destructive/12 text-destructive" },
+};
+
+interface ProjectDiffFilesListProps {
+  readonly projectId: string;
+  readonly files: readonly DiffReviewFile[];
+  readonly selectedPath: string | null;
+  readonly busyAction: string | null;
+  readonly onSelectFile: (path: string) => void;
+  readonly onRunFileAction?: (path: string, action: DiffFileAction) => void | Promise<void>;
+}
+
+function ProjectDiffFilesList({
+  projectId,
+  files,
+  selectedPath,
+  busyAction,
+  onSelectFile,
+  onRunFileAction,
+}: ProjectDiffFilesListProps) {
+  const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
+
+  return (
+    <ul
+      aria-label="Changed files"
+      data-testid="diff-review-files"
+      className="max-h-48 shrink-0 divide-y divide-foreground/8 overflow-y-auto border-b border-foreground/8 px-2 py-1"
+    >
+      {files.map((file) => {
+        const badge = FILE_STATUS_LETTER[file.status];
+        const isSelected = selectedPath === file.path;
+        const stageAction: DiffFileAction = file.staged && !file.unstaged ? "unstage" : "stage";
+        const stageBusy = busyAction === `diff-file:${projectId}:${stageAction}:${file.path}`;
+        const revertBusy = busyAction === `diff-file:${projectId}:revert:${file.path}`;
+        const confirmingRevert = confirmRevertPath === file.path;
+
+        return (
+          <li key={file.path} className="flex flex-col gap-1 py-1.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSelectFile(file.path)}
+                className={cn(
+                  focusRing,
+                  "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left font-mono text-xs transition-colors",
+                  isSelected
+                    ? "bg-foreground/10 font-medium text-foreground"
+                    : "text-foreground/85 hover:bg-foreground/5",
+                )}
+              >
+                <span
+                  className={cn(
+                    "inline-flex size-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-semibold",
+                    badge.cls,
+                  )}
+                >
+                  {badge.letter}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{file.path}</span>
+                {file.staged ? (
+                  <span className="shrink-0 rounded bg-ok/12 px-1 py-0.5 text-[10px] text-ok">
+                    Staged
+                  </span>
+                ) : null}
+                {file.unstaged ? (
+                  <span className="shrink-0 rounded bg-foreground/8 px-1 py-0.5 text-[10px] text-muted-foreground">
+                    Unstaged
+                  </span>
+                ) : null}
+              </button>
+              <span className="flex shrink-0 items-center gap-1 font-mono text-xs tabular-nums">
+                <span className="text-ok">+{file.additions}</span>
+                <span className="text-destructive">-{file.deletions}</span>
+              </span>
+            </div>
+
+            {onRunFileAction ? (
+              <div className="flex items-center justify-end gap-1 px-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`${stageAction === "stage" ? "Stage" : "Unstage"} ${file.path}`}
+                  loading={stageBusy}
+                  className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground"
+                  onClick={() => {
+                    void onRunFileAction(file.path, stageAction);
+                  }}
+                >
+                  {stageAction === "stage" ? "Stage" : "Unstage"}
+                </Button>
+                {confirmingRevert ? (
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Confirm revert ${file.path}`}
+                      loading={revertBusy}
+                      className="h-6 rounded-md px-2 text-xs text-destructive hover:bg-destructive/12"
+                      onClick={() => {
+                        setConfirmRevertPath(null);
+                        void onRunFileAction(file.path, "revert");
+                      }}
+                    >
+                      Confirm Revert
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 rounded-md px-2 text-xs text-muted-foreground"
+                      onClick={() => setConfirmRevertPath(null)}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`Revert ${file.path}`}
+                    className="h-6 rounded-md px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => setConfirmRevertPath(file.path)}
+                  >
+                    Revert
+                  </Button>
+                )}
+              </div>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 function parseOptionalTurn(raw: string): number | undefined {
@@ -215,6 +370,10 @@ interface CheckpointListProps {
   readonly showConversationOption: boolean;
   readonly onToggleRollbackConversation: (checked: boolean) => void;
   readonly onRollback: (turn: number, rollbackConversation?: boolean) => void;
+  readonly onRestoreCheckpoint?: (
+    checkpointId: string,
+    rollbackConversation?: boolean,
+  ) => void | Promise<void>;
 }
 
 function CheckpointList({
@@ -225,6 +384,7 @@ function CheckpointList({
   showConversationOption,
   onToggleRollbackConversation,
   onRollback,
+  onRestoreCheckpoint,
 }: CheckpointListProps) {
   if (checkpoints.length === 0) {
     return <EmptyState title="No git checkpoints captured yet" className="p-6" />;
@@ -257,18 +417,38 @@ function CheckpointList({
               <span className="truncate font-mono">{cp.label}</span>
               <span className="shrink-0 font-mono tabular-nums">{formatShortTime(cp.createdAt)}</span>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="min-h-11 w-full rounded-lg border-foreground/15 bg-card/50 text-xs hover:bg-foreground/8 lg:h-7 lg:min-h-0"
-              loading={busyAction === `rollback:${sessionId}:${cp.turn}`}
-              onClick={() =>
-                onRollback(cp.turn, showConversationOption ? rollbackConversation : undefined)
-              }
-            >
-              Rollback to Turn {cp.turn}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 flex-1 rounded-lg border-foreground/15 bg-card/50 text-xs hover:bg-foreground/8 lg:h-7 lg:min-h-0"
+                loading={busyAction === `rollback:${sessionId}:${cp.turn}`}
+                onClick={() =>
+                  onRollback(cp.turn, showConversationOption ? rollbackConversation : undefined)
+                }
+              >
+                Rollback to Turn {cp.turn}
+              </Button>
+              {onRestoreCheckpoint ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  aria-label={`Restore Checkpoint Turn ${cp.turn}`}
+                  className="min-h-11 shrink-0 rounded-lg px-2.5 text-xs lg:h-7 lg:min-h-0"
+                  loading={busyAction === `restore:${sessionId}:${cp.commitSha || String(cp.turn)}`}
+                  onClick={() => {
+                    void onRestoreCheckpoint(
+                      cp.commitSha || String(cp.turn),
+                      showConversationOption ? rollbackConversation : undefined,
+                    );
+                  }}
+                >
+                  Restore
+                </Button>
+              ) : null}
+            </div>
           </li>
         ))}
       </ul>
@@ -451,10 +631,32 @@ function DiffDrawerHeader({
   );
 }
 
+function LegacyDiffFileList({ files }: { readonly files: SessionDiffResult["files"] }) {
+  if (files.length === 0) return null;
+  return (
+    <ul className="max-h-32 shrink-0 divide-y divide-foreground/8 overflow-y-auto border-b border-foreground/8 px-3 py-1">
+      {files.map((file) => (
+        <li
+          key={file.path}
+          className="flex items-center justify-between gap-2 py-1.5 font-mono text-xs"
+        >
+          <span className="min-w-0 truncate text-foreground">{file.path}</span>
+          <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
+            <span className="text-ok">+{file.additions}</span>
+            <span className="text-destructive">-{file.deletions}</span>
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   sessionId,
+  projectId = "",
   checkpoints,
   diff,
+  projectDiffFiles,
   diffScope,
   isStructuredSession = false,
   loading,
@@ -467,6 +669,8 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   gitShipError = null,
   onRefresh,
   onRollback,
+  onRestoreCheckpoint,
+  onRunFileAction,
   onSendReviewPrompt,
   onGenerateGitMessage,
   onRunGitShip,
@@ -476,6 +680,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   const [localScope, setLocalScope] = useState<GitDiffScope>(diffScope ?? diff?.scope ?? "unstaged");
   const [fromTurn, setFromTurn] = useState("");
   const [toTurn, setToTurn] = useState("");
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [rollbackConversation, setRollbackConversation] = useState(isStructuredSession);
   const [comments, setComments] = useState<readonly DiffReviewComment[]>([]);
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
@@ -483,7 +688,14 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
   const [nextCommentSeq, setNextCommentSeq] = useState(1);
 
   const activeScope: GitDiffScope = diffScope ?? localScope;
-  const patchText = diff?.patch ?? "";
+  const hasProjectFiles = Boolean(projectDiffFiles && projectDiffFiles.length > 0);
+  const activeProjectFile = hasProjectFiles
+    ? (projectDiffFiles?.find((f) => f.path === selectedFilePath) ?? projectDiffFiles?.[0] ?? null)
+    : null;
+  const patchText =
+    activeScope === "unstaged" && activeProjectFile
+      ? activeProjectFile.diff
+      : (diff?.patch ?? "");
   const patchLines = useMemo(() => parseUnifiedDiffLines(patchText), [patchText]);
 
   const commentsByLineId = useMemo(() => {
@@ -544,7 +756,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
     >
       <DiffDrawerHeader
         tab={tab}
-        filesCount={diff?.files.length ?? 0}
+        filesCount={hasProjectFiles ? (projectDiffFiles?.length ?? 0) : (diff?.files.length ?? 0)}
         checkpointsCount={checkpoints.length}
         loading={loading}
         onSelectTab={setTab}
@@ -608,21 +820,17 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             />
           ) : null}
 
-          {diff && diff.files.length > 0 ? (
-            <ul className="max-h-32 shrink-0 divide-y divide-foreground/8 overflow-y-auto border-b border-foreground/8 px-3 py-1">
-              {diff.files.map((file) => (
-                <li
-                  key={file.path}
-                  className="flex items-center justify-between gap-2 py-1.5 font-mono text-xs"
-                >
-                  <span className="min-w-0 truncate text-foreground">{file.path}</span>
-                  <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
-                    <span className="text-ok">+{file.additions}</span>
-                    <span className="text-destructive">-{file.deletions}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
+          {activeScope === "unstaged" && hasProjectFiles && projectDiffFiles ? (
+            <ProjectDiffFilesList
+              projectId={projectId}
+              files={projectDiffFiles}
+              selectedPath={activeProjectFile?.path ?? null}
+              busyAction={busyAction}
+              onSelectFile={setSelectedFilePath}
+              {...(onRunFileAction ? { onRunFileAction } : {})}
+            />
+          ) : diff ? (
+            <LegacyDiffFileList files={diff.files} />
           ) : null}
 
           <div
@@ -688,6 +896,7 @@ export const DiffCheckpointsDrawer = memo(function DiffCheckpointsDrawer({
             showConversationOption={isStructuredSession}
             onToggleRollbackConversation={setRollbackConversation}
             onRollback={onRollback}
+            {...(onRestoreCheckpoint ? { onRestoreCheckpoint } : {})}
           />
         </div>
       )}

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { daemonRequest, resolveDaemonUrl } from "../client.ts";
 import { defineCommand } from "../runner.ts";
 import { readJsonRecord } from "../workspace.ts";
 
@@ -73,16 +74,56 @@ function formatStatus(status: WorkspaceStatus): readonly string[] {
 
 export const statusCommand = defineCommand({
   name: "status",
-  summary: "Inspect workspace packages, specs, and generated outputs",
-  usage: "pnpm cli status [--package <name|path>] [--json]",
+  summary: "Inspect workspace packages, specs, generated outputs, or live agent statuses",
+  usage: "pnpm cli status [--agents] [--package <name|path>] [--url <url>] [--json]",
   flags: {
+    agents: {
+      kind: "boolean",
+      short: "a",
+      description: "Query live daemon agent statuses (sorted with blocked first)",
+    },
     package: {
       kind: "string",
       short: "p",
       description: "Filter to one workspace package by name or relative path",
     },
+    url: {
+      kind: "string",
+      description: "Explicit daemon base URL (used with --agents)",
+    },
   },
-  run: ({ flags }, ctx) => {
+  run: async ({ flags }, ctx) => {
+    if (flags.agents === true) {
+      try {
+        const baseUrl = resolveDaemonUrl({ url: flags.url });
+        const result = await daemonRequest<{
+          readonly ok: true;
+          readonly agents: readonly {
+            readonly sessionId: string;
+            readonly state: string;
+            readonly kind?: string;
+            readonly title: string;
+            readonly msg: string;
+            readonly turn: number;
+          }[];
+        }>("GET", "/api/agents/status", { baseUrl });
+        const lines =
+          result.agents.length === 0
+            ? ["No active agents."]
+            : result.agents.map(
+                (a) =>
+                  `${a.sessionId}  [${a.state}${a.kind ? `:${a.kind}` : ""}]  turn=${String(a.turn)}${a.title ? `  ${a.title}` : ""}${a.msg ? ` — ${a.msg}` : ""}`,
+              );
+        return { ok: true, data: result, lines };
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+          exitCode: 1,
+        };
+      }
+    }
+
     const rootManifest = readJsonRecord(path.join(ctx.rootDir, "package.json"));
     const project = typeof rootManifest?.name === "string" ? rootManifest.name : path.basename(ctx.rootDir);
     const allPackages = listWorkspacePackages(ctx.rootDir);

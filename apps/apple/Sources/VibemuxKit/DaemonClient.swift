@@ -520,6 +520,8 @@ public enum DaemonSSEEvent: Sendable, Equatable {
     case chatsUpdate(ChatsUpdateEvent)
     case coordinatorUpdate(CoordinatorUpdateEvent)
     case controlUpdate(ControlUpdateEvent)
+    case agentStatus(sessionId: String?)
+    case approvalsUpdated(sessionId: String?)
 }
 
 // MARK: - SSE Parser
@@ -2956,6 +2958,219 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - Wave 2B: Agent Status, Inline Approvals, Peek, Diff Files & Voice Engine APIs
+
+    public func fetchAgentStatuses() async throws -> AgentStatusesResponse {
+        try await send(
+            method: "GET",
+            path: "/api/agents/status",
+            timeoutInterval: 10
+        )
+    }
+
+    public func putSessionPrompt(
+        sessionId: String,
+        text: String,
+        submit: Bool = true
+    ) async throws -> AgentPutResponse {
+        struct Body: Encodable {
+            let text: String
+            let submit: Bool
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/put",
+            body: Body(text: text, submit: submit),
+            timeoutInterval: 15
+        )
+    }
+
+    public func peekSession(
+        sessionId: String,
+        maxChars: Int = 16_384
+    ) async throws -> AgentPeekResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "GET",
+            path: "/api/sessions/\(encodedId)/peek",
+            queryItems: [URLQueryItem(name: "maxChars", value: String(maxChars))],
+            timeoutInterval: 10
+        )
+    }
+
+    public func fetchPendingApprovals(sessionId: String? = nil) async throws -> PendingApprovalsResponse {
+        var queryItems: [URLQueryItem] = []
+        if let sessionId, !sessionId.isEmpty {
+            queryItems.append(URLQueryItem(name: "sessionId", value: sessionId))
+        }
+        return try await send(
+            method: "GET",
+            path: "/api/approvals",
+            queryItems: queryItems,
+            timeoutInterval: 10
+        )
+    }
+
+    public func respondToApproval(
+        sessionId: String,
+        approvalId: String? = nil,
+        decision: ApprovalResponseDecision,
+        feedback: String? = nil
+    ) async throws -> ApprovalRespondResponse {
+        struct Body: Encodable {
+            let approvalId: String?
+            let decision: ApprovalResponseDecision
+            let feedback: String?
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/approvals/respond",
+            body: Body(approvalId: approvalId, decision: decision, feedback: feedback),
+            timeoutInterval: 15
+        )
+    }
+
+    public func fetchProjectDiffFiles(projectId: String) async throws -> ProjectDiffFilesResponse {
+        let encodedId = encodeStrictPathSegment(projectId)
+        return try await send(
+            method: "GET",
+            path: "/api/projects/\(encodedId)/diff/files",
+            timeoutInterval: 20
+        )
+    }
+
+    public func performDiffFileAction(
+        projectId: String,
+        path filePath: String,
+        action: DiffFileActionKind
+    ) async throws -> DiffFileActionResponse {
+        struct Body: Encodable {
+            let path: String
+            let action: DiffFileActionKind
+        }
+        let encodedId = encodeStrictPathSegment(projectId)
+        return try await send(
+            method: "POST",
+            path: "/api/projects/\(encodedId)/diff/file-action",
+            body: Body(path: filePath, action: action),
+            timeoutInterval: 20
+        )
+    }
+
+    public func restoreCheckpoint(
+        sessionId: String,
+        checkpointId: String,
+        force: Bool = false,
+        rollbackConversation: Bool = false
+    ) async throws -> CheckpointRestoreResponse {
+        struct Body: Encodable {
+            let force: Bool
+            let rollbackConversation: Bool
+        }
+        let encodedSession = encodeStrictPathSegment(sessionId)
+        let encodedCheckpoint = encodeStrictPathSegment(checkpointId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedSession)/checkpoints/\(encodedCheckpoint)/restore",
+            body: Body(force: force, rollbackConversation: rollbackConversation),
+            timeoutInterval: 20
+        )
+    }
+
+    public func fetchVoiceConfig() async throws -> VoiceConfigSnapshot {
+        try await send(
+            method: "GET",
+            path: "/api/voice/config",
+            timeoutInterval: 10
+        )
+    }
+
+    public func updateVoiceConfig(
+        engine: VoiceEngineMode? = nil,
+        model: String? = nil,
+        vocabulary: [String]? = nil,
+        cleanupRules: [VoiceCleanupRule]? = nil
+    ) async throws -> VoiceConfigSnapshot {
+        struct Body: Encodable {
+            let engine: VoiceEngineMode?
+            let model: String?
+            let vocabulary: [String]?
+            let cleanupRules: [VoiceCleanupRule]?
+        }
+        return try await send(
+            method: "PATCH",
+            path: "/api/voice/config",
+            body: Body(engine: engine, model: model, vocabulary: vocabulary, cleanupRules: cleanupRules),
+            timeoutInterval: 10
+        )
+    }
+
+    public func fetchVoiceHistory(query: String? = nil, limit: Int? = nil) async throws -> VoiceHistoryListResponse {
+        var queryItems: [URLQueryItem] = []
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            queryItems.append(URLQueryItem(name: "q", value: query))
+        }
+        if let limit {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        return try await send(
+            method: "GET",
+            path: "/api/voice/history",
+            queryItems: queryItems,
+            timeoutInterval: 10
+        )
+    }
+
+    public func recordVoiceHistory(
+        rawText: String,
+        engine: String = "native",
+        appOrProject: String = "",
+        durationMs: Double = 0
+    ) async throws -> VoiceHistoryRecordResponse {
+        struct Body: Encodable {
+            let rawText: String
+            let engine: String
+            let appOrProject: String
+            let durationMs: Double
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/voice/history",
+            body: Body(rawText: rawText, engine: engine, appOrProject: appOrProject, durationMs: durationMs),
+            timeoutInterval: 10
+        )
+    }
+
+    public func transcribeVoiceWithDaemon(
+        audioBase64: String,
+        engine: VoiceEngineMode? = nil,
+        appOrProject: String = "",
+        durationMs: Double = 0,
+        mimeType: String = "audio/wav"
+    ) async throws -> DaemonVoiceTranscribeResponse {
+        struct Body: Encodable {
+            let audioBase64: String
+            let engine: VoiceEngineMode?
+            let appOrProject: String
+            let durationMs: Double
+            let mimeType: String
+        }
+        return try await send(
+            method: "POST",
+            path: "/api/voice/transcribe",
+            body: Body(
+                audioBase64: audioBase64,
+                engine: engine,
+                appOrProject: appOrProject,
+                durationMs: durationMs,
+                mimeType: mimeType
+            ),
+            timeoutInterval: 45
+        )
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public static func decodeSSEEvent(
@@ -2992,6 +3207,14 @@ public actor DaemonClient {
                 return .controlUpdate(update)
             }
             return nil
+        case "agent.status":
+            struct SessionRefPayload: Decodable { let sessionId: String? }
+            let ref = try? decoder.decode(SessionRefPayload.self, from: payloadData)
+            return .agentStatus(sessionId: ref?.sessionId)
+        case "approvals.updated":
+            struct SessionRefPayload: Decodable { let sessionId: String? }
+            let ref = try? decoder.decode(SessionRefPayload.self, from: payloadData)
+            return .approvalsUpdated(sessionId: ref?.sessionId)
         default:
             return nil
         }

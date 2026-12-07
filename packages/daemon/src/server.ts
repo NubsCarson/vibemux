@@ -55,10 +55,12 @@ import {
   MAX_VOICE_AUDIO_BYTES,
   MAX_VOICE_TRANSCRIBE_JSON_BYTES,
   decodeVoiceAudioBase64,
+  parseVoiceEngineMode,
   probeBlueboxVoice,
   resolveBlueboxVoiceBaseUrl,
   synthesizeBlueboxSpeech,
   transcribeBlueboxAudio,
+  type VoiceCleanupRule,
 } from "./voice.ts";
 import {
   GLASS_FRAME_MAX_PAYLOAD_BYTES,
@@ -94,7 +96,12 @@ const DISCOVERED_DETAIL_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/
 const SESSION_QUEUE_DELETE_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/;
 const SESSION_QUEUE_STEER_PATH_RE = /^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/;
 const SESSION_TURNS_PATH_RE = /^\/api\/sessions\/([^/]+)\/turns$/;
+const SESSION_APPROVAL_RESPOND_PATH_RE = /^\/api\/sessions\/([^/]+)\/approvals\/respond$/;
 const SESSION_APPROVAL_PATH_RE = /^\/api\/sessions\/([^/]+)\/approvals\/([^/]+)$/;
+const SESSION_CHECKPOINT_RESTORE_PATH_RE = /^\/api\/sessions\/([^/]+)\/checkpoints\/([^/]+)\/restore$/;
+const SESSION_ORCH_ACTION_PATH_RE = /^\/api\/sessions\/([^/]+)\/(wait|put|peek)$/;
+const PROJECT_DIFF_FILES_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/files$/;
+const PROJECT_DIFF_FILE_ACTION_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/file-action$/;
 const SESSION_PLAN_IMPLEMENT_PATH_RE = /^\/api\/sessions\/([^/]+)\/plan\/([^/]+)\/implement$/;
 const SESSION_GIT_PATH_RE = /^\/api\/sessions\/([^/]+)\/git\/(status|generate-message|ship)$/;
 const SESSION_STRUCTURED_ACTION_PATH_RE =
@@ -627,6 +634,132 @@ function serveStaticFile(staticDir: string, pathname: string, res: ServerRespons
   return true;
 }
 
+async function routeVoiceConfigAndHistoryRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  resolveTarget: () => string,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const path = url.pathname;
+
+  if (method === "GET" && path === "/api/voice/config") {
+    const blueboxUrl = resolveTarget();
+    sendJson(res, 200, {
+      ...daemon.voiceState.getConfig(),
+      blueboxUrl,
+    });
+    return true;
+  }
+
+  if (method === "PATCH" && path === "/api/voice/config") {
+    const body = await readJsonBody(req);
+    let engine: "native" | "hex-local" | "bluebox" | undefined;
+    if (Object.hasOwn(body, "engine")) {
+      const parsed = parseVoiceEngineMode(body.engine);
+      if (parsed === null) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_VOICE_ENGINE",
+          message: `Unsupported voice engine ${JSON.stringify(body.engine)}; expected native, hex-local, or bluebox`,
+        });
+      }
+      engine = parsed;
+    }
+    const model = asOptionalString(body, "model");
+    let vocabulary: string[] | undefined;
+    if (Object.hasOwn(body, "vocabulary")) {
+      if (!Array.isArray(body.vocabulary) || !body.vocabulary.every((v): v is string => typeof v === "string")) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_VOICE_VOCABULARY",
+          message: "vocabulary must be an array of strings",
+        });
+      }
+      vocabulary = body.vocabulary;
+    }
+    let cleanupRules: VoiceCleanupRule[] | undefined;
+    if (Object.hasOwn(body, "cleanupRules")) {
+      if (!Array.isArray(body.cleanupRules)) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_VOICE_CLEANUP_RULES",
+          message: "cleanupRules must be an array of { find, replace, scope? } objects",
+        });
+      }
+      cleanupRules = [];
+      for (const rawRule of body.cleanupRules) {
+        if (typeof rawRule !== "object" || rawRule === null || Array.isArray(rawRule)) {
+          throw new DaemonError({
+            status: 400,
+            code: "INVALID_VOICE_CLEANUP_RULES",
+            message: "Each cleanup rule must be an object with find and replace strings",
+          });
+        }
+        const rec = rawRule as Record<string, unknown>;
+        if (typeof rec.find !== "string" || typeof rec.replace !== "string") {
+          throw new DaemonError({
+            status: 400,
+            code: "INVALID_VOICE_CLEANUP_RULES",
+            message: "Each cleanup rule must have string find and replace fields",
+          });
+        }
+        cleanupRules.push({
+          find: rec.find,
+          replace: rec.replace,
+          ...(typeof rec.scope === "string" ? { scope: rec.scope } : {}),
+        });
+      }
+    }
+    const updated = daemon.voiceState.updateConfig({
+      ...(engine !== undefined ? { engine } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(vocabulary !== undefined ? { vocabulary } : {}),
+      ...(cleanupRules !== undefined ? { cleanupRules } : {}),
+    });
+    sendJson(res, 200, { ...updated, blueboxUrl: resolveTarget() });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/voice/history") {
+    const q = url.searchParams.get("q") ?? undefined;
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
+    const history = daemon.voiceState.listHistory(
+      q,
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+    );
+    sendJson(res, 200, { ok: true, history });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/voice/history") {
+    const body = await readJsonBody(req);
+    const rawText = asOptionalString(body, "rawText", "text");
+    if (rawText === undefined || rawText.trim().length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "EMPTY_TRANSCRIPT",
+        message: "POST /api/voice/history requires non-empty text or rawText",
+      });
+    }
+    const engine = asOptionalString(body, "engine") ?? "native";
+    const appOrProject = asOptionalString(body, "appOrProject", "project", "app") ?? "";
+    const durationMs = asOptionalNumber(body, "durationMs") ?? 0;
+    const entry = daemon.voiceState.processAndRecordTranscript({
+      rawText,
+      engine,
+      appOrProject,
+      durationMs,
+    });
+    sendJson(res, 201, { ok: true, entry });
+    return true;
+  }
+
+  return false;
+}
+
 async function routeVoiceRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -640,7 +773,9 @@ async function routeVoiceRequest(
     path !== "/api/voice/health" &&
     path !== "/api/voice/voices" &&
     path !== "/api/voice/speak" &&
-    path !== "/api/voice/transcribe"
+    path !== "/api/voice/transcribe" &&
+    path !== "/api/voice/config" &&
+    path !== "/api/voice/history"
   ) {
     return false;
   }
@@ -650,6 +785,10 @@ async function routeVoiceRequest(
       ...(blueboxUrlOverride !== undefined ? { blueboxUrl: blueboxUrlOverride } : {}),
       mcpAttachments: daemon.store.listMcpAttachments(),
     });
+
+  if (await routeVoiceConfigAndHistoryRequest(daemon, req, res, url, resolveTarget)) {
+    return true;
+  }
 
   if (method === "GET" && path === "/api/voice/health") {
     const blueboxUrl = resolveTarget();
@@ -714,46 +853,88 @@ async function routeVoiceRequest(
     const lowerContentType = rawContentType.toLowerCase();
     const queryModel = url.searchParams.get("model")?.trim() || undefined;
     const queryLanguage = url.searchParams.get("language")?.trim() || undefined;
+    const queryEngine = url.searchParams.get("engine")?.trim() || undefined;
+    const queryApp = url.searchParams.get("appOrProject")?.trim() || "";
+
+    let audio: Buffer;
+    let mimeType: string;
+    let model = queryModel;
+    let language = queryLanguage;
+    let requestedEngine = queryEngine;
+    let appOrProject = queryApp;
 
     if (lowerContentType.includes("application/json")) {
       const body = await readJsonBody(req, MAX_VOICE_TRANSCRIBE_JSON_BYTES);
       const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
-      const audio = decodeVoiceAudioBase64(audioBase64);
-      const mimeType = asOptionalString(body, "mimeType", "contentType");
-      const model = asOptionalString(body, "model") ?? queryModel;
-      const language = asOptionalString(body, "language") ?? queryLanguage;
-      const result = await transcribeBlueboxAudio(blueboxUrl, {
-        audio,
-        ...(mimeType !== undefined ? { mimeType } : {}),
-        ...(model !== undefined ? { model } : {}),
-        ...(language !== undefined ? { language } : {}),
-      });
-      sendJson(res, 200, result);
-      return true;
-    }
-
-    if (
+      audio = decodeVoiceAudioBase64(audioBase64);
+      mimeType = asOptionalString(body, "mimeType", "contentType") ?? "audio/wav";
+      model = asOptionalString(body, "model") ?? queryModel;
+      language = asOptionalString(body, "language") ?? queryLanguage;
+      requestedEngine = asOptionalString(body, "engine") ?? queryEngine;
+      appOrProject = asOptionalString(body, "appOrProject", "project", "app") ?? queryApp;
+    } else if (
       lowerContentType.length === 0 ||
       lowerContentType.startsWith("audio/") ||
       lowerContentType.startsWith("application/octet-stream")
     ) {
-      const audio = await readRawBody(req, MAX_VOICE_AUDIO_BYTES);
-      const mimeType = lowerContentType.startsWith("audio/") ? rawContentType : "audio/wav";
-      const result = await transcribeBlueboxAudio(blueboxUrl, {
-        audio,
-        mimeType,
-        ...(queryModel !== undefined ? { model: queryModel } : {}),
-        ...(queryLanguage !== undefined ? { language: queryLanguage } : {}),
+      audio = await readRawBody(req, MAX_VOICE_AUDIO_BYTES);
+      mimeType = lowerContentType.startsWith("audio/") ? rawContentType : "audio/wav";
+    } else {
+      throw new DaemonError({
+        status: 415,
+        code: "UNSUPPORTED_MEDIA_TYPE",
+        message: "POST /api/voice/transcribe accepts audio/* binary bytes or application/json with audioBase64",
       });
-      sendJson(res, 200, result);
+    }
+
+    const voiceCfg = daemon.voiceState.getConfig();
+    const useHex =
+      requestedEngine === "hex-local" ||
+      (requestedEngine === undefined && voiceCfg.engine === "hex-local" && voiceCfg.hexAvailable);
+
+    if (useHex) {
+      const hexRes = await daemon.hexAdapter.transcribeWav({
+        audio,
+        model: model ?? voiceCfg.model,
+        ...(language !== undefined ? { language } : {}),
+        contentType: mimeType,
+      });
+      const entry = daemon.voiceState.processAndRecordTranscript({
+        rawText: hexRes.transcript,
+        engine: "hex-local",
+        appOrProject,
+        durationMs: hexRes.durationMs,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        text: entry.text,
+        rawText: entry.rawText,
+        engine: "hex-local",
+        durationMs: entry.durationMs,
+        isFinal: true,
+      });
       return true;
     }
 
-    throw new DaemonError({
-      status: 415,
-      code: "UNSUPPORTED_MEDIA_TYPE",
-      message: "POST /api/voice/transcribe accepts audio/* binary bytes or application/json with audioBase64",
+    const result = await transcribeBlueboxAudio(blueboxUrl, {
+      audio,
+      mimeType,
+      ...(model !== undefined ? { model } : {}),
+      ...(language !== undefined ? { language } : {}),
     });
+    const entry = daemon.voiceState.processAndRecordTranscript({
+      rawText: result.text,
+      engine: result.engine ?? "bluebox",
+      appOrProject,
+      durationMs: result.latencyMs ?? 0,
+    });
+    sendJson(res, 200, {
+      ...result,
+      text: entry.text,
+      rawText: entry.rawText,
+      durationMs: entry.durationMs,
+    });
+    return true;
   }
 
   return false;
@@ -1389,6 +1570,17 @@ async function routeApiRequest(
     return true;
   }
 
+  if (method === "GET" && path === "/api/agents/status") {
+    sendJson(res, 200, daemon.getAgentStatuses());
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/approvals") {
+    const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
+    sendJson(res, 200, daemon.listPendingApprovals(sessionId));
+    return true;
+  }
+
   if (method === "GET" && path === "/api/sessions") {
     const sessions = await daemon.listSessions();
     sendJson(res, 200, {
@@ -1541,6 +1733,10 @@ async function routeApiRequest(
       return true;
     }
 
+    if (await routeSessionOrchAndCheckpointRequest(daemon, req, res, url, path)) {
+      return true;
+    }
+
     if (await routeSessionStructuredRequest(daemon, req, res, url, path, caller)) {
       return true;
     }
@@ -1579,6 +1775,86 @@ async function routeApiRequest(
   return routeControlSubsystems(daemon, req, res, url, method, path);
 }
 
+async function routeSessionOrchAndCheckpointRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  path: string,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const orchMatch = SESSION_ORCH_ACTION_PATH_RE.exec(path);
+  if (orchMatch) {
+    const sessionId = safeDecodeParam(orchMatch[1] ?? "");
+    const orchAction = orchMatch[2] ?? "";
+    if (method === "POST" && orchAction === "wait") {
+      const body = await readJsonBody(req);
+      const afterTurn = asOptionalNumber(body, "afterTurn");
+      const output = asOptionalString(body, "output");
+      const children = asOptionalBoolean(body, "children");
+      const timeoutMs = asOptionalNumber(body, "timeoutMs");
+      const waiterSessionId = asOptionalString(body, "waiterSessionId");
+      const ac = new AbortController();
+      req.once("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
+      const result = await daemon.waitSession(sessionId, {
+        ...(afterTurn !== undefined ? { afterTurn } : {}),
+        ...(output !== undefined ? { output } : {}),
+        ...(children !== undefined ? { children } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(waiterSessionId !== undefined ? { waiterSessionId } : {}),
+        signal: ac.signal,
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+    if (method === "POST" && orchAction === "put") {
+      const body = await readJsonBody(req);
+      const text = typeof body.text === "string" ? body.text : typeof body.prompt === "string" ? body.prompt : "";
+      const submit = asOptionalBoolean(body, "submit");
+      const paste = asOptionalBoolean(body, "paste");
+      const from = body.from === null ? null : asOptionalString(body, "from");
+      const result = await daemon.putSession(sessionId, {
+        text,
+        ...(submit !== undefined ? { submit } : {}),
+        ...(paste !== undefined ? { paste } : {}),
+        ...(from !== undefined ? { from } : {}),
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+    if ((method === "POST" || method === "GET") && orchAction === "peek") {
+      const body = method === "POST" ? await readJsonBody(req) : {};
+      const queryMax = url.searchParams.get("maxChars");
+      const maxChars =
+        asOptionalNumber(body, "maxChars") ??
+        (queryMax !== null && queryMax.trim().length > 0 && Number.isFinite(Number(queryMax))
+          ? Number(queryMax)
+          : undefined);
+      sendJson(res, 200, await daemon.peekSession(sessionId, maxChars));
+      return true;
+    }
+  }
+
+  const checkpointRestoreMatch = SESSION_CHECKPOINT_RESTORE_PATH_RE.exec(path);
+  if (method === "POST" && checkpointRestoreMatch) {
+    const sessionId = safeDecodeParam(checkpointRestoreMatch[1] ?? "");
+    const checkpointId = safeDecodeParam(checkpointRestoreMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const force = asOptionalBoolean(body, "force");
+    const rollbackConversation = asOptionalBoolean(body, "rollbackConversation");
+    const result = await daemon.restoreSessionCheckpoint(sessionId, checkpointId, {
+      ...(force !== undefined ? { force } : {}),
+      ...(rollbackConversation !== undefined ? { rollbackConversation } : {}),
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  return false;
+}
+
 async function routeSessionStructuredRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -1594,6 +1870,28 @@ async function routeSessionStructuredRequest(
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
     sendJson(res, 200, await daemon.getSessionTurns(sessionId, limit !== undefined && Number.isFinite(limit) ? limit : undefined));
+    return true;
+  }
+  const approvalRespondMatch = SESSION_APPROVAL_RESPOND_PATH_RE.exec(path);
+  if (method === "POST" && approvalRespondMatch) {
+    const sessionId = safeDecodeParam(approvalRespondMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const approvalId = asOptionalString(body, "approvalId", "requestId");
+    const feedback = asOptionalString(body, "feedback", "answer");
+    const answers =
+      typeof body.answers === "object" && body.answers !== null && !Array.isArray(body.answers)
+        ? (body.answers as Record<string, string>)
+        : undefined;
+    sendJson(
+      res,
+      200,
+      await daemon.respondSessionApproval(sessionId, {
+        ...(approvalId !== undefined ? { approvalId } : {}),
+        decision: body.decision as "approve" | "deny" | "answer",
+        ...(feedback !== undefined ? { feedback } : {}),
+        ...(answers !== undefined ? { answers } : {}),
+      }),
+    );
     return true;
   }
   const approvalMatch = SESSION_APPROVAL_PATH_RE.exec(path);
@@ -2050,6 +2348,30 @@ async function routeProjectRequest(
     }
     const result = await daemon.setProjectPinnedAccount(projectId, body.accountId);
     sendJson(res, 200, result);
+    return true;
+  }
+
+  const projectDiffFilesMatch = PROJECT_DIFF_FILES_PATH_RE.exec(path);
+  if (method === "GET" && projectDiffFilesMatch) {
+    const projectId = safeDecodeParam(projectDiffFilesMatch[1] ?? "");
+    sendJson(res, 200, await daemon.getProjectDiffFiles(projectId));
+    return true;
+  }
+
+  const projectDiffActionMatch = PROJECT_DIFF_FILE_ACTION_PATH_RE.exec(path);
+  if (method === "POST" && projectDiffActionMatch) {
+    const projectId = safeDecodeParam(projectDiffActionMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const filePath = asOptionalString(body, "path") ?? "";
+    const action = asOptionalString(body, "action") ?? "";
+    if (action !== "stage" && action !== "unstage" && action !== "revert") {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_DIFF_ACTION",
+        message: `Unsupported diff file action ${JSON.stringify(action)}; expected stage, unstage, or revert`,
+      });
+    }
+    sendJson(res, 200, await daemon.runProjectDiffFileAction(projectId, { path: filePath, action }));
     return true;
   }
 

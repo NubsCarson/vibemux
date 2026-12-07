@@ -737,11 +737,14 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         expect(lines).toHaveLength(2);
         expect(lines[0]?.id).toBe(1);
         const tools = (lines[1]?.result.tools ?? []) as readonly { readonly name: string }[];
-        expect(tools.length).toBe(13);
+        expect(tools.length).toBe(16);
         const toolNames = tools.map((tool) => tool.name);
         expect(toolNames).toContain("vibemux_bridge_dispatch");
         expect(toolNames).toContain("vibemux_diff");
         expect(toolNames).toContain("vibemux_rollback");
+        expect(toolNames).toContain("vibemux_wait");
+        expect(toolNames).toContain("vibemux_put");
+        expect(toolNames).toContain("vibemux_agent_status");
       } finally {
         fs.rmSync(mcpDir, { recursive: true, force: true });
       }

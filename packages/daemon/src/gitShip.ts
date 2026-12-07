@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { scrubSecrets } from "@vibemux/core";
 import { stripSensitiveEnv } from "./pty.ts";
 import type {
@@ -1075,4 +1075,341 @@ export function runGitShipAction(
   } catch (error) {
     return Promise.reject(error instanceof Error ? error : new Error(String(error)));
   }
+}
+
+export type DiffFileStatusCode = "modified" | "added" | "deleted" | "renamed" | "copied" | "untracked" | "unmerged";
+export type DiffFileAction = "stage" | "unstage" | "revert";
+
+export interface DiffReviewFile {
+  readonly path: string;
+  readonly status: DiffFileStatusCode;
+  readonly staged: boolean;
+  readonly unstaged: boolean;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly diff: string;
+  readonly hunks: readonly string[];
+}
+
+export interface ProjectDiffFilesResult {
+  readonly isRepo: boolean;
+  readonly branch: string;
+  readonly files: readonly DiffReviewFile[];
+}
+
+export interface DiffFileActionResult {
+  readonly ok: true;
+  readonly path: string;
+  readonly action: DiffFileAction;
+  readonly files: readonly DiffReviewFile[];
+}
+
+const MAX_FILE_DIFF_BYTES = 64 * 1024;
+const MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024;
+
+export function assertContainedRepoRelPath(
+  repoRoot: string,
+  rawPath: string,
+): { readonly relPath: string; readonly absPath: string } {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    throw new Error("File path must not be empty");
+  }
+  if (trimmed.includes("\0") || trimmed.includes("\r") || trimmed.includes("\n")) {
+    throw new Error("File path contains forbidden control characters");
+  }
+  if (isAbsolute(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error(`Absolute path is not allowed: ${JSON.stringify(rawPath)}`);
+  }
+  const normalizedSlash = trimmed.replaceAll("\\", "/");
+  const segments = normalizedSlash.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`Path traversal or non-normalized segment rejected: ${JSON.stringify(rawPath)}`);
+  }
+  if (segments[0] === ".git") {
+    throw new Error("Refusing to operate on internal .git path");
+  }
+
+  const canonicalRoot = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot);
+  const candidateAbs = resolve(canonicalRoot, normalizedSlash);
+  const relFromRoot = relative(canonicalRoot, candidateAbs);
+  if (relFromRoot.length === 0 || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
+    throw new Error(`Path escapes repository root: ${JSON.stringify(rawPath)}`);
+  }
+
+  if (existsSync(candidateAbs)) {
+    const lst = lstatSync(candidateAbs);
+    if (!lst.isSymbolicLink()) {
+      const realTarget = realpathSync(candidateAbs);
+      const realRel = relative(canonicalRoot, realTarget);
+      if (realRel.startsWith("..") || isAbsolute(realRel)) {
+        throw new Error(`Symlink escapes repository root: ${JSON.stringify(rawPath)}`);
+      }
+    }
+  }
+
+  return { relPath: normalizedSlash, absPath: candidateAbs };
+}
+
+function mapPorcelainStatus(indexCode: string, worktreeCode: string): DiffFileStatusCode {
+  if (indexCode === "?" && worktreeCode === "?") return "untracked";
+  if (indexCode === "U" || worktreeCode === "U" || (indexCode === "A" && worktreeCode === "A") || (indexCode === "D" && worktreeCode === "D")) {
+    return "unmerged";
+  }
+  if (indexCode === "R" || worktreeCode === "R") return "renamed";
+  if (indexCode === "C" || worktreeCode === "C") return "copied";
+  if (indexCode === "A") return "added";
+  if (indexCode === "D" || worktreeCode === "D") return "deleted";
+  return "modified";
+}
+
+function parseNumstatMap(stdout: string): Map<string, { additions: number; deletions: number; binary: boolean }> {
+  const map = new Map<string, { additions: number; deletions: number; binary: boolean }>();
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.length === 0) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const addRaw = parts[0] ?? "";
+    const delRaw = parts[1] ?? "";
+    const filePath = parts.slice(2).join("\t");
+    const binary = addRaw === "-" || delRaw === "-";
+    const additions = binary ? 0 : Math.max(0, Number.parseInt(addRaw, 10) || 0);
+    const deletions = binary ? 0 : Math.max(0, Number.parseInt(delRaw, 10) || 0);
+    const prev = map.get(filePath);
+    if (prev) {
+      map.set(filePath, {
+        additions: prev.additions + additions,
+        deletions: prev.deletions + deletions,
+        binary: prev.binary || binary,
+      });
+    } else {
+      map.set(filePath, { additions, deletions, binary });
+    }
+  }
+  return map;
+}
+
+function extractHunks(diffText: string): readonly string[] {
+  if (diffText.length === 0) return [];
+  const lines = diffText.split("\n");
+  const hunks: string[] = [];
+  let current: string[] | null = null;
+  for (const line of lines) {
+    if (line.startsWith("@@ ")) {
+      if (current !== null) {
+        hunks.push(current.join("\n"));
+      }
+      current = [line];
+    } else if (current !== null) {
+      current.push(line);
+    }
+  }
+  if (current !== null) {
+    hunks.push(current.join("\n"));
+  }
+  return hunks;
+}
+
+function buildUntrackedDiff(repoRoot: string, relPath: string): {
+  readonly additions: number;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly diff: string;
+} {
+  const fullPath = join(repoRoot, relPath);
+  if (!existsSync(fullPath)) {
+    return { additions: 0, binary: false, truncated: false, diff: "" };
+  }
+  try {
+    const st = statSync(fullPath);
+    if (!st.isFile()) {
+      return { additions: 0, binary: false, truncated: false, diff: "" };
+    }
+    if (st.size > MAX_UNTRACKED_PREVIEW_BYTES) {
+      return {
+        additions: 0,
+        binary: false,
+        truncated: true,
+        diff: `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1 @@\n+[file exceeds preview cap: ${String(st.size)} bytes]`,
+      };
+    }
+    const buf = readFileSync(fullPath);
+    if (buf.includes(0)) {
+      return {
+        additions: 0,
+        binary: true,
+        truncated: false,
+        diff: `Binary file ${relPath} (${String(buf.length)} bytes)`,
+      };
+    }
+    const text = scrubSecrets(buf.toString("utf8"));
+    const lines = text.split("\n");
+    const additions = lines.length;
+    const body = lines.map((l) => `+${l}`).join("\n");
+    const rawDiff = `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${String(additions)} @@\n${body}`;
+    const truncated = Buffer.byteLength(rawDiff, "utf8") > MAX_FILE_DIFF_BYTES;
+    const diff = truncated ? truncateUtf8Safe(rawDiff, MAX_FILE_DIFF_BYTES) : rawDiff;
+    return { additions, binary: false, truncated, diff };
+  } catch {
+    return { additions: 0, binary: false, truncated: false, diff: "" };
+  }
+}
+
+export function getProjectDiffFiles(cwd: string): ProjectDiffFilesResult {
+  if (!existsSync(cwd)) {
+    return { isRepo: false, branch: "", files: [] };
+  }
+  const topRes = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!topRes.ok) {
+    return { isRepo: false, branch: "", files: [] };
+  }
+  const repoRoot = topRes.stdout.trim();
+  const branchRes = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branch = branchRes.ok ? branchRes.stdout.trim() : "";
+
+  const statusRes = runGit(repoRoot, ["status", "--porcelain=v1", "-z", "-uall"]);
+  if (!statusRes.ok) {
+    return { isRepo: true, branch, files: [] };
+  }
+
+  const unstagedNumstat = parseNumstatMap(runGit(repoRoot, ["diff", "--numstat"]).stdout);
+  const stagedNumstat = parseNumstatMap(runGit(repoRoot, ["diff", "--cached", "--numstat"]).stdout);
+
+  const tokens = statusRes.stdout.split("\0");
+  const files: DiffReviewFile[] = [];
+  let idx = 0;
+  while (idx < tokens.length) {
+    const entry = tokens[idx] ?? "";
+    idx += 1;
+    if (entry.length < 4) continue;
+    const indexCode = entry[0] ?? " ";
+    const worktreeCode = entry[1] ?? " ";
+    const filePath = entry.slice(3);
+    if (indexCode === "R" || indexCode === "C" || worktreeCode === "R" || worktreeCode === "C") {
+      idx += 1;
+    }
+    if (filePath.length === 0) continue;
+
+    const status = mapPorcelainStatus(indexCode, worktreeCode);
+    const staged = indexCode !== " " && indexCode !== "?";
+    const unstaged = worktreeCode !== " " || status === "untracked";
+
+    let additions: number;
+    let deletions = 0;
+    let binary: boolean;
+    let truncated = false;
+    let diff: string;
+
+    if (status === "untracked") {
+      const untracked = buildUntrackedDiff(repoRoot, filePath);
+      additions = untracked.additions;
+      binary = untracked.binary;
+      truncated = untracked.truncated;
+      diff = untracked.diff;
+    } else {
+      const sStat = stagedNumstat.get(filePath);
+      const uStat = unstagedNumstat.get(filePath);
+      additions = (sStat?.additions ?? 0) + (uStat?.additions ?? 0);
+      deletions = (sStat?.deletions ?? 0) + (uStat?.deletions ?? 0);
+      binary = Boolean(sStat?.binary || uStat?.binary);
+
+      if (binary) {
+        diff = `Binary file ${filePath} changed`;
+      } else {
+        const diffParts: string[] = [];
+        if (staged) {
+          const stagedDiff = runGit(repoRoot, ["diff", "--cached", "--no-color", "--", filePath]);
+          if (stagedDiff.ok && stagedDiff.stdout.length > 0) {
+            diffParts.push(stagedDiff.stdout);
+          }
+        }
+        if (unstaged) {
+          const wtDiff = runGit(repoRoot, ["diff", "--no-color", "--", filePath]);
+          if (wtDiff.ok && wtDiff.stdout.length > 0) {
+            diffParts.push(wtDiff.stdout);
+          }
+        }
+        const combined = scrubSecrets(diffParts.join("\n").trimEnd());
+        if (Buffer.byteLength(combined, "utf8") > MAX_FILE_DIFF_BYTES) {
+          truncated = true;
+          diff = truncateUtf8Safe(combined, MAX_FILE_DIFF_BYTES);
+        } else {
+          diff = combined;
+        }
+      }
+    }
+
+    files.push({
+      path: filePath,
+      status,
+      staged,
+      unstaged,
+      additions,
+      deletions,
+      binary,
+      truncated,
+      diff,
+      hunks: binary ? [] : extractHunks(diff),
+    });
+  }
+
+  return { isRepo: true, branch, files };
+}
+
+export function runProjectDiffFileAction(
+  cwd: string,
+  input: { readonly path: string; readonly action: DiffFileAction },
+): DiffFileActionResult {
+  if (!existsSync(cwd)) {
+    throw new Error("Project directory does not exist");
+  }
+  const topRes = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!topRes.ok) {
+    throw new Error("Directory is not a git repository");
+  }
+  const repoRoot = topRes.stdout.trim();
+  const { relPath, absPath } = assertContainedRepoRelPath(repoRoot, input.path);
+
+  if (input.action === "stage") {
+    const res = runGit(repoRoot, ["add", "--", relPath]);
+    if (!res.ok) {
+      throw new Error(res.stderr.trim() || `git add failed for ${relPath}`);
+    }
+  } else if (input.action === "unstage") {
+    const headCheck = runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    const res = headCheck.ok
+      ? runGit(repoRoot, ["reset", "HEAD", "--", relPath])
+      : runGit(repoRoot, ["rm", "--cached", "--", relPath]);
+    if (!res.ok) {
+      throw new Error(res.stderr.trim() || `git unstage failed for ${relPath}`);
+    }
+  } else if (input.action === "revert") {
+    const trackedRes = runGit(repoRoot, ["ls-files", "--error-unmatch", "--", relPath]);
+    if (trackedRes.ok) {
+      const headCheck = runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+      const res = headCheck.ok
+        ? runGit(repoRoot, ["checkout", "HEAD", "--", relPath])
+        : runGit(repoRoot, ["checkout", "--", relPath]);
+      if (!res.ok) {
+        const rmCached = runGit(repoRoot, ["rm", "--cached", "--", relPath]);
+        if (!rmCached.ok) {
+          throw new Error(res.stderr.trim() || `git revert failed for ${relPath}`);
+        }
+      }
+    } else if (existsSync(absPath)) {
+      rmSync(absPath, { recursive: false, force: true });
+    }
+  } else {
+    throw new Error(`Unsupported diff file action: ${String(input.action)}`);
+  }
+
+  const updated = getProjectDiffFiles(repoRoot);
+  return {
+    ok: true,
+    path: relPath,
+    action: input.action,
+    files: updated.files,
+  };
 }

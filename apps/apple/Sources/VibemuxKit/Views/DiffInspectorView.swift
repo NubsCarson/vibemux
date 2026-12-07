@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct DiffInspectorView: View {
     public enum Tab: String, CaseIterable, Identifiable {
+        case files = "Files"
         case changes = "Changes"
         case checkpoints = "Checkpoints"
         public var id: String { rawValue }
@@ -12,8 +13,11 @@ public struct DiffInspectorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
 
-    @State private var selectedTab: Tab = .changes
+    @State private var selectedTab: Tab = .files
     @State private var selectedFilePath: String?
+    @State private var selectedReviewFilePath: String?
+    @State private var pendingRevertFilePath: String?
+    @State private var pendingRestoreCheckpoint: SessionCheckpointRecord?
     @State private var pendingRollbackTurn: Int?
     @State private var commentingLineId: Int?
     @State private var commentDraft = ""
@@ -42,13 +46,15 @@ public struct DiffInspectorView: View {
                 errorBanner(error)
             }
 
-            if store.isLoadingDiff && store.currentDiff == nil && store.checkpoints.isEmpty {
+            if store.isLoadingDiff && store.currentDiff == nil && store.checkpoints.isEmpty && store.diffReviewFiles.isEmpty {
                 Spacer()
                 ProgressView()
                     .controlSize(.small)
                 Spacer()
             } else {
                 switch selectedTab {
+                case .files:
+                    filesReviewView
                 case .changes:
                     changesView
                 case .checkpoints:
@@ -71,6 +77,55 @@ public struct DiffInspectorView: View {
             if let sid = store.selectedSessionId, store.gitShipStatus(for: sid) == nil {
                 Task { _ = await store.refreshGitShipStatus(sessionId: sid, silent: true) }
             }
+            if let pid = store.selectedProject?.id {
+                Task { await store.fetchDiffFiles(projectId: pid) }
+            }
+        }
+        .alert(
+            "Revert File Changes?",
+            isPresented: Binding(
+                get: { pendingRevertFilePath != nil },
+                set: { if !$0 { pendingRevertFilePath = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                pendingRevertFilePath = nil
+            }
+            Button("Revert", role: .destructive) {
+                if let path = pendingRevertFilePath, let pid = store.selectedProject?.id {
+                    pendingRevertFilePath = nil
+                    Task { _ = await store.performDiffFileAction(projectId: pid, path: path, action: .revert) }
+                }
+            }
+        } message: {
+            Text("Discard all unstaged modifications to \(pendingRevertFilePath ?? "this file")? This cannot be undone.")
+        }
+        .alert(
+            "Restore Checkpoint?",
+            isPresented: Binding(
+                get: { pendingRestoreCheckpoint != nil },
+                set: { if !$0 { pendingRestoreCheckpoint = nil } }
+            ),
+            presenting: pendingRestoreCheckpoint
+        ) { cp in
+            Button("Cancel", role: .cancel) {
+                pendingRestoreCheckpoint = nil
+            }
+            Button("Restore", role: .destructive) {
+                pendingRestoreCheckpoint = nil
+                if let sid = store.selectedSessionId {
+                    Task {
+                        _ = await store.restoreCheckpoint(
+                            sessionId: sid,
+                            checkpointId: cp.id,
+                            force: false,
+                            rollbackConversation: false
+                        )
+                    }
+                }
+            }
+        } message: { cp in
+            Text("Restore worktree to checkpoint turn \(cp.turn) (\(cp.id))?")
         }
         .alert(
             "Rollback to Turn \(pendingRollbackTurn ?? 0)?",
@@ -115,7 +170,12 @@ public struct DiffInspectorView: View {
                         iconSize: 10.5,
                         accessibilityLabel: "Refresh Diff & Checkpoints"
                     ) {
-                        Task { await store.loadDiffAndCheckpoints() }
+                        Task {
+                            await store.loadDiffAndCheckpoints()
+                            if let pid = store.selectedProject?.id {
+                                await store.fetchDiffFiles(projectId: pid)
+                            }
+                        }
                     }
                     .help("Refresh Diff & Checkpoints")
 
@@ -862,6 +922,14 @@ public struct DiffInspectorView: View {
                                             Spacer(minLength: 4)
 
                                             VibemuxGlassButton(
+                                                "Restore",
+                                                compact: true,
+                                                tint: VibemuxTheme.workingBlue
+                                            ) {
+                                                pendingRestoreCheckpoint = cp
+                                            }
+
+                                            VibemuxGlassButton(
                                                 "Rollback to Turn \(cp.turn)",
                                                 compact: true,
                                                 tint: VibemuxTheme.amber
@@ -878,6 +946,210 @@ public struct DiffInspectorView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Wave 2B: File-Level Diff Review (Stage / Unstage / Revert)
+
+    private var filesReviewView: some View {
+        let files = store.diffReviewFiles
+        let activeFile: DiffReviewFile? = {
+            if let path = selectedReviewFilePath, let match = files.first(where: { $0.path == path }) {
+                return match
+            }
+            return files.first
+        }()
+
+        return Group {
+            if store.isLoadingDiffFiles && files.isEmpty {
+                VStack {
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Spacer()
+                }
+            } else if files.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(VibemuxTheme.emerald)
+                    Text("Working tree clean")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                    if !store.diffReviewBranch.isEmpty {
+                        Text("Branch: \(store.diffReviewBranch)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    // Changed files list
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(files) { file in
+                                let isSelected = activeFile?.path == file.path
+                                let isBusy = store.busyDiffFilePath == file.path
+                                HStack(spacing: 7) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(file.fileName)
+                                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                                                .lineLimit(1)
+
+                                            if file.staged {
+                                                Text("STAGED")
+                                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(VibemuxTheme.emerald)
+                                                    .padding(.horizontal, 4.5)
+                                                    .padding(.vertical, 1)
+                                                    .background(VibemuxTheme.emerald.opacity(0.16), in: Capsule())
+                                            }
+                                            if file.unstaged {
+                                                Text("UNSTAGED")
+                                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(VibemuxTheme.amber)
+                                                    .padding(.horizontal, 4.5)
+                                                    .padding(.vertical, 1)
+                                                    .background(VibemuxTheme.amber.opacity(0.16), in: Capsule())
+                                            }
+                                        }
+
+                                        if !file.directoryPath.isEmpty {
+                                            Text(file.directoryPath)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.tertiaryInk(for: colorScheme))
+                                                .lineLimit(1)
+                                                .truncationMode(.head)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    HStack(spacing: 4) {
+                                        if file.additions > 0 {
+                                            Text("+\(file.additions)")
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.emerald)
+                                        }
+                                        if file.deletions > 0 {
+                                            Text("-\(file.deletions)")
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.rose)
+                                        }
+                                    }
+
+                                    if let pid = store.selectedProject?.id {
+                                        if isBusy {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Button {
+                                                let action: DiffFileActionKind = file.staged && !file.unstaged ? .unstage : .stage
+                                                Task { _ = await store.performDiffFileAction(projectId: pid, path: file.path, action: action) }
+                                            } label: {
+                                                Text(file.staged && !file.unstaged ? "Unstage" : "Stage")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(file.staged && !file.unstaged ? VibemuxTheme.amber : VibemuxTheme.emerald)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(
+                                                        (file.staged && !file.unstaged ? VibemuxTheme.amber : VibemuxTheme.emerald).opacity(0.15),
+                                                        in: Capsule()
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                pendingRevertFilePath = file.path
+                                            } label: {
+                                                Image(systemName: "arrow.uturn.backward")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(VibemuxTheme.rose)
+                                                    .padding(4.5)
+                                                    .background(VibemuxTheme.rose.opacity(0.14), in: Circle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Revert \(file.fileName)")
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    (isSelected
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                                        : Color.clear),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    selectedReviewFilePath = file.path
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 200)
+
+                    Divider().opacity(0.35)
+
+                    // Colored monospace diff lines for active file
+                    if let file = activeFile {
+                        ScrollView([.vertical, .horizontal]) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                if file.binary {
+                                    Text("Binary file — diff preview unavailable.")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                        .padding(12)
+                                } else {
+                                    let lines = file.diff.components(separatedBy: "\n")
+                                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                                        diffColoredLine(line)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                        }
+                        .background(
+                            colorScheme == .dark
+                                ? Color(red: 13.0 / 255.0, green: 15.0 / 255.0, blue: 20.0 / 255.0)
+                                : Color.black.opacity(0.03)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func diffColoredLine(_ line: String) -> some View {
+        let fg: Color
+        let bg: Color
+        if line.hasPrefix("@@") {
+            fg = VibemuxTheme.cyan
+            bg = VibemuxTheme.cyan.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        } else if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            fg = VibemuxTheme.emerald
+            bg = VibemuxTheme.emerald.opacity(colorScheme == .dark ? 0.13 : 0.09)
+        } else if line.hasPrefix("-") && !line.hasPrefix("---") {
+            fg = VibemuxTheme.rose
+            bg = VibemuxTheme.rose.opacity(colorScheme == .dark ? 0.13 : 0.09)
+        } else {
+            fg = VibemuxTheme.secondaryInk(for: colorScheme)
+            bg = .clear
+        }
+
+        return Text(line.isEmpty ? " " : line)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(fg)
+            .textSelection(.enabled)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(bg)
     }
 }
 

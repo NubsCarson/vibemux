@@ -852,22 +852,26 @@ export const runCommand = defineCommand({
 
 export const waitCommand = defineCommand({
   name: "wait",
-  summary: "Wait over /api/events SSE until a session reaches idle, done, or blocked",
-  usage: "pnpm cli wait <sessionId> [--until idle|done|blocked] [--timeout 60] [--json]",
+  summary: "Wait race-free for a session turn, output substring, child agents, or legacy SSE state",
+  usage: "pnpm cli wait <sessionId> [--after-turn N] [--output STR] [--children] [--timeout MS] [--until idle|done|blocked] [--json]",
   flags: {
-    until: { kind: "string", short: "u", description: "Target state(s): idle, done, or blocked (comma-separated)" },
-    timeout: { kind: "string", short: "t", description: "Timeout in seconds (default 60)" },
+    "after-turn": { kind: "string", description: "Return immediately if session turn already exceeds N" },
+    output: { kind: "string", short: "o", description: "Wait until output produced after wait start contains STR" },
+    children: { kind: "boolean", description: "Wait for child sessions of this session to finish working" },
+    until: { kind: "string", short: "u", description: "Legacy SSE wait target state(s): idle, done, or blocked (comma-separated)" },
+    timeout: { kind: "string", short: "t", description: "Timeout in ms (default 180000; seconds when using --until)" },
+    "waiter-session": { kind: "string", description: "Session ID of the waiting agent (enables message wakeup)" },
     url: { kind: "string", description: "Explicit daemon base URL" },
   },
   run: async ({ flags, positionals }) => {
     const sessionId = positionals[0]?.trim() ?? "";
     if (sessionId.length === 0) {
-      return { ok: false, message: "Usage: pnpm cli wait <sessionId> [--until idle|done|blocked] [--timeout 60]", exitCode: 2 };
+      return {
+        ok: false,
+        message: "Usage: pnpm cli wait <sessionId> [--after-turn N] [--output STR] [--children] [--timeout MS]",
+        exitCode: 2,
+      };
     }
-    const parsedTargets = parseWaitTargets(flags.until);
-    if (!parsedTargets.ok) return { ok: false, message: parsedTargets.message, exitCode: 2 };
-    const parsedTimeout = parseIntegerFlag(flags.timeout, "timeout", 60, 1, 86_400);
-    if (!parsedTimeout.ok) return { ok: false, message: parsedTimeout.message, exitCode: 2 };
 
     let baseUrl: string;
     try {
@@ -875,30 +879,129 @@ export const waitCommand = defineCommand({
     } catch (error: unknown) {
       return daemonErrorResult(error);
     }
-    const startedAt = Date.now();
-    const opened = await openDaemonEventsSse(baseUrl, parsedTimeout.value);
-    if (!opened.ok) return opened.result;
 
-    const waited = await waitForSessionOverSse({
-      baseUrl,
-      sessionId,
-      targets: parsedTargets.targets,
-      timeoutSeconds: parsedTimeout.value,
-      startedAt,
-      sseResponse: opened.sseResponse,
-      controller: opened.controller,
-      timeoutSignal: opened.timeoutSignal,
-      signal: opened.signal,
-    });
-    if (!waited.ok) return waited.result;
+    const useLegacySse =
+      flags.until !== undefined &&
+      flags["after-turn"] === undefined &&
+      flags.output === undefined &&
+      flags.children !== true;
 
-    return {
-      ok: true,
-      data: waited.data,
-      lines: [
-        `Session ${waited.data.sessionId} reached ${waited.data.status} (osc=${waited.data.oscState}, elapsed=${String(waited.data.elapsedMs)}ms)`,
-      ],
-    };
+    if (useLegacySse) {
+      const parsedTargets = parseWaitTargets(flags.until);
+      if (!parsedTargets.ok) return { ok: false, message: parsedTargets.message, exitCode: 2 };
+      const parsedTimeout = parseIntegerFlag(flags.timeout, "timeout", 60, 1, 86_400);
+      if (!parsedTimeout.ok) return { ok: false, message: parsedTimeout.message, exitCode: 2 };
+
+      const startedAt = Date.now();
+      const opened = await openDaemonEventsSse(baseUrl, parsedTimeout.value);
+      if (!opened.ok) return opened.result;
+
+      const waited = await waitForSessionOverSse({
+        baseUrl,
+        sessionId,
+        targets: parsedTargets.targets,
+        timeoutSeconds: parsedTimeout.value,
+        startedAt,
+        sseResponse: opened.sseResponse,
+        controller: opened.controller,
+        timeoutSignal: opened.timeoutSignal,
+        signal: opened.signal,
+      });
+      if (!waited.ok) return waited.result;
+
+      return {
+        ok: true,
+        data: waited.data,
+        lines: [
+          `Session ${waited.data.sessionId} reached ${waited.data.status} (osc=${waited.data.oscState}, elapsed=${String(waited.data.elapsedMs)}ms)`,
+        ],
+      };
+    }
+
+    const parsedAfterTurn =
+      flags["after-turn"] !== undefined
+        ? parseIntegerFlag(flags["after-turn"], "after-turn", 0, 0, 1_000_000_000)
+        : null;
+    if (parsedAfterTurn && !parsedAfterTurn.ok) {
+      return { ok: false, message: parsedAfterTurn.message, exitCode: 2 };
+    }
+    const parsedTimeoutMs = parseIntegerFlag(flags.timeout, "timeout", 180_000, 1, 180_000);
+    if (!parsedTimeoutMs.ok) return { ok: false, message: parsedTimeoutMs.message, exitCode: 2 };
+
+    try {
+      const result = await daemonRequest<{
+        readonly sessionId: string;
+        readonly ended: boolean;
+        readonly reason: string;
+        readonly status: string | null;
+        readonly turn: number;
+        readonly exitCode: number | null;
+        readonly signal: string | null;
+        readonly children: readonly unknown[];
+        readonly from?: string | null;
+      }>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/wait`, {
+        baseUrl,
+        signal: AbortSignal.timeout(parsedTimeoutMs.value + 5_000),
+        body: {
+          ...(parsedAfterTurn !== null ? { afterTurn: parsedAfterTurn.value } : {}),
+          ...(flags.output !== undefined ? { output: flags.output } : {}),
+          ...(flags.children === true ? { children: true } : {}),
+          timeoutMs: parsedTimeoutMs.value,
+          ...(flags["waiter-session"] !== undefined ? { waiterSessionId: flags["waiter-session"] } : {}),
+        },
+      });
+      return {
+        ok: true,
+        data: result,
+        lines: [
+          `Session ${result.sessionId} wait ${result.ended ? "ended" : "returned"} (reason=${result.reason}, status=${result.status ?? "none"}, turn=${String(result.turn)})`,
+        ],
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const putCommand = defineCommand({
+  name: "put",
+  summary: "Send a prompt or message to a session and wake any active waiter",
+  usage: "pnpm cli put <sessionId> <prompt...> [--from <senderId>] [--no-submit] [--json]",
+  flags: {
+    from: { kind: "string", description: "Optional sender session ID (omit for human sender)" },
+    "no-submit": { kind: "boolean", description: "Write text without pressing Enter" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }) => {
+    const sessionId = positionals[0]?.trim() ?? "";
+    const text = positionals.slice(1).join(" ");
+    if (sessionId.length === 0 || text.length === 0) {
+      return { ok: false, message: "Usage: pnpm cli put <sessionId> <prompt...> [--from <senderId>]", exitCode: 2 };
+    }
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      const result = await daemonRequest<{
+        readonly ok: true;
+        readonly sessionId: string;
+        readonly turn: number;
+        readonly sent: boolean;
+        readonly from: string | null;
+      }>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/put`, {
+        baseUrl,
+        body: {
+          text,
+          submit: flags["no-submit"] !== true,
+          ...(flags.from !== undefined ? { from: flags.from } : {}),
+        },
+      });
+      return {
+        ok: true,
+        data: result,
+        lines: [`Put to ${result.sessionId} (turn=${String(result.turn)}, sent=${String(result.sent)})`],
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
   },
 });
 

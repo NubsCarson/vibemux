@@ -676,6 +676,18 @@ public struct WorkspaceCanvasView: View {
 
             sessionControlBannerBar(for: session)
 
+            let sessionApprovals = store.agentPendingApprovals(for: session.id)
+            if !sessionApprovals.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(sessionApprovals) { approval in
+                        InlineApprovalCardView(store: store, approval: approval, compact: true)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+            }
+
             if isFindVisible {
                 InChatFindBarView(
                     query: $findQuery,

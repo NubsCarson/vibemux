@@ -70,8 +70,21 @@ public struct IOSRootView: View {
                     NewAntigravityChatSheetView(store: store)
                 case .windowGlass:
                     WindowGlassViewerView(store: store)
+                case .agentPeek(let sessionId):
+                    AgentPeekSheetView(store: store, sessionId: sessionId) { openedId in
+                        if let sess = store.sessions.first(where: { $0.id == openedId }) {
+                            let projName = store.projects.first(where: { $0.id == sess.projectId })?.name ?? sess.projectId
+                            selectedTab = 0
+                            navPath.append(SessionRoute(
+                                sessionId: sess.id,
+                                title: projName,
+                                subtitle: sess.branch.isEmpty ? sess.harness.displayName : sess.branch
+                            ))
+                        }
+                    }
                 }
             }
+            .preferredColorScheme(store.appAppearance.colorScheme)
         }
         .sheet(isPresented: $store.showWebPreview) {
             WebPreviewPaneView(store: store, isSheet: true)
@@ -127,7 +140,7 @@ public struct IOSRootView: View {
                 .tabItem {
                     Label("Approvals", systemImage: "hand.raised")
                 }
-                .badge(store.pendingApprovals.count)
+                .badge(store.totalAttentionApprovalsCount)
                 .tag(1)
 
             quotasTab
@@ -938,7 +951,35 @@ public struct IOSRootView: View {
                         }
                     }
 
-                    if store.pendingApprovals.isEmpty {
+                    if !store.agentPendingApprovals.isEmpty {
+                        VibemuxGlassSection(
+                            "Blocked Agents (\(store.agentPendingApprovals.count))",
+                            icon: "exclamationmark.bubble.fill",
+                            card: false,
+                            tint: VibemuxTheme.amber
+                        ) {
+                            VStack(spacing: 10) {
+                                ForEach(store.agentPendingApprovals) { approval in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text(approval.sessionId)
+                                                .font(.caption.weight(.semibold).monospaced())
+                                                .foregroundStyle(VibemuxTheme.secondaryInk(for: colorScheme))
+                                            Spacer()
+                                            Button("Peek") {
+                                                store.activeSheet = .agentPeek(sessionId: approval.sessionId)
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(VibemuxTheme.amber)
+                                        }
+                                        InlineApprovalCardView(store: store, approval: approval, compact: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if store.pendingApprovals.isEmpty && store.agentPendingApprovals.isEmpty {
                         VibemuxGlassSection("Human Approvals", icon: "checkmark.shield") {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.shield")

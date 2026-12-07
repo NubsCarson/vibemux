@@ -26,6 +26,7 @@ import {
 import { AttachmentLightboxDialog, ComposerAttachmentStrip } from "./AttachmentMedia.tsx";
 import { VaultPickerPopover, type VaultPickerFilterTab } from "./VaultPickerPopover.tsx";
 import { VoiceModePanel } from "./VoiceModePanel.tsx";
+import { VoiceSettingsPopover } from "./VoiceSettingsPopover.tsx";
 
 const ATTACHMENT_ACCEPT_ATTR = [
   ...ALLOWED_ATTACHMENT_MIME_TYPES,
@@ -369,6 +370,7 @@ interface ComposerToolbarProps {
   readonly isDictating: boolean;
   readonly liveVoiceRunning: boolean;
   readonly showLiveVoicePanel: boolean;
+  readonly voiceSettingsOpen: boolean;
   readonly vaultOpen: boolean;
   readonly steerMode: boolean;
   readonly uploadingAttachment: boolean;
@@ -381,6 +383,7 @@ interface ComposerToolbarProps {
   readonly onAttachClick: () => void;
   readonly onToggleVault: () => void;
   readonly onDictateClick: () => void;
+  readonly onToggleVoiceSettings: () => void;
   readonly onToggleLiveVoice: () => void;
   readonly onToggleSteer: () => void;
   readonly onInterruptTurn?: () => void;
@@ -437,6 +440,50 @@ function ComposerTargetSelect({
   );
 }
 
+function VoiceSettingsToolbarButton({
+  open,
+  disabled,
+  onClick,
+}: {
+  readonly open: boolean;
+  readonly disabled: boolean;
+  readonly onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label="Voice Settings"
+      aria-pressed={open}
+      disabled={disabled}
+      title="Voice engine, coding vocabulary, cleanup rules, and 7-day history"
+      onClick={onClick}
+      className={cn(
+        focusRing,
+        "inline-flex h-11 w-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border text-xs leading-none font-medium transition-colors disabled:opacity-45 sm:h-7 sm:w-7",
+        open
+          ? "border-foreground/15 bg-foreground/10 text-foreground"
+          : "border-transparent text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+      )}
+    >
+      <svg
+        aria-hidden
+        width="13"
+        height="13"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="size-3.5 shrink-0"
+      >
+        <circle cx="8" cy="8" r="2.25" />
+        <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4" />
+      </svg>
+    </button>
+  );
+}
+
 function ComposerToolbar({
   routeGroups,
   resolvedTarget,
@@ -445,6 +492,7 @@ function ComposerToolbar({
   isDictating,
   liveVoiceRunning,
   showLiveVoicePanel,
+  voiceSettingsOpen,
   vaultOpen,
   steerMode,
   uploadingAttachment,
@@ -457,6 +505,7 @@ function ComposerToolbar({
   onAttachClick,
   onToggleVault,
   onDictateClick,
+  onToggleVoiceSettings,
   onToggleLiveVoice,
   onToggleSteer,
   onInterruptTurn,
@@ -569,6 +618,12 @@ function ComposerToolbar({
           )}
           <span className="hidden sm:inline">{isDictating ? "Dictating…" : "Dictate"}</span>
         </button>
+
+        <VoiceSettingsToolbarButton
+          open={voiceSettingsOpen}
+          disabled={!isConnLive}
+          onClick={onToggleVoiceSettings}
+        />
 
         <button
           type="button"
@@ -1009,6 +1064,7 @@ function ComposerAuxPanels({
   state,
   store,
   attachmentError,
+  voiceSettingsOpen,
   vaultOpen,
   vaultQuery,
   vaultFilterTab,
@@ -1016,6 +1072,7 @@ function ComposerAuxPanels({
   selectedVaultSecretIds,
   lightboxAttachment,
   onAppendTranscript,
+  onCloseVoiceSettings,
   onVaultQueryChange,
   onVaultFilterTabChange,
   onApplyVaultSelection,
@@ -1026,6 +1083,7 @@ function ComposerAuxPanels({
   readonly resolvedTarget: string;
   readonly steerMode: boolean;
   readonly showLiveVoicePanel: boolean;
+  readonly voiceSettingsOpen: boolean;
   readonly appState: AppState;
   readonly state: ControlPlaneState;
   readonly store: ControlPlaneStore;
@@ -1037,6 +1095,7 @@ function ComposerAuxPanels({
   readonly selectedVaultSecretIds: ReadonlySet<string>;
   readonly lightboxAttachment: AttachmentRecord | null;
   readonly onAppendTranscript: (transcript: string) => void;
+  readonly onCloseVoiceSettings: () => void;
   readonly onVaultQueryChange: (next: string) => void;
   readonly onVaultFilterTabChange: (tab: VaultPickerFilterTab) => void;
   readonly onApplyVaultSelection: (attach: () => void) => void;
@@ -1055,6 +1114,25 @@ function ComposerAuxPanels({
         store={store}
         onAppendTranscript={onAppendTranscript}
       />
+      {voiceSettingsOpen ? (
+        <VoiceSettingsPopover
+          config={state.voiceEngineConfig}
+          configLoading={state.voiceConfigLoading}
+          history={state.voiceHistory}
+          historyLoading={state.voiceHistoryLoading}
+          onUpdateConfig={(patch) => {
+            void store.updateVoiceEngineConfig(patch);
+          }}
+          onSearchHistory={(query) => {
+            void store.loadVoiceHistory(query);
+          }}
+          onInsertHistoryText={(text) => {
+            onAppendTranscript(text);
+            onCloseVoiceSettings();
+          }}
+          onClose={onCloseVoiceSettings}
+        />
+      ) : null}
       <ComposerErrorAlerts
         dictateError={state.dictateError}
         attachmentError={attachmentError}
@@ -1105,68 +1183,16 @@ export interface SessionComposerAreaProps {
   readonly onSend: (text: string, steerMode: boolean) => Promise<boolean>;
 }
 
-export function SessionComposerArea({
-  sessionId,
-  session,
-  activeTurnRunning = false,
-  routeGroups,
-  busy,
-  appState,
-  state,
-  store,
-  defaultTargetLabel = "Session",
-  placeholderSessionLabel,
-  promptValue,
-  onPromptValueChange,
-  onInterruptTurn,
-  onSend,
-}: SessionComposerAreaProps) {
-  const [internalPrompt, setInternalPrompt] = useState("");
-  const prompt = promptValue ?? internalPrompt;
-  const setPrompt = (nextOrUpdater: string | ((prev: string) => string)) => {
-    const resolved =
-      typeof nextOrUpdater === "function" ? nextOrUpdater(prompt) : nextOrUpdater;
-    if (onPromptValueChange) onPromptValueChange(resolved);
-    else setInternalPrompt(resolved);
-  };
-  const [target, setTarget] = useState("");
-  const [steerMode, setSteerMode] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
+function useComposerVaultState(
+  store: ControlPlaneStore,
+  prompt: string,
+  isConnLive: boolean,
+  setPrompt: (nextOrUpdater: string | ((prev: string) => string)) => void,
+) {
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultQuery, setVaultQuery] = useState("");
   const [vaultFilterTab, setVaultFilterTab] = useState<VaultPickerFilterTab>("all");
-  const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentRecord | null>(null);
   const [dismissedMentionToken, setDismissedMentionToken] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const allRouteValues = routeGroups.flatMap((group) => group.options.map((opt) => opt.value));
-  const resolvedTarget = target && allRouteValues.includes(target) ? target : "";
-  const voicePhase = appState.voice;
-  const isConnLive = appState.connection === "ConnLive";
-  const isDictating = voicePhase === "VoiceDictating";
-  const liveVoiceRunning = isLiveVoice(voicePhase);
-  const showLiveVoicePanel = state.liveVoiceOpen || liveVoiceRunning;
-  const attachments = state.pendingAttachmentsBySession[sessionId] ?? EMPTY_ATTACHMENTS;
-  const vaultChips = state.pendingVaultChipsBySession[sessionId] ?? EMPTY_VAULT_CHIPS;
-  const { itemIds: selectedVaultItemIds, secretIds: selectedVaultSecretIds } =
-    collectSelectedVaultIds(vaultChips);
-  const uploadingAttachment = state.attachmentUploadingBySession[sessionId] === true;
-  const attachmentError = state.attachmentErrorBySession[sessionId] ?? null;
-  const targetPlaceholder = placeholderSessionLabel ?? sessionId;
-
-  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const pastedFiles = collectPastedFiles(event);
-    if (pastedFiles.length === 0) return;
-    event.preventDefault();
-    void uploadComposerFiles(store, sessionId, pastedFiles);
-  }
-
-  function handleDrop(event: DragEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setDragActive(false);
-    const files = Array.from(event.dataTransfer.files);
-    if (files.length > 0) void uploadComposerFiles(store, sessionId, files);
-  }
 
   function handlePromptChange(nextPrompt: string) {
     setPrompt(nextPrompt);
@@ -1194,9 +1220,7 @@ export function SessionComposerArea({
 
   function handleCloseVault() {
     const trigger = extractVaultMentionTrigger(prompt);
-    if (trigger) {
-      setDismissedMentionToken(prompt.slice(trigger.tokenStart, trigger.tokenEnd));
-    }
+    if (trigger) setDismissedMentionToken(prompt.slice(trigger.tokenStart, trigger.tokenEnd));
     store.clearVaultItemPreview();
     setVaultOpen(false);
   }
@@ -1213,6 +1237,86 @@ export function SessionComposerArea({
     void store.searchVault("", { kind: vaultKindFilterForTab(vaultFilterTab) });
   }
 
+  function resetVault() {
+    setVaultOpen(false);
+    setDismissedMentionToken(null);
+  }
+
+  return {
+    vaultOpen,
+    vaultQuery,
+    vaultFilterTab,
+    setVaultQuery,
+    setVaultFilterTab,
+    handlePromptChange,
+    applyVaultSelection,
+    handleCloseVault,
+    handleToggleVault,
+    resetVault,
+  };
+}
+
+export function SessionComposerArea({
+  sessionId,
+  session,
+  activeTurnRunning = false,
+  routeGroups,
+  busy,
+  appState,
+  state,
+  store,
+  defaultTargetLabel = "Session",
+  placeholderSessionLabel,
+  promptValue,
+  onPromptValueChange,
+  onInterruptTurn,
+  onSend,
+}: SessionComposerAreaProps) {
+  const [internalPrompt, setInternalPrompt] = useState("");
+  const prompt = promptValue ?? internalPrompt;
+  const setPrompt = (nextOrUpdater: string | ((prev: string) => string)) => {
+    const resolved =
+      typeof nextOrUpdater === "function" ? nextOrUpdater(prompt) : nextOrUpdater;
+    if (onPromptValueChange) onPromptValueChange(resolved);
+    else setInternalPrompt(resolved);
+  };
+  const [target, setTarget] = useState("");
+  const [steerMode, setSteerMode] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
+  const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentRecord | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const allRouteValues = routeGroups.flatMap((group) => group.options.map((opt) => opt.value));
+  const resolvedTarget = target && allRouteValues.includes(target) ? target : "";
+  const voicePhase = appState.voice;
+  const isConnLive = appState.connection === "ConnLive";
+  const vault = useComposerVaultState(store, prompt, isConnLive, setPrompt);
+  const isDictating = voicePhase === "VoiceDictating";
+  const liveVoiceRunning = isLiveVoice(voicePhase);
+  const showLiveVoicePanel = state.liveVoiceOpen || liveVoiceRunning;
+  const attachments = state.pendingAttachmentsBySession[sessionId] ?? EMPTY_ATTACHMENTS;
+  const vaultChips = state.pendingVaultChipsBySession[sessionId] ?? EMPTY_VAULT_CHIPS;
+  const { itemIds: selectedVaultItemIds, secretIds: selectedVaultSecretIds } =
+    collectSelectedVaultIds(vaultChips);
+  const uploadingAttachment = state.attachmentUploadingBySession[sessionId] === true;
+  const attachmentError = state.attachmentErrorBySession[sessionId] ?? null;
+  const targetPlaceholder = placeholderSessionLabel ?? sessionId;
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const pastedFiles = collectPastedFiles(event);
+    if (pastedFiles.length === 0) return;
+    event.preventDefault();
+    void uploadComposerFiles(store, sessionId, pastedFiles);
+  }
+
+  function handleDrop(event: DragEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length > 0) void uploadComposerFiles(store, sessionId, files);
+  }
+
   async function dispatch() {
     const combined = buildCombinedComposerText(prompt, resolvedTarget, attachments, vaultChips);
     if (!combined) return;
@@ -1222,11 +1326,19 @@ export function SessionComposerArea({
     const ok = await onSend(combined, steerMode);
     if (ok) {
       setPrompt("");
-      setVaultOpen(false);
-      setDismissedMentionToken(null);
+      vault.resetVault();
       store.clearPendingAttachments(sessionId);
       store.clearPendingVaultChips(sessionId);
       if (steerMode) setSteerMode(false);
+    }
+  }
+
+  function handleToggleVoiceSettings() {
+    const next = !voiceSettingsOpen;
+    setVoiceSettingsOpen(next);
+    if (next) {
+      void store.loadVoiceEngineConfig();
+      void store.loadVoiceHistory();
     }
   }
 
@@ -1247,23 +1359,25 @@ export function SessionComposerArea({
         resolvedTarget={resolvedTarget}
         steerMode={steerMode}
         showLiveVoicePanel={showLiveVoicePanel}
+        voiceSettingsOpen={voiceSettingsOpen}
         appState={appState}
         state={state}
         store={store}
         attachmentError={attachmentError}
-        vaultOpen={vaultOpen}
-        vaultQuery={vaultQuery}
-        vaultFilterTab={vaultFilterTab}
+        vaultOpen={vault.vaultOpen}
+        vaultQuery={vault.vaultQuery}
+        vaultFilterTab={vault.vaultFilterTab}
         selectedVaultItemIds={selectedVaultItemIds}
         selectedVaultSecretIds={selectedVaultSecretIds}
         lightboxAttachment={lightboxAttachment}
         onAppendTranscript={(transcript) =>
           setPrompt((prev) => appendComposerTranscript(prev, transcript))
         }
-        onVaultQueryChange={setVaultQuery}
-        onVaultFilterTabChange={setVaultFilterTab}
-        onApplyVaultSelection={applyVaultSelection}
-        onCloseVault={handleCloseVault}
+        onCloseVoiceSettings={() => setVoiceSettingsOpen(false)}
+        onVaultQueryChange={vault.setVaultQuery}
+        onVaultFilterTabChange={vault.setVaultFilterTab}
+        onApplyVaultSelection={vault.applyVaultSelection}
+        onCloseVault={vault.handleCloseVault}
         onCloseLightbox={() => setLightboxAttachment(null)}
       />
 
@@ -1323,7 +1437,7 @@ export function SessionComposerArea({
         <Textarea
           aria-label="Send command or @mention prompt"
           value={prompt}
-          onChange={(event) => handlePromptChange(event.target.value)}
+          onChange={(event) => vault.handlePromptChange(event.target.value)}
           onPaste={handlePaste}
           onKeyDown={(event) => {
             if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -1349,7 +1463,8 @@ export function SessionComposerArea({
           isDictating={isDictating}
           liveVoiceRunning={liveVoiceRunning}
           showLiveVoicePanel={showLiveVoicePanel}
-          vaultOpen={vaultOpen}
+          voiceSettingsOpen={voiceSettingsOpen}
+          vaultOpen={vault.vaultOpen}
           steerMode={steerMode}
           uploadingAttachment={uploadingAttachment}
           canSubmit={prompt.trim().length > 0 || attachments.length > 0 || vaultChips.length > 0}
@@ -1359,8 +1474,9 @@ export function SessionComposerArea({
           defaultTargetLabel={defaultTargetLabel}
           onChangeTarget={setTarget}
           onAttachClick={() => fileInputRef.current?.click()}
-          onToggleVault={handleToggleVault}
+          onToggleVault={vault.handleToggleVault}
           onDictateClick={handleDictateClick}
+          onToggleVoiceSettings={handleToggleVoiceSettings}
           onToggleLiveVoice={() => store.toggleLiveVoiceMode()}
           onToggleSteer={() => setSteerMode((prev) => !prev)}
           {...(onInterruptTurn ? { onInterruptTurn } : {})}

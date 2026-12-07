@@ -34,7 +34,25 @@ import {
   parseStructuredItem,
 } from "./structuredTypes.ts";
 
+import {
+  type ApprovalRespondRequest,
+  type CheckpointRestoreRequest,
+  type DiffFileAction,
+  type DiffFileActionOutcome,
+  type PendingApprovalRecord,
+  type ProjectDiffFilesResponse,
+  type SessionPeekResponse,
+  type SessionPutRequest,
+  type SessionStatusSnapshot,
+  type VoiceEngineConfigPatch,
+  type VoiceEngineConfigResponse,
+  type VoiceEngineMode,
+  type VoiceHistoryEntry,
+  type VoiceHistoryRecordOutcome,
+} from "./v2Types.ts";
+
 export * from "./structuredTypes.ts";
+export * from "./v2Types.ts";
 export { normalizePermissionMode, type PermissionMode, type SendMode };
 export type WorktreeStatus = Worktree.WorktreeStatus;
 export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
@@ -44,7 +62,12 @@ export type ConfigHookEvent = "osc.blocked" | "bridge.pending" | "session.done";
 export type CoordinatorBrainWire = "auto" | "claude" | "codex";
 export type CoordinatorHarness = "claude" | "codex" | "shell";
 export type CoordinatorSendMode = "steer" | "queue" | "raw";
-export type ControlPlaneSseEvent = "change" | "chats.update" | "coordinator.update";
+export type ControlPlaneSseEvent =
+  | "change"
+  | "chats.update"
+  | "coordinator.update"
+  | "agent.status"
+  | "approvals.updated";
 
 export const VIBE_COORDINATOR_SESSION_ID = "vibe-coordinator";
 const LIVE_CHAT_RECENCY_MS = 2 * 60 * 1000;
@@ -1036,7 +1059,11 @@ export interface ControlPlaneTransport {
   readonly redeemPairing?: (code: string) => Promise<PairingRedeemOutcome>;
   readonly fetchVoiceHealth?: () => Promise<VoiceHealthResponse>;
   readonly speakVoice?: (request: VoiceSpeakRequest) => Promise<VoiceSpeakOutcome>;
-  readonly transcribeVoice?: (audioWav: Uint8Array, mimeType?: string) => Promise<VoiceTranscribeOutcome>;
+  readonly transcribeVoice?: (
+    audioWav: Uint8Array,
+    mimeType?: string,
+    engine?: VoiceEngineMode,
+  ) => Promise<VoiceTranscribeOutcome>;
   readonly fetchDiscoveredChats?: (options?: {
     readonly limit?: number;
     readonly source?: DiscoveredChatFilter;
@@ -1112,6 +1139,49 @@ export interface ControlPlaneTransport {
     cols: number,
     rows: number,
   ) => Promise<SessionResizeOutcome>;
+  readonly fetchAgentStatuses?: () => Promise<readonly SessionStatusSnapshot[]>;
+  readonly putSession?: (
+    sessionId: string,
+    request: SessionPutRequest,
+  ) => Promise<ActionResult>;
+  readonly peekSession?: (
+    sessionId: string,
+    maxChars?: number,
+  ) => Promise<SessionPeekResponse | null>;
+  readonly fetchPendingApprovals?: (
+    sessionId?: string,
+  ) => Promise<readonly PendingApprovalRecord[]>;
+  readonly respondSessionApproval?: (
+    sessionId: string,
+    request: ApprovalRespondRequest,
+  ) => Promise<ActionResult>;
+  readonly fetchProjectDiffFiles?: (
+    projectId: string,
+  ) => Promise<ProjectDiffFilesResponse | null>;
+  readonly runProjectDiffFileAction?: (
+    projectId: string,
+    path: string,
+    action: DiffFileAction,
+  ) => Promise<DiffFileActionOutcome>;
+  readonly restoreSessionCheckpoint?: (
+    sessionId: string,
+    checkpointId: string,
+    request?: CheckpointRestoreRequest,
+  ) => Promise<ActionResult>;
+  readonly fetchVoiceConfig?: () => Promise<VoiceEngineConfigResponse | null>;
+  readonly updateVoiceConfig?: (
+    patch: VoiceEngineConfigPatch,
+  ) => Promise<VoiceEngineConfigResponse | null>;
+  readonly fetchVoiceHistory?: (
+    query?: string,
+    limit?: number,
+  ) => Promise<readonly VoiceHistoryEntry[]>;
+  readonly recordVoiceHistory?: (input: {
+    readonly rawText: string;
+    readonly engine?: string;
+    readonly appOrProject?: string;
+    readonly durationMs?: number;
+  }) => Promise<VoiceHistoryRecordOutcome>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
   readonly subscribeEvents: (

@@ -33,7 +33,7 @@ const STRIPPED_PREFIX_ENV = [
 ];
 
 const DOCKER_IMAGE_RE = /^[a-z0-9][a-z0-9._/:@-]{0,127}$/;
-const RING_BUFFER_LIMIT = 65536;
+const RING_BUFFER_LIMIT = 131072;
 const PASTE_CHUNK_BYTES = 512;
 const MAX_PENDING_OSC_CHARS = 2800;
 const PARTIAL_SECRET_TAIL_RE =
@@ -950,6 +950,12 @@ export class PtySessionHandle {
   /** @throws {never} */
   getRecentOutput(maxChars = RING_BUFFER_LIMIT): string {
     return sliceTailSafe(this.outputRing, maxChars);
+  }
+
+  /** @throws {never} */
+  seedScrollback(initialText: string): void {
+    if (initialText.length === 0) return;
+    this.outputRing = sliceTailSafe(scrubSecrets(initialText) + this.outputRing, RING_BUFFER_LIMIT);
   }
 
   /** @throws {never} */

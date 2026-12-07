@@ -1,5 +1,6 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"; spec/app/index.md, "Coordinator brain selection switches cleanly between Auto, Claude, and Codex"
 import { Button, Spinner, cn, focusRing } from "@repo/ui";
+import { useState } from "react";
 import { type ConnectionPhase, type CoordinatorBrain, type PanelView } from "../../gen/app.effect.vibe";
 import { type ControlPlaneState, machineBrainToWire } from "../controlPlaneStore.ts";
 import {
@@ -197,6 +198,7 @@ function SidebarUtilityRail({
   onOpenPairMobile,
   onRefresh,
 }: SidebarUtilityRailProps) {
+  const [moreToolsOpen, setMoreToolsOpen] = useState(true);
   const quotaTooltip = activeAccount
     ? `${activeAccount.label || activeAccount.id} (${activeAccount.id}) — ${quotaPct}% of 5h quota (${activeAccount.used5h}/${activeAccount.cap5h})`
     : undefined;
@@ -204,27 +206,6 @@ function SidebarUtilityRail({
   return (
     <div className="flex shrink-0 flex-col gap-1 border-t border-foreground/8 px-2 py-2">
       <nav aria-label="Control Plane panels" className="flex flex-col gap-0.5">
-        <button
-          type="button"
-          aria-label="Chats"
-          disabled={!canSelectPanel("PanelChats")}
-          onClick={() => onSelectPanel("PanelChats")}
-          className={cn(
-            focusRing,
-            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
-            activePanel === "PanelChats"
-              ? "bg-foreground/8 font-medium text-foreground"
-              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-          )}
-        >
-          <span aria-hidden className="shrink-0">Chats</span>
-          {connected && discoveredChatsLoaded ? (
-            <span aria-hidden className="shrink-0 font-mono tabular-nums text-muted-foreground/80">
-              {discoveredChatCount}
-            </span>
-          ) : null}
-        </button>
-
         <button
           type="button"
           aria-label="Workspace"
@@ -248,33 +229,21 @@ function SidebarUtilityRail({
 
         <button
           type="button"
-          aria-label="Quotas"
-          title={quotaTooltip}
-          disabled={!canSelectPanel("PanelQuotas")}
-          onClick={() => onSelectPanel("PanelQuotas")}
+          aria-label="Chats"
+          disabled={!canSelectPanel("PanelChats")}
+          onClick={() => onSelectPanel("PanelChats")}
           className={cn(
             focusRing,
             "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
-            activePanel === "PanelQuotas"
+            activePanel === "PanelChats"
               ? "bg-foreground/8 font-medium text-foreground"
               : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
           )}
         >
-          <span aria-hidden className="shrink-0">Quotas</span>
-          {activeAccount ? (
-            <span aria-hidden className="flex shrink-0 items-center gap-2">
-              <span className="font-mono tabular-nums text-muted-foreground/80">
-                {quotaPct}%
-              </span>
-              <span className="h-1 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
-                <span
-                  className={cn(
-                    "block h-full rounded-full transition-all",
-                    quotaPct >= 85 ? "bg-warn" : "bg-foreground/45",
-                  )}
-                  style={{ width: `${quotaPct}%` }}
-                />
-              </span>
+          <span aria-hidden className="shrink-0">Chats</span>
+          {connected && discoveredChatsLoaded ? (
+            <span aria-hidden className="shrink-0 font-mono tabular-nums text-muted-foreground/80">
+              {discoveredChatCount}
             </span>
           ) : null}
         </button>
@@ -301,31 +270,103 @@ function SidebarUtilityRail({
           ) : null}
         </button>
 
-        <button
-          type="button"
-          aria-label="Mesh"
-          disabled={!canSelectPanel("PanelMesh")}
-          onClick={() => onSelectPanel("PanelMesh")}
-          className={cn(
-            focusRing,
-            "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
-            activePanel === "PanelMesh"
-              ? "bg-foreground/8 font-medium text-foreground"
-              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-          )}
-        >
-          <span aria-hidden>Mesh</span>
-          {connected ? (
-            <span aria-hidden className="flex items-center gap-1.5 font-mono tabular-nums">
-              {pendingApprovals > 0 ? (
-                <span className="rounded-full bg-warn/15 px-1.5 py-0.5 text-warn">
+        <div className="mt-1 border-t border-foreground/8 pt-1">
+          <button
+            type="button"
+            aria-label="More Tools"
+            aria-expanded={moreToolsOpen}
+            onClick={() => setMoreToolsOpen((prev) => !prev)}
+            className={cn(
+              focusRing,
+              "flex h-7 w-full items-center justify-between gap-2 rounded-md px-2.5 text-left text-xs text-muted-foreground/80 transition-colors hover:bg-foreground/5 hover:text-foreground",
+            )}
+          >
+            <span aria-hidden className="font-medium tracking-tight">More Tools</span>
+            <span aria-hidden className="flex items-center gap-1.5">
+              {!moreToolsOpen && pendingApprovals > 0 ? (
+                <span className="rounded-full bg-warn/15 px-1.5 py-0.5 font-mono text-xs text-warn">
                   {pendingApprovals}
                 </span>
               ) : null}
-              <span className="text-muted-foreground/80">{nodeCount}</span>
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className={cn("size-3 transition-transform", moreToolsOpen && "rotate-180")}
+              >
+                <path d="m4 6 4 4 4-4" />
+              </svg>
             </span>
+          </button>
+
+          {moreToolsOpen ? (
+            <div className="mt-0.5 flex flex-col gap-0.5">
+              <button
+                type="button"
+                aria-label="Quotas"
+                title={quotaTooltip}
+                disabled={!canSelectPanel("PanelQuotas")}
+                onClick={() => onSelectPanel("PanelQuotas")}
+                className={cn(
+                  focusRing,
+                  "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
+                  activePanel === "PanelQuotas"
+                    ? "bg-foreground/8 font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                )}
+              >
+                <span aria-hidden className="shrink-0">Quotas</span>
+                {activeAccount ? (
+                  <span aria-hidden className="flex shrink-0 items-center gap-2">
+                    <span className="font-mono tabular-nums text-muted-foreground/80">
+                      {quotaPct}%
+                    </span>
+                    <span className="h-1 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+                      <span
+                        className={cn(
+                          "block h-full rounded-full transition-all",
+                          quotaPct >= 85 ? "bg-warn" : "bg-foreground/45",
+                        )}
+                        style={{ width: `${quotaPct}%` }}
+                      />
+                    </span>
+                  </span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                aria-label="Mesh"
+                disabled={!canSelectPanel("PanelMesh")}
+                onClick={() => onSelectPanel("PanelMesh")}
+                className={cn(
+                  focusRing,
+                  "flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs transition-colors",
+                  activePanel === "PanelMesh"
+                    ? "bg-foreground/8 font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                )}
+              >
+                <span aria-hidden>Mesh</span>
+                {connected ? (
+                  <span aria-hidden className="flex items-center gap-1.5 font-mono tabular-nums">
+                    {pendingApprovals > 0 ? (
+                      <span className="rounded-full bg-warn/15 px-1.5 py-0.5 text-warn">
+                        {pendingApprovals}
+                      </span>
+                    ) : null}
+                    <span className="text-muted-foreground/80">{nodeCount}</span>
+                  </span>
+                ) : null}
+              </button>
+            </div>
           ) : null}
-        </button>
+        </div>
       </nav>
 
       <div className="mt-1 flex items-center justify-between gap-1 border-t border-foreground/8 pt-1.5">

@@ -9,6 +9,8 @@ import {
   type AntigravityCreateRequest,
   type AntigravityUpdateRequest,
   type AttachmentUploadRequest,
+  type ApprovalRespondRequest,
+  type CheckpointRestoreRequest,
   type ConfigResponse,
   type ConfigUpdateRequest,
   type ConnectedSnapshot,
@@ -18,6 +20,8 @@ import {
   type CoordinatorSendRequest,
   type CoordinatorStatusResponse,
   DEFAULT_OFFLINE_REASON,
+  type DiffFileAction,
+  type DiffReviewFile,
   type DiscoveredChatFilter,
   type DiscoveredChatMessage,
   type DiscoveredChatSummary,
@@ -26,16 +30,21 @@ import {
   type GitShipStatus,
   type NodeBootstrapKind,
   type PairPeerRequest,
+  type PendingApprovalRecord,
   type ProjectScript,
   type SafetyPosture,
   type SessionApprovalResolveRequest,
   type SessionSettingsPatch,
+  type SessionStatusSnapshot,
   type SessionStructuredStreamEvent,
   type SessionSwitchProviderRequest,
   type StreamChunkEvent,
   type StructuredItem,
   type StructuredTurn,
   VIBE_COORDINATOR_SESSION_ID,
+  type VoiceEngineConfigPatch,
+  type VoiceEngineConfigResponse,
+  type VoiceHistoryEntry,
   type VoiceSpeakOutcome,
   type VoiceSpeakRequest,
 } from "../src/types.ts";
@@ -3381,4 +3390,279 @@ it("supports Unstaged | Turn | Branch diff scopes, 1-Click Git Ship with PR temp
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   await page.viewport(390, 844);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+});
+
+it("renders Blocked-first Agents Status rail, Quick-Peek drawer with put/approval, Inline Approval cards, and collapsible More Tools sidebar", async () => {
+  await page.viewport(1280, 840);
+  const snapshot = makeLiveSnapshot();
+  const agentStatuses: SessionStatusSnapshot[] = [
+    {
+      sessionId: "vibemux",
+      projectId: "vibemux",
+      state: "working",
+      progress: 65,
+      app: "claude",
+      title: "Building",
+      msg: "Compiling UI",
+      turn: 3,
+      reported: true,
+      source: "osc7501",
+      updatedAt: 1700000005000,
+      records: {},
+    },
+    {
+      sessionId: "child-codex-1",
+      projectId: "vibemux",
+      state: "blocked",
+      kind: "permission",
+      app: "codex",
+      title: "Run tests",
+      msg: "Approve pnpm test",
+      turn: 2,
+      reported: true,
+      source: "osc7501",
+      updatedAt: 1700000006000,
+      records: {},
+    },
+  ];
+  let pendingApprovals: PendingApprovalRecord[] = [
+    {
+      id: "appr-root-1",
+      sessionId: "vibemux",
+      projectId: "vibemux",
+      source: "structured",
+      kind: "permission",
+      title: "Allow write to main.tsx",
+      message: "Agent wants to update entry point.",
+      toolName: "edit_file",
+      commandPreview: "edit apps/app/src/main.tsx",
+      createdAt: 1700000006100,
+    },
+    {
+      id: "appr-child-1",
+      sessionId: "child-codex-1",
+      projectId: "vibemux",
+      source: "osc7501",
+      kind: "question",
+      title: "Choose test runner",
+      message: "Which suite should I run first?",
+      options: ["Unit", "Browser"],
+      createdAt: 1700000006200,
+    },
+  ];
+  const respondedApprovals: { readonly sessionId: string; readonly req: ApprovalRespondRequest }[] = [];
+  const putCalls: { readonly sessionId: string; readonly text: string }[] = [];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: () => Promise.resolve({ ok: true, status: 200 }),
+    searchArchive: () => Promise.resolve([]),
+    fetchAgentStatuses: () => Promise.resolve(agentStatuses),
+    fetchPendingApprovals: (sessionId) =>
+      Promise.resolve(
+        sessionId ? pendingApprovals.filter((a) => a.sessionId === sessionId) : pendingApprovals,
+      ),
+    respondSessionApproval: (sessionId, req) => {
+      respondedApprovals.push({ sessionId, req });
+      pendingApprovals = pendingApprovals.filter((a) => a.id !== req.approvalId);
+      return Promise.resolve({ ok: true, status: 200 });
+    },
+    peekSession: (sessionId) =>
+      Promise.resolve({
+        ok: true,
+        sessionId,
+        status: agentStatuses.find((a) => a.sessionId === sessionId) ?? agentStatuses[0],
+        output: "PASS unit suite\nWaiting for user confirmation...",
+        pendingApprovals: pendingApprovals.filter((a) => a.sessionId === sessionId),
+      }),
+    putSession: (sessionId, req) => {
+      putCalls.push({ sessionId, text: req.text });
+      return Promise.resolve({ ok: true, status: 200 });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+
+  const moreToolsBtn = page.getByRole("button", { name: "More Tools" });
+  await expect.element(moreToolsBtn).toHaveAttribute("aria-expanded", "true");
+  await userEvent.click(moreToolsBtn);
+  await expect.element(moreToolsBtn).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(moreToolsBtn);
+  await expect.element(page.getByRole("button", { name: "Quotas" })).toBeVisible();
+
+  const statusRail = page.getByTestId("agents-status-rail");
+  await expect.element(statusRail).toBeVisible();
+  await expect.element(statusRail.getByText(/1 need attention/)).toBeVisible();
+  const railButtons = Array.from(document.querySelectorAll('[data-testid="agents-status-rail"] button'));
+  expect(railButtons[0]?.textContent).toContain("child-codex-1");
+  expect(railButtons[0]?.textContent).toContain("Blocked (permission)");
+
+  const inlineCard = page.getByTestId("inline-approval-card");
+  await expect.element(inlineCard).toBeVisible();
+  await expect.element(inlineCard.getByText("Allow write to main.tsx")).toBeVisible();
+  await userEvent.click(inlineCard.getByRole("button", { name: "Approve" }));
+  await expect.poll(() => respondedApprovals.length).toBe(1);
+  expect(respondedApprovals[0]?.req.decision).toBe("approve");
+
+  await userEvent.click(statusRail.getByRole("button", { name: /child-codex-1/ }));
+  const peekDrawer = page.getByTestId("agent-peek-drawer");
+  await expect.element(peekDrawer).toBeVisible();
+  await expect.element(peekDrawer.getByText(/Waiting for user confirmation/)).toBeVisible();
+  await expect.element(peekDrawer.getByText("Choose test runner")).toBeVisible();
+
+  await userEvent.fill(peekDrawer.getByLabelText("Send quick prompt to peeked agent"), "Proceed now");
+  await userEvent.click(peekDrawer.getByRole("button", { name: "Send", exact: true }));
+  await expect.poll(() => putCalls.length).toBe(1);
+  expect(putCalls[0]).toEqual({ sessionId: "child-codex-1", text: "Proceed now" });
+
+  await userEvent.click(peekDrawer.getByRole("button", { name: "Focus in Main" }));
+  await expect.element(page.getByTestId("agent-peek-drawer")).not.toBeInTheDocument();
+});
+
+it("renders per-file Diff Review with stage/unstage/revert, Checkpoint Restore, and Voice Engine/Vocab/History popover", async () => {
+  await page.viewport(1280, 840);
+  const snapshot = makeLiveSnapshot();
+  let files: DiffReviewFile[] = [
+    {
+      path: "src/app.ts",
+      status: "modified",
+      staged: false,
+      unstaged: true,
+      additions: 4,
+      deletions: 1,
+      binary: false,
+      truncated: false,
+      diff: "diff --git a/src/app.ts b/src/app.ts\n@@ -1,2 +1,3 @@\n-oldLine()\n+newLine()\n+extraLine()",
+      hunks: ["@@ -1,2 +1,3 @@"],
+    },
+    {
+      path: "src/newFile.ts",
+      status: "added",
+      staged: true,
+      unstaged: false,
+      additions: 2,
+      deletions: 0,
+      binary: false,
+      truncated: false,
+      diff: "diff --git a/src/newFile.ts b/src/newFile.ts\n@@ -0,0 +1,2 @@\n+export const ok = true;",
+      hunks: ["@@ -0,0 +1,2 @@"],
+    },
+  ];
+  const fileActions: { readonly path: string; readonly action: DiffFileAction }[] = [];
+  const restoreCalls: { readonly checkpointId: string; readonly req?: CheckpointRestoreRequest }[] = [];
+  let voiceCfg: VoiceEngineConfigResponse = {
+    ok: true,
+    engine: "native",
+    model: "whisper-large-v3-turbo",
+    vocabulary: ["vibemux"],
+    cleanupRules: [{ find: "vibe mux", replace: "vibemux" }],
+    hexAvailable: false,
+    hexPath: null,
+  };
+  const voicePatches: VoiceEngineConfigPatch[] = [];
+  const historyItems: VoiceHistoryEntry[] = [
+    {
+      id: "vh-1",
+      text: "Run vitest on vibemux",
+      rawText: "run vitest on vibe mux",
+      engine: "native",
+      appOrProject: "vibemux",
+      durationMs: 1200,
+      createdAt: 1700000007000,
+    },
+  ];
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () => Promise.resolve(snapshot),
+    postAction: () => Promise.resolve({ ok: true, status: 200 }),
+    searchArchive: () => Promise.resolve([]),
+    fetchCheckpoints: () =>
+      Promise.resolve([
+        {
+          sessionId: "vibemux",
+          turn: 1,
+          refName: "refs/vibemux/checkpoints/vibemux/turn-1",
+          commitSha: "abc123456789",
+          createdAt: 1700000003000,
+          label: "Initial wave",
+        },
+      ]),
+    fetchProjectDiffFiles: () =>
+      Promise.resolve({ ok: true, projectId: "vibemux", isRepo: true, branch: "develop", files }),
+    runProjectDiffFileAction: (_projectId, path, action) => {
+      fileActions.push({ path, action });
+      if (action === "stage") {
+        files = files.map((f) => (f.path === path ? { ...f, staged: true, unstaged: false } : f));
+      } else if (action === "revert") {
+        files = files.filter((f) => f.path !== path);
+      }
+      return Promise.resolve({ ok: true, path, action, files });
+    },
+    restoreSessionCheckpoint: (_sessionId, checkpointId, req) => {
+      restoreCalls.push({ checkpointId, ...(req ? { req } : {}) });
+      return Promise.resolve({ ok: true, status: 200 });
+    },
+    fetchVoiceConfig: () => Promise.resolve(voiceCfg),
+    updateVoiceConfig: (patch) => {
+      voicePatches.push(patch);
+      voiceCfg = {
+        ...voiceCfg,
+        ...(patch.engine ? { engine: patch.engine } : {}),
+        ...(patch.vocabulary ? { vocabulary: patch.vocabulary } : {}),
+        ...(patch.cleanupRules ? { cleanupRules: patch.cleanupRules } : {}),
+      };
+      return Promise.resolve(voiceCfg);
+    },
+    fetchVoiceHistory: (query) =>
+      Promise.resolve(
+        query
+          ? historyItems.filter((h) => h.text.toLowerCase().includes(query.toLowerCase()))
+          : historyItems,
+      ),
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+
+  await userEvent.click(page.getByRole("button", { name: "Diff" }));
+  const filesList = page.getByTestId("diff-review-files");
+  await expect.element(filesList).toBeVisible();
+  await expect.element(filesList.getByText("src/app.ts")).toBeVisible();
+  await expect.element(page.getByText("+newLine()")).toBeVisible();
+
+  await userEvent.click(filesList.getByRole("button", { name: "Stage src/app.ts" }));
+  await expect.poll(() => fileActions.length).toBe(1);
+  expect(fileActions[0]).toEqual({ path: "src/app.ts", action: "stage" });
+
+  await userEvent.click(filesList.getByRole("button", { name: "Revert src/app.ts" }));
+  await userEvent.click(filesList.getByRole("button", { name: "Confirm revert src/app.ts" }));
+  await expect.poll(() => fileActions.length).toBe(2);
+  expect(fileActions[1]).toEqual({ path: "src/app.ts", action: "revert" });
+
+  await userEvent.click(page.getByRole("button", { name: /Checkpoints \(1\)/ }));
+  await userEvent.click(page.getByRole("button", { name: "Restore Checkpoint Turn 1" }));
+  await expect.poll(() => restoreCalls.length).toBe(1);
+  expect(restoreCalls[0]?.checkpointId).toBe("abc123456789");
+
+  await userEvent.click(page.getByRole("button", { name: "Close diff inspector" }));
+
+  await userEvent.click(page.getByRole("button", { name: "Voice Settings" }));
+  const voicePopover = page.getByTestId("voice-settings-popover");
+  await expect.element(voicePopover).toBeVisible();
+  await expect.element(voicePopover.getByRole("button", { name: "Local Hex (Metal)" })).toBeDisabled();
+
+  await userEvent.fill(voicePopover.getByLabelText("Add vocabulary term"), "Bombadil");
+  await userEvent.click(voicePopover.getByRole("button", { name: "Add", exact: true }));
+  await expect.poll(() => voicePatches.length).toBe(1);
+  expect(voicePatches[0]?.vocabulary).toContain("Bombadil");
+
+  await userEvent.click(voicePopover.getByRole("button", { name: /History \(1\)/ }));
+  await expect.element(voicePopover.getByText("Run vitest on vibemux")).toBeVisible();
+  await userEvent.click(voicePopover.getByRole("button", { name: "Insert transcript vh-1" }));
+  await expect.element(page.getByLabelText("Send command or @mention prompt")).toHaveValue(
+    "Run vitest on vibemux",
+  );
 });

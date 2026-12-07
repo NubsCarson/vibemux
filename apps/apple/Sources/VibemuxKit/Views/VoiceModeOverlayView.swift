@@ -15,6 +15,9 @@ public struct VoiceModeOverlayView: View {
     @State private var showTtsModelPicker = false
     @State private var isTtsModelPillHovered = false
     @State private var hoveredTtsModelId: String?
+    @State private var showEnginePicker = false
+    @State private var showDictationHistory = false
+    @State private var historySearchQuery = ""
 
     private static let barCount = 24
 
@@ -608,6 +611,192 @@ public struct VoiceModeOverlayView: View {
         .help("Close Voice Mode (Esc)")
     }
 
+    // MARK: - Wave 2B: Voice Engine Picker & Dictation History Popovers
+
+    private var voiceEnginePickerPill: some View {
+        Button {
+            PlatformHaptics.lightImpact()
+            showEnginePicker.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: voice.selectedEngine.sfSymbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(VibemuxTheme.cyan)
+                Text(voice.selectedEngine.shortLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(tertiaryInk)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(pillFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("Select Speech-to-Text Engine (Native Apple Speech / Local Hex Metal / Bluebox)")
+        .popover(isPresented: $showEnginePicker, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("VOICE ENGINE")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(secondaryInk)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 4)
+
+                ForEach(voice.availableVoiceEngines) { engine in
+                    let isSelected = voice.selectedEngine == engine
+                    Button {
+                        voice.selectVoiceEngine(engine)
+                        showEnginePicker = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: engine.sfSymbol)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(isSelected ? VibemuxTheme.cyan : secondaryInk)
+                                .frame(width: 16)
+                            Text(engine.displayName)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(primaryInk)
+                            Spacer(minLength: 10)
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(VibemuxTheme.emerald)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? VibemuxTheme.cyan.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !voice.voiceConfig.vocabulary.isEmpty || !voice.voiceConfig.cleanupRules.isEmpty {
+                    Divider().opacity(0.35)
+                    Text("\(voice.voiceConfig.vocabulary.count) coding terms · \(voice.voiceConfig.cleanupRules.count) cleanup rules")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(tertiaryInk)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 2)
+                }
+            }
+            .padding(10)
+            .frame(minWidth: 230)
+            .preferredColorScheme(colorScheme)
+        }
+    }
+
+    private var dictationHistoryPill: some View {
+        Button {
+            PlatformHaptics.lightImpact()
+            showDictationHistory.toggle()
+            if showDictationHistory {
+                Task { await voice.fetchHistory(query: historySearchQuery) }
+            }
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(secondaryInk)
+                Text("History")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(primaryInk)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(pillFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("Search Dictation History")
+        .popover(isPresented: $showDictationHistory, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(tertiaryInk)
+                    TextField("Search dictation history…", text: $historySearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(primaryInk)
+                        .onChange(of: historySearchQuery) { _, next in
+                            Task { await voice.fetchHistory(query: next) }
+                        }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(pillFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(pillBorder, lineWidth: 1))
+
+                let filtered: [VoiceHistoryEntry] = {
+                    let q = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !q.isEmpty else { return voice.effectiveVoiceHistory }
+                    return voice.effectiveVoiceHistory.filter {
+                        $0.text.lowercased().contains(q) || $0.appOrProject.lowercased().contains(q)
+                    }
+                }()
+
+                if filtered.isEmpty {
+                    Text("No dictation entries yet.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(secondaryInk)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 18)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(filtered.prefix(30)) { entry in
+                                Button {
+                                    voice.pendingDraftTranscript = entry.text
+                                    showDictationHistory = false
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.text)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(primaryInk)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+
+                                        HStack(spacing: 6) {
+                                            Text(entry.engine)
+                                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(VibemuxTheme.cyan)
+                                            if !entry.appOrProject.isEmpty {
+                                                Text(entry.appOrProject)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(tertiaryInk)
+                                            }
+                                            Spacer()
+                                            if entry.createdAt > 0 {
+                                                Text(VibemuxFormat.relativeTime(fromEpochMs: entry.createdAt))
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundStyle(tertiaryInk)
+                                            }
+                                        }
+                                    }
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(pillFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                }
+            }
+            .padding(12)
+            .frame(width: 310)
+            .preferredColorScheme(colorScheme)
+        }
+    }
+
     // MARK: - Bottom Studio Control Strip
 
     private var studioControlStrip: some View {
@@ -624,8 +813,10 @@ public struct VoiceModeOverlayView: View {
 
     private var controlStripItems: some View {
         HStack(spacing: 7) {
+            voiceEnginePickerPill
             voicePickerPill
             ttsEngineControl
+            dictationHistoryPill
 
             togglePill(
                 title: "Hands-Free",

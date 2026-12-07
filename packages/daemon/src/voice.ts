@@ -1,5 +1,16 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
-import { scrubSecrets } from "@vibemux/core";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { Duration, Effect, Fiber } from "effect";
+import {
+  scrubSecrets,
+  validVoiceSelection,
+  type VoiceEngine as CoreVoiceEngine,
+  type ValidVoiceSelection,
+} from "@vibemux/core";
 import { DaemonError, type McpAttachmentRecord } from "./types.vibe";
 
 export const DEFAULT_BLUEBOX_URL = "http://127.0.0.1:4290";
@@ -784,4 +795,745 @@ export async function transcribeBlueboxAudio(
     ...(latencyMs !== undefined ? { latencyMs } : {}),
     isFinal,
   };
+}
+
+export type VoiceEngineMode = "native" | "hex-local" | "bluebox";
+
+export interface VoiceCleanupRule {
+  readonly find: string;
+  readonly replace: string;
+  readonly scope?: string;
+}
+
+export interface VoiceHistoryEntry {
+  readonly id: string;
+  readonly text: string;
+  readonly rawText: string;
+  readonly engine: string;
+  readonly appOrProject: string;
+  readonly durationMs: number;
+  readonly createdAt: number;
+}
+
+export interface VoiceConfigData {
+  readonly engine: VoiceEngineMode;
+  readonly model: string;
+  readonly vocabulary: readonly string[];
+  readonly cleanupRules: readonly VoiceCleanupRule[];
+}
+
+export interface VoiceConfigResponse extends VoiceConfigData {
+  readonly ok: true;
+  readonly hexAvailable: boolean;
+  readonly hexPath: string | null;
+}
+
+export interface VoiceConfigPatch {
+  readonly engine?: VoiceEngineMode;
+  readonly model?: string;
+  readonly vocabulary?: readonly string[];
+  readonly cleanupRules?: readonly VoiceCleanupRule[];
+}
+
+export interface VoiceStateOptions {
+  readonly statePath?: string;
+  readonly dataDir?: string;
+  readonly now?: () => number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export const DEFAULT_HEX_MODEL = "whisper-large-v3-turbo";
+export const MAX_VOICE_HISTORY_ENTRIES = 200;
+export const VOICE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export const DEFAULT_VOICE_VOCABULARY: readonly string[] = [
+  "vibemux",
+  "TypeScript",
+  "Vitest",
+  "OSC 7501",
+  "worktree",
+  "MCP",
+  "SwiftUI",
+  "SQLite",
+  "pnpm",
+  "daemon",
+  "JSON-RPC",
+  "WebSocket",
+  "SSE",
+];
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isExecutableBinary(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectHexBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.VIBEMUX_HEX_BIN?.trim();
+  if (explicit && isExecutableBinary(explicit)) {
+    return explicit;
+  }
+  const fixedCandidates = ["/opt/homebrew/bin/hex", "/usr/local/bin/hex"];
+  for (const candidate of fixedCandidates) {
+    if (isExecutableBinary(candidate)) return candidate;
+  }
+  const pathDirs = (env.PATH ?? "").split(":").filter((dir) => dir.length > 0);
+  for (const dir of pathDirs) {
+    const full = join(dir, "hex");
+    if (isExecutableBinary(full)) return full;
+  }
+  return null;
+}
+
+const VOICE_ENGINE_TO_CORE: Readonly<Record<VoiceEngineMode, CoreVoiceEngine>> = {
+  native: "VoiceNative",
+  "hex-local": "VoiceHexLocal",
+  bluebox: "VoiceBluebox",
+};
+
+export function assertValidVoiceSelection(engine: VoiceEngineMode, hexAvailable: boolean): ValidVoiceSelection {
+  const candidate = {
+    engine: VOICE_ENGINE_TO_CORE[engine],
+    hexAvailable,
+  };
+  if (!validVoiceSelection(candidate)) {
+    throw new DaemonError({
+      status: 400,
+      code: "HEX_NOT_AVAILABLE",
+      message: "Cannot select hex-local voice engine when Hex binary is not installed",
+    });
+  }
+  return candidate;
+}
+
+export function parseVoiceEngineMode(raw: unknown): VoiceEngineMode | null {
+  if (raw === "native" || raw === "hex-local" || raw === "bluebox") {
+    return raw;
+  }
+  return null;
+}
+
+export function applyVoiceTextPipeline(
+  rawText: string,
+  vocabulary: readonly string[],
+  cleanupRules: readonly VoiceCleanupRule[],
+  appOrProject = "",
+): string {
+  let out = rawText;
+  const scopeLower = appOrProject.trim().toLowerCase();
+
+  for (const rule of cleanupRules) {
+    if (!rule.find || rule.find.length === 0) continue;
+    const ruleScope = rule.scope?.trim().toLowerCase() ?? "";
+    if (ruleScope.length > 0 && scopeLower !== ruleScope && !scopeLower.includes(ruleScope)) {
+      continue;
+    }
+    const re = new RegExp(escapeRegExp(rule.find), "gi");
+    out = out.replace(re, () => rule.replace);
+  }
+
+  for (const term of vocabulary) {
+    const trimmed = term.trim();
+    if (trimmed.length === 0) continue;
+    const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(trimmed)}(?![A-Za-z0-9_])`, "gi");
+    out = out.replace(re, () => trimmed);
+  }
+
+  return scrubSecrets(out).trim();
+}
+
+export function resolveDefaultVoiceStatePath(dataDir?: string): string {
+  if (dataDir && dataDir.trim().length > 0) {
+    return join(dataDir, "voice-state.json");
+  }
+  return join(homedir(), ".vibemux", "voice-state.json");
+}
+
+interface PersistedVoiceStateFile {
+  readonly version: number;
+  readonly config: VoiceConfigData;
+  readonly history: readonly VoiceHistoryEntry[];
+}
+
+export class VoiceStateManager {
+  readonly statePath: string;
+  private readonly now: () => number;
+  private readonly env: NodeJS.ProcessEnv;
+  private config: VoiceConfigData;
+  private history: VoiceHistoryEntry[];
+
+  constructor(options: VoiceStateOptions = {}) {
+    this.statePath = options.statePath ?? resolveDefaultVoiceStatePath(options.dataDir);
+    this.now = options.now ?? (() => Date.now());
+    this.env = options.env ?? process.env;
+    this.config = {
+      engine: "native",
+      model: DEFAULT_HEX_MODEL,
+      vocabulary: [...DEFAULT_VOICE_VOCABULARY],
+      cleanupRules: [],
+    };
+    this.history = [];
+    this.loadFromDisk();
+  }
+
+  getConfig(): VoiceConfigResponse {
+    const hexPath = detectHexBinary(this.env);
+    return {
+      ok: true,
+      engine: this.config.engine,
+      model: this.config.model,
+      vocabulary: [...this.config.vocabulary],
+      cleanupRules: [...this.config.cleanupRules],
+      hexAvailable: hexPath !== null,
+      hexPath,
+    };
+  }
+
+  updateConfig(patch: VoiceConfigPatch): VoiceConfigResponse {
+    const nextEngine = patch.engine ?? this.config.engine;
+    const hexAvailable = detectHexBinary(this.env) !== null;
+    assertValidVoiceSelection(nextEngine, hexAvailable);
+    const nextModel =
+      patch.model !== undefined && patch.model.trim().length > 0
+        ? patch.model.trim().slice(0, 80)
+        : this.config.model;
+    const nextVocabulary =
+      patch.vocabulary !== undefined
+        ? patch.vocabulary
+            .map((v) => v.trim())
+            .filter((v) => v.length > 0)
+            .slice(0, 500)
+        : this.config.vocabulary;
+    const nextCleanupRules =
+      patch.cleanupRules !== undefined
+        ? patch.cleanupRules
+            .filter((r) => typeof r.find === "string" && r.find.length > 0 && typeof r.replace === "string")
+            .slice(0, 200)
+            .map((r) => ({
+              find: r.find.slice(0, 200),
+              replace: r.replace.slice(0, 200),
+              ...(r.scope !== undefined && r.scope.trim().length > 0 ? { scope: r.scope.trim().slice(0, 100) } : {}),
+            }))
+        : this.config.cleanupRules;
+
+    this.config = {
+      engine: nextEngine,
+      model: nextModel,
+      vocabulary: nextVocabulary,
+      cleanupRules: nextCleanupRules,
+    };
+    this.persistSync();
+    return this.getConfig();
+  }
+
+  processAndRecordTranscript(input: {
+    readonly rawText: string;
+    readonly engine?: string;
+    readonly appOrProject?: string;
+    readonly durationMs?: number;
+  }): VoiceHistoryEntry {
+    const appOrProject = (input.appOrProject ?? "").trim().slice(0, 128);
+    const rawText = scrubSecrets(input.rawText).trim();
+    const text = applyVoiceTextPipeline(
+      rawText,
+      this.config.vocabulary,
+      this.config.cleanupRules,
+      appOrProject,
+    );
+    const entry: VoiceHistoryEntry = {
+      id: `vox_${randomUUID().slice(0, 12)}`,
+      text,
+      rawText,
+      engine: input.engine ?? this.config.engine,
+      appOrProject,
+      durationMs: Math.max(0, Math.round(input.durationMs ?? 0)),
+      createdAt: this.now(),
+    };
+    this.pruneHistory();
+    this.history.unshift(entry);
+    if (this.history.length > MAX_VOICE_HISTORY_ENTRIES) {
+      this.history.length = MAX_VOICE_HISTORY_ENTRIES;
+    }
+    this.persistSync();
+    return entry;
+  }
+
+  listHistory(query?: string, limit = MAX_VOICE_HISTORY_ENTRIES): readonly VoiceHistoryEntry[] {
+    this.pruneHistory();
+    const q = query?.trim().toLowerCase() ?? "";
+    const filtered =
+      q.length === 0
+        ? this.history
+        : this.history.filter(
+            (item) =>
+              item.text.toLowerCase().includes(q) ||
+              item.rawText.toLowerCase().includes(q) ||
+              item.appOrProject.toLowerCase().includes(q),
+          );
+    const cap = Math.max(1, Math.min(MAX_VOICE_HISTORY_ENTRIES, Math.floor(limit)));
+    return filtered.slice(0, cap);
+  }
+
+  private pruneHistory(): void {
+    const cutoff = this.now() - VOICE_HISTORY_RETENTION_MS;
+    this.history = this.history.filter((entry) => entry.createdAt >= cutoff);
+  }
+
+  private loadFromDisk(): void {
+    if (!existsSync(this.statePath)) return;
+    try {
+      const raw = readFileSync(this.statePath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (!isPlainRecord(parsed)) return;
+      if (isPlainRecord(parsed.config)) {
+        const cfg = parsed.config;
+        const parsedEngine = parseVoiceEngineMode(cfg.engine) ?? "native";
+        const hexAvailable = detectHexBinary(this.env) !== null;
+        const engine = validVoiceSelection({
+          engine: VOICE_ENGINE_TO_CORE[parsedEngine],
+          hexAvailable,
+        })
+          ? parsedEngine
+          : "native";
+        const model = typeof cfg.model === "string" && cfg.model.trim().length > 0 ? cfg.model.trim() : DEFAULT_HEX_MODEL;
+        const vocabulary = Array.isArray(cfg.vocabulary)
+          ? cfg.vocabulary.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+          : [...DEFAULT_VOICE_VOCABULARY];
+        const cleanupRules: VoiceCleanupRule[] = [];
+        if (Array.isArray(cfg.cleanupRules)) {
+          for (const rule of cfg.cleanupRules) {
+            if (!isPlainRecord(rule)) continue;
+            if (typeof rule.find !== "string" || rule.find.length === 0 || typeof rule.replace !== "string") continue;
+            cleanupRules.push({
+              find: rule.find,
+              replace: rule.replace,
+              ...(typeof rule.scope === "string" && rule.scope.length > 0 ? { scope: rule.scope } : {}),
+            });
+          }
+        }
+        this.config = { engine, model, vocabulary, cleanupRules };
+      }
+      if (Array.isArray(parsed.history)) {
+        const loaded: VoiceHistoryEntry[] = [];
+        for (const item of parsed.history) {
+          if (!isPlainRecord(item)) continue;
+          if (typeof item.id !== "string" || typeof item.text !== "string") continue;
+          loaded.push({
+            id: item.id,
+            text: item.text,
+            rawText: typeof item.rawText === "string" ? item.rawText : item.text,
+            engine: typeof item.engine === "string" ? item.engine : "native",
+            appOrProject: typeof item.appOrProject === "string" ? item.appOrProject : "",
+            durationMs: typeof item.durationMs === "number" && Number.isFinite(item.durationMs) ? item.durationMs : 0,
+            createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : this.now(),
+          });
+        }
+        this.history = loaded.slice(0, MAX_VOICE_HISTORY_ENTRIES);
+        this.pruneHistory();
+      }
+    } catch {
+      return;
+    }
+  }
+
+  private persistSync(): void {
+    const dir = dirname(this.statePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const payload: PersistedVoiceStateFile = {
+      version: 1,
+      config: this.config,
+      history: this.history,
+    };
+    const tmpPath = `${this.statePath}.tmp.${String(process.pid)}.${randomBytes(4).toString("hex")}`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        return;
+      }
+      renameSync(tmpPath, this.statePath);
+    } catch (error) {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        throw error;
+      }
+      throw error;
+    }
+  }
+}
+
+export interface HexEmbeddedEndpoint {
+  readonly url: string;
+  readonly token: string;
+  readonly apiVersion: "2";
+  readonly pid: number;
+}
+
+export interface HexAdapterOptions {
+  readonly binaryPath?: string | null;
+  readonly args?: readonly string[];
+  readonly startupTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface HexTranscriptionOutput {
+  readonly transcript: string;
+  readonly durationMs: number;
+}
+
+const HEX_MAX_HANDSHAKE_BYTES = 16 * 1024;
+const HEX_DEFAULT_STARTUP_TIMEOUT_MS = 10_000;
+const HEX_DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
+
+export function decodeHexEmbeddedHandshake(line: string, expectedPid?: number): HexEmbeddedEndpoint {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service returned malformed startup JSON",
+    });
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service startup handshake must be a JSON object",
+    });
+  }
+  if (parsed.apiVersion !== "2") {
+    const verLabel = typeof parsed.apiVersion === "string" || typeof parsed.apiVersion === "number" ? String(parsed.apiVersion) : "unknown";
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INCOMPATIBLE_API",
+      message: `Hex embedded API version ${verLabel} is not supported (expected "2")`,
+    });
+  }
+  const url = typeof parsed.url === "string" ? parsed.url : "";
+  const token = typeof parsed.token === "string" ? parsed.token : "";
+  const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : -1;
+  if (parsed.type !== "ready" || url.length === 0 || token.length === 0 || pid <= 0) {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service returned incomplete startup handshake",
+    });
+  }
+  if (expectedPid !== undefined && pid !== expectedPid) {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service reported mismatched process identifier",
+    });
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service URL is invalid",
+    });
+  }
+  if (parsedUrl.protocol !== "http:" || parsedUrl.hostname !== "127.0.0.1" || parsedUrl.username || parsedUrl.password) {
+    throw new DaemonError({
+      status: 502,
+      code: "HEX_INVALID_HANDSHAKE",
+      message: "Hex embedded service URL must be an authenticated 127.0.0.1 HTTP endpoint",
+    });
+  }
+  return { url: url.replace(/\/+$/, ""), token, apiVersion: "2", pid };
+}
+
+function waitForChildExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (exited: boolean): void => {
+      if (settled) return;
+      settled = true;
+      void Effect.runPromise(Fiber.interrupt(timerFiber));
+      child.off("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = (): void => finish(true);
+    const timerFiber = Effect.runFork(
+      Effect.sleep(Duration.millis(timeoutMs)).pipe(
+        Effect.andThen(Effect.sync(() => finish(false))),
+      ),
+    );
+    child.once("exit", onExit);
+    if (child.exitCode !== null || child.signalCode !== null) finish(true);
+  });
+}
+
+function readHexHandshakeLine(
+  child: ChildProcessWithoutNullStreams,
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    let stderr = "";
+    const finish = (result: { readonly line: string } | { readonly error: Error }): void => {
+      if (settled) return;
+      settled = true;
+      void Effect.runPromise(Fiber.interrupt(timerFiber));
+      child.stdout.off("data", onData);
+      child.stderr.off("data", onStderr);
+      child.off("error", onError);
+      child.off("exit", onExit);
+      if ("line" in result) resolve(result.line);
+      else reject(result.error);
+    };
+    const onData = (chunk: Buffer): void => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > HEX_MAX_HANDSHAKE_BYTES) {
+        finish({
+          error: new DaemonError({
+            status: 502,
+            code: "HEX_INVALID_HANDSHAKE",
+            message: "Hex startup handshake exceeded size limit",
+          }),
+        });
+        return;
+      }
+      const nl = buf.indexOf(0x0a);
+      if (nl >= 0) {
+        finish({ line: buf.subarray(0, nl).toString("utf8") });
+      }
+    };
+    const onStderr = (chunk: Buffer): void => {
+      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4096);
+    };
+    const onError = (err: Error): void => {
+      finish({
+        error: new DaemonError({
+          status: 503,
+          code: "HEX_UNAVAILABLE",
+          message: `Failed to start Hex helper: ${err.message}`,
+        }),
+      });
+    };
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      finish({
+        error: new DaemonError({
+          status: 503,
+          code: "HEX_EXITED",
+          message: `Hex helper exited before ready (${String(code ?? signal ?? "unknown")})${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+        }),
+      });
+    };
+    const timerFiber = Effect.runFork(
+      Effect.sleep(Duration.millis(timeoutMs)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            finish({
+              error: new DaemonError({
+                status: 504,
+                code: "HEX_STARTUP_TIMEOUT",
+                message: `Hex embedded helper did not become ready within ${String(timeoutMs)}ms`,
+              }),
+            });
+          }),
+        ),
+      ),
+    );
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onStderr);
+    child.once("error", onError);
+    child.once("exit", onExit);
+  });
+}
+
+export class HexEmbeddedAdapter {
+  private readonly options: HexAdapterOptions;
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private endpoint: HexEmbeddedEndpoint | null = null;
+  private starting: Promise<HexEmbeddedEndpoint> | null = null;
+
+  constructor(options: HexAdapterOptions = {}) {
+    this.options = options;
+  }
+
+  getBinaryPath(): string | null {
+    if (this.options.binaryPath !== undefined) return this.options.binaryPath;
+    return detectHexBinary(this.options.env ?? process.env);
+  }
+
+  isRunning(): boolean {
+    return this.child !== null && this.child.exitCode === null && this.child.signalCode === null && this.endpoint !== null;
+  }
+
+  private async ensureStarted(): Promise<HexEmbeddedEndpoint> {
+    if (this.isRunning() && this.endpoint !== null) {
+      return this.endpoint;
+    }
+    if (this.starting !== null) {
+      return this.starting;
+    }
+    const bin = this.getBinaryPath();
+    if (!bin) {
+      throw new DaemonError({
+        status: 503,
+        code: "HEX_UNAVAILABLE",
+        message: "Hex local voice engine binary is not installed",
+      });
+    }
+
+    this.starting = (async () => {
+      const args = this.options.args ?? ["service", "--embedded"];
+      const child = spawn(bin, [...args], {
+        env: this.options.env ?? process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      this.child = child;
+      try {
+        const line = await readHexHandshakeLine(child, this.options.startupTimeoutMs ?? HEX_DEFAULT_STARTUP_TIMEOUT_MS);
+        const endpoint = decodeHexEmbeddedHandshake(line, child.pid);
+        child.stdout.resume();
+        child.stderr.resume();
+        child.once("exit", () => {
+          if (this.child === child) {
+            this.child = null;
+            this.endpoint = null;
+          }
+        });
+        this.endpoint = endpoint;
+        return endpoint;
+      } catch (error) {
+        await this.stopChild(child);
+        if (this.child === child) {
+          this.child = null;
+          this.endpoint = null;
+        }
+        throw error;
+      } finally {
+        this.starting = null;
+      }
+    })();
+
+    return this.starting;
+  }
+
+  async transcribeWav(input: {
+    readonly audio: Buffer;
+    readonly model?: string;
+    readonly language?: string;
+    readonly contentType?: string;
+  }): Promise<HexTranscriptionOutput> {
+    if (!Buffer.isBuffer(input.audio) || input.audio.length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "EMPTY_AUDIO",
+        message: "Audio payload must not be empty",
+      });
+    }
+    const endpoint = await this.ensureStarted();
+    const query = new URLSearchParams({ model: input.model?.trim() || DEFAULT_HEX_MODEL });
+    if (input.language && input.language.trim().length > 0) {
+      query.set("language", input.language.trim());
+    }
+    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+    const startedAt = Date.now();
+    let res: Response;
+    try {
+      res = await fetchFn(`${endpoint.url}/transcriptions?${query.toString()}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${endpoint.token}`,
+          "content-type": input.contentType ?? "audio/wav",
+        },
+        body: new Uint8Array(input.audio),
+        signal: AbortSignal.timeout(VOICE_TRANSCRIBE_TIMEOUT_MS),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new DaemonError({
+        status: 503,
+        code: "HEX_REQUEST_FAILED",
+        message: `Hex embedded transcription failed: ${detail}`,
+      });
+    }
+    if (!res.ok) {
+      const detail = await readErrorSnippet(res);
+      throw new DaemonError({
+        status: res.status >= 400 && res.status < 500 ? res.status : 502,
+        code: "HEX_STT_ERROR",
+        message: `Hex transcription failed (${String(res.status)}): ${detail}`,
+      });
+    }
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new DaemonError({
+        status: 502,
+        code: "HEX_INVALID_RESPONSE",
+        message: "Hex returned malformed JSON",
+      });
+    }
+    if (!isPlainRecord(parsed) || typeof parsed.transcript !== "string") {
+      throw new DaemonError({
+        status: 502,
+        code: "HEX_INVALID_RESPONSE",
+        message: "Hex transcription response missing transcript field",
+      });
+    }
+    const durationMs =
+      typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) && parsed.durationMs >= 0
+        ? Math.round(parsed.durationMs)
+        : Math.max(0, Date.now() - startedAt);
+    return {
+      transcript: parsed.transcript,
+      durationMs,
+    };
+  }
+
+  async close(): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    this.endpoint = null;
+    if (child) {
+      await this.stopChild(child);
+    }
+  }
+
+  private async stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.stdin.end();
+    } catch {
+      void 0;
+    }
+    if (await waitForChildExit(child, this.options.shutdownTimeoutMs ?? HEX_DEFAULT_SHUTDOWN_TIMEOUT_MS)) {
+      return;
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      return;
+    }
+    if (await waitForChildExit(child, 1000)) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      return;
+    }
+    await waitForChildExit(child, 1000);
+  }
 }

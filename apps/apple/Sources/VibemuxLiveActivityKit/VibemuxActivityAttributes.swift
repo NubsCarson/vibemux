@@ -19,6 +19,7 @@ public struct VibemuxActivityAttributes: ActivityAttributes {
         public var oscMessage: String
         public var pendingApprovals: Int
         public var progress: Double
+        public var blockedCount: Int
 
         public init(
             sessionTitle: String,
@@ -26,7 +27,8 @@ public struct VibemuxActivityAttributes: ActivityAttributes {
             oscState: Osc7501State,
             oscMessage: String,
             pendingApprovals: Int,
-            progress: Double
+            progress: Double,
+            blockedCount: Int = 0
         ) {
             self.sessionTitle = sessionTitle
             self.harness = harness
@@ -34,6 +36,7 @@ public struct VibemuxActivityAttributes: ActivityAttributes {
             self.oscMessage = oscMessage
             self.pendingApprovals = pendingApprovals
             self.progress = progress
+            self.blockedCount = blockedCount
         }
     }
 

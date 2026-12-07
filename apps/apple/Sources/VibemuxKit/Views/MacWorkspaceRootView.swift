@@ -330,6 +330,8 @@ public struct MacWorkspaceRootView: View {
                     NewAntigravityChatSheetView(store: store)
                 case .windowGlass:
                     WindowGlassViewerView(store: store)
+                case .agentPeek(let sessionId):
+                    AgentPeekSheetView(store: store, sessionId: sessionId)
                 }
             }
             .preferredColorScheme(store.appAppearance.colorScheme)
