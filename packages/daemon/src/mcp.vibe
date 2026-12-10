@@ -239,6 +239,27 @@ export const VIBEMUX_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {},
     },
   },
+  {
+    name: "vibemux_rex_sessions",
+    description: "Inspect optional Rex backend status and list (or inspect) Rex terminal sessions without requiring Rex to be installed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "vibemux_resume_status",
+    description: "Inspect a session's verified OSC 7577 program resume record and trust-rule evaluation (never exposes raw tokens).",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+      },
+    },
+  },
 ]
 
 function readStr(obj: Record<string, unknown>, key: string): string | undefined {
@@ -258,6 +279,83 @@ function readBool(obj: Record<string, unknown>, key: string): boolean | undefine
 
 function isValidRpcId(value: unknown): value is string | number | null {
   return value === null || typeof value === "string" || (typeof value === "number" && Number.isFinite(value))
+}
+
+effect function executeOrchestrationAndResumeMcpToolEffect(
+  daemon: VibemuxDaemon,
+  name: string,
+  args: Record<string, unknown>,
+): unknown!DaemonError {
+  if (name === "vibemux_agent_status") {
+    return daemon.getAgentStatuses()
+  }
+  if (name === "vibemux_rex_sessions") {
+    const sessionId = readStr(args, "sessionId")
+    return try Effect.tryPromise({
+      try: async () => {
+        if (sessionId && sessionId.trim().length > 0) {
+          return daemon.inspectRexSession(sessionId.trim())
+        }
+        const [status, listed] = await Promise.all([daemon.getRexStatus(), daemon.listRexSessions()])
+        return { ok: true, status, sessions: listed.sessions }
+      },
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "REX_BRIDGE_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
+  }
+  if (name === "vibemux_resume_status") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    return try Effect.tryPromise({
+      try: () => daemon.getSessionResumeStatus(sessionId),
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "RESUME_STATUS_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
+  }
+  if (name === "vibemux_wait") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const afterTurn = readNum(args, "afterTurn")
+    const output = readStr(args, "output")
+    const children = readBool(args, "children")
+    const timeoutMs = readNum(args, "timeoutMs")
+    const waiterSessionId = readStr(args, "waiterSessionId")
+    return try Effect.tryPromise({
+      try: () =>
+        daemon.waitSession(sessionId, {
+          ...(afterTurn !== undefined ? { afterTurn } : {}),
+          ...(output !== undefined ? { output } : {}),
+          ...(children !== undefined ? { children } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(waiterSessionId !== undefined ? { waiterSessionId } : {}),
+        }),
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "WAIT_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
+  }
+  if (name === "vibemux_put") {
+    const sessionId = readStr(args, "sessionId") ?? ""
+    const text = readStr(args, "prompt") ?? readStr(args, "text") ?? ""
+    const submit = readBool(args, "submit")
+    const from = readStr(args, "from")
+    return try Effect.tryPromise({
+      try: () =>
+        daemon.putSession(sessionId, {
+          text,
+          ...(submit !== undefined ? { submit } : {}),
+          ...(from !== undefined ? { from } : {}),
+        }),
+      catch: (err) =>
+        err instanceof DaemonError
+          ? err
+          : new DaemonError({ status: 500, code: "PUT_FAILED", message: err instanceof Error ? err.message : String(err) }),
+    })
+  }
+  throw new DaemonError({ status: 404, code: "UNKNOWN_TOOL", message: `Unknown MCP tool: ${name}` })
 }
 
 effect function executeMcpToolEffect(
@@ -461,50 +559,7 @@ effect function executeMcpToolEffect(
     }
     return try daemon.rollbackSessionEffect(sessionId, turn)
   }
-  if (name === "vibemux_agent_status") {
-    return daemon.getAgentStatuses()
-  }
-  if (name === "vibemux_wait") {
-    const sessionId = readStr(args, "sessionId") ?? ""
-    const afterTurn = readNum(args, "afterTurn")
-    const output = readStr(args, "output")
-    const children = readBool(args, "children")
-    const timeoutMs = readNum(args, "timeoutMs")
-    const waiterSessionId = readStr(args, "waiterSessionId")
-    return try Effect.tryPromise({
-      try: () =>
-        daemon.waitSession(sessionId, {
-          ...(afterTurn !== undefined ? { afterTurn } : {}),
-          ...(output !== undefined ? { output } : {}),
-          ...(children !== undefined ? { children } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(waiterSessionId !== undefined ? { waiterSessionId } : {}),
-        }),
-      catch: (err) =>
-        err instanceof DaemonError
-          ? err
-          : new DaemonError({ status: 500, code: "WAIT_FAILED", message: err instanceof Error ? err.message : String(err) }),
-    })
-  }
-  if (name === "vibemux_put") {
-    const sessionId = readStr(args, "sessionId") ?? ""
-    const text = readStr(args, "prompt") ?? readStr(args, "text") ?? ""
-    const submit = readBool(args, "submit")
-    const from = readStr(args, "from")
-    return try Effect.tryPromise({
-      try: () =>
-        daemon.putSession(sessionId, {
-          text,
-          ...(submit !== undefined ? { submit } : {}),
-          ...(from !== undefined ? { from } : {}),
-        }),
-      catch: (err) =>
-        err instanceof DaemonError
-          ? err
-          : new DaemonError({ status: 500, code: "PUT_FAILED", message: err instanceof Error ? err.message : String(err) }),
-    })
-  }
-  throw new DaemonError({ status: 404, code: "UNKNOWN_TOOL", message: `Unknown MCP tool: ${name}` })
+  return try executeOrchestrationAndResumeMcpToolEffect(daemon, name, args)
 }
 
 export effect function handleMcpJsonRpcEffect(

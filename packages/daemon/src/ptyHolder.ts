@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Duration, Effect, Fiber } from "effect";
 import { scrubSecrets } from "@vibemux/core";
+import { escapeDisplayCommand, isValidPersistedOsc7577Record, type Osc7577Record } from "./osc7577.ts";
 import type { AgentStatusState } from "./statusEngine.ts";
 
 export const PTY_SCROLLBACK_MAX_BYTES = 128 * 1024;
@@ -22,6 +23,7 @@ export interface PersistedPtySession {
   readonly lastStatus: AgentStatusState;
   readonly turn: number;
   readonly tmuxSessionName?: string;
+  readonly resumeRecord?: Osc7577Record;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -168,11 +170,13 @@ export class PtyHolder {
     readonly lastStatus?: AgentStatusState;
     readonly turn?: number;
     readonly tmuxSessionName?: string;
+    readonly resumeRecord?: Osc7577Record;
     readonly createdAt?: number;
     readonly scrollback?: string;
   }): PersistedPtySession {
     const existing = this.sessions.get(input.id);
     const ts = this.now();
+    const resolvedResume = input.resumeRecord ?? existing?.resumeRecord;
     const record: PersistedPtySession = {
       id: input.id,
       projectId: input.projectId,
@@ -191,6 +195,7 @@ export class PtyHolder {
         : existing?.tmuxSessionName !== undefined
           ? { tmuxSessionName: existing.tmuxSessionName }
           : {}),
+      ...(resolvedResume !== undefined ? { resumeRecord: resolvedResume } : {}),
       createdAt: input.createdAt ?? existing?.createdAt ?? ts,
       updatedAt: ts,
     };
@@ -222,6 +227,39 @@ export class PtyHolder {
       turn,
       updatedAt: this.now(),
     });
+    this.scheduleFlush();
+  }
+
+  updateResumeRecord(sessionId: string, resumeRecord: Osc7577Record | null): void {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return;
+    const next: PersistedPtySession = {
+      id: existing.id,
+      projectId: existing.projectId,
+      cwd: existing.cwd,
+      command: existing.command,
+      args: existing.args,
+      harness: existing.harness,
+      scrollback: existing.scrollback,
+      lastStatus: existing.lastStatus,
+      turn: existing.turn,
+      ...(existing.tmuxSessionName !== undefined ? { tmuxSessionName: existing.tmuxSessionName } : {}),
+      ...(resumeRecord !== null
+        ? {
+            resumeRecord: {
+              pid: resumeRecord.pid,
+              time: resumeRecord.time,
+              argv: [...resumeRecord.argv],
+              ...(resumeRecord.cwd !== undefined ? { cwd: resumeRecord.cwd } : {}),
+              receivedAt: resumeRecord.receivedAt,
+              safeDisplayCommand: escapeDisplayCommand(resumeRecord.argv),
+            },
+          }
+        : {}),
+      createdAt: existing.createdAt,
+      updatedAt: this.now(),
+    };
+    this.sessions.set(sessionId, next);
     this.scheduleFlush();
   }
 
@@ -264,6 +302,16 @@ export class PtyHolder {
         const updatedAt = typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt;
         const tmuxSessionName =
           typeof item.tmuxSessionName === "string" && item.tmuxSessionName.length > 0 ? item.tmuxSessionName : undefined;
+        const resumeRecord: Osc7577Record | undefined = isValidPersistedOsc7577Record(item.resumeRecord)
+          ? {
+              pid: item.resumeRecord.pid,
+              time: item.resumeRecord.time,
+              argv: [...item.resumeRecord.argv],
+              ...(item.resumeRecord.cwd !== undefined ? { cwd: item.resumeRecord.cwd } : {}),
+              receivedAt: item.resumeRecord.receivedAt,
+              safeDisplayCommand: escapeDisplayCommand(item.resumeRecord.argv),
+            }
+          : undefined;
 
         this.sessions.set(item.id, {
           id: item.id,
@@ -276,6 +324,7 @@ export class PtyHolder {
           lastStatus,
           turn,
           ...(tmuxSessionName !== undefined ? { tmuxSessionName } : {}),
+          ...(resumeRecord !== undefined ? { resumeRecord } : {}),
           createdAt,
           updatedAt,
         });

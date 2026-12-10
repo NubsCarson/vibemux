@@ -1,0 +1,21 @@
+// spec/core/resume.md, "Per-pane OSC 7577 tokens are branded secrets with redacted display and dedicated PTY-env egress"
+import {
+  type SecretOsc7577Token,
+  declassifyToPtyEnv,
+} from "../gen/core__resume.effect.vibe"
+
+export function withPtyEnvToken<R>(
+  token: SecretOsc7577Token,
+  sink: (env: { readonly OSC7577_TOKEN: string }) => R,
+): R {
+  return sink({
+    OSC7577_TOKEN: declassifyToPtyEnv(token),
+  })
+}
+
+export function verifyWithOsc7577Token<R>(
+  token: SecretOsc7577Token,
+  verifier: (rawToken: string) => R,
+): R {
+  return verifier(declassifyToPtyEnv(token))
+}

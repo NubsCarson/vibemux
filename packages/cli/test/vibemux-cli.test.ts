@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Readable } from "node:stream";
 import { scheduler } from "node:timers/promises";
 import { startDaemonServer } from "@vibemux/daemon";
-import { describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { buildAuthHeaders, isLoopbackDaemonUrl, readLoopbackAdminToken } from "../src/client.ts";
 import {
   DETACH_KEY_BYTE,
@@ -104,6 +104,25 @@ function git(cwd: string, args: readonly string[]): string {
 }
 
 describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival")', () => {
+  const prevVibemuxHome = process.env.VIBEMUX_HOME;
+  let isolatedVibemuxHome: string | undefined;
+
+  beforeAll(() => {
+    isolatedVibemuxHome = makeTempDir("vibemux-cli-isolated-home-");
+    process.env.VIBEMUX_HOME = isolatedVibemuxHome;
+  });
+
+  afterAll(() => {
+    if (prevVibemuxHome === undefined) {
+      delete process.env.VIBEMUX_HOME;
+    } else {
+      process.env.VIBEMUX_HOME = prevVibemuxHome;
+    }
+    if (isolatedVibemuxHome && fs.existsSync(isolatedVibemuxHome)) {
+      fs.rmSync(isolatedVibemuxHome, { recursive: true, force: true });
+    }
+  });
+
   test("daemon start, health, status, and stop manage structured daemon.pid and SIGTERM cleanly", async () => {
     const dataDir = makeTempDir("vibemux-cli-daemon-");
     const child = spawn(
@@ -737,7 +756,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         expect(lines).toHaveLength(2);
         expect(lines[0]?.id).toBe(1);
         const tools = (lines[1]?.result.tools ?? []) as readonly { readonly name: string }[];
-        expect(tools.length).toBe(16);
+        expect(tools.length).toBe(18);
         const toolNames = tools.map((tool) => tool.name);
         expect(toolNames).toContain("vibemux_bridge_dispatch");
         expect(toolNames).toContain("vibemux_diff");
@@ -745,6 +764,8 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         expect(toolNames).toContain("vibemux_wait");
         expect(toolNames).toContain("vibemux_put");
         expect(toolNames).toContain("vibemux_agent_status");
+        expect(toolNames).toContain("vibemux_rex_sessions");
+        expect(toolNames).toContain("vibemux_resume_status");
       } finally {
         fs.rmSync(mcpDir, { recursive: true, force: true });
       }

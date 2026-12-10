@@ -1,0 +1,21 @@
+// spec/core/resume.md, "Trust policy configuration and intentional pane close are restricted to PaneOwner"; spec/core/resume.md, "Executing resume on restart enforces trust policy, elevation gate, and token rotation"
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type { ResumeCaller } from "../gen/core__resume.effect.vibe"
+
+export type ResumeSender<By extends ResumeCaller = ResumeCaller> = Sender<By>
+
+export function authenticatePaneOwner(): Sender<"PaneOwner"> {
+  return authenticated("PaneOwner")
+}
+
+export function authenticateDaemonRuntime(): Sender<"DaemonRuntime"> {
+  return authenticated("DaemonRuntime")
+}
+
+export function authenticateGuestReader(): Sender<"GuestReader"> {
+  return authenticated("GuestReader")
+}
+
+export function authenticateResumeCaller<const Caller extends ResumeCaller>(caller: Caller): Sender<Caller> {
+  return authenticated(caller)
+}

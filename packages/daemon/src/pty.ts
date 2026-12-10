@@ -11,10 +11,20 @@ import {
   parseOsc7501,
   parseRateLimitOutput,
   scrubSecrets,
+  withPtyEnvToken,
   type Osc7501Event,
   type RateLimitDetection,
+  type SecretOsc7577Token,
 } from "@vibemux/core";
 import type { AccountRecord, HarnessId, HarnessInfo, PermissionMode } from "./types.vibe";
+import { Osc7577StreamParser, type Osc7577ExtractedReport } from "./osc7577.ts";
+import {
+  OSC7577_TOKEN_ENV,
+  generateOsc7577Token,
+  generateSecretOsc7577Token,
+  isValidOsc7577Token,
+  sealOsc7577Token,
+} from "./resume.egress.ts";
 
 const STRIPPED_EXACT_ENV = new Set([
   "CLAUDECODE",
@@ -23,6 +33,7 @@ const STRIPPED_EXACT_ENV = new Set([
   "CLAUDE_CODE_SSE_PORT",
   "CLAUDE_P_FIFO",
   "VIBEMUX_TOKEN",
+  OSC7577_TOKEN_ENV,
 ]);
 
 const STRIPPED_PREFIX_ENV = [
@@ -731,6 +742,7 @@ export interface PtyChunkPayload {
   readonly oscEvents: readonly Osc7501Event[];
   readonly latestOsc?: Osc7501Event;
   readonly rateLimit: RateLimitDetection;
+  readonly osc7577Reports?: readonly Osc7577ExtractedReport[];
 }
 
 export interface SpawnPtyOptions {
@@ -750,6 +762,7 @@ export interface SpawnPtyOptions {
   readonly daemonDataDir: string;
   readonly openCodeBinary?: string;
   readonly extraEnv?: Record<string, string>;
+  readonly osc7577Token?: SecretOsc7577Token | string;
   readonly onOutput: (payload: PtyChunkPayload) => void;
   readonly onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
 }
@@ -768,8 +781,10 @@ export class PtySessionHandle {
   readonly harness: HarnessId;
   readonly pid: number | null;
   readonly usingPty: boolean;
+  readonly hasOsc7577Token: boolean = true;
   private readonly child: ChildProcess;
   private readonly decoder: DecReplyDecoder;
+  private readonly osc7577Parser = new Osc7577StreamParser();
   private readonly utf8Decoder = new StringDecoder("utf8");
   private readonly exitPromise: Promise<void>;
   private alive = true;
@@ -812,6 +827,18 @@ export class PtySessionHandle {
       options.extraEnv,
       options.daemonUrl,
     );
+    delete env[OSC7577_TOKEN_ENV];
+    const secretOsc7577Token: SecretOsc7577Token =
+      options.osc7577Token === undefined
+        ? generateSecretOsc7577Token()
+        : typeof options.osc7577Token === "string"
+          ? isValidOsc7577Token(options.osc7577Token)
+            ? sealOsc7577Token(options.osc7577Token)
+            : generateSecretOsc7577Token()
+          : options.osc7577Token;
+    withPtyEnvToken(secretOsc7577Token, ({ OSC7577_TOKEN }) => {
+      env[OSC7577_TOKEN_ENV] = isValidOsc7577Token(OSC7577_TOKEN) ? OSC7577_TOKEN : generateOsc7577Token();
+    });
     if (options.harness === "opencode" && !options.command) configureOpenCodeMode(env, options.permissionMode ?? "supervised");
     const python3Path = options.usePty === false ? undefined : findExecutable("python3");
     this.usingPty = python3Path !== undefined;
@@ -866,7 +893,8 @@ export class PtySessionHandle {
     const flushAllPending = (): void => {
       cancelSecretTimer();
       const utf8Tail = this.utf8Decoder.end();
-      const combined = this.pendingSecretTail + this.pendingOscTail + utf8Tail;
+      const osc7577Tail = this.osc7577Parser.flush();
+      const combined = this.pendingSecretTail + this.pendingOscTail + osc7577Tail + utf8Tail;
       this.pendingSecretTail = "";
       this.pendingOscTail = "";
       if (combined.length > 0) {
@@ -887,12 +915,23 @@ export class PtySessionHandle {
     const handleRaw = (chunk: Buffer): void => {
       const rawText = this.utf8Decoder.write(chunk);
       if (rawText.length === 0) return;
-      const replies = this.decoder.feed(rawText);
+      const osc7577Feed = this.osc7577Parser.feed(rawText);
+      if (osc7577Feed.reports.length > 0) {
+        this.onOutputCallback({
+          text: "",
+          oscEvents: [],
+          rateLimit: parseRateLimitOutput(""),
+          osc7577Reports: osc7577Feed.reports,
+        });
+      }
+      const visibleRaw = osc7577Feed.text;
+      if (visibleRaw.length === 0) return;
+      const replies = this.decoder.feed(visibleRaw);
       if (replies.length > 0) {
         this.scheduleReplies(replies);
       }
       cancelSecretTimer();
-      const combined = this.pendingSecretTail + this.pendingOscTail + rawText;
+      const combined = this.pendingSecretTail + this.pendingOscTail + visibleRaw;
       this.pendingSecretTail = "";
       this.pendingOscTail = "";
       const incompleteIdx = combined.lastIndexOf("\u001b]7501;");

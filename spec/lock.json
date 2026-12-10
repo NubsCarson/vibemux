@@ -260,7 +260,7 @@
     },
     "spec/core/index.md": {
       "@document": [
-        "f64cf2e585ac"
+        "da29022058b0"
       ]
     },
     "spec/core/quota.md": {
@@ -352,6 +352,83 @@
       "Story: Track multi-account 5-hour and weekly limits with deterministic failover / Isolated per-account auth profiles keep credentials local and allow optional per-project pinning": [
         "322437828282",
         "27f06bcfea52"
+      ]
+    },
+    "spec/core/resume.md": {
+      "@document": [
+        "e63a35dabeed"
+      ],
+      "## Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records": [
+        "a4f9ec7790e5"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Resume state tracks token generation, record lifecycle, trust policy, elevation status, and checked execution plans": [
+        "68f9f459e7d5",
+        "e0ddfefee64d"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Per-pane OSC 7577 tokens are branded secrets with redacted display and dedicated PTY-env egress": [
+        "e5c33f00de98",
+        "73eefb6be430",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Spawning a pane rotates the token generation, clears stale records, and records elevation status": [
+        "e75e1e322b29",
+        "435883b89ebb",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Receiving OSC 7577 reports strictly separates ignored, rejected, cleared, and stored outcomes": [
+        "eb4ff3505750",
+        "10f0ed17a59d",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Unauthenticated terminal escape sequences never alter resume state": [
+        "163c4d3792fb",
+        "4ecfd4ae790e",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Trust policy configuration and intentional pane close are restricted to PaneOwner": [
+        "4536702d9103",
+        "99fce9278e8f",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Executing resume on restart enforces trust policy, elevation gate, and token rotation": [
+        "92f0fc9176b1",
+        "4194ed971896",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Configuring resume trust rules exposes PATCH /api/resume/trust-rules strictly to pane owners": [
+        "e3b0c44298fc",
+        "2051b49756c4",
+        "69ee3c1ee115"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Executing a stored resume exposes POST /api/sessions/:id/resume/execute to pane owners": [
+        "e3b0c44298fc",
+        "172828462fee",
+        "69ee3c1ee115"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Closing a pane intentionally exposes DELETE /api/sessions/:id/resume strictly to pane owners": [
+        "e3b0c44298fc",
+        "f0c959b92959",
+        "69ee3c1ee115"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Token generations stay positive, empty or cleared records hold no trusted command, and counters stay non-negative": [
+        "e3b0c44298fc",
+        "ef8a262a4e43",
+        "4a63de5015ce"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Failed MAC or time reports and unauthenticated escapes never alter records, rejections clear owner records, and resume enforces trust and elevation gates": [
+        "e3b0c44298fc",
+        "c19549521f63",
+        "02cc917a0937"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Universal laws block untrusted or root execution, enforce caller roles, and guarantee owner record clearing on valid-MAC rejections": [
+        "e3b0c44298fc",
+        "c1c70594aac8",
+        "b5d4936c8807"
+      ],
+      "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records / Storing and resuming records, ignoring invalid MACs, rejecting malformed valid-MAC reports, explicit clear reports, and root-blocked states are all reachable": [
+        "e3b0c44298fc",
+        "8d9912037f4c",
+        "4a63de5015ce"
       ]
     },
     "spec/core/session.md": {

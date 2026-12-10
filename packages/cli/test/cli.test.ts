@@ -1,10 +1,12 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { commands, defineCommand, runCli, type CliIo } from "../src/index.ts";
 
 const templateRoot = path.resolve(import.meta.dirname, "../../..");
@@ -49,6 +51,26 @@ async function firstReport(child: ChildProcessByStdio<null, Readable, null>): Pr
 }
 
 describe("project CLI", () => {
+  const prevVibemuxHome = process.env.VIBEMUX_HOME;
+  let isolatedVibemuxHome: string | undefined;
+
+  beforeAll(() => {
+    isolatedVibemuxHome = fs.mkdtempSync(path.join(os.tmpdir(), "vibemux-cli-isolated-home-"));
+    fs.chmodSync(isolatedVibemuxHome, 0o700);
+    process.env.VIBEMUX_HOME = isolatedVibemuxHome;
+  });
+
+  afterAll(() => {
+    if (prevVibemuxHome === undefined) {
+      delete process.env.VIBEMUX_HOME;
+    } else {
+      process.env.VIBEMUX_HOME = prevVibemuxHome;
+    }
+    if (isolatedVibemuxHome && fs.existsSync(isolatedVibemuxHome)) {
+      fs.rmSync(isolatedVibemuxHome, { recursive: true, force: true });
+    }
+  });
+
   test("lists registered commands in human and JSON help output", async () => {
     const human = createRecorder();
     expect(await runCli({ argv: ["--help"], commands, rootDir: templateRoot, cwd: templateRoot, io: human.io })).toBe(0);
@@ -169,6 +191,8 @@ describe("project CLI", () => {
       "doctor",
       "vault",
       "voice",
+      "rex",
+      "resume",
     ]);
 
     const single = createRecorder();
@@ -470,6 +494,93 @@ describe("project CLI", () => {
           stageKind: "staging",
           receipt: { ok: true },
         },
+      });
+    } finally {
+      await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });
+    }
+  });
+
+  test("rex status/ls and resume status query daemon endpoints cleanly", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/api/rex/status") {
+        res.end(JSON.stringify({ ok: true, available: true, running: true, binaryPath: "/mock/rex", version: "1.0.0" }));
+        return;
+      }
+      if (req.url === "/api/rex/sessions") {
+        res.end(JSON.stringify({
+          ok: true,
+          available: true,
+          running: true,
+          binaryPath: "/mock/rex",
+          sessions: [{ id: "rs-1", label: "work", blockCount: 1, blocks: [{ id: "b-1" }] }],
+        }));
+        return;
+      }
+      if (req.url === "/api/sessions/sess-42/resume") {
+        res.end(JSON.stringify({
+          ok: true,
+          sessionId: "sess-42",
+          tokenActive: true,
+          record: {
+            pid: 1234,
+            time: 1_795_543_200,
+            argv: ["claude", "--resume", "abc"],
+            receivedAt: 1_795_543_200_000,
+            safeDisplayCommand: "claude --resume abc",
+          },
+          trustEvaluation: { trusted: true, filteredArgv: ["claude", "--resume", "abc"], cwd: "/tmp", reason: "trusted", ruleName: "claude" },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${String(port)}`;
+
+      const rexStatus = createRecorder();
+      expect(await runCli({
+        argv: ["rex", "status", "--url", baseUrl, "--json"],
+        commands,
+        rootDir: templateRoot,
+        cwd: templateRoot,
+        io: rexStatus.io,
+      })).toBe(0);
+      expect(parseJson(rexStatus.out())).toMatchObject({
+        ok: true,
+        command: "rex",
+        data: { available: true, running: true, version: "1.0.0" },
+      });
+
+      const rexLs = createRecorder();
+      expect(await runCli({
+        argv: ["rex", "ls", "--url", baseUrl, "--json"],
+        commands,
+        rootDir: templateRoot,
+        cwd: templateRoot,
+        io: rexLs.io,
+      })).toBe(0);
+      expect(parseJson(rexLs.out())).toMatchObject({
+        ok: true,
+        command: "rex",
+        data: { sessions: [{ id: "rs-1", label: "work" }] },
+      });
+
+      const resumeStatus = createRecorder();
+      expect(await runCli({
+        argv: ["resume", "status", "sess-42", "--url", baseUrl, "--json"],
+        commands,
+        rootDir: templateRoot,
+        cwd: templateRoot,
+        io: resumeStatus.io,
+      })).toBe(0);
+      expect(parseJson(resumeStatus.out())).toMatchObject({
+        ok: true,
+        command: "resume",
+        data: { sessionId: "sess-42", tokenActive: true, trustEvaluation: { trusted: true } },
       });
     } finally {
       await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });

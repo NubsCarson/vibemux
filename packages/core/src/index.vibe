@@ -1,6 +1,7 @@
 export * as AgentStatus from "../gen/core__agentStatus.effect.vibe"
 export * as Bridge from "../gen/core__bridge.effect.vibe"
 export * as Quota from "../gen/core__quota.effect.vibe"
+export * as Resume from "../gen/core__resume.effect.vibe"
 export * as Session from "../gen/core__session.effect.vibe"
 export * as Turns from "../gen/core__turns.effect.vibe"
 export * as Worktree from "../gen/core__worktree.effect.vibe"
@@ -34,6 +35,32 @@ export {
   authenticateHumanBridgeActor,
   type BridgeSender,
 } from "./bridge.auth.vibe"
+
+export {
+  authenticateDaemonRuntime,
+  authenticateGuestReader,
+  authenticatePaneOwner,
+  authenticateResumeCaller,
+  type ResumeSender,
+} from "./resume.auth.vibe"
+
+export {
+  verifyWithOsc7577Token,
+  withPtyEnvToken,
+} from "./resume.egress.vibe"
+
+export {
+  declassifyTokenRedacted as declassifyOsc7577TokenRedacted,
+  validResumeExecution,
+  type ResumeCaller,
+  type ResumeExecutionCheck,
+  type ResumeRecordStatus,
+  type ResumeState,
+  type ResumeTrustMode,
+  type SecretOsc7577Token,
+  type ValidResumeExecution,
+  type ValidResumeExecution as ValidResumePlan,
+} from "../gen/core__resume.effect.vibe"
 
 export {
   authenticateAdminCaller,

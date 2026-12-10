@@ -33,6 +33,11 @@ import {
 import { ensurePersistentHostTlsMaterial, parseTlsEnvFlag, type HostTlsMaterial } from "./hostTls.ts";
 import { handleMcpJsonRpc } from "./mcp.vibe";
 import { registerModelInferencePort, routeModelConnections, routeModelInference, unregisterModelInferencePort } from "./modelConnections.ts";
+import {
+  type ResumeProgramRule,
+  type ResumeTrustMode,
+  type ResumeTrustPolicyPatch,
+} from "./osc7577.ts";
 import { IpRateLimiter } from "./pairing.ts";
 import { resolveSmartPairingNetwork, startBonjourAdvertiser, type PairingInterfaceMap } from "./platform.ts";
 import {
@@ -100,6 +105,10 @@ const SESSION_APPROVAL_RESPOND_PATH_RE = /^\/api\/sessions\/([^/]+)\/approvals\/
 const SESSION_APPROVAL_PATH_RE = /^\/api\/sessions\/([^/]+)\/approvals\/([^/]+)$/;
 const SESSION_CHECKPOINT_RESTORE_PATH_RE = /^\/api\/sessions\/([^/]+)\/checkpoints\/([^/]+)\/restore$/;
 const SESSION_ORCH_ACTION_PATH_RE = /^\/api\/sessions\/([^/]+)\/(wait|put|peek)$/;
+const SESSION_RESUME_PATH_RE = /^\/api\/sessions\/([^/]+)\/resume$/;
+const SESSION_RESUME_EXECUTE_PATH_RE = /^\/api\/sessions\/([^/]+)\/resume\/execute$/;
+const REX_SESSION_DETAIL_PATH_RE = /^\/api\/rex\/sessions\/([^/]+)$/;
+const REX_BLOCK_ACTION_PATH_RE = /^\/api\/rex\/blocks\/([^/]+)\/(capture|send)$/;
 const PROJECT_DIFF_FILES_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/files$/;
 const PROJECT_DIFF_FILE_ACTION_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/file-action$/;
 const SESSION_PLAN_IMPLEMENT_PATH_RE = /^\/api\/sessions\/([^/]+)\/plan\/([^/]+)\/implement$/;
@@ -1581,6 +1590,10 @@ async function routeApiRequest(
     return true;
   }
 
+  if (await routeResumeAndRexRequest(daemon, req, res, method, path)) {
+    return true;
+  }
+
   if (method === "GET" && path === "/api/sessions") {
     const sessions = await daemon.listSessions();
     sendJson(res, 200, {
@@ -1773,6 +1786,99 @@ async function routeApiRequest(
   }
 
   return routeControlSubsystems(daemon, req, res, url, method, path);
+}
+
+async function routeResumeAndRexRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  const sessionResumeMatch = SESSION_RESUME_PATH_RE.exec(path);
+  if (sessionResumeMatch) {
+    const sessionId = safeDecodeParam(sessionResumeMatch[1] ?? "");
+    if (method === "GET") {
+      sendJson(res, 200, await daemon.getSessionResumeStatus(sessionId));
+      return true;
+    }
+    if (method === "DELETE") {
+      sendJson(res, 200, await daemon.clearSessionResume(sessionId));
+      return true;
+    }
+  }
+
+  const sessionResumeExecuteMatch = SESSION_RESUME_EXECUTE_PATH_RE.exec(path);
+  if (method === "POST" && sessionResumeExecuteMatch) {
+    const sessionId = safeDecodeParam(sessionResumeExecuteMatch[1] ?? "");
+    await readJsonBody(req);
+    sendJson(res, 200, await daemon.executeSessionResume(sessionId));
+    return true;
+  }
+
+  if (path === "/api/resume/trust-rules") {
+    if (method === "GET") {
+      sendJson(res, 200, daemon.getResumeTrustRules());
+      return true;
+    }
+    if (method === "PATCH") {
+      const body = await readJsonBody(req);
+      const trustMode = asOptionalString(body, "trustMode") as ResumeTrustMode | undefined;
+      const trustedDirs = asOptionalStringArray(body, "trustedDirs");
+      const allowElevatedOptIn = asOptionalBoolean(body, "allowElevatedOptIn");
+      const defaultsEnabled = asOptionalBoolean(body, "defaultsEnabled");
+      const rawRules =
+        typeof body.rules === "object" && body.rules !== null && !Array.isArray(body.rules)
+          ? (body.rules as Readonly<Record<string, ResumeProgramRule | null>>)
+          : undefined;
+      const patch: ResumeTrustPolicyPatch = {
+        ...(trustMode !== undefined ? { trustMode } : {}),
+        ...(trustedDirs !== undefined ? { trustedDirs } : {}),
+        ...(allowElevatedOptIn !== undefined ? { allowElevatedOptIn } : {}),
+        ...(defaultsEnabled !== undefined ? { defaultsEnabled } : {}),
+        ...(rawRules !== undefined ? { rules: rawRules } : {}),
+      };
+      sendJson(res, 200, await daemon.updateResumeTrustRules(patch));
+      return true;
+    }
+  }
+
+  if (method === "GET" && path === "/api/rex/status") {
+    sendJson(res, 200, await daemon.getRexStatus());
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/rex/sessions") {
+    sendJson(res, 200, await daemon.listRexSessions());
+    return true;
+  }
+
+  const rexSessionMatch = REX_SESSION_DETAIL_PATH_RE.exec(path);
+  if (method === "GET" && rexSessionMatch) {
+    const sessionId = safeDecodeParam(rexSessionMatch[1] ?? "");
+    sendJson(res, 200, await daemon.inspectRexSession(sessionId));
+    return true;
+  }
+
+  const rexBlockMatch = REX_BLOCK_ACTION_PATH_RE.exec(path);
+  if (method === "POST" && rexBlockMatch) {
+    const blockId = safeDecodeParam(rexBlockMatch[1] ?? "");
+    const action = rexBlockMatch[2] ?? "";
+    const body = await readJsonBody(req);
+    if (action === "capture") {
+      const lines = asOptionalNumber(body, "lines");
+      sendJson(res, 200, await daemon.captureRexBlock(blockId, lines));
+      return true;
+    }
+    if (action === "send") {
+      const text = typeof body.text === "string" ? body.text : "";
+      const submit = asOptionalBoolean(body, "submit") ?? true;
+      sendJson(res, 200, await daemon.sendToRexBlock(blockId, text, submit));
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function routeSessionOrchAndCheckpointRequest(

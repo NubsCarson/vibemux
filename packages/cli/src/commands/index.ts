@@ -12,6 +12,8 @@ import { doctorCommand } from "./doctor.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
 import { postureCommand } from "./posture.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
+import { resumeCommand } from "./resume.ts";
+import { rexCommand } from "./rex.ts";
 import { serviceCommand } from "./service.ts";
 import {
   captureCommand,
@@ -70,4 +72,6 @@ export const commands: readonly RegisteredCommand[] = [
   doctorCommand,
   vaultCommand,
   voiceCommand,
+  rexCommand,
+  resumeCommand,
 ];

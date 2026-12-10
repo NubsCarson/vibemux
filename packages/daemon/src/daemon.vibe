@@ -17,6 +17,7 @@ import {
   parseVerifyTarget,
   scrubSecrets,
   sha256Hex,
+  validResumeExecution,
   type Osc7501State,
   type RateLimitDetection,
   type RateLimitWindow,
@@ -124,6 +125,27 @@ import {
   type ProjectDiffFilesResult,
 } from "./gitShip.ts"
 import { PtyHolder } from "./ptyHolder.ts"
+import {
+  Osc7577SessionTracker,
+  escapeDisplayCommand,
+  evaluateResumeTrust,
+  loadResumeTrustPolicy,
+  updateResumeTrustPolicy,
+  type Osc7577Record,
+  type ResumeTrustEvaluation,
+  type ResumeTrustPolicy,
+  type ResumeTrustPolicyPatch,
+} from "./osc7577.ts"
+import { Osc7577TokenVault } from "./resume.egress.ts"
+import {
+  RexBridge,
+  type RexBridgeStatus,
+  type RexCaptureBlockResult,
+  type RexCommandRunner,
+  type RexInspectSessionResult,
+  type RexListSessionsResult,
+  type RexSendBlockResult,
+} from "./rexBridge.ts"
 import {
   AgentStatusEngine,
   type AgentStatusState,
@@ -375,6 +397,11 @@ export interface VibemuxDaemonOptions {
   readonly structuredRunnerManager?: StructuredRunnerManager
   readonly structuredRunnerOptions?: StructuredRunnerManagerOptions
   readonly gitShipOptions?: GitShipOptions
+  readonly rexBinary?: string | null
+  readonly rexRunner?: RexCommandRunner
+  readonly rexTimeoutMs?: number
+  readonly osc7577NowSeconds?: () => number
+  readonly resumeElevatedOverride?: boolean
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -1254,9 +1281,13 @@ export class VibemuxDaemon {
   readonly statusEngine = new AgentStatusEngine()
   readonly approvalRegistry = new ApprovalRegistry()
   readonly ptyHolder: PtyHolder
+  readonly osc7577Tracker: Osc7577SessionTracker
+  private readonly osc7577Vault = new Osc7577TokenVault()
+  readonly rexBridge: RexBridge
   readonly voiceState: VoiceStateManager
   readonly hexAdapter: HexEmbeddedAdapter
   readonly waitQueue: AgentWaitQueue
+  private readonly resumeElevatedOverride: boolean | undefined
   private port: number
   private tlsEnabled = false
   private tlsFingerprintSha256: string | undefined = undefined
@@ -1407,6 +1438,15 @@ export class VibemuxDaemon {
     this.bridgeMachine = boot.bridgeMachine
     this.harnessesCache = boot.initialHarnesses
     this.ptyHolder = new PtyHolder({ dataDir: this.store.dataDir })
+    this.osc7577Tracker = new Osc7577SessionTracker(
+      options.osc7577NowSeconds !== undefined ? { nowSeconds: options.osc7577NowSeconds } : {},
+    )
+    this.resumeElevatedOverride = options.resumeElevatedOverride
+    this.rexBridge = new RexBridge({
+      ...(options.rexBinary !== undefined ? { binaryPath: options.rexBinary } : {}),
+      ...(options.rexRunner !== undefined ? { runner: options.rexRunner } : {}),
+      ...(options.rexTimeoutMs !== undefined ? { timeoutMs: options.rexTimeoutMs } : {}),
+    })
     this.voiceState = new VoiceStateManager({ dataDir: this.store.dataDir })
     this.hexAdapter = new HexEmbeddedAdapter()
     this.waitQueue = new AgentWaitQueue({
@@ -1432,6 +1472,9 @@ export class VibemuxDaemon {
     })
     for (const saved of this.ptyHolder.listSessions()) {
       this.statusEngine.restoreSession(saved.id, saved.projectId, saved.lastStatus, saved.turn, saved.updatedAt)
+      if (saved.resumeRecord !== undefined) {
+        this.osc7577Tracker.restoreRecord(saved.id, saved.resumeRecord)
+      }
     }
     this.statusEngine.subscribe((event) => {
       this.ptyHolder.updateStatus(event.sessionId, event.snapshot.state, event.snapshot.turn)
@@ -2738,6 +2781,11 @@ export class VibemuxDaemon {
       this.sessionStreamClients.delete(session.id)
       this.streamListeners.delete(session.id)
       this.sessionLocks.delete(session.id)
+      try runSyncStep(() => {
+        this.osc7577Tracker.clearSession(session.id)
+        this.osc7577Vault.revoke(session.id)
+        this.ptyHolder.removeSession(session.id)
+      })
     }
     this.maybeStopControlLeaseSweeper()
     for (const wt of projectWorktrees) {
@@ -3073,6 +3121,7 @@ export class VibemuxDaemon {
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     const selectedConnection = harness === "opencode" ? session?.modelConnectionId : undefined
     const connection = selectedConnection ? try runSyncStep(() => prepareOpenCodeConnection(this.store.dataDir, selectedConnection, sessionId)) : undefined
+    const osc7577Token = try runSyncStep(() => this.osc7577Vault.mintSecret(sessionId))
     const handle = try Effect.onError(runSyncStep(
       () =>
         new PtySessionHandle({
@@ -3092,6 +3141,7 @@ export class VibemuxDaemon {
           daemonDataDir: this.store.dataDir,
           openCodeBinary: this.openCodeBinary,
           extraEnv: connection ? { ...extraEnv, ...connection.env } : extraEnv,
+          osc7577Token,
           onOutput: (payload) => {
             this.scheduleSessionEvent(sessionId, this.handlePtyOutputEffect(sessionId, projectId, payload))
           },
@@ -3099,7 +3149,10 @@ export class VibemuxDaemon {
             this.scheduleSessionEvent(sessionId, this.handlePtyExitEffect(sessionId, handle, code, sig))
           },
         }),
-    ), () => Effect.sync(() => releaseModelSession(this.store.dataDir, sessionId)))
+    ), () => Effect.sync(() => {
+      this.osc7577Vault.revoke(sessionId)
+      releaseModelSession(this.store.dataDir, sessionId)
+    }))
     const savedPty = try runSyncStep(() => this.ptyHolder.getSession(sessionId))
     if (savedPty && savedPty.scrollback.length > 0) {
       handle.seedScrollback(savedPty.scrollback)
@@ -3148,6 +3201,21 @@ export class VibemuxDaemon {
     let nextOscMessage = current.oscMessage
     let oscChanged = false
 
+    if (payload.osc7577Reports && payload.osc7577Reports.length > 0) {
+      try runSyncStep(() => {
+        for (const report of payload.osc7577Reports ?? []) {
+          const outcome = this.osc7577Tracker.ingestReport(
+            sessionId,
+            report.body,
+            (prefix, mac) => this.osc7577Vault.verify(sessionId, prefix, mac),
+            report.totalBytes,
+          )
+          if (outcome.action !== "ignored") {
+            this.ptyHolder.updateResumeRecord(sessionId, this.osc7577Tracker.getRecord(sessionId))
+          }
+        }
+      })
+    }
     if (payload.text.length > 0) {
       try runSyncStep(() => {
         this.ptyHolder.appendScrollback(sessionId, payload.text)
@@ -4269,6 +4337,9 @@ export class VibemuxDaemon {
       try runAsyncStep(() => handle.stop())
       this.detachPty(sessionId)
     }
+    try runSyncStep(() => {
+      this.osc7577Vault.revoke(sessionId)
+    })
     if (this.activeStructuredTurns.has(sessionId)) {
       Effect.tryPromise(() => this.structuredRunnerManager.interrupt(sessionId)) catch () => undefined
     }
@@ -4325,6 +4396,11 @@ export class VibemuxDaemon {
       try runAsyncStep(() => handle.stop())
       this.detachPty(sessionId)
     }
+    try runSyncStep(() => {
+      this.osc7577Tracker.clearSession(sessionId)
+      this.osc7577Vault.revoke(sessionId)
+      this.ptyHolder.updateResumeRecord(sessionId, null)
+    })
     if (this.activeStructuredTurns.has(sessionId)) {
       Effect.tryPromise(() => this.structuredRunnerManager.interrupt(sessionId)) catch () => undefined
     }
@@ -9245,6 +9321,209 @@ export class VibemuxDaemon {
       checkpointId: trimmed,
       ...rolled,
     }
+  }
+
+  getResumeTrustRules(): { readonly ok: true; readonly policy: ResumeTrustPolicy } {
+    return {
+      ok: true,
+      policy: loadResumeTrustPolicy(this.store.dataDir),
+    }
+  }
+
+  async updateResumeTrustRules(patch: ResumeTrustPolicyPatch): Promise<{ readonly ok: true; readonly policy: ResumeTrustPolicy }> {
+    if (
+      patch.trustMode !== undefined &&
+      patch.trustMode !== "deny" &&
+      patch.trustMode !== "allow-dir" &&
+      patch.trustMode !== "allow-all"
+    ) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_RESUME_TRUST_MODE",
+        message: 'trustMode must be "deny", "allow-dir", or "allow-all"',
+      })
+    }
+    const policy = updateResumeTrustPolicy(patch, this.store.dataDir)
+    this.store.appendAudit("resume.rules.update", `Updated resume trust rules (mode=${policy.trustMode})`)
+    return { ok: true, policy }
+  }
+
+  async getSessionResumeStatus(sessionId: string): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly record: Osc7577Record | null
+    readonly trustEvaluation: ResumeTrustEvaluation | null
+    readonly tokenActive: boolean
+    readonly tokenRedacted: string | null
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const record = this.osc7577Tracker.getRecord(sessionId)
+    const policy = loadResumeTrustPolicy(this.store.dataDir)
+    const projectDirs = this.store.listProjects().map((p) => p.rootPath)
+    const trustEvaluation =
+      record !== null
+        ? evaluateResumeTrust(record, policy, projectDirs, {
+            fallbackCwd: sess.worktreePath,
+            ...(this.resumeElevatedOverride !== undefined ? { isElevated: this.resumeElevatedOverride } : {}),
+            ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+          })
+        : null
+    const pty = this.ptys.get(sessionId)
+    const tokenActive = Boolean(pty && pty.isAlive() && this.osc7577Vault.has(sessionId))
+    const tokenRedacted = tokenActive ? this.osc7577Vault.redacted(sessionId) : null
+    return {
+      ok: true,
+      sessionId,
+      record,
+      trustEvaluation,
+      tokenActive,
+      tokenRedacted,
+    }
+  }
+
+  async clearSessionResume(sessionId: string): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly cleared: boolean
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const cleared = this.osc7577Tracker.clearSession(sessionId)
+    this.ptyHolder.updateResumeRecord(sessionId, null)
+    return { ok: true, sessionId, cleared }
+  }
+
+  async executeSessionResume(sessionId: string): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly resumed: true
+    readonly command: string
+    readonly args: readonly string[]
+    readonly cwd: string
+    readonly safeDisplayCommand: string
+    readonly pid: number | null
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const record = this.osc7577Tracker.getRecord(sessionId)
+    if (!record) {
+      throw new DaemonError({
+        status: 404,
+        code: "RESUME_RECORD_NOT_FOUND",
+        message: `No OSC 7577 resume record stored for session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const policy = loadResumeTrustPolicy(this.store.dataDir)
+    const projectDirs = this.store.listProjects().map((p) => p.rootPath)
+    const evaluation = evaluateResumeTrust(record, policy, projectDirs, {
+      fallbackCwd: sess.worktreePath,
+      requireExistingCwd: true,
+      ...(this.resumeElevatedOverride !== undefined ? { isElevated: this.resumeElevatedOverride } : {}),
+      ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+    })
+    if (
+      !evaluation.trusted ||
+      !evaluation.executionPlan ||
+      !validResumeExecution(evaluation.executionPlan) ||
+      !evaluation.filteredArgv ||
+      evaluation.filteredArgv.length === 0
+    ) {
+      throw new DaemonError({
+        status: 403,
+        code: evaluation.reason === "elevated_refused" ? "RESUME_ELEVATED_REFUSED" : "RESUME_UNTRUSTED",
+        message: `Refusing to resume session ${JSON.stringify(sessionId)}: ${evaluation.reason}`,
+      })
+    }
+    const targetCwd = evaluation.cwd ?? sess.worktreePath
+    const command = evaluation.filteredArgv[0] ?? ""
+    const args = evaluation.filteredArgv.slice(1)
+    const existingPty = this.ptys.get(sessionId)
+    if (existingPty) {
+      this.restartingSessions.add(sessionId)
+      try {
+        await existingPty.stop(800)
+        this.detachPty(sessionId)
+      } finally {
+        this.restartingSessions.delete(sessionId)
+      }
+    }
+    const account = sess.accountId ? this.store.getAccount(sess.accountId) : undefined
+    const prevSpec = this.spawnSpecs.get(sessionId)
+    const nextSpec: SessionSpawnSpec = {
+      ...(prevSpec ?? {}),
+      permissionMode: sess.permissionMode,
+      command,
+      args,
+    }
+    this.spawnSpecs.set(sessionId, nextSpec)
+    const handle = await runDaemonPromise(
+      this.attachLivePtyEffect(sessionId, sess.projectId, sess.harness, targetCwd, account, nextSpec),
+    )
+    const safeDisplayCommand = escapeDisplayCommand(evaluation.filteredArgv)
+    this.store.appendAudit("session.resume.execute", `Resumed session ${sessionId}: ${safeDisplayCommand}`)
+    return {
+      ok: true,
+      sessionId,
+      resumed: true,
+      command,
+      args,
+      cwd: targetCwd,
+      safeDisplayCommand,
+      pid: handle.pid,
+    }
+  }
+
+  async getRexStatus(): Promise<RexBridgeStatus & { readonly ok: true }> {
+    const status = await this.rexBridge.getStatus()
+    return { ok: true, ...status }
+  }
+
+  async listRexSessions(): Promise<RexListSessionsResult & { readonly ok: true }> {
+    const listed = await this.rexBridge.listSessions()
+    return { ok: true, ...listed }
+  }
+
+  async inspectRexSession(sessionId: string): Promise<RexInspectSessionResult & { readonly ok: true }> {
+    const result = await this.rexBridge.inspectSession(sessionId)
+    if (result.error === "Invalid Rex session identifier") {
+      throw new DaemonError({ status: 400, code: "INVALID_REX_SESSION_ID", message: result.error })
+    }
+    return { ok: true, ...result }
+  }
+
+  async captureRexBlock(blockId: string, lines?: number): Promise<RexCaptureBlockResult> {
+    const result = await this.rexBridge.captureBlock(blockId, lines)
+    if (result.error === "Invalid Rex block identifier") {
+      throw new DaemonError({ status: 400, code: "INVALID_REX_BLOCK_ID", message: result.error })
+    }
+    return result
+  }
+
+  async sendToRexBlock(blockId: string, text: string, submit = true): Promise<RexSendBlockResult> {
+    const result = await this.rexBridge.sendToBlock(blockId, text, submit)
+    if (result.error === "Invalid Rex block identifier") {
+      throw new DaemonError({ status: 400, code: "INVALID_REX_BLOCK_ID", message: result.error })
+    }
+    return result
   }
 
   async shutdown(): Promise<void> {

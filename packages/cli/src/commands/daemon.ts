@@ -406,7 +406,8 @@ async function runDaemonStatus(
   } catch (error: unknown) {
     return daemonErrorResult(error);
   }
-  const dataDir = flags["data-dir"] ? path.resolve(cwd, flags["data-dir"]) : defaultDataDir();
+  const explicitDataDir = flags["data-dir"] ? path.resolve(cwd, flags["data-dir"]) : undefined;
+  const dataDir = explicitDataDir ?? defaultDataDir();
   const pidFile = resolvePidFile(dataDir);
   let pidFromFile: number | null;
   try {
@@ -419,7 +420,7 @@ async function runDaemonStatus(
     const health = await daemonRequest<DaemonHealthResponse>("GET", "/api/health", {
       baseUrl,
       token: flags.token,
-      dataDir,
+      ...(explicitDataDir !== undefined ? { dataDir: explicitDataDir } : {}),
       signal: AbortSignal.timeout(5000),
     });
     if (subcommand === "health") {
@@ -434,7 +435,7 @@ async function runDaemonStatus(
     const snapshot = await daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", {
       baseUrl,
       token: flags.token,
-      dataDir,
+      ...(explicitDataDir !== undefined ? { dataDir: explicitDataDir } : {}),
       signal: AbortSignal.timeout(5000),
     });
     const data = {
