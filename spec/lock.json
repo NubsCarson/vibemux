@@ -260,7 +260,89 @@
     },
     "spec/core/index.md": {
       "@document": [
-        "da29022058b0"
+        "75d3391e919f"
+      ]
+    },
+    "spec/core/ops.md": {
+      "@document": [
+        "9f22fd9d2c4f"
+      ],
+      "## Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume": [
+        "dfb63df1754c"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Operations state tracks zero-token gate runs, MCP secret containment, undo-close lifecycle, keep-awake activity, and always-resume bounds": [
+        "20f285d51f31",
+        "e15e71a97619"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Upstream MCP credentials are branded secrets with redacted display and dedicated server-side proxy header egress": [
+        "eda2b5d463e4",
+        "466734b4b905",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Pre-flight gate evaluation skips LLM execution with zero tokens on empty exit-zero stdout": [
+        "c4a9496408e1",
+        "e2444fdb9f61",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Registering a centralized MCP upstream is admin-only and keeps agent environment secret exposure at zero": [
+        "e3d40e284b4c",
+        "097ee6126579",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Soft-closing a non-root child session buffers the live PTY for 0 to 300 seconds and supports instant undo before expiry": [
+        "6621d16ef54b",
+        "cf7855326ea5",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Keep-awake sleep inhibition tracks live working sessions and active wait queues": [
+        "a302f9f9f6ff",
+        "4734e4f9f0f3",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Always-resume configuration and triggering stay opt-in and strictly bounded": [
+        "d4ee3cc38b48",
+        "12b26340c17e",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Centralized MCP upstream registration exposes POST /api/mcp/upstreams strictly to admins": [
+        "e3b0c44298fc",
+        "ff0a002f9404",
+        "2108f6e45002"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Soft-closing a session exposes DELETE /api/sessions/:id strictly to admins": [
+        "e3b0c44298fc",
+        "7128703a8a68",
+        "2108f6e45002"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Restoring a buffered session exposes POST /api/sessions/:id/undo-close strictly to admins": [
+        "e3b0c44298fc",
+        "2c0895c2e395",
+        "2108f6e45002"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Keep-awake policy updates expose POST /api/keep-awake strictly to admins": [
+        "e3b0c44298fc",
+        "3190fcc75ca3",
+        "2108f6e45002"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Agent environments never receive MCP secrets, pending undo keeps PTYs alive, keep-awake matches live work, and always-resume stays bounded": [
+        "46003bf9fc89",
+        "30822bfd2d41",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Gate skips and errors never spend LLM turns, root sessions never close, and counters never decrease": [
+        "4bacec3746b7",
+        "0672e1ff5022",
+        "3c4893a5da77"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Universal laws guarantee gate classification, root-session close protection, idle keep-awake release, and admin-only MCP registration": [
+        "af6349b37eec",
+        "465d53f8fa13",
+        "9ccc28d00d5a"
+      ],
+      "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume / Zero-token skips, passed gates, undone closes, expired closes, active keep-awake, and triggered always-resume states are all reachable": [
+        "fb21dc13bba0",
+        "fbbf02af0c09",
+        "3c4893a5da77"
       ]
     },
     "spec/core/quota.md": {

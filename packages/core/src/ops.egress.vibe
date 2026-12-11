@@ -1,0 +1,16 @@
+// spec/core/ops.md, "Upstream MCP credentials are branded secrets with redacted display and dedicated server-side proxy header egress"
+import {
+  type SecretMcpToken,
+  declassifyMcpSecretToProxyHeader,
+} from "../gen/core__ops.effect.vibe"
+
+export function withMcpProxyHeader<R>(
+  token: SecretMcpToken,
+  headerName: string,
+  schemePrefix: string,
+  sink: (headers: Readonly<Record<string, string>>) => R,
+): R {
+  const raw = declassifyMcpSecretToProxyHeader(token)
+  const value = schemePrefix.length > 0 ? `${schemePrefix}${raw}` : raw
+  return sink({ [headerName]: value })
+}

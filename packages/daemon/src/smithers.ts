@@ -1,16 +1,44 @@
-// spec/core/bridge.md, "Optional local Smithers (smthrs) automations adapter preserving Smithers Control approval and budget semantics"
+// spec/core/bridge.md, "Optional local Smithers (smthrs) automations adapter preserving Smithers Control approval and budget semantics"; spec/core/ops.md, "Pre-flight gate evaluation skips LLM execution with zero tokens on empty exit-zero stdout"
+import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Cron, DateTime, Option, Result } from "effect";
-import { isValidEntityId, scrubSecrets } from "@vibemux/core";
-import { findExecutable } from "./pty.ts";
+import { classifyGateOutcome, isValidEntityId, scrubSecrets } from "@vibemux/core";
+import { findExecutable, stripSensitiveEnv } from "./pty.ts";
 import { canonicalRealpath } from "./platform.ts";
 
 export type SmithersAvailabilityStatus = "ready" | "not_installed" | "incompatible";
 export type AutomationOverlapPolicy = "skip" | "buffer-one" | "supersede";
 export type AutomationCatchUpPolicy = "none" | "one" | "all";
+export type AutomationGateOutcome = "skipped_by_gate" | "passed" | "gate_error";
+
+export interface AutomationGateConfig {
+  readonly triggerId: string;
+  readonly gateScript: string;
+  readonly gateTimeoutMs: number;
+  readonly stateFile: string;
+  readonly lastOutcome: AutomationGateOutcome | null;
+  readonly lastEvaluatedAt: number | null;
+  readonly skipCount: number;
+  readonly passCount: number;
+  readonly errorCount: number;
+  readonly lastOutput: string | null;
+  readonly lastError: string | null;
+}
+
+export interface AutomationGateEvaluationResult {
+  readonly decision: "skip" | "pass" | "error";
+  readonly outcome: AutomationGateOutcome;
+  readonly skipped: boolean;
+  readonly tokensUsed: 0;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly stateFile: string;
+  readonly durationMs: number;
+}
 
 export interface SmithersStatusInfo {
   readonly available: boolean;
@@ -46,6 +74,12 @@ export interface AutomationTriggerRecord {
   readonly lastFire?: AutomationLastFire | null;
   readonly approvalStatus?: string | null;
   readonly approvalSummary?: string | null;
+  readonly gateScript?: string | null;
+  readonly gateTimeoutMs?: number | null;
+  readonly gateStateFile?: string | null;
+  readonly lastGateOutcome?: AutomationGateOutcome | null;
+  readonly lastGateAt?: number | null;
+  readonly gateSkipCount?: number;
 }
 
 export interface AutomationFlowOption {
@@ -69,7 +103,13 @@ export interface AutomationFireResponse {
   readonly ok: true;
   readonly triggerId: string;
   readonly occurrence: number;
-  readonly queued: true;
+  readonly queued: boolean;
+  readonly skipped?: boolean;
+  readonly outcome?: AutomationGateOutcome | "queued";
+  readonly tokensUsed?: number;
+  readonly gateOutput?: string;
+  readonly gateError?: string;
+  readonly stateFile?: string;
   readonly idempotencyKey: string;
   readonly schedulerRunning: boolean;
 }
@@ -83,12 +123,18 @@ export interface RegisterAutomationInput {
   readonly catchUp?: string;
   readonly maxCatchUp?: number;
   readonly enabled?: boolean;
+  readonly gateScript?: string | null;
+  readonly gateTimeoutMs?: number;
 }
 
 export interface SmithersAdapterOptions {
   readonly smithersBinary?: string;
   readonly timeoutMs?: number;
   readonly schedulerStaleMs?: number;
+  readonly gateStateDir?: string;
+  readonly bypassGate?: boolean;
+  readonly gateScriptOverride?: string;
+  readonly gateTimeoutMsOverride?: number;
 }
 
 export class SmithersAdapterError extends Error {
@@ -110,11 +156,261 @@ interface ControlDbReadout {
 }
 
 const DEFAULT_SMITHERS_TIMEOUT_MS = 10_000;
+const DEFAULT_GATE_TIMEOUT_MS = 15_000;
+const MIN_GATE_TIMEOUT_MS = 500;
+const MAX_GATE_TIMEOUT_MS = 60_000;
+const MAX_GATE_SCRIPT_BYTES = 16 * 1024;
+const MAX_GATE_BUFFER_BYTES = 1024 * 1024;
 const DEFAULT_SCHEDULER_STALE_MS = 60_000;
 const CAPABILITY_CACHE_TTL_MS = 30_000;
 const MAX_CLI_BUFFER_BYTES = 4 * 1024 * 1024;
 const VALID_FLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 const BAZEL_TRIGGER_ID_RE = /^\/\/(?:[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)?:[a-zA-Z0-9._-]+$/;
+
+function clampGateTimeoutMs(raw: number | undefined): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_GATE_TIMEOUT_MS;
+  return Math.max(MIN_GATE_TIMEOUT_MS, Math.min(MAX_GATE_TIMEOUT_MS, Math.floor(raw)));
+}
+
+function projectGateKey(projectRoot: string): string {
+  const canonical = existsSync(projectRoot) ? canonicalRealpath(projectRoot) : projectRoot;
+  return createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
+}
+
+function triggerGateSlug(triggerId: string): string {
+  const safe = triggerId.replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.+/g, "_").slice(0, 64);
+  const hash = createHash("sha256").update(triggerId, "utf8").digest("hex").slice(0, 8);
+  return `${safe || "trigger"}-${hash}`;
+}
+
+export function resolveGateStoreRoot(projectRoot: string, gateStateDir?: string): string {
+  if (gateStateDir && gateStateDir.trim().length > 0) {
+    return gateStateDir.trim();
+  }
+  return join(projectRoot, ".vibemux-gates");
+}
+
+export function resolveAutomationGateStateFile(
+  projectRoot: string,
+  triggerId: string,
+  gateStateDir?: string,
+): string {
+  const root = resolveGateStoreRoot(projectRoot, gateStateDir);
+  return join(root, projectGateKey(projectRoot), `${triggerGateSlug(triggerId)}.state`);
+}
+
+function resolveGateRegistryPath(projectRoot: string, gateStateDir?: string): string {
+  const root = resolveGateStoreRoot(projectRoot, gateStateDir);
+  return join(root, projectGateKey(projectRoot), "gates.json");
+}
+
+export function readProjectAutomationGates(
+  projectRoot: string,
+  gateStateDir?: string,
+): ReadonlyMap<string, AutomationGateConfig> {
+  const map = new Map<string, AutomationGateConfig>();
+  const regPath = resolveGateRegistryPath(projectRoot, gateStateDir);
+  if (!existsSync(regPath)) return map;
+  try {
+    const stat = lstatSync(regPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return map;
+    const raw = readFileSync(regPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    const rec = asRecord(parsed);
+    const items = rec && Array.isArray(rec.gates) ? rec.gates : [];
+    for (const entry of items) {
+      const item = asRecord(entry);
+      if (!item) continue;
+      const triggerId = asNonEmptyString(item.triggerId);
+      const gateScript = asNonEmptyString(item.gateScript);
+      if (!triggerId || !gateScript) continue;
+      const outcomeRaw = asNonEmptyString(item.lastOutcome);
+      const lastOutcome: AutomationGateOutcome | null =
+        outcomeRaw === "skipped_by_gate" || outcomeRaw === "passed" || outcomeRaw === "gate_error"
+          ? outcomeRaw
+          : null;
+      map.set(triggerId, {
+        triggerId,
+        gateScript,
+        gateTimeoutMs: clampGateTimeoutMs(asFiniteNumber(item.gateTimeoutMs)),
+        stateFile: resolveAutomationGateStateFile(projectRoot, triggerId, gateStateDir),
+        lastOutcome,
+        lastEvaluatedAt: asFiniteNumber(item.lastEvaluatedAt) ?? null,
+        skipCount: Math.max(0, Math.floor(asFiniteNumber(item.skipCount) ?? 0)),
+        passCount: Math.max(0, Math.floor(asFiniteNumber(item.passCount) ?? 0)),
+        errorCount: Math.max(0, Math.floor(asFiniteNumber(item.errorCount) ?? 0)),
+        lastOutput: asNonEmptyString(item.lastOutput) ?? null,
+        lastError: asNonEmptyString(item.lastError) ?? null,
+      });
+    }
+  } catch {
+    return map;
+  }
+  return map;
+}
+
+function writeProjectAutomationGates(
+  projectRoot: string,
+  gates: ReadonlyMap<string, AutomationGateConfig>,
+  gateStateDir?: string,
+): void {
+  const regPath = resolveGateRegistryPath(projectRoot, gateStateDir);
+  mkdirSync(dirname(regPath), { recursive: true, mode: 0o700 });
+  const payload = {
+    version: 1,
+    updatedAt: Date.now(),
+    gates: [...gates.values()],
+  };
+  const tmpPath = `${regPath}.tmp.${String(process.pid)}.${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, regPath);
+  } catch (error) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      throw error;
+    }
+    throw error;
+  }
+}
+
+export function setProjectAutomationGate(
+  projectRoot: string,
+  triggerIdRaw: string,
+  gateScript: string | null,
+  gateTimeoutMs?: number,
+  gateStateDir?: string,
+): AutomationGateConfig | null {
+  const triggerId = triggerIdRaw.trim();
+  if (!isValidAutomationTriggerId(triggerId)) {
+    throw new SmithersAdapterError(400, "INVALID_TRIGGER_ID", `Invalid trigger ID: ${JSON.stringify(triggerIdRaw)}`);
+  }
+  const existing = new Map(readProjectAutomationGates(projectRoot, gateStateDir));
+  if (gateScript === null || gateScript.trim().length === 0) {
+    existing.delete(triggerId);
+    writeProjectAutomationGates(projectRoot, existing, gateStateDir);
+    return null;
+  }
+  const cleanScript = gateScript.trim();
+  if (Buffer.byteLength(cleanScript, "utf8") > MAX_GATE_SCRIPT_BYTES) {
+    throw new SmithersAdapterError(
+      400,
+      "INVALID_GATE_SCRIPT",
+      `gateScript exceeds ${String(MAX_GATE_SCRIPT_BYTES)} bytes`,
+    );
+  }
+  const prev = existing.get(triggerId);
+  const next: AutomationGateConfig = {
+    triggerId,
+    gateScript: cleanScript,
+    gateTimeoutMs: clampGateTimeoutMs(gateTimeoutMs ?? prev?.gateTimeoutMs),
+    stateFile: resolveAutomationGateStateFile(projectRoot, triggerId, gateStateDir),
+    lastOutcome: prev?.lastOutcome ?? null,
+    lastEvaluatedAt: prev?.lastEvaluatedAt ?? null,
+    skipCount: prev?.skipCount ?? 0,
+    passCount: prev?.passCount ?? 0,
+    errorCount: prev?.errorCount ?? 0,
+    lastOutput: prev?.lastOutput ?? null,
+    lastError: prev?.lastError ?? null,
+  };
+  existing.set(triggerId, next);
+  writeProjectAutomationGates(projectRoot, existing, gateStateDir);
+  return next;
+}
+
+export async function evaluateAutomationGate(
+  projectRoot: string,
+  triggerIdRaw: string,
+  gateScript: string,
+  options?: { readonly timeoutMs?: number; readonly gateStateDir?: string },
+): Promise<AutomationGateEvaluationResult> {
+  const triggerId = triggerIdRaw.trim();
+  if (!isValidAutomationTriggerId(triggerId)) {
+    throw new SmithersAdapterError(400, "INVALID_TRIGGER_ID", `Invalid trigger ID: ${JSON.stringify(triggerIdRaw)}`);
+  }
+  const cleanScript = gateScript.trim();
+  if (cleanScript.length === 0 || Buffer.byteLength(cleanScript, "utf8") > MAX_GATE_SCRIPT_BYTES) {
+    throw new SmithersAdapterError(400, "INVALID_GATE_SCRIPT", "gateScript must be a non-empty bounded shell command");
+  }
+  const stateFile = resolveAutomationGateStateFile(projectRoot, triggerId, options?.gateStateDir);
+  mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
+  const timeoutMs = clampGateTimeoutMs(options?.timeoutMs);
+  const startedAt = Date.now();
+  const baseEnv = stripSensitiveEnv(process.env);
+  const res = await new Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>(
+    (resolveDone) => {
+      execFile(
+        "/bin/sh",
+        ["-c", cleanScript],
+        {
+          cwd: existsSync(projectRoot) ? projectRoot : undefined,
+          timeout: timeoutMs,
+          maxBuffer: MAX_GATE_BUFFER_BYTES,
+          windowsHide: true,
+          env: {
+            ...baseEnv,
+            NO_COLOR: "1",
+            VIBEMUX_GATE_STATE_FILE: stateFile,
+            VIBEMUX_PROJECT_ROOT: projectRoot,
+            VIBEMUX_TRIGGER_ID: triggerId,
+          },
+        },
+        (error, stdout, stderr) => {
+          if (!error) {
+            resolveDone({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
+            return;
+          }
+          const errCode =
+            typeof (error as NodeJS.ErrnoException).code === "number"
+              ? ((error as NodeJS.ErrnoException).code as unknown as number)
+              : 1;
+          resolveDone({
+            exitCode: errCode === 0 ? 1 : errCode,
+            stdout: stdout ?? "",
+            stderr: stderr || error.message || "Gate script failed",
+          });
+        },
+      );
+    },
+  );
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const trimmedOut = res.stdout.trim();
+  const classified = classifyGateOutcome(res.exitCode, trimmedOut.length > 0);
+  const decision: AutomationGateEvaluationResult["decision"] =
+    classified === "GatePass" ? "pass" : classified === "GateSkip" ? "skip" : "error";
+  const outcome: AutomationGateOutcome =
+    classified === "GatePass" ? "passed" : classified === "GateSkip" ? "skipped_by_gate" : "gate_error";
+  const result: AutomationGateEvaluationResult = {
+    decision,
+    outcome,
+    skipped: decision !== "pass",
+    tokensUsed: 0,
+    exitCode: res.exitCode,
+    stdout: scrubSecrets(trimmedOut).slice(0, 4096),
+    stderr: scrubSecrets(res.stderr.trim()).slice(0, 1024),
+    stateFile,
+    durationMs,
+  };
+
+  const existing = new Map(readProjectAutomationGates(projectRoot, options?.gateStateDir));
+  const prev = existing.get(triggerId);
+  if (prev) {
+    existing.set(triggerId, {
+      ...prev,
+      lastOutcome: outcome,
+      lastEvaluatedAt: Date.now(),
+      skipCount: prev.skipCount + (decision === "skip" ? 1 : 0),
+      passCount: prev.passCount + (decision === "pass" ? 1 : 0),
+      errorCount: prev.errorCount + (decision === "error" ? 1 : 0),
+      lastOutput: result.stdout.length > 0 ? result.stdout : prev.lastOutput,
+      lastError: decision === "error" ? (result.stderr || `Exited with status ${String(res.exitCode)}`) : null,
+    });
+    writeProjectAutomationGates(projectRoot, existing, options?.gateStateDir);
+  }
+  return result;
+}
 
 interface CachedCapabilityProbe {
   readonly available: boolean;
@@ -626,6 +922,7 @@ function parseTriggerRecord(
     readonly lastFire?: AutomationLastFire | null;
     readonly approvalStatus?: string | null;
     readonly approvalSummary?: string | null;
+    readonly gateConfig?: AutomationGateConfig | null;
   },
 ): AutomationTriggerRecord | undefined {
   const id = asNonEmptyString(raw.id ?? raw.triggerId);
@@ -643,6 +940,7 @@ function parseTriggerRecord(
   const registeredAtRaw = asFiniteNumber(raw.registeredAt ?? raw.registeredAtMs);
   const registeredAt = registeredAtRaw !== undefined ? Math.floor(registeredAtRaw) : null;
   const nextRunAt = enabled ? computeNextCronRunAt(cron, timezone) : null;
+  const gate = options?.gateConfig ?? null;
 
   return {
     id,
@@ -661,6 +959,23 @@ function parseTriggerRecord(
     lastFire: options?.lastFire ?? null,
     approvalStatus: options?.approvalStatus ?? null,
     approvalSummary: options?.approvalSummary ?? null,
+    ...(gate !== null
+      ? {
+          gateScript: gate.gateScript,
+          gateTimeoutMs: gate.gateTimeoutMs,
+          gateStateFile: gate.stateFile,
+          lastGateOutcome: gate.lastOutcome,
+          lastGateAt: gate.lastEvaluatedAt,
+          gateSkipCount: gate.skipCount,
+        }
+      : {
+          gateScript: null,
+          gateTimeoutMs: null,
+          gateStateFile: null,
+          lastGateOutcome: null,
+          lastGateAt: null,
+          gateSkipCount: 0,
+        }),
   };
 }
 
@@ -772,6 +1087,7 @@ export async function listProjectAutomations(
     }
   }
 
+  const gatesByTrigger = readProjectAutomationGates(projectRoot, options?.gateStateDir);
   const triggers: AutomationTriggerRecord[] = [];
   for (const raw of rawTriggers) {
     const triggerId = asNonEmptyString(raw.id ?? raw.triggerId);
@@ -789,6 +1105,7 @@ export async function listProjectAutomations(
       lastFire: lastFireByTrigger.get(triggerId) ?? null,
       approvalStatus: approval.approvalStatus,
       approvalSummary: approval.approvalSummary,
+      gateConfig: gatesByTrigger.get(triggerId) ?? null,
     });
     if (parsed) triggers.push(parsed);
   }
@@ -903,7 +1220,11 @@ export async function registerProjectAutomation(
 
   const parsedPayload = asRecord(parseJsonFromCli(res.stdout));
   const triggerObj = asRecord(parsedPayload?.trigger) ?? parsedPayload;
-  const record = triggerObj ? parseTriggerRecord(triggerObj) : undefined;
+  const gateConfig =
+    input.gateScript !== undefined
+      ? setProjectAutomationGate(projectRoot, id, input.gateScript, input.gateTimeoutMs, options?.gateStateDir)
+      : readProjectAutomationGates(projectRoot, options?.gateStateDir).get(id) ?? null;
+  const record = triggerObj ? parseTriggerRecord(triggerObj, { gateConfig }) : undefined;
   if (!record) {
     throw new SmithersAdapterError(502, "SMITHERS_INVALID_RESPONSE", "Smithers triggers register returned unexpected JSON");
   }
@@ -962,6 +1283,34 @@ export async function fireProjectAutomation(
       "occurrence must be a positive integer Unix timestamp in milliseconds for retry-safe idempotency",
     );
   }
+  const fallbackIdempotencyKey = `${triggerId}:${new Date(occurrence).toISOString()}`;
+  const storedGate = readProjectAutomationGates(projectRoot, options?.gateStateDir).get(triggerId);
+  const effectiveGateScript = options?.gateScriptOverride?.trim() || storedGate?.gateScript;
+  let gateResult: AutomationGateEvaluationResult | undefined;
+  if (effectiveGateScript && options?.bypassGate !== true) {
+    gateResult = await evaluateAutomationGate(projectRoot, triggerId, effectiveGateScript, {
+      timeoutMs: options?.gateTimeoutMsOverride ?? storedGate?.gateTimeoutMs,
+      gateStateDir: options?.gateStateDir,
+    });
+    if (gateResult.skipped) {
+      const dbInfo = readSmithersControlDbReadOnly(projectRoot, options?.schedulerStaleMs);
+      return {
+        ok: true,
+        triggerId,
+        occurrence: Math.floor(occurrence),
+        queued: false,
+        skipped: true,
+        outcome: gateResult.outcome,
+        tokensUsed: 0,
+        ...(gateResult.decision === "error"
+          ? { gateError: gateResult.stderr || `Gate script exited with status ${String(gateResult.exitCode)}` }
+          : {}),
+        stateFile: gateResult.stateFile,
+        idempotencyKey: fallbackIdempotencyKey,
+        schedulerRunning: dbInfo.schedulerRunning,
+      };
+    }
+  }
   const { binaryPath } = await requireReadySmithersBinary(projectRoot, options);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_SMITHERS_TIMEOUT_MS;
   const res = await execProjectCommand(binaryPath, projectRoot, ["triggers", "fire", triggerId, "--occurrence", String(occurrence)], timeoutMs);
@@ -973,8 +1322,7 @@ export async function fireProjectAutomation(
   }
 
   const parsedPayload = asRecord(parseJsonFromCli(res.stdout));
-  const idempotencyKey =
-    asNonEmptyString(parsedPayload?.idempotencyKey) ?? `${triggerId}:${new Date(occurrence).toISOString()}`;
+  const idempotencyKey = asNonEmptyString(parsedPayload?.idempotencyKey) ?? fallbackIdempotencyKey;
   const dbInfo = readSmithersControlDbReadOnly(projectRoot, options?.schedulerStaleMs);
 
   return {
@@ -982,6 +1330,10 @@ export async function fireProjectAutomation(
     triggerId: asNonEmptyString(parsedPayload?.triggerId) ?? triggerId,
     occurrence: Math.floor(asFiniteNumber(parsedPayload?.occurrence) ?? occurrence),
     queued: true,
+    skipped: false,
+    outcome: gateResult ? "passed" : "queued",
+    ...(gateResult?.stdout ? { gateOutput: gateResult.stdout } : {}),
+    ...(gateResult ? { stateFile: gateResult.stateFile } : {}),
     idempotencyKey,
     schedulerRunning: dbInfo.schedulerRunning,
   };

@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
-import { scrubSecrets } from "@vibemux/core";
+import { scrubSecrets, validUndoCloseGraceSec } from "@vibemux/core";
 import { DaemonError, parseCoordinatorBrain, type CoordinatorBrain } from "./types.vibe";
 import { assertRealpathContained } from "./worktrees.ts";
 
@@ -39,6 +39,7 @@ export interface VibemuxNotificationsConfig {
 export interface VibemuxTerminalConfig {
   readonly defaultMode: VibemuxTerminalMode;
   readonly fontSize?: number;
+  readonly undoCloseGraceSec?: number;
 }
 
 export interface VibemuxHookConfig {
@@ -107,6 +108,7 @@ export interface VibemuxConfigPatch {
   readonly terminal?: {
     readonly defaultMode?: VibemuxTerminalMode;
     readonly fontSize?: number | null;
+    readonly undoCloseGraceSec?: number | null;
   };
   readonly keybindings?: Readonly<Record<string, string | null>>;
   readonly hooks?: readonly VibemuxHookConfig[];
@@ -134,6 +136,7 @@ export const DEFAULT_VIBEMUX_CONFIG: VibemuxConfig = {
   terminal: {
     defaultMode: "clean",
     fontSize: 13,
+    undoCloseGraceSec: 60,
   },
   keybindings: {
     splitVertical: "cmd+\\",
@@ -783,9 +786,28 @@ function parseConfigPatchObject(raw: unknown): VibemuxConfigPatch {
       }
       fontSize = Math.max(8, Math.min(32, Math.floor(rawFontSize)));
     }
+    const rawUndoGrace = readOptionalField(rawTerminal, "undoCloseGraceSec", "undo_close_grace_sec");
+    let undoCloseGraceSec: number | null | undefined;
+    if (rawUndoGrace === null) {
+      undoCloseGraceSec = null;
+    } else if (rawUndoGrace !== undefined) {
+      if (typeof rawUndoGrace !== "number" || !Number.isFinite(rawUndoGrace)) {
+        throw new DaemonError({ status: 400, code: "INVALID_CONFIG", message: "terminal.undoCloseGraceSec must be a number" });
+      }
+      const rounded = Math.floor(rawUndoGrace);
+      if (!validUndoCloseGraceSec(rounded)) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_CONFIG",
+          message: "terminal.undoCloseGraceSec must be between 0 and 300 seconds",
+        });
+      }
+      undoCloseGraceSec = rounded;
+    }
     terminal = {
       ...(defaultMode !== undefined ? { defaultMode } : {}),
       ...(fontSize !== undefined ? { fontSize } : {}),
+      ...(undoCloseGraceSec !== undefined ? { undoCloseGraceSec } : {}),
     };
   }
 
@@ -911,11 +933,14 @@ function applyConfigPatch(base: VibemuxConfig, patch: VibemuxConfigPatch): Vibem
   const terminal: {
     defaultMode: VibemuxTerminalMode;
     fontSize?: number;
+    undoCloseGraceSec?: number;
   } = { ...base.terminal };
   if (patch.terminal) {
     if (patch.terminal.defaultMode !== undefined) terminal.defaultMode = patch.terminal.defaultMode;
     if (patch.terminal.fontSize === null) delete terminal.fontSize;
     else if (patch.terminal.fontSize !== undefined) terminal.fontSize = patch.terminal.fontSize;
+    if (patch.terminal.undoCloseGraceSec === null) terminal.undoCloseGraceSec = 60;
+    else if (patch.terminal.undoCloseGraceSec !== undefined) terminal.undoCloseGraceSec = patch.terminal.undoCloseGraceSec;
   }
 
   const keybindings: Record<string, string> = { ...base.keybindings };

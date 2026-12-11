@@ -8,8 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Readable } from "node:stream";
-import { scheduler } from "node:timers/promises";
-import { startDaemonServer } from "@vibemux/daemon";
+import { sleepMs, startDaemonServer } from "@vibemux/daemon";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { buildAuthHeaders, isLoopbackDaemonUrl, readLoopbackAdminToken } from "../src/client.ts";
 import {
@@ -47,7 +46,7 @@ function makeTempDir(prefix: string): string {
 }
 
 function pauseMs(ms: number): Promise<void> {
-  return scheduler.wait(ms);
+  return sleepMs(ms);
 }
 
 async function runJson<T = Record<string, unknown>>(
@@ -2448,9 +2447,9 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       watchProc.stdout.on("data", (chunk: Buffer) => {
         watchOut += chunk.toString("utf8");
       });
-      await scheduler.wait(250);
+      await sleepMs(250);
       watchProc.stdin.write(Buffer.from("echo SHOULD_NOT_RUN\n", "utf8"));
-      await scheduler.wait(150);
+      await sleepMs(150);
       watchProc.stdin.write(Buffer.from([DETACH_KEY_BYTE]));
       watchProc.stdin.end();
       const [watchExit] = (await once(watchProc, "close")) as [number | null];
@@ -2473,7 +2472,7 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       reclaimProc.stdout.on("data", (chunk: Buffer) => {
         reclaimOut += chunk.toString("utf8");
       });
-      await scheduler.wait(250);
+      await sleepMs(250);
       reclaimProc.stdin.write(Buffer.from([DETACH_KEY_BYTE]));
       reclaimProc.stdin.end();
       const [reclaimExit] = (await once(reclaimProc, "close")) as [number | null];
@@ -2492,6 +2491,116 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
     } finally {
       await running.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("supports status --agents cache/keep-awake, mcp up auth proxy, spawn flags, and close/undo-close", async () => {
+    const dataDir = makeTempDir("vibemux-cli-v043-data-");
+    const repoDir = makeTempDir("vibemux-cli-v043-repo-");
+    const running = await startDaemonServer({ dataDir, host: "127.0.0.1", port: 0, harnessesOverride: [] });
+    const prevSecret = process.env.VIBEMUX_TEST_UPSTREAM_TOKEN;
+    process.env.VIBEMUX_TEST_UPSTREAM_TOKEN = "cli-mcp-upstream-secret-987654";
+    try {
+      await running.daemon.registerProject({ id: "cli-ops", name: "CLI Ops", rootPath: repoDir });
+
+      const spawned = await runJson<{
+        readonly session: { readonly id: string; readonly alwaysResume?: boolean; readonly notifyOnCompletion?: boolean };
+      }>([
+        "spawn",
+        "--project",
+        "cli-ops",
+        "--id",
+        "cli-child-ops",
+        "--harness",
+        "shell",
+        "--command",
+        "sleep 20",
+        "--no-pty",
+        "--notify-on-completion",
+        "--always-resume",
+        "--url",
+        running.url,
+      ]);
+      expect(spawned.code).toBe(0);
+      expect(spawned.payload.data?.session.alwaysResume).toBe(true);
+      expect(spawned.payload.data?.session.notifyOnCompletion).toBe(true);
+
+      const statusRes = await runJson<{
+        readonly ok: true;
+        readonly agents: readonly { readonly sessionId: string; readonly alwaysResume?: boolean }[];
+        readonly keepAwake?: { readonly enabled: boolean };
+      }>(["status", "--agents", "--url", running.url]);
+      expect(statusRes.code).toBe(0);
+      expect(statusRes.payload.data?.keepAwake).toBeDefined();
+      expect(statusRes.payload.data?.agents.some((a) => a.sessionId === "cli-child-ops" && a.alwaysResume)).toBe(true);
+
+      const mcpAdd = await runJson<{ readonly ok: true; readonly upstream: { readonly name: string; readonly proxyUrl: string } }>([
+        "mcp",
+        "up",
+        "add",
+        "--name",
+        "linear-mcp",
+        "--target",
+        "http://127.0.0.1:4999/mcp",
+        "--auth",
+        "bearer",
+        "--token-env",
+        "VIBEMUX_TEST_UPSTREAM_TOKEN",
+        "--url",
+        running.url,
+      ]);
+      expect(mcpAdd.code).toBe(0);
+      expect(mcpAdd.payload.data?.upstream.name).toBe("linear-mcp");
+      expect(JSON.stringify(mcpAdd.payload)).not.toContain("cli-mcp-upstream-secret-987654");
+
+      const mcpLs = await runJson<{ readonly upstreams: readonly { readonly name: string; readonly hasSecret: boolean }[] }>([
+        "mcp",
+        "up",
+        "ls",
+        "--url",
+        running.url,
+      ]);
+      expect(mcpLs.code).toBe(0);
+      expect(mcpLs.payload.data?.upstreams.some((u) => u.name === "linear-mcp" && u.hasSecret)).toBe(true);
+
+      const mcpRm = await runJson<{ readonly deleted: boolean }>([
+        "mcp",
+        "up",
+        "rm",
+        "linear-mcp",
+        "--url",
+        running.url,
+      ]);
+      expect(mcpRm.code).toBe(0);
+      expect(mcpRm.payload.data?.deleted).toBe(true);
+
+      const closed = await runJson<{ readonly pendingClose: boolean; readonly undoClose: { readonly ptyAlive: boolean } }>([
+        "close",
+        "cli-child-ops",
+        "--grace",
+        "60",
+        "--url",
+        running.url,
+      ]);
+      expect(closed.code).toBe(0);
+      expect(closed.payload.data?.pendingClose).toBe(true);
+      expect(closed.payload.data?.undoClose.ptyAlive).toBe(true);
+
+      const restored = await runJson<{ readonly restored: boolean; readonly session: { readonly id: string; readonly alive: boolean } }>([
+        "undo-close",
+        "cli-child-ops",
+        "--url",
+        running.url,
+      ]);
+      expect(restored.code).toBe(0);
+      expect(restored.payload.data?.restored).toBe(true);
+      expect(restored.payload.data?.session.alive).toBe(true);
+    } finally {
+      if (prevSecret === undefined) delete process.env.VIBEMUX_TEST_UPSTREAM_TOKEN;
+      else process.env.VIBEMUX_TEST_UPSTREAM_TOKEN = prevSecret;
+      await running.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

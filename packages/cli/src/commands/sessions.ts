@@ -70,6 +70,8 @@ interface SessionSpawnFlagInput {
   readonly command?: string;
   readonly "docker-image"?: string;
   readonly "no-pty": boolean;
+  readonly "notify-on-completion"?: boolean;
+  readonly "always-resume"?: boolean;
 }
 
 function formatProjects(projects: readonly ProjectRecord[]): readonly string[] {
@@ -84,7 +86,18 @@ function formatSessions(sessions: readonly SessionRecord[]): readonly string[] {
   return sessions.map((s) => {
     const pid = s.pid !== null ? String(s.pid) : "-";
     const account = s.accountId || "-";
-    return `${s.id}  project=${s.projectId}  status=${s.status}  osc=${s.oscState}  harness=${s.harness}  account=${account}  branch=${s.branch}  pid=${pid}`;
+    const cacheTag =
+      s.promptCache && s.promptCache.state !== "unknown"
+        ? s.promptCache.state === "cold"
+          ? "  cache=cold"
+          : `  cache=${s.promptCache.state}(${String(s.promptCache.remainingSec)}s)`
+        : "";
+    const portsTag =
+      s.devServers && s.devServers.length > 0
+        ? `  ports=${s.devServers.map((d) => String(d.port)).join(",")}`
+        : "";
+    const resumeTag = s.alwaysResume ? "  always-resume=on" : "";
+    return `${s.id}  project=${s.projectId}  status=${s.status}  osc=${s.oscState}  harness=${s.harness}  account=${account}  branch=${s.branch}  pid=${pid}${cacheTag}${portsTag}${resumeTag}`;
   });
 }
 
@@ -173,6 +186,8 @@ function buildSessionSpawnBody(
         readonly args?: readonly string[];
         readonly dockerImage?: string;
         readonly usePty?: boolean;
+        readonly notifyOnCompletion?: boolean;
+        readonly alwaysResume?: boolean;
       };
     }
   | { readonly ok: false; readonly message: string } {
@@ -219,6 +234,8 @@ function buildSessionSpawnBody(
       args,
       dockerImage: flags["docker-image"],
       usePty: flags["no-pty"] ? false : undefined,
+      notifyOnCompletion: flags["notify-on-completion"] ? true : undefined,
+      alwaysResume: flags["always-resume"] ? true : undefined,
     },
   };
 }
@@ -540,6 +557,8 @@ export const spawnCommand = defineCommand({
     "docker-image": { kind: "string", description: "Docker image when --harness docker is used" },
     id: { kind: "string", description: "Explicit session ID override" },
     "no-pty": { kind: "boolean", description: "Run without a PTY wrapper" },
+    "notify-on-completion": { kind: "boolean", description: "Wake parent session automatically when this child finishes" },
+    "always-resume": { kind: "boolean", description: "Auto-queue resume on transient API 5xx or usage-limit resets" },
     url: { kind: "string", description: "Explicit daemon base URL" },
   },
   run: async ({ flags, positionals }, ctx) => {
@@ -1154,6 +1173,84 @@ export const rollbackCommand = defineCommand({
         ok: true,
         data: result,
         lines: [`Rolled back session ${result.sessionId} to turn ${String(result.rolledBackToTurn)}${postRef}.`],
+      };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const closeCommand = defineCommand({
+  name: "close",
+  summary: "Close a child session into the undo-close grace buffer (keeping PTY alive until expiry)",
+  usage: "pnpm cli close <sessionId> [--grace <0-300>] [--immediate] [--url <url>] [--json]",
+  flags: {
+    grace: { kind: "string", description: "Undo-close grace timer in seconds (0-300, default 60)" },
+    immediate: { kind: "boolean", description: "Bypass undo buffer and stop PTY immediately" },
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }) => {
+    const sessionId = positionals[0]?.trim() ?? "";
+    if (sessionId.length === 0) {
+      return { ok: false, message: "Usage: pnpm cli close <sessionId> [--grace <0-300>] [--immediate]", exitCode: 2 };
+    }
+    let graceSec: number | undefined;
+    if (flags.grace !== undefined) {
+      const parsed = parseIntegerFlag(flags.grace, "grace", 60, 0, 300);
+      if (!parsed.ok) return { ok: false, message: parsed.message, exitCode: 2 };
+      graceSec = parsed.value;
+    }
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      const result = await daemonRequest<{
+        readonly ok: true;
+        readonly sessionId: string;
+        readonly pendingClose: boolean;
+        readonly undoClose: { readonly graceSec: number; readonly expiresAt: number; readonly ptyAlive: boolean } | null;
+      }>("DELETE", `/api/sessions/${encodeURIComponent(sessionId)}`, {
+        baseUrl,
+        body: {
+          ...(graceSec !== undefined ? { graceSec } : {}),
+          ...(flags.immediate ? { immediate: true } : {}),
+        },
+      });
+      const line =
+        result.pendingClose && result.undoClose
+          ? `Buffered close for ${result.sessionId} (undo grace ${String(result.undoClose.graceSec)}s, ptyAlive=${String(result.undoClose.ptyAlive)}). Run "vibemux undo-close ${result.sessionId}" to restore.`
+          : `Closed session ${result.sessionId} immediately.`;
+      return { ok: true, data: result, lines: [line] };
+    } catch (error: unknown) {
+      return daemonErrorResult(error);
+    }
+  },
+});
+
+export const undoCloseCommand = defineCommand({
+  name: "undo-close",
+  summary: "Instantly restore a buffered child session before its undo-close grace timer expires",
+  usage: "pnpm cli undo-close <sessionId> [--url <url>] [--json]",
+  flags: {
+    url: { kind: "string", description: "Explicit daemon base URL" },
+  },
+  run: async ({ flags, positionals }) => {
+    const sessionId = positionals[0]?.trim() ?? "";
+    if (sessionId.length === 0) {
+      return { ok: false, message: "Usage: pnpm cli undo-close <sessionId>", exitCode: 2 };
+    }
+    try {
+      const baseUrl = resolveDaemonUrl({ url: flags.url });
+      const result = await daemonRequest<{
+        readonly ok: true;
+        readonly restored: true;
+        readonly session: SessionRecord;
+      }>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/undo-close`, {
+        baseUrl,
+        body: {},
+      });
+      return {
+        ok: true,
+        data: result,
+        lines: [`Restored session ${result.session.id} (alive=${String(result.session.alive)}, status=${result.session.status}).`],
       };
     } catch (error: unknown) {
       return daemonErrorResult(error);

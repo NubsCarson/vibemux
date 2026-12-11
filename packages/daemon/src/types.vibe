@@ -19,6 +19,11 @@ import {
   type VerifyTarget,
   type Worktree,
 } from "@vibemux/core"
+import type { AlwaysResumeState, AlwaysResumeStatus, AlwaysResumeTriggerKind } from "./alwaysResume.ts"
+import type { DevServerEntry } from "./devServers.ts"
+import type { KeepAwakeStatus } from "./keepAwake.ts"
+import type { McpUpstreamAuthType, McpUpstreamPublicRecord, RegisterMcpUpstreamInput } from "./mcpProxy.ts"
+import type { PromptCacheState, SessionPromptCacheStatus } from "./promptCache.ts"
 import {
   isStructuredHarness,
   parseGitDiffScope,
@@ -86,9 +91,13 @@ export {
   parseReasoningEffort,
   parseRunnerMode,
   parseVerifyTarget,
+  type AlwaysResumeState,
+  type AlwaysResumeStatus,
+  type AlwaysResumeTriggerKind,
   type ApprovalRequestItem,
   type AssistantMessageItem,
   type CommandExecutionItem,
+  type DevServerEntry,
   type ErrorItem,
   type FileChangeItem,
   type GitDiffScope,
@@ -104,16 +113,22 @@ export {
   type HandoffItem,
   type HarnessId,
   type InteractionMode,
+  type KeepAwakeStatus,
+  type McpUpstreamAuthType,
+  type McpUpstreamPublicRecord,
   type PermissionMode,
   type ProjectScript,
   type ProjectScriptIcon,
   type ProjectScriptSource,
+  type PromptCacheState,
   type ProposedPlanItem,
   type ProviderId,
   type ReasoningEffort,
   type ReasoningItem,
+  type RegisterMcpUpstreamInput,
   type RunnerMode,
   type SendMode,
+  type SessionPromptCacheStatus,
   type StructuredApprovalDecision,
   type StructuredApprovalOption,
   type StructuredDeltaField,
@@ -169,6 +184,27 @@ export interface SessionControlState {
   readonly acquiredAt: number | null
   readonly lastHeartbeatAt: number | null
   readonly leaseTtlMs: number
+  readonly viewerCount?: number
+}
+
+export interface UndoCloseEntry {
+  readonly sessionId: string
+  readonly projectId: string
+  readonly harness: HarnessId
+  readonly branch: string
+  readonly closedAt: number
+  readonly expiresAt: number
+  readonly graceSec: number
+  readonly ptyAlive: boolean
+}
+
+export interface ChildAlertSummary {
+  readonly childSessionId: string
+  readonly state: "blocked" | "error"
+  readonly kind?: "permission" | "question" | "auth"
+  readonly title: string
+  readonly message: string
+  readonly approvalId?: string
 }
 
 export interface SessionControlResponse {
@@ -427,6 +463,14 @@ export interface SessionRecord {
   readonly modelId?: string
   readonly reasoningEffort?: ReasoningEffort
   readonly nativeThreadId?: string
+  readonly promptCache?: SessionPromptCacheStatus
+  readonly devServers?: readonly DevServerEntry[]
+  readonly alwaysResume?: boolean
+  readonly alwaysResumeState?: AlwaysResumeState
+  readonly notifyOnCompletion?: boolean
+  readonly childAlerts?: readonly ChildAlertSummary[]
+  readonly blockedChildCount?: number
+  readonly pendingClose?: UndoCloseEntry | null
 }
 
 export interface SessionChunkRecord {
@@ -670,6 +714,9 @@ export interface ControlPlaneSnapshot {
   readonly tasks: readonly BridgeTaskRecord[]
   readonly mcpAttachments: readonly McpAttachmentRecord[]
   readonly audit: readonly AuditRecord[]
+  readonly keepAwake?: KeepAwakeStatus
+  readonly undoCloseBuffer?: readonly UndoCloseEntry[]
+  readonly mcpUpstreams?: readonly McpUpstreamPublicRecord[]
 }
 
 export interface SessionStreamEvent {

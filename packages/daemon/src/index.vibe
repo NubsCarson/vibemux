@@ -498,17 +498,25 @@ export {
 export {
   SmithersAdapterError,
   computeNextCronRunAt,
+  evaluateAutomationGate,
   fireProjectAutomation,
   isValidAutomationTriggerId,
   listProjectAutomations,
   probeSmithersCapability,
+  readProjectAutomationGates,
   readSmithersControlDbReadOnly,
   registerProjectAutomation,
+  resolveAutomationGateStateFile,
+  resolveGateStoreRoot,
   resolveSmithersBinary,
   setProjectAutomationEnabled,
+  setProjectAutomationGate,
   type AutomationCatchUpPolicy,
   type AutomationFireResponse,
   type AutomationFlowOption,
+  type AutomationGateConfig,
+  type AutomationGateEvaluationResult,
+  type AutomationGateOutcome,
   type AutomationLastFire,
   type AutomationOverlapPolicy,
   type AutomationTriggerRecord,
@@ -871,3 +879,55 @@ export {
   type RexSendBlockResult,
   type RexSessionSummary,
 } from "./rexBridge.ts"
+export {
+  AlwaysResumeWatchdog,
+  detectAutoResumeCondition,
+  type AlwaysResumeDetection,
+  type AlwaysResumeState,
+  type AlwaysResumeStatus,
+  type AlwaysResumeTriggerKind,
+  type AlwaysResumeWatchdogOptions,
+} from "./alwaysResume.ts"
+export {
+  DevServerScanner,
+  collectDescendantPids,
+  parseLsofListenOutput,
+  parsePsOutput,
+  type DevServerEntry,
+  type DevServerScanSnapshot,
+  type DevServerScannerOptions,
+  type ListeningSocketRow,
+  type ProcessTableRow,
+} from "./devServers.ts"
+export {
+  KeepAwakeGuard,
+  type KeepAwakeGuardOptions,
+  type KeepAwakeProcessHandle,
+  type KeepAwakeSpawner,
+  type KeepAwakeStatus,
+} from "./keepAwake.ts"
+export {
+  McpAuthProxyRegistry,
+  isValidMcpUpstreamName,
+  parseMcpUpstreamAuthType,
+  type McpUpstreamAuthType,
+  type McpUpstreamPublicRecord,
+  type RegisterMcpUpstreamInput,
+} from "./mcpProxy.ts"
+export {
+  DEFAULT_PROMPT_CACHE_COOLING_MS,
+  DEFAULT_PROMPT_CACHE_TTL_MS,
+  PromptCacheTracker,
+  type PromptCacheState,
+  type PromptCacheTrackerOptions,
+  type SessionPromptCacheStatus,
+} from "./promptCache.ts"
+export {
+  FairStreamScheduler,
+  sleepMs,
+  type FairStreamSchedulerOptions,
+} from "./streamScheduler.ts"
+export {
+  type ChildAlertSummary,
+  type UndoCloseEntry,
+} from "./types.vibe"

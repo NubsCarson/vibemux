@@ -193,6 +193,8 @@ describe("project CLI", () => {
       "voice",
       "rex",
       "resume",
+      "close",
+      "undo-close",
     ]);
 
     const single = createRecorder();

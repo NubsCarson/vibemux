@@ -95,6 +95,14 @@ const SESSION_CONTROL_ACTION_PATH_RE = /^\/api\/sessions\/([^/]+)\/control(?:\/(
 const FUSION_DETAIL_PATH_RE = /^\/api\/automations\/fusions\/([^/]+)$/;
 const AUTOMATION_BODY_ACTION_PATH_RE = /^\/api\/automations\/(pause|resume|fire)$/;
 const AUTOMATION_PARAM_ACTION_PATH_RE = /^\/api\/automations\/([^/]+)\/(pause|resume|fire)$/;
+const AUTOMATION_GATE_PATH_RE = /^\/api\/automations\/([^/]+)\/gate$/;
+const AUTOMATION_GATE_TEST_PATH_RE = /^\/api\/automations\/([^/]+)\/gate\/test$/;
+const MCP_UPSTREAM_PROXY_PATH_RE = /^\/mcp\/up\/([^/]+)(\/.*)?$/;
+const MCP_UPSTREAM_ITEM_PATH_RE = /^\/api\/mcp\/upstreams\/([^/]+)$/;
+const SESSION_ITEM_PATH_RE = /^\/api\/sessions\/([^/]+)$/;
+const SESSION_UNDO_CLOSE_PATH_RE = /^\/api\/sessions\/([^/]+)\/undo-close$/;
+const SESSION_DEV_SERVERS_PATH_RE = /^\/api\/sessions\/([^/]+)\/dev-servers$/;
+const SESSION_ALWAYS_RESUME_PATH_RE = /^\/api\/sessions\/([^/]+)\/always-resume$/;
 const DISCOVERED_RESUME_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/resume$/;
 const DISCOVERED_HANDOFF_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)\/handoff$/;
 const DISCOVERED_DETAIL_PATH_RE = /^\/api\/chats\/discovered\/([^/]+)\/([^/]+)$/;
@@ -1375,6 +1383,8 @@ async function routeAutomationsRequest(
   if (method === "POST" && path === "/api/automations/register") {
     const body = await readJsonBody(req);
     const projectId = asOptionalString(body, "projectId");
+    const hasGateScript = Object.hasOwn(body, "gateScript");
+    const gateScriptVal = body.gateScript === null ? null : asOptionalString(body, "gateScript");
     const result = await daemon.registerProjectAutomation(projectId, {
       id: asOptionalString(body, "id") ?? "",
       flowId: asOptionalString(body, "flowId") ?? "",
@@ -1383,9 +1393,33 @@ async function routeAutomationsRequest(
       ...(asOptionalString(body, "overlap") !== undefined ? { overlap: asOptionalString(body, "overlap") } : {}),
       ...(asOptionalString(body, "catchUp") !== undefined ? { catchUp: asOptionalString(body, "catchUp") } : {}),
       ...(asOptionalNumber(body, "maxCatchUp") !== undefined ? { maxCatchUp: asOptionalNumber(body, "maxCatchUp") } : {}),
+      ...(hasGateScript ? { gateScript: gateScriptVal ?? null } : {}),
+      ...(asOptionalNumber(body, "gateTimeoutMs") !== undefined ? { gateTimeoutMs: asOptionalNumber(body, "gateTimeoutMs") } : {}),
       enabled: asOptionalBoolean(body, "enabled") ?? false,
     });
     sendJson(res, 201, result);
+    return true;
+  }
+  const automationGateTestMatch = AUTOMATION_GATE_TEST_PATH_RE.exec(path);
+  if (method === "POST" && (path === "/api/automations/gate/test" || automationGateTestMatch)) {
+    const body = await readJsonBody(req);
+    const projectId = asOptionalString(body, "projectId");
+    const triggerId = automationGateTestMatch
+      ? safeDecodeParam(automationGateTestMatch[1] ?? "").trim()
+      : asOptionalString(body, "triggerId", "id")?.trim() ?? "";
+    const gateScript = asOptionalString(body, "gateScript") ?? "";
+    const gateTimeoutMs = asOptionalNumber(body, "gateTimeoutMs");
+    sendJson(res, 200, await daemon.testProjectAutomationGate(projectId, triggerId, gateScript, gateTimeoutMs));
+    return true;
+  }
+  const automationGateMatch = AUTOMATION_GATE_PATH_RE.exec(path);
+  if (method === "PATCH" && automationGateMatch) {
+    const body = await readJsonBody(req);
+    const triggerId = safeDecodeParam(automationGateMatch[1] ?? "").trim();
+    const projectId = asOptionalString(body, "projectId");
+    const gateScript = body.gateScript === null ? null : asOptionalString(body, "gateScript") ?? null;
+    const gateTimeoutMs = asOptionalNumber(body, "gateTimeoutMs");
+    sendJson(res, 200, await daemon.setProjectAutomationGateConfig(projectId, triggerId, gateScript, gateTimeoutMs));
     return true;
   }
   const automationBodyActionMatch = AUTOMATION_BODY_ACTION_PATH_RE.exec(path);
@@ -1413,7 +1447,16 @@ async function routeAutomationsRequest(
         message: "occurrence must be an explicit positive integer Unix ms timestamp",
       });
     }
-    sendJson(res, 200, await daemon.fireProjectAutomation(projectId, triggerId, occurrence));
+    const bypassGate = asOptionalBoolean(body, "bypassGate");
+    const gateScriptOverride = asOptionalString(body, "gateScript");
+    sendJson(
+      res,
+      200,
+      await daemon.fireProjectAutomation(projectId, triggerId, occurrence, {
+        ...(bypassGate !== undefined ? { bypassGate } : {}),
+        ...(gateScriptOverride !== undefined ? { gateScriptOverride } : {}),
+      }),
+    );
     return true;
   }
   return false;
@@ -1530,6 +1573,16 @@ async function routeApiRequest(
 
   if (path.startsWith("/api/model-connections") && await routeModelConnections(req, res, path, daemon.store.dataDir, modelHttpHelpers)) return true;
 
+  const mcpUpstreamProxyMatch = MCP_UPSTREAM_PROXY_PATH_RE.exec(path);
+  if (mcpUpstreamProxyMatch) {
+    requireAdminCaller(caller, "MCP auth proxy requires admin or local host access");
+    const upstreamName = safeDecodeParam(mcpUpstreamProxyMatch[1] ?? "");
+    const subPath = mcpUpstreamProxyMatch[2] ?? "";
+    const rawBody = method === "GET" ? EMPTY_BUFFER : await readRawBody(req, MAX_BODY_BYTES);
+    await daemon.mcpAuthProxy.proxyHttpRequest(upstreamName, subPath, url.search, req, res, rawBody);
+    return true;
+  }
+
   if (path === "/mcp") {
     if (method !== "POST") {
       sendJson(res, 405, { error: "Method Not Allowed; use POST /mcp" }, { allow: "POST" });
@@ -1555,8 +1608,28 @@ async function routeApiRequest(
       pid: caller.kind === "device_grant" ? 0 : process.pid,
       uptimeMs: Date.now() - daemon.startedAt,
       tls: daemon.isTlsEnabled(),
+      keepAwake: daemon.getKeepAwakeStatus(),
       ...(tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256 } : {}),
     });
+    return true;
+  }
+
+  if (path === "/api/keep-awake") {
+    if (method === "GET") {
+      sendJson(res, 200, { ok: true, keepAwake: daemon.getKeepAwakeStatus() });
+      return true;
+    }
+    if (method === "POST") {
+      requireAdminCaller(caller, "Host admin is required to toggle keep-awake");
+      const body = await readJsonBody(req);
+      const enabled = asOptionalBoolean(body, "enabled");
+      if (enabled === undefined) {
+        throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "enabled boolean is required" });
+      }
+      sendJson(res, 200, { ok: true, keepAwake: daemon.setKeepAwakeEnabled(enabled) });
+      return true;
+    }
+    sendJson(res, 405, { error: "Method Not Allowed on /api/keep-awake" }, { allow: "GET, POST" });
     return true;
   }
 
@@ -1594,10 +1667,22 @@ async function routeApiRequest(
     return true;
   }
 
+  if (method === "GET" && path === "/api/sessions/undo-close") {
+    sendJson(res, 200, {
+      ok: true,
+      entries: daemon.listUndoCloseEntries(),
+      defaultGraceSec: daemon.getDefaultUndoCloseGraceSec(),
+    });
+    return true;
+  }
+
   if (method === "GET" && path === "/api/sessions") {
-    const sessions = await daemon.listSessions();
+    const includePendingClose = url.searchParams.get("includePendingClose") === "true";
+    const sessions = await daemon.listSessions(includePendingClose);
     sendJson(res, 200, {
       sessions: caller.kind === "device_grant" ? sessions.map(redactSessionForScopedGrant) : sessions,
+      undoCloseBuffer: daemon.listUndoCloseEntries(),
+      keepAwake: daemon.getKeepAwakeStatus(),
     });
     return true;
   }
@@ -1613,56 +1698,8 @@ async function routeApiRequest(
     return true;
   }
 
-  if (method === "GET" && path === "/api/chats/discovered") {
-    const rawLimit = url.searchParams.get("limit");
-    const parsedLimit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
-    const rawSource = url.searchParams.get("source") ?? undefined;
-    const discovered = await daemon.discoverLocalChats({
-      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
-      ...(rawSource !== undefined ? { source: rawSource } : {}),
-    });
-    sendJson(res, 200, { ok: true, ...discovered });
+  if (await routeDiscoveredChatsRequest(daemon, req, res, url, method, path)) {
     return true;
-  }
-
-  if (path.startsWith("/api/chats/discovered/")) {
-    const discoveredResumeMatch = DISCOVERED_RESUME_PATH_RE.exec(path);
-    if (method === "POST" && discoveredResumeMatch) {
-      const source = safeDecodeParam(discoveredResumeMatch[1] ?? "");
-      const chatId = safeDecodeParam(discoveredResumeMatch[2] ?? "");
-      const body = await readJsonBody(req);
-      const result = await daemon.resumeDiscoveredChat(source, chatId, {
-        cwd: asOptionalString(body, "cwd"),
-        permissionMode: asOptionalString(body, "permissionMode"),
-      });
-      sendJson(res, 201, result);
-      return true;
-    }
-
-    const discoveredHandoffMatch = DISCOVERED_HANDOFF_PATH_RE.exec(path);
-    if (method === "POST" && discoveredHandoffMatch) {
-      const source = safeDecodeParam(discoveredHandoffMatch[1] ?? "");
-      const chatId = safeDecodeParam(discoveredHandoffMatch[2] ?? "");
-      const body = await readJsonBody(req);
-      const result = await daemon.handoffDiscoveredChat(source, chatId, asOptionalString(body, "prompt"));
-      sendJson(res, 200, result);
-      return true;
-    }
-
-    const discoveredDetailMatch = DISCOVERED_DETAIL_PATH_RE.exec(path);
-    if (method === "GET" && discoveredDetailMatch) {
-      const source = safeDecodeParam(discoveredDetailMatch[1] ?? "");
-      const chatId = safeDecodeParam(discoveredDetailMatch[2] ?? "");
-      const rawMax = url.searchParams.get("maxMessages");
-      const parsedMax = rawMax !== null && rawMax.trim().length > 0 ? Number(rawMax) : undefined;
-      const chat = await daemon.readDiscoveredChat(
-        source,
-        chatId,
-        parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined,
-      );
-      sendJson(res, 200, { ok: true, chat });
-      return true;
-    }
   }
 
   if (method === "GET" && path === "/api/devices/ssh-hosts") {
@@ -1723,26 +1760,15 @@ async function routeApiRequest(
       interactionMode: asOptionalString(body, "interactionMode"),
       modelId: asOptionalString(body, "modelId"),
       reasoningEffort: asOptionalString(body, "reasoningEffort"),
+      alwaysResume: asOptionalBoolean(body, "alwaysResume"),
+      notifyOnCompletion: asOptionalBoolean(body, "notifyOnCompletion"),
     });
     sendJson(res, 201, { session });
     return true;
   }
 
   if (path.startsWith("/api/sessions/")) {
-    const queueDeleteMatch = SESSION_QUEUE_DELETE_PATH_RE.exec(path);
-    if (method === "DELETE" && queueDeleteMatch) {
-      const sessionId = safeDecodeParam(queueDeleteMatch[1] ?? "");
-      const queueId = safeDecodeParam(queueDeleteMatch[2] ?? "");
-      sendJson(res, 200, await daemon.cancelQueuedPrompt(sessionId, queueId));
-      return true;
-    }
-
-    const queueSteerMatch = SESSION_QUEUE_STEER_PATH_RE.exec(path);
-    if (method === "POST" && queueSteerMatch) {
-      const sessionId = safeDecodeParam(queueSteerMatch[1] ?? "");
-      const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
-      await readJsonBody(req);
-      sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
+    if (await routeSessionOpsRequest(daemon, req, res, url, method, path, caller)) {
       return true;
     }
 
@@ -1786,6 +1812,160 @@ async function routeApiRequest(
   }
 
   return routeControlSubsystems(daemon, req, res, url, method, path);
+}
+
+async function routeDiscoveredChatsRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (method === "GET" && path === "/api/chats/discovered") {
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && rawLimit.trim().length > 0 ? Number(rawLimit) : undefined;
+    const rawSource = url.searchParams.get("source") ?? undefined;
+    const discovered = await daemon.discoverLocalChats({
+      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      ...(rawSource !== undefined ? { source: rawSource } : {}),
+    });
+    sendJson(res, 200, { ok: true, ...discovered });
+    return true;
+  }
+
+  if (!path.startsWith("/api/chats/discovered/")) {
+    return false;
+  }
+
+  const discoveredResumeMatch = DISCOVERED_RESUME_PATH_RE.exec(path);
+  if (method === "POST" && discoveredResumeMatch) {
+    const source = safeDecodeParam(discoveredResumeMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredResumeMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.resumeDiscoveredChat(source, chatId, {
+      cwd: asOptionalString(body, "cwd"),
+      permissionMode: asOptionalString(body, "permissionMode"),
+    });
+    sendJson(res, 201, result);
+    return true;
+  }
+
+  const discoveredHandoffMatch = DISCOVERED_HANDOFF_PATH_RE.exec(path);
+  if (method === "POST" && discoveredHandoffMatch) {
+    const source = safeDecodeParam(discoveredHandoffMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredHandoffMatch[2] ?? "");
+    const body = await readJsonBody(req);
+    const result = await daemon.handoffDiscoveredChat(source, chatId, asOptionalString(body, "prompt"));
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  const discoveredDetailMatch = DISCOVERED_DETAIL_PATH_RE.exec(path);
+  if (method === "GET" && discoveredDetailMatch) {
+    const source = safeDecodeParam(discoveredDetailMatch[1] ?? "");
+    const chatId = safeDecodeParam(discoveredDetailMatch[2] ?? "");
+    const rawMax = url.searchParams.get("maxMessages");
+    const parsedMax = rawMax !== null && rawMax.trim().length > 0 ? Number(rawMax) : undefined;
+    const chat = await daemon.readDiscoveredChat(
+      source,
+      chatId,
+      parsedMax !== undefined && Number.isFinite(parsedMax) ? parsedMax : undefined,
+    );
+    sendJson(res, 200, { ok: true, chat });
+    return true;
+  }
+
+  return false;
+}
+
+async function routeSessionOpsRequest(
+  daemon: VibemuxDaemon,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  method: string,
+  path: string,
+  caller: ApiCallerIdentity,
+): Promise<boolean> {
+  const sessionItemMatch = SESSION_ITEM_PATH_RE.exec(path);
+  if (method === "DELETE" && sessionItemMatch) {
+    const sessionId = safeDecodeParam(sessionItemMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const queryGrace = url.searchParams.get("graceSec");
+    const parsedQueryGrace = queryGrace !== null && queryGrace.trim().length > 0 ? Number(queryGrace) : undefined;
+    const bodyGrace = asOptionalNumber(body, "graceSec");
+    const graceSec =
+      parsedQueryGrace !== undefined && Number.isFinite(parsedQueryGrace)
+        ? parsedQueryGrace
+        : bodyGrace;
+    const immediate =
+      url.searchParams.get("immediate") === "true" || asOptionalBoolean(body, "immediate") === true;
+    sendJson(
+      res,
+      200,
+      await daemon.softCloseSession(sessionId, {
+        ...(graceSec !== undefined ? { graceSec } : {}),
+        ...(immediate ? { immediate: true } : {}),
+      }),
+    );
+    return true;
+  }
+
+  const undoCloseMatch = SESSION_UNDO_CLOSE_PATH_RE.exec(path);
+  if (method === "POST" && undoCloseMatch) {
+    const sessionId = safeDecodeParam(undoCloseMatch[1] ?? "");
+    await readJsonBody(req);
+    const result = await daemon.undoCloseSession(sessionId);
+    sendJson(res, 200, {
+      ...result,
+      session: caller.kind === "device_grant" ? redactSessionForScopedGrant(result.session) : result.session,
+    });
+    return true;
+  }
+
+  const devServersMatch = SESSION_DEV_SERVERS_PATH_RE.exec(path);
+  if (method === "GET" && devServersMatch) {
+    const sessionId = safeDecodeParam(devServersMatch[1] ?? "");
+    sendJson(res, 200, await daemon.getSessionDevServers(sessionId));
+    return true;
+  }
+
+  const alwaysResumeMatch = SESSION_ALWAYS_RESUME_PATH_RE.exec(path);
+  if (method === "POST" && alwaysResumeMatch) {
+    const sessionId = safeDecodeParam(alwaysResumeMatch[1] ?? "");
+    const body = await readJsonBody(req);
+    const enabled = asOptionalBoolean(body, "enabled");
+    if (enabled === undefined) {
+      throw new DaemonError({ status: 400, code: "INVALID_REQUEST", message: "enabled boolean is required" });
+    }
+    const maxAttempts = asOptionalNumber(body, "maxAttempts");
+    const result = await daemon.setSessionAlwaysResume(sessionId, enabled, maxAttempts);
+    sendJson(res, 200, {
+      ...result,
+      session: caller.kind === "device_grant" ? redactSessionForScopedGrant(result.session) : result.session,
+    });
+    return true;
+  }
+
+  const queueDeleteMatch = SESSION_QUEUE_DELETE_PATH_RE.exec(path);
+  if (method === "DELETE" && queueDeleteMatch) {
+    const sessionId = safeDecodeParam(queueDeleteMatch[1] ?? "");
+    const queueId = safeDecodeParam(queueDeleteMatch[2] ?? "");
+    sendJson(res, 200, await daemon.cancelQueuedPrompt(sessionId, queueId));
+    return true;
+  }
+
+  const queueSteerMatch = SESSION_QUEUE_STEER_PATH_RE.exec(path);
+  if (method === "POST" && queueSteerMatch) {
+    const sessionId = safeDecodeParam(queueSteerMatch[1] ?? "");
+    const queueId = safeDecodeParam(queueSteerMatch[2] ?? "");
+    await readJsonBody(req);
+    sendJson(res, 200, await daemon.steerQueuedPrompt(sessionId, queueId));
+    return true;
+  }
+
+  return false;
 }
 
 async function routeResumeAndRexRequest(
@@ -2045,6 +2225,9 @@ async function routeSessionStructuredRequest(
       ...(Object.hasOwn(body, "permissionMode") ? { permissionMode: body.permissionMode } : {}),
       ...(Object.hasOwn(body, "modelId") ? { modelId: body.modelId } : {}),
       ...(Object.hasOwn(body, "reasoningEffort") ? { reasoningEffort: body.reasoningEffort } : {}),
+      ...(Object.hasOwn(body, "alwaysResume") ? { alwaysResume: body.alwaysResume } : {}),
+      ...(Object.hasOwn(body, "notifyOnCompletion") ? { notifyOnCompletion: body.notifyOnCompletion } : {}),
+      ...(Object.hasOwn(body, "cacheTtlMs") ? { cacheTtlMs: body.cacheTtlMs } : {}),
     });
     sendJson(res, 200, {
       ...result,
@@ -2696,6 +2879,33 @@ async function routeControlSubsystems(
         ? await daemon.approveBridgeTask(taskId, "ActorHuman")
         : await daemon.rejectBridgeTask(taskId, "ActorHuman");
     sendJson(res, 200, { task });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/mcp/upstreams") {
+    sendJson(res, 200, { ok: true, upstreams: daemon.listMcpUpstreams() });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/mcp/upstreams") {
+    const body = await readJsonBody(req);
+    const upstream = daemon.registerMcpUpstream({
+      name: asOptionalString(body, "name") ?? "",
+      targetUrl: asOptionalString(body, "targetUrl", "url") ?? "",
+      authType: asOptionalString(body, "authType"),
+      token: body.token === null ? null : asOptionalString(body, "token"),
+      headerName: asOptionalString(body, "headerName"),
+      headers: asOptionalStringRecord(body, "headers"),
+      enabled: asOptionalBoolean(body, "enabled"),
+    });
+    sendJson(res, 201, { ok: true, upstream });
+    return true;
+  }
+
+  const mcpUpstreamItemMatch = MCP_UPSTREAM_ITEM_PATH_RE.exec(path);
+  if (method === "DELETE" && mcpUpstreamItemMatch) {
+    const name = safeDecodeParam(mcpUpstreamItemMatch[1] ?? "");
+    sendJson(res, 200, daemon.removeMcpUpstream(name));
     return true;
   }
 
@@ -3564,7 +3774,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           !url.pathname.startsWith("/api/") &&
           !url.pathname.startsWith("/preview/") &&
           url.pathname !== "/preview" &&
-          url.pathname !== "/mcp";
+          url.pathname !== "/mcp" &&
+          !url.pathname.startsWith("/mcp/");
 
         if (isPublicStaticRequest && options.staticDir) {
           if (serveStaticFile(options.staticDir, url.pathname, res, method === "HEAD")) {

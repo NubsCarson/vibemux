@@ -165,7 +165,13 @@ function toCandidateEntry(
         bodyTruncated: false,
       };
     }
-    default:
+    case "approval_request":
+    case "error":
+    case "handoff":
+    case "reasoning":
+    case "todo_list":
+    case "tool_call":
+    case "user_input_request":
       return null;
   }
 }

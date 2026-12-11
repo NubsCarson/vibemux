@@ -56,6 +56,9 @@ export const VIBEMUX_MCP_TOOLS: readonly McpToolDefinition[] = [
         worktreePath: { type: "string" },
         branch: { type: "string" },
         dockerImage: { type: "string" },
+        parentId: { type: "string" },
+        notifyOnCompletion: { type: "boolean" },
+        alwaysResume: { type: "boolean" },
       },
     },
   },
@@ -379,6 +382,7 @@ effect function executeMcpToolEffect(
     const projectId = readStr(args, "projectId") ?? ""
     return try daemon.spawnSessionEffect({
       projectId,
+      parentId: readStr(args, "parentId"),
       harness: readStr(args, "harness"),
       modelConnectionId: readStr(args, "modelConnectionId"),
       permissionMode: readStr(args, "permissionMode"),
@@ -386,6 +390,8 @@ effect function executeMcpToolEffect(
       worktreePath: readStr(args, "worktreePath"),
       branch: readStr(args, "branch"),
       dockerImage: readStr(args, "dockerImage"),
+      notifyOnCompletion: readBool(args, "notifyOnCompletion"),
+      alwaysResume: readBool(args, "alwaysResume"),
     })
   }
   if (name === "vibemux_send") {

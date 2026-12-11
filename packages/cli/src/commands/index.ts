@@ -18,6 +18,7 @@ import { serviceCommand } from "./service.ts";
 import {
   captureCommand,
   checkpointsCommand,
+  closeCommand,
   diffCommand,
   lsCommand,
   projectCommand,
@@ -28,6 +29,7 @@ import {
   sendCommand,
   sendKeyCommand,
   spawnCommand,
+  undoCloseCommand,
   waitCommand,
 } from "./sessions.ts";
 import { statusCommand } from "./status.ts";
@@ -74,4 +76,6 @@ export const commands: readonly RegisteredCommand[] = [
   voiceCommand,
   rexCommand,
   resumeCommand,
+  closeCommand,
+  undoCloseCommand,
 ];

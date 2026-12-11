@@ -1,5 +1,6 @@
 export * as AgentStatus from "../gen/core__agentStatus.effect.vibe"
 export * as Bridge from "../gen/core__bridge.effect.vibe"
+export * as Ops from "../gen/core__ops.effect.vibe"
 export * as Quota from "../gen/core__quota.effect.vibe"
 export * as Resume from "../gen/core__resume.effect.vibe"
 export * as Session from "../gen/core__session.effect.vibe"
@@ -35,6 +36,30 @@ export {
   authenticateHumanBridgeActor,
   type BridgeSender,
 } from "./bridge.auth.vibe"
+
+export {
+  authenticateOpsAdmin,
+  authenticateOpsAgent,
+  authenticateOpsCaller,
+  authenticateOpsGuest,
+  type OpsSender,
+} from "./ops.auth.vibe"
+
+export { withMcpProxyHeader } from "./ops.egress.vibe"
+
+export {
+  classifyGateOutcome,
+  declassifyMcpSecretRedacted,
+  isAutoResumeAllowed,
+  shouldKeepAwake,
+  validMaxResumeAttempts,
+  validUndoCloseGraceSec,
+  type CloseState,
+  type GateDecision,
+  type OpsCaller,
+  type OpsState,
+  type SecretMcpToken,
+} from "../gen/core__ops.effect.vibe"
 
 export {
   authenticateDaemonRuntime,

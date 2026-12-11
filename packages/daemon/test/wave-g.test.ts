@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { scheduler } from "node:timers/promises";
+import { Duration, Effect } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   computeNextCronRunAt,
@@ -185,7 +185,7 @@ async function waitForOutput(
   while (Date.now() < deadline) {
     last = await fn();
     if (predicate(last)) return last;
-    await scheduler.wait(40);
+    await Effect.runPromise(Effect.sleep(Duration.millis(40)));
   }
   return last;
 }
@@ -628,7 +628,7 @@ describe("Wave G: Multi-client PTY control lease (Watch Mode vs Take Over)", () 
       expect(ttlTakeover.status).toBe(200);
       expect(await probeSttySize({ clientId: "ios-ttl-1", clientKind: "ios", controlEpoch: 6 })).toBe("18 48");
 
-      await scheduler.wait(480);
+      await Effect.runPromise(Effect.sleep(Duration.millis(480)));
       const afterTtl = (await (await fetch(`${running.url}/api/sessions/pty-lease-1/control`)).json()) as SessionControlResponse;
       expect(afterTtl.control.controllerClientId).toBeNull();
       expect(afterTtl.control.activeCols).toBe(132);

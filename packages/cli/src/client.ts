@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { scheduler } from "node:timers/promises";
-import type {
-  CoordinatorBrain,
-  CoordinatorSendResponse,
-  CoordinatorStatusResponse,
-  DiscoveredChatSummary,
-  SessionRecord,
+import {
+  sleepMs,
+  type CoordinatorBrain,
+  type CoordinatorSendResponse,
+  type CoordinatorStatusResponse,
+  type DiscoveredChatSummary,
+  type SessionRecord,
 } from "@vibemux/daemon";
 import type { CommandResult } from "./runner.ts";
 
@@ -446,7 +446,7 @@ export function parseBooleanFlagValue(
 }
 
 export function pauseMs(ms: number): Promise<void> {
-  return scheduler.wait(Math.max(1, ms));
+  return sleepMs(Math.max(1, ms));
 }
 
 export function isProcessAlive(pid: number): boolean {

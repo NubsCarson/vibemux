@@ -39,6 +39,7 @@ export interface WaitSessionStateInfo {
 export interface WaitQueueDeps {
   readonly statusEngine: AgentStatusEngine;
   readonly getSessionInfo: (sessionId: string) => WaitSessionStateInfo | null;
+  readonly onActiveCountChange?: (activeCount: number) => void;
 }
 
 function isStuck(state: AgentStatusState | null): boolean {
@@ -176,9 +177,19 @@ export class AgentWaitQueue {
   private readonly exitWatchers = new Map<string, Set<(ev: ActiveExitEvent) => void>>();
   private readonly messageWatchers = new Map<string, Set<(from: string | null) => void>>();
   private readonly pendingMessages = new Map<string, string | null>();
+  private activeWaitCount = 0;
 
   constructor(deps: WaitQueueDeps) {
     this.deps = deps;
+  }
+
+  getActiveWaitCount(): number {
+    return this.activeWaitCount;
+  }
+
+  private bumpActiveWaits(delta: 1 | -1): void {
+    this.activeWaitCount = Math.max(0, this.activeWaitCount + delta);
+    this.deps.onActiveCountChange?.(this.activeWaitCount);
   }
 
   notifyOutput(sessionId: string, chunk: Buffer | string): void {
@@ -305,6 +316,7 @@ export class AgentWaitQueue {
 
     return new Promise<WaitResult>((resolve) => {
       let settled = false;
+      this.bumpActiveWaits(1);
       let prevState: AgentStatusState | null = startState;
       const stripper = new Utf8BoundaryStripper();
       let seen = "";
@@ -312,6 +324,7 @@ export class AgentWaitQueue {
       const finish = (result: WaitResult): void => {
         if (settled) return;
         settled = true;
+        this.bumpActiveWaits(-1);
         void Effect.runPromise(Fiber.interrupt(timerFiber));
         unsubStatus();
         removeExitWatcher();
@@ -479,11 +492,13 @@ export class AgentWaitQueue {
 
     return new Promise<WaitResult>((resolve) => {
       let settled = false;
+      this.bumpActiveWaits(1);
       const childSet = new Set(childIds);
 
       const finish = (ended: boolean, reason: WaitReason, from?: string | null): void => {
         if (settled) return;
         settled = true;
+        this.bumpActiveWaits(-1);
         void Effect.runPromise(Fiber.interrupt(timerFiber));
         unsubStatus();
         for (const rm of exitCleanups) rm();

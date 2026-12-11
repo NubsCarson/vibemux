@@ -1,8 +1,9 @@
-// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/turns.md, "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping"
+// spec/core/quota.md, "Story: Track multi-account 5-hour and weekly limits with deterministic failover"; spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"; spec/core/worktree.md, "Story: Enforce disk budgets, test-gated auto-merge to develop, and zero-data-loss worktree pruning"; spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/turns.md, "Story: Run structured agent turns with Plan mode, approval gates, mid-thread provider handoffs, rollback, and admin-only Git shipping"; spec/core/ops.md, "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume"
 import { assert, describe, it } from "@effect/vitest"
 import * as Schema from "effect/Schema"
 import {
   Bridge,
+  Ops,
   Quota,
   Session,
   Turns,
@@ -13,12 +14,18 @@ import {
   authenticateBridgeActor,
   authenticateChatCaller,
   authenticateHumanBridgeActor,
+  authenticateOpsAdmin,
+  authenticateOpsAgent,
+  authenticateOpsGuest,
   authenticateReadCaller,
   authenticateTurnCaller,
+  classifyGateOutcome,
   decodeBase64UrlToUtf8,
+  declassifyMcpSecretRedacted,
   declassifyTokenRedacted,
   dispatchWithGitAuth,
   formatBytes,
+  isAutoResumeAllowed,
   isValidEntityId,
   normalizePermissionMode,
   normalizeProviderId,
@@ -31,7 +38,11 @@ import {
   parseVerifyTarget,
   scrubSecrets,
   sha256Hex,
+  shouldKeepAwake,
   validShipTarget,
+  validUndoCloseGraceSec,
+  withMcpProxyHeader,
+  type SecretMcpToken,
   type ShipTarget,
 } from "../src/index.vibe"
 
@@ -604,6 +615,87 @@ describe('Structured turns, Plan mode, approvals, provider handoff, rollback, an
         assert.strictEqual(shipReceipt.effect, "git-push")
         assert.strictEqual(shipReceipt.step, "shipGit")
         assert.strictEqual(forgedState, undefined)
+      })
+    }
+  })
+})
+
+describe('Control plane operations & safeguards (spec/core/ops.md, "Story: Enforce zero-token gate scripts, zero-secret-egress MCP auth proxy, undo-close grace buffer, keep-awake release, and bounded always-resume")', () => {
+  it.effect("proves zero-token gates, redacted MCP proxy secret egress, undo-close grace retention, keep-awake release, and bounded always-resume", () => effect {
+    const admin = authenticateOpsAdmin()
+    const agent = authenticateOpsAgent()
+    const guest = authenticateOpsGuest()
+
+    provide Ops.machine() {
+      const m = try Ops.Machine
+      const initialState = try m.get()
+      const guestGateEnabled = Ops.enabled(initialState, { type: "evaluateGate", exitCode: 0, stdoutNonEmpty: true }, "OpsGuest")
+      const guestRole = guest
+
+      const skipped = try m.send({ type: "evaluateGate", exitCode: 0, stdoutNonEmpty: false }, agent)
+      const errored = try m.send({ type: "evaluateGate", exitCode: 1, stdoutNonEmpty: true }, agent)
+      const passed = try m.send({ type: "evaluateGate", exitCode: 0, stdoutNonEmpty: true }, admin)
+
+      const agentUpstreamTag = m.receive({ type: "registerMcpUpstream" }, agent) catch (e) => e._tag
+      const registered = try m.send({ type: "registerMcpUpstream" }, admin)
+
+      const invalidGraceTag = m.send({ type: "requestSoftClose", graceSec: 301 }, admin) catch (e) => e._tag
+      const pending = try m.send({ type: "requestSoftClose", graceSec: 60 }, admin)
+      const restored = try m.send({ type: "undoSoftClose" }, admin)
+      const pendingAgain = try m.send({ type: "requestSoftClose", graceSec: 30 }, admin)
+      const finalized = try m.send({ type: "expireSoftClose" }, admin)
+
+      const awakeOn = try m.send({ type: "updateKeepAwakeActivity", keepEnabled: true, nextWorking: 1, nextWaits: 0 }, admin)
+      const awakeIdle = try m.send({ type: "updateKeepAwakeActivity", keepEnabled: true, nextWorking: 0, nextWaits: 0 }, admin)
+
+      const disabledTriggerTag = m.send({ type: "triggerAlwaysResume" }, admin) catch (e) => e._tag
+      const enabledResume = try m.send({ type: "configureAlwaysResume", resumeEnabled: true, maxAttempts: 2 }, admin)
+      const attempt1 = try m.send({ type: "triggerAlwaysResume" }, admin)
+      const attempt2 = try m.send({ type: "triggerAlwaysResume" }, admin)
+      const boundedTag = m.send({ type: "triggerAlwaysResume" }, admin) catch (e) => e._tag
+
+      const secretToken: SecretMcpToken = try Effect.try(() => Schema.decodeUnknownSync(Ops.Schemas.SecretMcpToken)("upstream-bearer-secret-999"))
+      const redacted = declassifyMcpSecretRedacted(secretToken)
+      const injectedHeader = withMcpProxyHeader(secretToken, "Authorization", "Bearer ", (h) => h.Authorization)
+
+      try Effect.try(() => {
+        assert.strictEqual(classifyGateOutcome(0, false), "GateSkip")
+        assert.strictEqual(classifyGateOutcome(0, true), "GatePass")
+        assert.strictEqual(classifyGateOutcome(2, true), "GateError")
+        assert.strictEqual(validUndoCloseGraceSec(60), true)
+        assert.strictEqual(validUndoCloseGraceSec(301), false)
+        assert.strictEqual(shouldKeepAwake(true, 0, 0), false)
+        assert.strictEqual(shouldKeepAwake(true, 1, 0), true)
+        assert.strictEqual(isAutoResumeAllowed(true, 1, 2), true)
+        assert.strictEqual(isAutoResumeAllowed(true, 2, 2), false)
+        assert.strictEqual(skipped.skippedByGateCount, 1)
+        assert.strictEqual(skipped.llmTurnsInvoked, 0)
+        assert.strictEqual(errored.gateErrorCount, 1)
+        assert.strictEqual(errored.llmTurnsInvoked, 0)
+        assert.strictEqual(passed.llmTurnsInvoked, 1)
+        assert.strictEqual(guestGateEnabled, false)
+        assert.strictEqual(guestRole, "OpsGuest")
+        assert.strictEqual(agentUpstreamTag, "Rejected")
+        assert.strictEqual(registered.mcpUpstreamsCount, 1)
+        assert.strictEqual(registered.agentEnvSecretsExposed, 0)
+        assert.strictEqual(invalidGraceTag, "Rejected")
+        assert.strictEqual(pending.closeState, "ClosePendingUndo")
+        assert.strictEqual(pending.ptyAlive, true)
+        assert.strictEqual(restored.closeState, "CloseActive")
+        assert.strictEqual(restored.ptyAlive, true)
+        assert.strictEqual(restored.undoRestoredCount, 1)
+        assert.strictEqual(pendingAgain.closeState, "ClosePendingUndo")
+        assert.strictEqual(finalized.closeState, "CloseFinalized")
+        assert.strictEqual(finalized.ptyAlive, false)
+        assert.strictEqual(awakeOn.keepAwakeActive, true)
+        assert.strictEqual(awakeIdle.keepAwakeActive, false)
+        assert.strictEqual(disabledTriggerTag, "Rejected")
+        assert.strictEqual(enabledResume.alwaysResumeEnabled, true)
+        assert.strictEqual(attempt1.resumeAttempts, 1)
+        assert.strictEqual(attempt2.resumeAttempts, 2)
+        assert.strictEqual(boundedTag, "Rejected")
+        assert.strictEqual(redacted, "mcp:redacted")
+        assert.strictEqual(injectedHeader, "Bearer upstream-bearer-secret-999")
       })
     }
   })

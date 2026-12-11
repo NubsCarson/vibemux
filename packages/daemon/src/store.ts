@@ -215,6 +215,8 @@ function mapSessionRow(row: SqlRow): Omit<SessionRecord, "alive" | "recentOutput
     ...(modelId !== null ? { modelId } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(nativeThreadId !== null ? { nativeThreadId } : {}),
+    alwaysResume: asBool(row.always_resume),
+    notifyOnCompletion: asBool(row.notify_on_completion),
   };
 }
 
@@ -742,6 +744,8 @@ export class DaemonStore {
     this.ensureColumn("sessions", "model_id", "TEXT");
     this.ensureColumn("sessions", "reasoning_effort", "TEXT");
     this.ensureColumn("sessions", "native_thread_id", "TEXT");
+    this.ensureColumn("sessions", "always_resume", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("sessions", "notify_on_completion", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("nodes", "allowed_capabilities_json", "TEXT");
     this.ensureColumn("bridge_tasks", "decided_by", "TEXT NOT NULL DEFAULT 'ActorAgent'");
     this.db
@@ -944,8 +948,9 @@ export class DaemonStore {
       `INSERT INTO sessions (
          id, project_id, parent_id, root_id, harness, permission_mode, model_connection_id, account_id, worktree_path, branch,
          status, osc_state, osc_message, pid, archived, created_at, updated_at, line_count,
-         runner_mode, interaction_mode, model_id, reasoning_effort, native_thread_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         runner_mode, interaction_mode, model_id, reasoning_effort, native_thread_id,
+         always_resume, notify_on_completion
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          harness = excluded.harness,
          permission_mode = excluded.permission_mode,
@@ -964,7 +969,9 @@ export class DaemonStore {
          interaction_mode = excluded.interaction_mode,
          model_id = excluded.model_id,
          reasoning_effort = excluded.reasoning_effort,
-         native_thread_id = excluded.native_thread_id`,
+         native_thread_id = excluded.native_thread_id,
+         always_resume = excluded.always_resume,
+         notify_on_completion = excluded.notify_on_completion`,
     ).run(
       session.id,
       session.projectId,
@@ -989,6 +996,8 @@ export class DaemonStore {
       session.modelId ?? null,
       session.reasoningEffort ?? null,
       session.nativeThreadId ?? null,
+      session.alwaysResume ? 1 : 0,
+      session.notifyOnCompletion ? 1 : 0,
     );
   }
 
@@ -1004,6 +1013,8 @@ export class DaemonStore {
       readonly modelId?: string | null;
       readonly reasoningEffort?: ReasoningEffort | null;
       readonly nativeThreadId?: string | null;
+      readonly alwaysResume?: boolean;
+      readonly notifyOnCompletion?: boolean;
     },
   ): Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts"> | undefined {
     const existing = this.getSession(sessionId);
@@ -1024,12 +1035,15 @@ export class DaemonStore {
       patch.nativeThreadId === undefined
         ? (existing.nativeThreadId ?? null)
         : patch.nativeThreadId;
+    const nextAlwaysResume = patch.alwaysResume ?? existing.alwaysResume ?? false;
+    const nextNotifyOnCompletion = patch.notifyOnCompletion ?? existing.notifyOnCompletion ?? false;
 
     this.prepareCached(
       `UPDATE sessions
        SET harness = ?, permission_mode = ?, account_id = ?, branch = ?,
            runner_mode = ?, interaction_mode = ?, model_id = ?,
-           reasoning_effort = ?, native_thread_id = ?, updated_at = ?
+           reasoning_effort = ?, native_thread_id = ?, always_resume = ?,
+           notify_on_completion = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       nextHarness,
@@ -1041,6 +1055,8 @@ export class DaemonStore {
       nextModelId,
       nextReasoningEffort,
       nextNativeThreadId,
+      nextAlwaysResume ? 1 : 0,
+      nextNotifyOnCompletion ? 1 : 0,
       Date.now(),
       sessionId,
     );

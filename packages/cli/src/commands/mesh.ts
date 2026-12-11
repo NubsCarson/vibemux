@@ -557,14 +557,17 @@ export const pairCommand = defineCommand({
 
 export const mcpCommand = defineCommand({
   name: "mcp",
-  summary: "Serve vibemux over MCP stdio or attach external nubstack/smthrs/bluebox/custom MCP servers",
-  usage: "pnpm cli mcp <serve [--data-dir ~/.vibemux] | attach --kind nubstack|smthrs|bluebox|custom --name <name> --transport stdio|http --target <cmdOrUrl> | ls> [--json]",
+  summary: "Serve vibemux over MCP stdio, attach external MCP servers, or manage centralized MCP auth proxy upstreams",
+  usage: "pnpm cli mcp <serve [--data-dir ~/.vibemux] | attach --kind nubstack|smthrs|bluebox|custom --name <name> --transport stdio|http --target <cmdOrUrl> | up <ls|add|rm> | ls> [--json]",
   flags: {
     "data-dir": { kind: "string", description: "Data directory for local MCP stdio server (default ~/.vibemux)" },
     kind: { kind: "string", description: "Attachment kind (nubstack|smthrs|bluebox|custom)" },
-    name: { kind: "string", description: "Attachment display name" },
+    name: { kind: "string", description: "Attachment or upstream display name" },
     transport: { kind: "string", description: "MCP transport (stdio|http)" },
-    target: { kind: "string", description: "Command (for stdio) or URL (for http)" },
+    target: { kind: "string", description: "Command (for stdio) or URL (for http/upstream)" },
+    auth: { kind: "string", description: "Upstream auth type (none|bearer|oauth|header)" },
+    "token-env": { kind: "string", description: "Environment variable name containing upstream bearer/API token" },
+    "header-name": { kind: "string", description: "Custom auth header name when --auth header" },
     id: { kind: "string", description: "Explicit attachment ID override" },
     url: { kind: "string", description: "Explicit daemon base URL" },
   },
@@ -632,9 +635,99 @@ export const mcpCommand = defineCommand({
           lines: [`Attached ${a.kind} MCP server ${a.name} (${a.transport}, status=${a.status}): ${a.commandOrUrl}`],
         };
       }
+      if (subcommand === "up") {
+        const upAction = positionals[1] ?? "ls";
+        if (upAction === "ls") {
+          const response = await daemonRequest<{
+            readonly ok: true;
+            readonly upstreams: readonly {
+              readonly name: string;
+              readonly targetUrl: string;
+              readonly authType: string;
+              readonly hasSecret: boolean;
+              readonly proxyUrl: string;
+              readonly enabled: boolean;
+            }[];
+          }>("GET", "/api/mcp/upstreams", { baseUrl });
+          const lines =
+            response.upstreams.length === 0
+              ? ["No centralized MCP auth proxy upstreams registered."]
+              : response.upstreams.map(
+                  (u) =>
+                    `${u.name}  auth=${u.authType}${u.hasSecret ? "(sealed)" : ""}  enabled=${String(u.enabled)}  proxy=${u.proxyUrl}  -> ${u.targetUrl}`,
+                );
+          return { ok: true, data: response, lines };
+        }
+        if (upAction === "add") {
+          const name = flags.name?.trim() ?? "";
+          const targetUrl = flags.target?.trim() ?? "";
+          if (name.length === 0 || targetUrl.length === 0) {
+            return {
+              ok: false,
+              message:
+                "Usage: pnpm cli mcp up add --name <name> --target <url> [--auth none|bearer|oauth|header] [--token-env <ENV_VAR>] [--header-name <Header>]",
+              exitCode: 2,
+            };
+          }
+          const tokenEnvName = flags["token-env"]?.trim();
+          const tokenFromEnv = tokenEnvName ? process.env[tokenEnvName] : undefined;
+          if (tokenEnvName && (!tokenFromEnv || tokenFromEnv.trim().length === 0)) {
+            return {
+              ok: false,
+              message: `Environment variable "${tokenEnvName}" is unset or empty.`,
+              exitCode: 2,
+            };
+          }
+          const response = await daemonRequest<{
+            readonly ok: true;
+            readonly upstream: {
+              readonly name: string;
+              readonly proxyUrl: string;
+              readonly authType: string;
+            };
+          }>("POST", "/api/mcp/upstreams", {
+            baseUrl,
+            body: {
+              name,
+              targetUrl,
+              ...(flags.auth ? { authType: flags.auth } : {}),
+              ...(tokenFromEnv !== undefined ? { token: tokenFromEnv } : {}),
+              ...(flags["header-name"] ? { headerName: flags["header-name"] } : {}),
+            },
+          });
+          return {
+            ok: true,
+            data: response,
+            lines: [
+              `Registered MCP auth proxy upstream ${response.upstream.name} (${response.upstream.authType}) -> ${response.upstream.proxyUrl}`,
+            ],
+          };
+        }
+        if (upAction === "rm") {
+          const name = (positionals[2] ?? flags.name ?? "").trim();
+          if (name.length === 0) {
+            return { ok: false, message: "Usage: pnpm cli mcp up rm <name>", exitCode: 2 };
+          }
+          const response = await daemonRequest<{ readonly ok: true; readonly name: string; readonly deleted: boolean }>(
+            "DELETE",
+            `/api/mcp/upstreams/${encodeURIComponent(name)}`,
+            { baseUrl },
+          );
+          return {
+            ok: true,
+            data: response,
+            lines: [response.deleted ? `Removed MCP upstream ${name}.` : `MCP upstream ${name} was not registered.`],
+          };
+        }
+        return {
+          ok: false,
+          message: `Unknown mcp up action "${upAction}". Expected ls, add, or rm.`,
+          exitCode: 2,
+        };
+      }
       return {
         ok: false,
-        message: `Unknown mcp subcommand "${subcommand}". Expected serve, attach, or ls.`,
+        message: `Unknown mcp subcommand "${subcommand}". Expected serve, attach, up, or ls.`,
         exitCode: 2,
       };
     } catch (error: unknown) {

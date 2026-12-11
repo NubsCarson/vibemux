@@ -17,11 +17,26 @@ import {
   parseVerifyTarget,
   scrubSecrets,
   sha256Hex,
+  validMaxResumeAttempts,
   validResumeExecution,
+  validUndoCloseGraceSec,
   type Osc7501State,
   type RateLimitDetection,
   type RateLimitWindow,
 } from "@vibemux/core"
+import {
+  AlwaysResumeWatchdog,
+  type AlwaysResumeState,
+} from "./alwaysResume.ts"
+import { DevServerScanner, type DevServerEntry } from "./devServers.ts"
+import { KeepAwakeGuard, type KeepAwakeSpawner, type KeepAwakeStatus } from "./keepAwake.ts"
+import {
+  McpAuthProxyRegistry,
+  type McpUpstreamPublicRecord,
+  type RegisterMcpUpstreamInput,
+} from "./mcpProxy.ts"
+import { PromptCacheTracker, type SessionPromptCacheStatus } from "./promptCache.ts"
+import { FairStreamScheduler } from "./streamScheduler.ts"
 import {
   AccountAuthError,
   AccountReauthManager,
@@ -194,11 +209,15 @@ import {
 } from "./fusions.ts"
 import {
   SmithersAdapterError,
+  evaluateAutomationGate,
   fireProjectAutomation,
   listProjectAutomations,
   registerProjectAutomation,
   setProjectAutomationEnabled,
+  setProjectAutomationGate,
   type AutomationFireResponse,
+  type AutomationGateConfig,
+  type AutomationGateEvaluationResult,
   type AutomationTriggerRecord,
   type AutomationsResponse,
   type RegisterAutomationInput,
@@ -258,6 +277,7 @@ import {
   type BootstrapTargetKind,
   type BridgeTaskDisplayStatus,
   type BridgeTaskRecord,
+  type ChildAlertSummary,
   type ControlClientKind,
   type ControlPlaneSnapshot,
   type CoordinatorActiveHarness,
@@ -325,6 +345,7 @@ import {
   type StructuredItem,
   type StructuredStreamEvent,
   type StructuredTurn,
+  type UndoCloseEntry,
   type UserMessageItem,
   type WorktreeRecord,
 } from "./types.vibe"
@@ -402,6 +423,19 @@ export interface VibemuxDaemonOptions {
   readonly rexTimeoutMs?: number
   readonly osc7577NowSeconds?: () => number
   readonly resumeElevatedOverride?: boolean
+  readonly keepAwakeEnabled?: boolean
+  readonly keepAwakePlatform?: NodeJS.Platform
+  readonly keepAwakeCaffeinatePath?: string | null
+  readonly keepAwakeSpawner?: KeepAwakeSpawner
+  readonly devServerScanner?: DevServerScanner
+  readonly promptCacheTtlMs?: number
+  readonly promptCacheCoolingMs?: number
+  readonly promptCacheNow?: () => number
+  readonly alwaysResumeBackoffMs?: number
+  readonly undoCloseGraceMsOverride?: number
+  readonly streamQuantumMs?: number
+  readonly streamMaxCharsPerQuantum?: number
+  readonly streamMaxBufferedChars?: number
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
@@ -475,12 +509,8 @@ interface SessionSpawnSpec {
   readonly rows?: number
 }
 
-interface CoalesceBuffer {
-  text: string
-  seq: number
-  oscState: Osc7501State
-  status: SessionDisplayStatus
-  oscMessage: string
+interface PendingCloseRecord {
+  readonly entry: UndoCloseEntry
   fiber: Fiber.Fiber<void, never> | null
 }
 
@@ -494,7 +524,6 @@ interface DaemonBootState {
   readonly initialHarnesses: HarnessInfo[]
 }
 
-const STREAM_COALESCE_MS = 50
 const DEFAULT_CHATS_WATCH_INTERVAL_MS = 2500
 const DEFAULT_CONTROL_LEASE_TTL_MS = 15_000
 const PAIRING_TTL_MS = 5 * 60 * 1000
@@ -1300,8 +1329,16 @@ export class VibemuxDaemon {
   private readonly spawnSpecs = new Map<string, SessionSpawnSpec>()
   private readonly failoverInFlight = new Set<string>()
   private readonly restartingSessions = new Set<string>()
+  readonly mcpAuthProxy: McpAuthProxyRegistry
+  readonly promptCache: PromptCacheTracker
+  readonly alwaysResume: AlwaysResumeWatchdog
+  readonly keepAwake: KeepAwakeGuard
+  readonly devServerScanner: DevServerScanner
+  private readonly streamScheduler: FairStreamScheduler
+  private readonly pendingCloseBuffer = new Map<string, PendingCloseRecord>()
+  private readonly notifiedCompletionIds = new Set<string>()
+  private readonly undoCloseGraceMsOverride: number | undefined
   private readonly activeOscWorkingSessions = new Set<string>()
-  private readonly coalesceBuffers = new Map<string, CoalesceBuffer>()
   private readonly sessionLocks = new Map<string, Semaphore.Semaphore>()
   private readonly worktreeLocks = new Map<string, Semaphore.Semaphore>()
   private readonly bridgeLock = Semaphore.makeUnsafe(1)
@@ -1449,8 +1486,60 @@ export class VibemuxDaemon {
     })
     this.voiceState = new VoiceStateManager({ dataDir: this.store.dataDir })
     this.hexAdapter = new HexEmbeddedAdapter()
+    this.mcpAuthProxy = new McpAuthProxyRegistry(this.store.dataDir)
+    this.promptCache = new PromptCacheTracker({
+      ...(options.promptCacheTtlMs !== undefined ? { defaultTtlMs: options.promptCacheTtlMs } : {}),
+      ...(options.promptCacheCoolingMs !== undefined ? { coolingThresholdMs: options.promptCacheCoolingMs } : {}),
+      ...(options.promptCacheNow !== undefined ? { now: options.promptCacheNow } : {}),
+    })
+    this.devServerScanner = options.devServerScanner ?? new DevServerScanner()
+    this.undoCloseGraceMsOverride = options.undoCloseGraceMsOverride
+    this.keepAwake = new KeepAwakeGuard({
+      ...(options.keepAwakeEnabled !== undefined ? { enabled: options.keepAwakeEnabled } : {}),
+      ...(options.keepAwakePlatform !== undefined ? { platform: options.keepAwakePlatform } : {}),
+      ...(options.keepAwakeCaffeinatePath !== undefined ? { caffeinatePath: options.keepAwakeCaffeinatePath } : {}),
+      ...(options.keepAwakeSpawner !== undefined ? { spawner: options.keepAwakeSpawner } : {}),
+    })
+    this.streamScheduler = new FairStreamScheduler({
+      ...(options.streamQuantumMs !== undefined ? { quantumMs: options.streamQuantumMs } : {}),
+      ...(options.streamMaxCharsPerQuantum !== undefined ? { maxCharsPerQuantum: options.streamMaxCharsPerQuantum } : {}),
+      ...(options.streamMaxBufferedChars !== undefined ? { maxBufferedChars: options.streamMaxBufferedChars } : {}),
+      onEmit: (sessionId, event) => {
+        this.emitStream(sessionId, event)
+      },
+    })
+    this.alwaysResume = new AlwaysResumeWatchdog({
+      ...(options.alwaysResumeBackoffMs !== undefined ? { baseBackoffMs: options.alwaysResumeBackoffMs } : {}),
+      onResume: async (sessionId, kind) => {
+        if (this.shuttingDown || this.store.isClosed()) return
+        const sess = this.store.getSession(sessionId)
+        if (!sess || sess.archived || this.pendingCloseBuffer.has(sessionId)) return
+        await this.sendToSession(sessionId, {
+          text: "resume",
+          submit: true,
+          mode: "queue",
+          bypassControlFence: true,
+        })
+        this.store.appendAudit("session.always_resume", `Auto-queued resume for session ${sessionId} (${kind})`)
+        this.emitChange("session.always_resume", sessionId)
+      },
+      onStateChange: (sessionId) => {
+        if (!this.shuttingDown) {
+          this.emitChange("session.always_resume", sessionId)
+        }
+      },
+    })
+    for (const sess of this.store.listSessions()) {
+      this.promptCache.configureSession(sess.id, sess.harness)
+      if (sess.alwaysResume) {
+        this.alwaysResume.configure(sess.id, true)
+      }
+    }
     this.waitQueue = new AgentWaitQueue({
       statusEngine: this.statusEngine,
+      onActiveCountChange: () => {
+        this.syncKeepAwake()
+      },
       getSessionInfo: (sid) => {
         const sess = this.store.getSession(sid)
         if (!sess) return null
@@ -1491,6 +1580,9 @@ export class VibemuxDaemon {
           })
           this.emitChange("approvals.updated", event.sessionId)
         }
+        if (sess && sess.parentId.length > 0) {
+          this.emitChange("session.child_blocked", sess.parentId)
+        }
       } else if (event.change.statusChanged) {
         const removed =
           this.approvalRegistry.clearForSession(event.sessionId, "osc7501") +
@@ -1498,7 +1590,14 @@ export class VibemuxDaemon {
         if (removed > 0) {
           this.emitChange("approvals.updated", event.sessionId)
         }
+        if (event.snapshot.state === "working" || event.snapshot.state === "done") {
+          this.alwaysResume.noteHealthyProgress(event.sessionId)
+        }
+        if (event.snapshot.state === "done" || (event.change.turnEnded && event.snapshot.state === "idle")) {
+          this.maybeNotifyParentOnCompletion(event.sessionId)
+        }
       }
+      this.syncKeepAwake()
       this.emitChange("agent.status", event.sessionId)
     })
     if (!this.hasHarnessesOverride) {
@@ -1618,10 +1717,22 @@ export class VibemuxDaemon {
     return kind === "ios" || kind === "web"
   }
 
+  private countSessionStreamViewers(sessionId: string): number {
+    const map = this.sessionStreamClients.get(sessionId)
+    if (!map) return 0
+    let total = 0
+    for (const count of map.values()) {
+      total += count
+    }
+    return total
+  }
+
   private getOrInitControlState(sessionId: string): SessionControlState {
     const existing = this.sessionControls.get(sessionId)
+    const viewerCount = this.countSessionStreamViewers(sessionId)
     if (existing) {
-      return this.expireStaleControlIfNeeded(sessionId, existing)
+      const checked = this.expireStaleControlIfNeeded(sessionId, existing)
+      return { ...checked, viewerCount }
     }
     const spec = this.spawnSpecs.get(sessionId)
     const dims = clampTerminalDimensions(spec?.cols ?? 120, spec?.rows ?? 30)
@@ -1637,6 +1748,7 @@ export class VibemuxDaemon {
       acquiredAt: null,
       lastHeartbeatAt: null,
       leaseTtlMs: this.controlLeaseTtlMs,
+      viewerCount,
     }
     this.sessionControls.set(sessionId, initial)
     return initial
@@ -1654,6 +1766,7 @@ export class VibemuxDaemon {
   }
 
   private releaseControlInternal(sessionId: string, prev: SessionControlState, reason: string): SessionControlState {
+    const dimsChanged = prev.activeCols !== prev.hostCols || prev.activeRows !== prev.hostRows
     const next: SessionControlState = {
       epoch: prev.epoch + 1,
       hostCols: prev.hostCols,
@@ -1666,9 +1779,12 @@ export class VibemuxDaemon {
       acquiredAt: null,
       lastHeartbeatAt: null,
       leaseTtlMs: this.controlLeaseTtlMs,
+      viewerCount: this.countSessionStreamViewers(sessionId),
     }
     this.sessionControls.set(sessionId, next)
-    this.restoreHostPtyDimensions(sessionId, next.hostCols, next.hostRows)
+    if (dimsChanged) {
+      this.restoreHostPtyDimensions(sessionId, next.hostCols, next.hostRows)
+    }
     this.emitControlUpdate(sessionId, next, reason)
     this.maybeStopControlLeaseSweeper()
     return next
@@ -1862,8 +1978,12 @@ export class VibemuxDaemon {
     }
     const prev = this.getOrInitControlState(sessionId)
     const now = Date.now()
-    const hasDims = input.cols !== undefined && input.rows !== undefined
-    const clamped = hasDims ? try runSyncStep(() => clampTerminalDimensions(input.cols!, input.rows!)) : undefined
+    const inputCols = input.cols
+    const inputRows = input.rows
+    const clamped =
+      inputCols !== undefined && inputRows !== undefined
+        ? try runSyncStep(() => clampTerminalDimensions(inputCols, inputRows))
+        : undefined
     const isRemote = this.isRemoteControllerKind(clientKind)
 
     const hostCols = isRemote ? prev.hostCols : (clamped?.cols ?? prev.hostCols)
@@ -2018,8 +2138,12 @@ export class VibemuxDaemon {
       }
     }
     const prev = this.getOrInitControlState(sessionId)
-    const hasDims = input?.cols !== undefined && input?.rows !== undefined
-    const clamped = hasDims ? try runSyncStep(() => clampTerminalDimensions(input!.cols!, input!.rows!)) : undefined
+    const inputCols = input?.cols
+    const inputRows = input?.rows
+    const clamped =
+      inputCols !== undefined && inputRows !== undefined
+        ? try runSyncStep(() => clampTerminalDimensions(inputCols, inputRows))
+        : undefined
     const hostCols = clamped?.cols ?? prev.hostCols
     const hostRows = clamped?.rows ?? prev.hostRows
 
@@ -2202,83 +2326,116 @@ export class VibemuxDaemon {
   }
 
   private queueCoalescedStream(sessionId: string, event: SessionStreamEvent): void {
-    const existing = this.coalesceBuffers.get(sessionId)
-    if (existing) {
-      existing.text += event.text
-      if (event.seq > existing.seq) existing.seq = event.seq
-      existing.oscState = event.oscState
-      existing.status = event.status
-      existing.oscMessage = event.oscMessage
-      return
-    }
-    const buffer: CoalesceBuffer = {
-      text: event.text,
-      seq: event.seq,
-      oscState: event.oscState,
-      status: event.status,
-      oscMessage: event.oscMessage,
-      fiber: null,
-    }
-    this.coalesceBuffers.set(sessionId, buffer)
-    buffer.fiber = runFork(
-      effect {
-        try sleep(Duration.millis(STREAM_COALESCE_MS))
-        this.flushCoalescedStream(sessionId, true)
-      },
-    )
+    this.streamScheduler.enqueue(sessionId, event)
   }
 
-  private flushCoalescedStream(sessionId: string, fromFiber = false): void {
-    const buffer = this.coalesceBuffers.get(sessionId)
-    if (!buffer) return
-    this.coalesceBuffers.delete(sessionId)
-    if (!fromFiber && buffer.fiber !== null) {
-      const fiber = buffer.fiber
-      buffer.fiber = null
-      runFork(Fiber.interrupt(fiber))
-    } else {
-      buffer.fiber = null
+  private flushCoalescedStream(sessionId: string): void {
+    this.streamScheduler.flushSession(sessionId)
+  }
+
+  private buildChildAlertsMap(
+    allSessions: readonly Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">[],
+  ): ReadonlyMap<string, readonly ChildAlertSummary[]> {
+    const byId = new Map<string, Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">>()
+    for (const s of allSessions) {
+      byId.set(s.id, s)
     }
-    this.emitStream(sessionId, {
-      seq: buffer.seq,
-      text: buffer.text,
-      oscState: buffer.oscState,
-      status: buffer.status,
-      oscMessage: buffer.oscMessage,
-    })
+    const pendingApprovals = this.approvalRegistry.list()
+    const approvalBySession = new Map<string, PendingApprovalRecord>()
+    for (const appr of pendingApprovals) {
+      if (!approvalBySession.has(appr.sessionId)) {
+        approvalBySession.set(appr.sessionId, appr)
+      }
+    }
+    const alertsByParent = new Map<string, ChildAlertSummary[]>()
+    for (const child of allSessions) {
+      if (child.archived || child.parentId.length === 0 || this.pendingCloseBuffer.has(child.id)) continue
+      const snap = this.statusEngine.getStatus(child.id)
+      const approval = approvalBySession.get(child.id)
+      const isBlocked = child.status === "blocked" || snap?.state === "blocked" || snap?.state === "error" || approval !== undefined
+      if (!isBlocked) continue
+      const alert: ChildAlertSummary = {
+        childSessionId: child.id,
+        state: snap?.state === "error" ? "error" : "blocked",
+        ...(approval?.kind !== undefined
+          ? { kind: approval.kind }
+          : snap?.kind !== undefined
+            ? { kind: snap.kind }
+            : {}),
+        title: approval?.title || snap?.title || "Child session needs attention",
+        message: approval?.message || snap?.msg || child.oscMessage || "Blocked waiting for input",
+        ...(approval !== undefined ? { approvalId: approval.id } : {}),
+      }
+      const visited = new Set<string>([child.id])
+      let ancestorId = child.parentId
+      while (ancestorId.length > 0 && !visited.has(ancestorId)) {
+        visited.add(ancestorId)
+        let bucket = alertsByParent.get(ancestorId)
+        if (!bucket) {
+          bucket = []
+          alertsByParent.set(ancestorId, bucket)
+        }
+        bucket.push(alert)
+        const ancestor = byId.get(ancestorId)
+        ancestorId = ancestor?.parentId ?? ""
+      }
+    }
+    return alertsByParent
+  }
+
+  private enrichStoredSession(
+    session: Omit<SessionRecord, "alive" | "recentOutput" | "queuedPrompts">,
+    childAlertsMap: ReadonlyMap<string, readonly ChildAlertSummary[]>,
+  ): SessionRecord {
+    const live = this.ptys.get(session.id)
+    const alive = live ? live.isAlive() : this.activeStructuredTurns.has(session.id)
+    const recentOutput = live ? live.getRecentOutput(8192) : this.store.getSessionOutput(session.id, 8192)
+    const queuedPrompts = this.store.listQueuedPrompts(session.id)
+    const control = this.getOrInitControlState(session.id)
+    const promptCache = this.promptCache.getStatus(session.id, session.harness)
+    const excludedPorts = new Set<number>([this.port])
+    const devServers = this.devServerScanner.getCachedForSession(live?.pid ?? session.pid, excludedPorts)
+    const alwaysResumeState = this.alwaysResume.getState(session.id)
+    const childAlerts = childAlertsMap.get(session.id) ?? []
+    const pendingClose = this.pendingCloseBuffer.get(session.id)?.entry ?? null
+    return {
+      ...session,
+      alive,
+      recentOutput,
+      queuedPrompts,
+      control,
+      promptCache,
+      devServers,
+      alwaysResume: Boolean(session.alwaysResume),
+      alwaysResumeState,
+      notifyOnCompletion: Boolean(session.notifyOnCompletion),
+      childAlerts,
+      blockedChildCount: childAlerts.length,
+      pendingClose,
+    }
   }
 
   private effect buildSessionRecordEffect(sessionId: string): (SessionRecord | undefined)!DaemonError {
-    const session = try runSyncStep(() => this.store.getSession(sessionId))
+    const allSessions = try runSyncStep(() => this.store.listSessions())
+    const session = allSessions.find((s) => s.id === sessionId)
     if (!session) return undefined
-    const live = this.ptys.get(session.id)
-    const alive = live ? live.isAlive() : this.activeStructuredTurns.has(session.id)
-    const recentOutput = live
-      ? live.getRecentOutput(8192)
-      : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
-    const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
-    const control = this.getOrInitControlState(session.id)
-    return { ...session, alive, recentOutput, queuedPrompts, control }
+    const childAlertsMap = this.buildChildAlertsMap(allSessions)
+    return try runSyncStep(() => this.enrichStoredSession(session, childAlertsMap))
   }
 
-  effect listSessionRecordsEffect(): SessionRecord[]!DaemonError {
+  effect listSessionRecordsEffect(includePendingClose = false): SessionRecord[]!DaemonError {
     const storedSessions = try runSyncStep(() => this.store.listSessions())
+    const childAlertsMap = this.buildChildAlertsMap(storedSessions)
     const out: SessionRecord[] = []
     for (const session of storedSessions) {
-      const live = this.ptys.get(session.id)
-      const alive = live ? live.isAlive() : this.activeStructuredTurns.has(session.id)
-      const recentOutput = live
-        ? live.getRecentOutput(8192)
-        : try runSyncStep(() => this.store.getSessionOutput(session.id, 8192))
-      const queuedPrompts = try runSyncStep(() => this.store.listQueuedPrompts(session.id))
-      const control = this.getOrInitControlState(session.id)
-      out.push({ ...session, alive, recentOutput, queuedPrompts, control })
+      if (!includePendingClose && this.pendingCloseBuffer.has(session.id)) continue
+      out.push(try runSyncStep(() => this.enrichStoredSession(session, childAlertsMap)))
     }
     return out
   }
 
-  async listSessions(): Promise<SessionRecord[]> {
-    return runDaemonPromise(this.listSessionRecordsEffect())
+  async listSessions(includePendingClose = false): Promise<SessionRecord[]> {
+    return runDaemonPromise(this.listSessionRecordsEffect(includePendingClose))
   }
 
   private effect syncQuotaClockEffect(forcedDeltaSeconds?: number): Quota.QuotaState!DaemonError {
@@ -2481,6 +2638,9 @@ export class VibemuxDaemon {
       tasks,
       mcpAttachments,
       audit,
+      keepAwake: try runSyncStep(() => this.keepAwake.getStatus()),
+      undoCloseBuffer: this.listUndoCloseEntries(),
+      mcpUpstreams: this.listMcpUpstreams(),
     }
   }
 
@@ -2751,15 +2911,21 @@ export class VibemuxDaemon {
     )
 
     for (const session of projectSessions) {
-      const buffer = this.coalesceBuffers.get(session.id)
-      if (buffer) {
-        this.coalesceBuffers.delete(session.id)
-        if (buffer.fiber !== null) {
-          const fiber = buffer.fiber
-          buffer.fiber = null
+      this.flushCoalescedStream(session.id)
+      const bufferedClose = this.pendingCloseBuffer.get(session.id)
+      if (bufferedClose) {
+        this.pendingCloseBuffer.delete(session.id)
+        if (bufferedClose.fiber !== null) {
+          const fiber = bufferedClose.fiber
+          bufferedClose.fiber = null
           try Fiber.interrupt(fiber)
         }
       }
+      try runSyncStep(() => {
+        this.alwaysResume.removeSession(session.id)
+        this.promptCache.removeSession(session.id)
+      })
+      this.notifiedCompletionIds.delete(session.id)
       const handle = this.ptys.get(session.id)
       if (handle) {
         this.detachPty(session.id)
@@ -2890,6 +3056,8 @@ export class VibemuxDaemon {
     readonly interactionMode?: string
     readonly modelId?: string
     readonly reasoningEffort?: string
+    readonly alwaysResume?: boolean
+    readonly notifyOnCompletion?: boolean
   }): SessionRecord!DaemonError {
     const project = try runSyncStep(() => this.store.getProject(input.projectId))
     if (!project) {
@@ -3044,9 +3212,17 @@ export class VibemuxDaemon {
           interactionMode,
           ...(modelId !== undefined ? { modelId } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          alwaysResume: input.alwaysResume === true,
+          notifyOnCompletion: input.notifyOnCompletion === true,
         })
         this.store.appendAudit("session.spawn", `Spawned ${harness} session ${sessionId} (${runnerMode}) in ${project.id}`)
       })
+    })
+    try runSyncStep(() => {
+      this.promptCache.configureSession(sessionId, harness)
+      if (input.alwaysResume === true) {
+        this.alwaysResume.configure(sessionId, true)
+      }
     })
 
     const spec: SessionSpawnSpec = {
@@ -3076,6 +3252,7 @@ export class VibemuxDaemon {
     if (!isStructured) {
       try this.attachLivePtyEffect(sessionId, project.id, harness, worktreePath, account, spec)
     }
+    this.syncKeepAwake()
     this.emitChange("session.spawn", sessionId)
 
     const created = try this.buildSessionRecordEffect(sessionId)
@@ -3105,6 +3282,8 @@ export class VibemuxDaemon {
     readonly interactionMode?: string
     readonly modelId?: string
     readonly reasoningEffort?: string
+    readonly alwaysResume?: boolean
+    readonly notifyOnCompletion?: boolean
   }): Promise<SessionRecord> {
     return runDaemonPromise(this.spawnSessionEffect(input))
   }
@@ -3216,11 +3395,18 @@ export class VibemuxDaemon {
         }
       })
     }
+    const sessionHarness = current.harness
     if (payload.text.length > 0) {
       try runSyncStep(() => {
         this.ptyHolder.appendScrollback(sessionId, payload.text)
         this.waitQueue.notifyOutput(sessionId, payload.text)
         this.statusEngine.ingestPtyChunk(sessionId, payload.text, projectId)
+        this.alwaysResume.inspectOutput(sessionId, payload.text)
+        if (sessionHarness !== "shell" && sessionHarness !== "docker") {
+          this.promptCache.recordActivity(sessionId, sessionHarness, {
+            textBytes: new TextEncoder().encode(payload.text).length,
+          })
+        }
       })
     }
     if (payload.oscEvents.length > 0) {
@@ -3251,15 +3437,16 @@ export class VibemuxDaemon {
         nextStatus = coreSessionStatusToDisplay(coreStatus)
         nextOscState = payload.latestOsc.state
         nextOscMessage = safeOscMsg
-        current = {
+        const updatedSession = {
           ...current,
           status: nextStatus,
           oscState: nextOscState,
           oscMessage: nextOscMessage,
           updatedAt: Date.now(),
         }
+        current = updatedSession
         try runSyncStep(() => {
-          this.store.upsertSession(current!)
+          this.store.upsertSession(updatedSession)
         })
         if (nextStatus === "working") {
           this.activeOscWorkingSessions.add(sessionId)
@@ -3293,8 +3480,12 @@ export class VibemuxDaemon {
     }
 
     if (oscChanged) {
+      this.syncKeepAwake()
       this.emitChange("session.status", sessionId)
       if (nextOscState === "blocked" && prevStatus !== "blocked") {
+        if (current.parentId.length > 0) {
+          this.emitChange("session.child_blocked", current.parentId)
+        }
         this.triggerNotification({
           event: "osc.blocked",
           title: `Session blocked: ${sessionId}`,
@@ -3303,6 +3494,7 @@ export class VibemuxDaemon {
           projectId,
         })
       } else if (nextOscState === "done" && prevStatus !== "done") {
+        this.maybeNotifyParentOnCompletion(sessionId)
         this.triggerNotification({
           event: "session.done",
           title: `Session finished: ${sessionId}`,
@@ -3386,6 +3578,8 @@ export class VibemuxDaemon {
         this.store.upsertSession({ ...current, pid: null, updatedAt: Date.now() })
       })
     }
+    this.syncKeepAwake()
+    this.maybeNotifyParentOnCompletion(sessionId)
     this.emitChange("session.exit", sessionId)
   }
 
@@ -3419,13 +3613,21 @@ export class VibemuxDaemon {
           ? this.buildCoordinatorSpawnSpec(session.harness)
           : { permissionMode: session.permissionMode }
       const spec = this.spawnSpecs.get(session.id) ?? fallbackSpec
-      handle = try this.attachLivePtyEffect(session.id, session.projectId, session.harness, session.worktreePath, account, spec)
+      const liveHandle = try this.attachLivePtyEffect(
+        session.id,
+        session.projectId,
+        session.harness,
+        session.worktreePath,
+        account,
+        spec,
+      )
+      handle = liveHandle
       const accepted = try this.tryReportSessionStatusEffect(session.id, "SessionWorking", "")
       if (accepted) {
         try runSyncStep(() => {
           this.store.upsertSession({
             ...session,
-            pid: handle!.pid,
+            pid: liveHandle.pid,
             status: "working",
             oscState: "working",
             oscMessage: "",
@@ -3611,6 +3813,12 @@ export class VibemuxDaemon {
     const liveHandle = try this.ensureLivePtyForSessionEffect(session)
     try this.captureSessionCheckpointEffect(sessionId, "pre-prompt")
     try runAsyncStep(() => liveHandle.sendText(input.text, input.submit ?? true, input.paste))
+    try runSyncStep(() => {
+      this.promptCache.recordActivity(sessionId, session.harness, {
+        textBytes: new TextEncoder().encode(input.text).length,
+      })
+    })
+    this.syncKeepAwake()
     this.emitChange("session.send", sessionId)
     return { routedToSessionId: sessionId, sent: true }
   }
@@ -3931,12 +4139,14 @@ export class VibemuxDaemon {
         withCheckpoint.length > 0
           ? turns.filter((t) => t.checkpointTurn !== undefined && t.checkpointTurn <= turn)
           : turns.filter((t) => t.ordinal <= turn)
-      keepOrdinal = keptTurns.reduce((max, t) => Math.max(max, t.ordinal), 0)
-      const firstDropped = turns.find((t) => t.ordinal > keepOrdinal!)
+      const computedKeepOrdinal = keptTurns.reduce((max, t) => Math.max(max, t.ordinal), 0)
+      keepOrdinal = computedKeepOrdinal
+      const firstDropped = turns.find((t) => t.ordinal > computedKeepOrdinal)
+      const codexThreadId = session.nativeThreadId
       if (
         session.runnerMode === "structured" &&
         session.harness === "codex" &&
-        session.nativeThreadId &&
+        codexThreadId &&
         firstDropped !== undefined
       ) {
         const account = session.accountId
@@ -3947,7 +4157,7 @@ export class VibemuxDaemon {
           () =>
             this.structuredRunnerManager.revertThread("codex", {
               sessionId,
-              nativeThreadId: session.nativeThreadId!,
+              nativeThreadId: codexThreadId,
               beforeTurnId: firstDropped.nativeTurnId ?? firstDropped.id,
               cwd: canonicalWorktree,
               env: runnerEnv,
@@ -3964,7 +4174,8 @@ export class VibemuxDaemon {
     let prunedTurns: number | undefined
     let prunedItems: number | undefined
     if (keepOrdinal !== undefined) {
-      const pruned = try runSyncStep(() => this.store.deleteTurnsAfterOrdinal(sessionId, keepOrdinal!))
+      const targetKeepOrdinal = keepOrdinal
+      const pruned = try runSyncStep(() => this.store.deleteTurnsAfterOrdinal(sessionId, targetKeepOrdinal))
       prunedTurns = pruned.deletedTurns
       prunedItems = pruned.deletedItems
       for (const [itemId, item] of this.activeStructuredItems) {
@@ -6309,6 +6520,7 @@ export class VibemuxDaemon {
     return {
       ...(this.smithersBinary !== undefined ? { smithersBinary: this.smithersBinary } : {}),
       ...(this.smithersSchedulerStaleMs !== undefined ? { schedulerStaleMs: this.smithersSchedulerStaleMs } : {}),
+      gateStateDir: joinPaths(this.store.dataDir, "automation-gates"),
     }
   }
 
@@ -6639,9 +6851,14 @@ export class VibemuxDaemon {
     projectIdRaw: string | undefined,
     triggerId: string,
     occurrence: number,
+    fireOptions?: { readonly bypassGate?: boolean; readonly gateScriptOverride?: string },
   ): AutomationFireResponse!DaemonError {
     const project = try this.resolveAutomationProjectEffect(projectIdRaw)
-    const smOptions = this.buildSmithersOptions()
+    const smOptions: SmithersAdapterOptions = {
+      ...this.buildSmithersOptions(),
+      ...(fireOptions?.bypassGate !== undefined ? { bypassGate: fireOptions.bypassGate } : {}),
+      ...(fireOptions?.gateScriptOverride !== undefined ? { gateScriptOverride: fireOptions.gateScriptOverride } : {}),
+    }
     const fired = try Effect.tryPromise({
       try: () => fireProjectAutomation(project.rootPath, triggerId, occurrence, smOptions),
       catch: (error) =>
@@ -6650,10 +6867,22 @@ export class VibemuxDaemon {
           : new DaemonError({ status: 502, code: "SMITHERS_ERROR", message: safeMessage(error) }),
     })
     try runSyncStep(() => {
-      this.store.appendAudit(
-        "automations.fire",
-        `Queued manual run for automation ${fired.triggerId} (occurrence=${String(fired.occurrence)}) in project ${project.id}`,
-      )
+      if (fired.skipped && fired.outcome === "skipped_by_gate") {
+        this.store.appendAudit(
+          "automations.skipped_by_gate",
+          `skipped_by_gate: automation ${fired.triggerId} (occurrence=${String(fired.occurrence)}, tokens=0) in project ${project.id}`,
+        )
+      } else if (fired.skipped && fired.outcome === "gate_error") {
+        this.store.appendAudit(
+          "automations.gate_error",
+          `gate_error: automation ${fired.triggerId} (occurrence=${String(fired.occurrence)}, tokens=0) in project ${project.id}`,
+        )
+      } else {
+        this.store.appendAudit(
+          "automations.fire",
+          `Queued manual run for automation ${fired.triggerId} (occurrence=${String(fired.occurrence)}) in project ${project.id}`,
+        )
+      }
     })
     this.emitChange("automations.update")
     return fired
@@ -6663,8 +6892,62 @@ export class VibemuxDaemon {
     projectId: string | undefined,
     triggerId: string,
     occurrence: number,
+    fireOptions?: { readonly bypassGate?: boolean; readonly gateScriptOverride?: string },
   ): Promise<AutomationFireResponse> {
-    return runDaemonPromise(this.fireProjectAutomationEffect(projectId, triggerId, occurrence))
+    return runDaemonPromise(this.fireProjectAutomationEffect(projectId, triggerId, occurrence, fireOptions))
+  }
+
+  async setProjectAutomationGateConfig(
+    projectId: string | undefined,
+    triggerId: string,
+    gateScript: string | null,
+    gateTimeoutMs?: number,
+  ): Promise<{ readonly ok: true; readonly projectId: string; readonly triggerId: string; readonly gate: AutomationGateConfig | null }> {
+    const project = await runDaemonPromise(this.resolveAutomationProjectEffect(projectId))
+    try {
+      const gate = setProjectAutomationGate(
+        project.rootPath,
+        triggerId,
+        gateScript,
+        gateTimeoutMs,
+        joinPaths(this.store.dataDir, "automation-gates"),
+      )
+      this.store.appendAudit(
+        "automations.gate.update",
+        `${gate ? "Configured" : "Cleared"} pre-flight gateScript for automation ${triggerId} in project ${project.id}`,
+      )
+      this.emitChange("automations.update")
+      return { ok: true, projectId: project.id, triggerId, gate }
+    } catch (error) {
+      if (error instanceof SmithersAdapterError) {
+        throw new DaemonError({ status: error.status, code: error.code, message: error.message })
+      }
+      throw error
+    }
+  }
+
+  async testProjectAutomationGate(
+    projectId: string | undefined,
+    triggerId: string,
+    gateScript: string,
+    gateTimeoutMs?: number,
+  ): Promise<{ readonly ok: true; readonly projectId: string; readonly triggerId: string; readonly result: AutomationGateEvaluationResult }> {
+    const project = await runDaemonPromise(this.resolveAutomationProjectEffect(projectId))
+    try {
+      const result = await evaluateAutomationGate(project.rootPath, triggerId, gateScript, {
+        timeoutMs: gateTimeoutMs,
+        gateStateDir: joinPaths(this.store.dataDir, "automation-gates"),
+      })
+      if (result.outcome === "skipped_by_gate") {
+        this.store.appendAudit("automations.skipped_by_gate", `skipped_by_gate (test): ${triggerId} in project ${project.id}`)
+      }
+      return { ok: true, projectId: project.id, triggerId, result }
+    } catch (error) {
+      if (error instanceof SmithersAdapterError) {
+        throw new DaemonError({ status: error.status, code: error.code, message: error.message })
+      }
+      throw error
+    }
   }
 
   private buildFusionOptions(): FusionAdapterOptions {
@@ -8054,21 +8337,40 @@ export class VibemuxDaemon {
     }
 
     if (finalTurn) {
-      try runSyncStep(() => this.store.upsertSessionTurn(finalTurn!))
-      this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: finalTurn, ts: now })
+      const savedFinalTurn = finalTurn
+      try runSyncStep(() => this.store.upsertSessionTurn(savedFinalTurn))
+      this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: savedFinalTurn, ts: now })
     }
 
     const session = try runSyncStep(() => this.store.getSession(sessionId))
     if (!session) return
     if (discoveredThreadId !== undefined) {
+      const nextThreadId = discoveredThreadId
       try runSyncStep(() => {
-        this.store.updateSessionStructuredFields(sessionId, { nativeThreadId: discoveredThreadId! })
+        this.store.updateSessionStructuredFields(sessionId, { nativeThreadId: nextThreadId })
       })
     }
     const isRoot = session.parentId === ""
     const targetCore: Session.SessionStatus =
       isRoot || finalTurn?.status === "interrupted" ? "SessionIdle" : "SessionDone"
     try this.transitionStructuredSessionStatusEffect(sessionId, targetCore, "", discoveredThreadId)
+    if (outcome.ok && finalTurn) {
+      const completedTurn = finalTurn
+      try runSyncStep(() => {
+        this.promptCache.recordActivity(sessionId, completedTurn.harness, {
+          ...(completedTurn.tokenUsage !== undefined ? { usage: completedTurn.tokenUsage } : {}),
+        })
+        this.alwaysResume.noteHealthyProgress(sessionId)
+      })
+      if (targetCore === "SessionDone") {
+        this.maybeNotifyParentOnCompletion(sessionId)
+      }
+    } else if (!outcome.ok) {
+      try runSyncStep(() => {
+        this.alwaysResume.inspectOutput(sessionId, outcome.errorMessage)
+      })
+    }
+    this.syncKeepAwake()
     if (!this.shuttingDown && finalTurn?.status !== "interrupted") {
       this.drainNextQueuedPromptEffect(sessionId) catch () => undefined
     }
@@ -8172,9 +8474,10 @@ export class VibemuxDaemon {
       : try this.pickAccountForHarnessEffect(harness, session.projectId)
     let runnerEnv = resolveAccountRunnerEnv(account, sessionId, session.projectId)
     let releaseOpenCodeModel = false
-    if (harness === "opencode" && session.modelConnectionId) {
+    const openCodeConnId = session.modelConnectionId
+    if (harness === "opencode" && openCodeConnId) {
       const prepared = try runSyncStep(() =>
-        prepareOpenCodeConnection(this.store.dataDir, session.modelConnectionId!, sessionId),
+        prepareOpenCodeConnection(this.store.dataDir, openCodeConnId, sessionId),
       )
       runnerEnv = { ...runnerEnv, ...prepared.env }
       releaseOpenCodeModel = true
@@ -8196,6 +8499,12 @@ export class VibemuxDaemon {
     this.activeStructuredItems.set(userItem.id, userItem)
 
     try this.transitionStructuredSessionStatusEffect(sessionId, "SessionWorking", "")
+    try runSyncStep(() => {
+      this.promptCache.recordActivity(sessionId, harness, {
+        textBytes: new TextEncoder().encode(promptText).length,
+      })
+    })
+    this.syncKeepAwake()
     this.emitStructuredEvent(sessionId, { type: "turn.upsert", sessionId, turn: initialTurn, ts: startedAt })
     this.emitStructuredEvent(sessionId, { type: "item.upsert", sessionId, item: userItem, ts: startedAt })
     this.emitChange("session.send", sessionId)
@@ -8324,6 +8633,9 @@ export class VibemuxDaemon {
       readonly permissionMode?: unknown
       readonly modelId?: unknown
       readonly reasoningEffort?: unknown
+      readonly alwaysResume?: unknown
+      readonly notifyOnCompletion?: unknown
+      readonly cacheTtlMs?: unknown
     },
   ): SessionSettingsResponse!DaemonError {
     const existing = try runSyncStep(() => this.store.getSession(sessionId))
@@ -8386,6 +8698,36 @@ export class VibemuxDaemon {
         reasoningEffort = parsed
       }
     }
+    let alwaysResumePatch: boolean | undefined
+    if (patch.alwaysResume !== undefined) {
+      if (typeof patch.alwaysResume !== "boolean") {
+        throw new DaemonError({ status: 400, code: "INVALID_ALWAYS_RESUME", message: "alwaysResume must be a boolean" })
+      }
+      alwaysResumePatch = patch.alwaysResume
+    }
+    let notifyOnCompletionPatch: boolean | undefined
+    if (patch.notifyOnCompletion !== undefined) {
+      if (typeof patch.notifyOnCompletion !== "boolean") {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_NOTIFY_ON_COMPLETION",
+          message: "notifyOnCompletion must be a boolean",
+        })
+      }
+      notifyOnCompletionPatch = patch.notifyOnCompletion
+    }
+    if (patch.cacheTtlMs !== undefined) {
+      if (typeof patch.cacheTtlMs !== "number" || !Number.isFinite(patch.cacheTtlMs) || patch.cacheTtlMs < 10_000) {
+        throw new DaemonError({
+          status: 400,
+          code: "INVALID_CACHE_TTL",
+          message: "cacheTtlMs must be a number >= 10000",
+        })
+      }
+      try runSyncStep(() => {
+        this.promptCache.configureSession(sessionId, existing.harness, patch.cacheTtlMs as number)
+      })
+    }
     try runSyncStep(() => {
       this.store.runInTransaction(() => {
         this.store.updateSessionStructuredFields(sessionId, {
@@ -8394,10 +8736,18 @@ export class VibemuxDaemon {
           ...(permissionMode !== undefined ? { permissionMode } : {}),
           ...(modelId !== undefined ? { modelId } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(alwaysResumePatch !== undefined ? { alwaysResume: alwaysResumePatch } : {}),
+          ...(notifyOnCompletionPatch !== undefined ? { notifyOnCompletion: notifyOnCompletionPatch } : {}),
         })
         this.store.appendAudit("session.settings", `Updated settings on session ${sessionId}`)
       })
     })
+    if (alwaysResumePatch !== undefined) {
+      const nextAlwaysResume = alwaysResumePatch
+      try runSyncStep(() => {
+        this.alwaysResume.configure(sessionId, nextAlwaysResume)
+      })
+    }
     this.emitChange("session.settings", sessionId)
     const updated = try this.buildSessionRecordEffect(sessionId)
     if (!updated) {
@@ -8414,6 +8764,9 @@ export class VibemuxDaemon {
       readonly permissionMode?: unknown
       readonly modelId?: unknown
       readonly reasoningEffort?: unknown
+      readonly alwaysResume?: unknown
+      readonly notifyOnCompletion?: unknown
+      readonly cacheTtlMs?: unknown
     },
   ): Promise<SessionSettingsResponse> {
     return runDaemonPromise(this.updateSessionSettingsEffect(sessionId, patch))
@@ -8784,13 +9137,14 @@ export class VibemuxDaemon {
         message: `Cannot run git ship action "${action}" on a detached HEAD`,
       })
     }
+    const resolvedBranch = expectedBranch
     const result = try Effect.tryPromise({
       try: () =>
         runGitShipAction(
           {
             cwd: session.worktreePath,
             action,
-            expectedBranch: expectedBranch!,
+            expectedBranch: resolvedBranch,
             ...(project?.defaultBranch ? { defaultBranch: project.defaultBranch } : {}),
             ...(input.remote ? { remote: input.remote } : {}),
             ...(input.createFeatureBranch ? { createFeatureBranch: input.createFeatureBranch } : {}),
@@ -8906,10 +9260,11 @@ export class VibemuxDaemon {
 
     let targetCwd = project.rootPath
     let targetBranch = project.defaultBranch
-    if (options?.sessionId && options.sessionId.trim().length > 0) {
-      const targetSession = try runSyncStep(() => this.store.getSession(options.sessionId!.trim()))
+    const requestedSessionId = options?.sessionId?.trim()
+    if (requestedSessionId && requestedSessionId.length > 0) {
+      const targetSession = try runSyncStep(() => this.store.getSession(requestedSessionId))
       if (!targetSession) {
-        throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${options.sessionId}" not found` })
+        throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: `Session "${requestedSessionId}" not found` })
       }
       if (targetSession.projectId !== projectId) {
         throw new DaemonError({
@@ -8944,16 +9299,17 @@ export class VibemuxDaemon {
     if (!existingShell) {
       throw new DaemonError({ status: 500, code: "INTERNAL", message: "Failed to prepare script shell session" })
     }
+    const resolvedShell = existingShell
 
-    const liveHandle = try this.ensureLivePtyForSessionEffect(existingShell)
+    const liveHandle = try this.ensureLivePtyForSessionEffect(resolvedShell)
     try runAsyncStep(() => liveHandle.sendText(script.command, true))
     try runSyncStep(() => {
-      this.store.appendAudit("project.scripts.run", `Ran script "${script.id}" (${script.name}) in session ${existingShell!.id}`)
+      this.store.appendAudit("project.scripts.run", `Ran script "${script.id}" (${script.name}) in session ${resolvedShell.id}`)
     })
-    this.emitChange("project.scripts.run", existingShell.id)
-    const session = try this.buildSessionRecordEffect(existingShell.id)
+    this.emitChange("project.scripts.run", resolvedShell.id)
+    const session = try this.buildSessionRecordEffect(resolvedShell.id)
     if (!session) {
-      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: existingShell.id })
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: resolvedShell.id })
     }
     return {
       ok: true,
@@ -9010,9 +9366,18 @@ export class VibemuxDaemon {
       this.harnessProbeFiber = null
       try Fiber.interrupt(fiber)
     }
-    for (const sessionId of [...this.coalesceBuffers.keys()]) {
-      this.flushCoalescedStream(sessionId)
+    for (const [sessionId, record] of [...this.pendingCloseBuffer.entries()]) {
+      this.pendingCloseBuffer.delete(sessionId)
+      if (record.fiber !== null) {
+        const fiber = record.fiber
+        record.fiber = null
+        try Fiber.interrupt(fiber)
+      }
     }
+    Effect.try(() => this.streamScheduler.flushAll()) catch () => undefined
+    Effect.try(() => this.streamScheduler.dispose()) catch () => undefined
+    Effect.try(() => this.alwaysResume.dispose()) catch () => undefined
+    Effect.try(() => this.keepAwake.dispose()) catch () => undefined
     for (const fiber of [...this.structuredTurnFibers]) {
       this.structuredTurnFibers.delete(fiber)
       try Fiber.interrupt(fiber)
@@ -9035,16 +9400,60 @@ export class VibemuxDaemon {
     Effect.try(() => this.store.close()) catch () => undefined
   }
 
-  getAgentStatuses(): { readonly ok: true; readonly agents: readonly SessionStatusSnapshot[] } {
-    for (const sess of this.store.listSessions()) {
-      if (sess.archived) continue
+  getAgentStatuses(): {
+    readonly ok: true
+    readonly agents: readonly (SessionStatusSnapshot & {
+      readonly promptCache?: SessionPromptCacheStatus
+      readonly devServers?: readonly DevServerEntry[]
+      readonly childAlerts?: readonly ChildAlertSummary[]
+      readonly blockedChildCount?: number
+      readonly alwaysResume?: boolean
+    })[]
+    readonly keepAwake: KeepAwakeStatus
+  } {
+    const allSessions = this.store.listSessions()
+    const byId = new Map<string, (typeof allSessions)[number]>()
+    for (const sess of allSessions) {
+      byId.set(sess.id, sess)
+      if (sess.archived || this.pendingCloseBuffer.has(sess.id)) continue
       this.statusEngine.ensureSession(
         sess.id,
         sess.projectId,
         sess.status === "archived" ? "idle" : sess.status,
       )
     }
-    return { ok: true, agents: this.statusEngine.listStatuses() }
+    const childAlertsMap = this.buildChildAlertsMap(allSessions)
+    const excludedPorts = new Set<number>([this.port])
+    const enriched = this.statusEngine
+      .listStatuses()
+      .filter((snap) => !this.pendingCloseBuffer.has(snap.sessionId))
+      .map((snap) => {
+        const sess = byId.get(snap.sessionId)
+        const live = this.ptys.get(snap.sessionId)
+        const alerts = childAlertsMap.get(snap.sessionId) ?? []
+        return {
+          ...snap,
+          ...(sess ? { promptCache: this.promptCache.getStatus(sess.id, sess.harness) } : {}),
+          ...(sess ? { devServers: this.devServerScanner.getCachedForSession(live?.pid ?? sess.pid, excludedPorts) } : {}),
+          childAlerts: alerts,
+          blockedChildCount: alerts.length,
+          ...(sess ? { alwaysResume: Boolean(sess.alwaysResume) } : {}),
+        }
+      })
+      .sort((a, b) => {
+        const score = (item: { readonly state: AgentStatusState; readonly blockedChildCount?: number }): number => {
+          if (item.state === "blocked") return 0
+          if ((item.blockedChildCount ?? 0) > 0) return 1
+          if (item.state === "error") return 2
+          if (item.state === "working") return 3
+          if (item.state === "done") return 4
+          return 5
+        }
+        const diff = score(a) - score(b)
+        if (diff !== 0) return diff
+        return b.updatedAt - a.updatedAt
+      })
+    return { ok: true, agents: enriched, keepAwake: this.keepAwake.getStatus() }
   }
 
   async waitSession(sessionId: string, spec: WaitSpec = {}): Promise<WaitResult> {
@@ -9524,6 +9933,386 @@ export class VibemuxDaemon {
       throw new DaemonError({ status: 400, code: "INVALID_REX_BLOCK_ID", message: result.error })
     }
     return result
+  }
+
+  private getLocalDaemonBaseUrl(): string {
+    const scheme = this.tlsEnabled ? "https" : "http"
+    return `${scheme}://127.0.0.1:${String(this.port)}`
+  }
+
+  listMcpUpstreams(): readonly McpUpstreamPublicRecord[] {
+    return this.mcpAuthProxy.listPublic(this.getLocalDaemonBaseUrl())
+  }
+
+  registerMcpUpstream(input: RegisterMcpUpstreamInput): McpUpstreamPublicRecord {
+    const record = this.mcpAuthProxy.upsert(input, this.getLocalDaemonBaseUrl())
+    this.store.appendAudit(
+      "mcp.upstream.upsert",
+      `Registered MCP auth proxy upstream ${record.name} -> ${record.targetUrl} (auth=${record.authType})`,
+    )
+    this.emitChange("mcp.upstreams")
+    return record
+  }
+
+  removeMcpUpstream(name: string): { readonly ok: true; readonly name: string; readonly deleted: boolean } {
+    const cleanName = name.trim()
+    const deleted = this.mcpAuthProxy.remove(cleanName)
+    if (deleted) {
+      this.store.appendAudit("mcp.upstream.delete", `Removed MCP auth proxy upstream ${cleanName}`)
+      this.emitChange("mcp.upstreams")
+    }
+    return { ok: true, name: cleanName, deleted }
+  }
+
+  getKeepAwakeStatus(): KeepAwakeStatus {
+    return this.keepAwake.getStatus()
+  }
+
+  setKeepAwakeEnabled(enabled: boolean): KeepAwakeStatus {
+    const status = this.keepAwake.setEnabled(enabled)
+    this.store.appendAudit("daemon.keep_awake", `${enabled ? "Enabled" : "Disabled"} keep-awake guard`)
+    this.emitChange("daemon.keep_awake")
+    return status
+  }
+
+  syncKeepAwake(): KeepAwakeStatus {
+    if (this.shuttingDown || this.store.isClosed()) {
+      return this.keepAwake.updateActivity(0, 0)
+    }
+    const sessions = this.store.listSessions()
+    let workingSessions = 0
+    for (const s of sessions) {
+      if (s.archived || this.pendingCloseBuffer.has(s.id)) continue
+      const snap = this.statusEngine.getStatus(s.id)
+      const isWorking =
+        s.status === "working" ||
+        snap?.state === "working" ||
+        this.activeStructuredTurns.has(s.id) ||
+        this.activeOscWorkingSessions.has(s.id)
+      if (isWorking) {
+        workingSessions += 1
+      }
+    }
+    const activeWaits = this.waitQueue.getActiveWaitCount()
+    return this.keepAwake.updateActivity(workingSessions, activeWaits)
+  }
+
+  async setSessionAlwaysResume(
+    sessionId: string,
+    enabled: boolean,
+    maxAttempts?: number,
+  ): Promise<{ readonly ok: true; readonly session: SessionRecord; readonly alwaysResume: AlwaysResumeState }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    if (maxAttempts !== undefined && !validMaxResumeAttempts(maxAttempts)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_MAX_ATTEMPTS",
+        message: "maxAttempts must be an integer between 1 and 5",
+      })
+    }
+    this.store.runInTransaction(() => {
+      this.store.updateSessionStructuredFields(sessionId, { alwaysResume: enabled })
+      this.store.appendAudit(
+        "session.always_resume",
+        `${enabled ? "Enabled" : "Disabled"} always-resume watchdog on session ${sessionId}`,
+      )
+    })
+    const state = this.alwaysResume.configure(sessionId, enabled, maxAttempts)
+    const updated = await runDaemonPromise(this.buildSessionRecordEffect(sessionId))
+    if (!updated) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return { ok: true, session: updated, alwaysResume: state }
+  }
+
+  async getSessionDevServers(
+    sessionId: string,
+  ): Promise<{ readonly ok: true; readonly sessionId: string; readonly devServers: readonly DevServerEntry[] }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    const live = this.ptys.get(sessionId)
+    const pid = live?.pid ?? sess.pid
+    const devServers = await this.devServerScanner.detectForSession(pid, new Set<number>([this.port]), true)
+    return { ok: true, sessionId, devServers }
+  }
+
+  getDefaultUndoCloseGraceSec(): number {
+    try {
+      const cfg = loadVibemuxConfig(this.store.dataDir)
+      const val = cfg.terminal.undoCloseGraceSec
+      if (typeof val === "number" && validUndoCloseGraceSec(val)) {
+        return val
+      }
+    } catch {
+      return 60
+    }
+    return 60
+  }
+
+  listUndoCloseEntries(): readonly UndoCloseEntry[] {
+    const out: UndoCloseEntry[] = []
+    for (const item of this.pendingCloseBuffer.values()) {
+      const live = this.ptys.get(item.entry.sessionId)
+      out.push({
+        ...item.entry,
+        ptyAlive: Boolean(live && live.isAlive()),
+      })
+    }
+    return out.sort((a, b) => a.expiresAt - b.expiresAt)
+  }
+
+  private async finalizeClosedSession(sessionId: string): Promise<SessionRecord | null> {
+    if (this.store.isClosed()) return null
+    const existing = this.store.getSession(sessionId)
+    if (!existing) return null
+    const handle = this.ptys.get(sessionId)
+    if (handle) {
+      await handle.stop(800).catch(() => undefined)
+      this.detachPty(sessionId)
+    }
+    if (this.activeStructuredTurns.has(sessionId)) {
+      await this.structuredRunnerManager.interrupt(sessionId).catch(() => undefined)
+    }
+    this.osc7577Tracker.clearSession(sessionId)
+    this.osc7577Vault.revoke(sessionId)
+    this.ptyHolder.removeSession(sessionId)
+    this.alwaysResume.removeSession(sessionId)
+    this.promptCache.removeSession(sessionId)
+    this.approvalRegistry.clearForSession(sessionId)
+    this.activeOscWorkingSessions.delete(sessionId)
+
+    if (!existing.archived) {
+      await runDaemonPromise(this.tryReportSessionStatusEffect(sessionId, "SessionDone", "")).catch(() => false)
+      await runDaemonPromise(
+        Effect.exit(this.sessionMachine.send({ type: "archiveSession", sessionId })),
+      ).catch(() => undefined)
+    }
+    this.store.runInTransaction(() => {
+      this.store.upsertSession({
+        ...existing,
+        pid: null,
+        status: "archived",
+        oscState: "idle",
+        oscMessage: "",
+        archived: true,
+        updatedAt: Date.now(),
+      })
+      this.store.appendAudit("session.closed", `Finalized close of session ${sessionId}`)
+    })
+    this.syncKeepAwake()
+    this.emitChange("session.closed", sessionId)
+    return (await runDaemonPromise(this.buildSessionRecordEffect(sessionId))) ?? null
+  }
+
+  async softCloseSession(
+    sessionId: string,
+    options?: { readonly graceSec?: number; readonly immediate?: boolean },
+  ): Promise<{
+    readonly ok: true
+    readonly sessionId: string
+    readonly pendingClose: boolean
+    readonly undoClose: UndoCloseEntry | null
+    readonly session?: SessionRecord | null
+  }> {
+    const sess = this.store.getSession(sessionId)
+    if (!sess) {
+      throw new DaemonError({
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Unknown session ${JSON.stringify(sessionId)}`,
+      })
+    }
+    if (sess.parentId === "") {
+      throw new DaemonError({
+        status: 409,
+        code: "ROOT_SESSION_PROTECTED",
+        message: `Root project session "${sessionId}" cannot be closed; delete the project instead`,
+      })
+    }
+    const existingPending = this.pendingCloseBuffer.get(sessionId)
+    if (existingPending && options?.immediate !== true) {
+      const live = this.ptys.get(sessionId)
+      return {
+        ok: true,
+        sessionId,
+        pendingClose: true,
+        undoClose: { ...existingPending.entry, ptyAlive: Boolean(live && live.isAlive()) },
+      }
+    }
+
+    const defaultGrace = this.getDefaultUndoCloseGraceSec()
+    const rawGrace = options?.immediate === true ? 0 : (options?.graceSec ?? defaultGrace)
+    if (!Number.isFinite(rawGrace) || !validUndoCloseGraceSec(Math.floor(rawGrace))) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_GRACE_SEC",
+        message: "graceSec must be an integer between 0 and 300 seconds",
+      })
+    }
+    const graceSec = Math.floor(rawGrace)
+
+    if (existingPending) {
+      this.pendingCloseBuffer.delete(sessionId)
+      if (existingPending.fiber !== null) {
+        const prevFiber = existingPending.fiber
+        existingPending.fiber = null
+        await Effect.runPromise(Fiber.interrupt(prevFiber))
+      }
+    }
+
+    if (graceSec === 0) {
+      const finalized = await this.finalizeClosedSession(sessionId)
+      return {
+        ok: true,
+        sessionId,
+        pendingClose: false,
+        undoClose: null,
+        session: finalized,
+      }
+    }
+
+    const closedAt = Date.now()
+    const delayMs =
+      this.undoCloseGraceMsOverride !== undefined && options?.graceSec === undefined
+        ? Math.max(20, Math.floor(this.undoCloseGraceMsOverride))
+        : graceSec * 1000
+    const live = this.ptys.get(sessionId)
+    const entry: UndoCloseEntry = {
+      sessionId,
+      projectId: sess.projectId,
+      harness: sess.harness,
+      branch: sess.branch,
+      closedAt,
+      expiresAt: closedAt + delayMs,
+      graceSec,
+      ptyAlive: Boolean(live && live.isAlive()),
+    }
+    const record: PendingCloseRecord = { entry, fiber: null }
+    this.pendingCloseBuffer.set(sessionId, record)
+    record.fiber = runFork(
+      Effect.sleep(Duration.millis(delayMs)).pipe(
+        Effect.andThen(
+          Effect.promise(async () => {
+            const cur = this.pendingCloseBuffer.get(sessionId)
+            if (cur !== record) return
+            this.pendingCloseBuffer.delete(sessionId)
+            record.fiber = null
+            if (!this.shuttingDown && !this.store.isClosed()) {
+              await this.finalizeClosedSession(sessionId)
+            }
+          }),
+        ),
+      ),
+    )
+    this.store.appendAudit(
+      "session.pending_close",
+      `Buffered close for session ${sessionId} (undo grace ${String(graceSec)}s, ptyAlive=${String(entry.ptyAlive)})`,
+    )
+    this.syncKeepAwake()
+    this.emitChange("session.pending_close", sessionId)
+    return {
+      ok: true,
+      sessionId,
+      pendingClose: true,
+      undoClose: entry,
+    }
+  }
+
+  async undoCloseSession(sessionId: string): Promise<{
+    readonly ok: true
+    readonly restored: true
+    readonly session: SessionRecord
+  }> {
+    const record = this.pendingCloseBuffer.get(sessionId)
+    if (!record) {
+      throw new DaemonError({
+        status: 404,
+        code: "UNDO_CLOSE_EXPIRED",
+        message: `Session "${sessionId}" is not in the undo-close buffer or grace window expired`,
+      })
+    }
+    this.pendingCloseBuffer.delete(sessionId)
+    if (record.fiber !== null) {
+      const fiber = record.fiber
+      record.fiber = null
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    }
+    this.store.appendAudit("session.undo_close", `Restored buffered session ${sessionId} before grace expiry`)
+    this.syncKeepAwake()
+    this.emitChange("session.undo_close", sessionId)
+    const restored = await runDaemonPromise(this.buildSessionRecordEffect(sessionId))
+    if (!restored) {
+      throw new DaemonError({ status: 404, code: "SESSION_NOT_FOUND", message: sessionId })
+    }
+    return { ok: true, restored: true, session: restored }
+  }
+
+  private maybeNotifyParentOnCompletion(childSessionId: string): void {
+    if (this.shuttingDown || this.store.isClosed()) return
+    if (this.notifiedCompletionIds.has(childSessionId)) return
+    const child = this.store.getSession(childSessionId)
+    if (!child || !child.notifyOnCompletion || child.parentId.length === 0) return
+
+    const allSessions = this.store.listSessions()
+    const hasBusyDescendant = (rootId: string, seen: Set<string>): boolean => {
+      for (const s of allSessions) {
+        if (s.parentId !== rootId || seen.has(s.id) || s.archived) continue
+        seen.add(s.id)
+        const snap = this.statusEngine.getStatus(s.id)
+        const live = this.ptys.get(s.id)
+        const active =
+          s.status === "working" ||
+          snap?.state === "working" ||
+          this.activeStructuredTurns.has(s.id) ||
+          Boolean(live && live.isAlive() && s.status !== "done")
+        if (active) return true
+        if (hasBusyDescendant(s.id, seen)) return true
+      }
+      return false
+    }
+    if (hasBusyDescendant(childSessionId, new Set([childSessionId]))) return
+
+    this.notifiedCompletionIds.add(childSessionId)
+    const parentId = child.parentId
+    this.waitQueue.notifyMessage(parentId, childSessionId)
+    const summaryText = `<vibemux-child-complete from="${childSessionId}" status="${child.status}">Delegated child session ${childSessionId} completed.</vibemux-child-complete>`
+    const parent = this.store.getSession(parentId)
+    if (parent && !parent.archived && !this.pendingCloseBuffer.has(parentId)) {
+      const parentPty = this.ptys.get(parentId)
+      if (parentPty && parentPty.isAlive()) {
+        runFork(
+          effect {
+            Effect.tryPromise(() =>
+              this.sendToSession(parentId, {
+                text: summaryText,
+                submit: true,
+                mode: "queue",
+                fromAgent: childSessionId,
+                bypassControlFence: true,
+              }),
+            ) catch () => undefined
+          },
+        )
+      }
+    }
+    this.store.appendAudit(
+      "session.notify_completion",
+      `Notified parent ${parentId} that delegated child ${childSessionId} completed`,
+    )
+    this.emitChange("session.child_completed", parentId)
   }
 
   async shutdown(): Promise<void> {

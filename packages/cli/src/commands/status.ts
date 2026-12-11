@@ -105,15 +105,50 @@ export const statusCommand = defineCommand({
             readonly title: string;
             readonly msg: string;
             readonly turn: number;
+            readonly promptCache?: {
+              readonly state: string;
+              readonly remainingSec: number;
+              readonly coldRebuildWarning: string | null;
+            };
+            readonly devServers?: readonly { readonly port: number }[];
+            readonly blockedChildCount?: number;
+            readonly alwaysResume?: boolean;
           }[];
+          readonly keepAwake?: {
+            readonly enabled: boolean;
+            readonly active: boolean;
+            readonly reason: string | null;
+          };
         }>("GET", "/api/agents/status", { baseUrl });
-        const lines =
-          result.agents.length === 0
-            ? ["No active agents."]
-            : result.agents.map(
-                (a) =>
-                  `${a.sessionId}  [${a.state}${a.kind ? `:${a.kind}` : ""}]  turn=${String(a.turn)}${a.title ? `  ${a.title}` : ""}${a.msg ? ` — ${a.msg}` : ""}`,
-              );
+        const lines: string[] = [];
+        if (result.keepAwake) {
+          const ka = result.keepAwake;
+          lines.push(
+            `keep-awake: ${ka.active ? `active (${ka.reason ?? "working"})` : ka.enabled ? "standby" : "disabled"}`,
+          );
+        }
+        if (result.agents.length === 0) {
+          lines.push("No active agents.");
+        } else {
+          for (const a of result.agents) {
+            const cacheTag =
+              a.promptCache && a.promptCache.state !== "unknown"
+                ? a.promptCache.state === "cold"
+                  ? "  cache=cold!"
+                  : `  cache=${a.promptCache.state}(${String(a.promptCache.remainingSec)}s)${a.promptCache.state === "cooling" ? "!" : ""}`
+                : "";
+            const portsTag =
+              a.devServers && a.devServers.length > 0
+                ? `  ports=${a.devServers.map((d) => String(d.port)).join(",")}`
+                : "";
+            const childAlertTag =
+              (a.blockedChildCount ?? 0) > 0 ? `  child-alerts=${String(a.blockedChildCount)}` : "";
+            const resumeTag = a.alwaysResume ? "  always-resume=on" : "";
+            lines.push(
+              `${a.sessionId}  [${a.state}${a.kind ? `:${a.kind}` : ""}]  turn=${String(a.turn)}${cacheTag}${portsTag}${childAlertTag}${resumeTag}${a.title ? `  ${a.title}` : ""}${a.msg ? ` — ${a.msg}` : ""}`,
+            );
+          }
+        }
         return { ok: true, data: result, lines };
       } catch (error: unknown) {
         return {

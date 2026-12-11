@@ -41,6 +41,7 @@ const STRIPPED_PREFIX_ENV = [
   "CLAUDE_CODE_PARENT_",
   "CLAUDE_CODE_SUBAGENT_",
   "VIBEMUX_ADMIN_",
+  "VIBEMUX_MCP_SECRET_",
 ];
 
 const DOCKER_IMAGE_RE = /^[a-z0-9][a-z0-9._/:@-]{0,127}$/;
@@ -70,7 +71,7 @@ export function stripSensitiveEnv(baseEnv: NodeJS.ProcessEnv): Record<string, st
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (key === "VIBEMUX_TOKEN" || key.startsWith("VIBEMUX_ADMIN_")) continue;
+    if (key === "VIBEMUX_TOKEN" || key.startsWith("VIBEMUX_ADMIN_") || key.startsWith("VIBEMUX_MCP_SECRET_")) continue;
     env[key] = value;
   }
   return env;
@@ -457,6 +458,7 @@ export function sanitizePtyEnv(
   env.VIBEMUX_PROJECT_ID = projectId;
   if (daemonUrl && daemonUrl.length > 0) {
     env.VIBEMUX_URL = daemonUrl;
+    env.VIBEMUX_MCP_PROXY_BASE = `${daemonUrl.replace(/\/+$/, "")}/mcp/up`;
   }
   if (account) {
     if (harness === "claude" && account.profileDir.length > 0) {

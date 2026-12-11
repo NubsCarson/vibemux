@@ -1,0 +1,21 @@
+// spec/core/ops.md, "Registering a centralized MCP upstream is admin-only and keeps agent environment secret exposure at zero"; spec/core/ops.md, "Soft-closing a non-root child session buffers the live PTY for 0 to 300 seconds and supports instant undo before expiry"
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type { OpsCaller } from "../gen/core__ops.effect.vibe"
+
+export type OpsSender<By extends OpsCaller = OpsCaller> = Sender<By>
+
+export function authenticateOpsAdmin(): Sender<"OpsAdmin"> {
+  return authenticated("OpsAdmin")
+}
+
+export function authenticateOpsAgent(): Sender<"OpsAgent"> {
+  return authenticated("OpsAgent")
+}
+
+export function authenticateOpsGuest(): Sender<"OpsGuest"> {
+  return authenticated("OpsGuest")
+}
+
+export function authenticateOpsCaller<const Caller extends OpsCaller>(caller: Caller): Sender<Caller> {
+  return authenticated(caller)
+}
