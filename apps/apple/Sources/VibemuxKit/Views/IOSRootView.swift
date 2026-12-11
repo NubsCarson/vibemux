@@ -36,8 +36,20 @@ public struct IOSRootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(30)
             }
+
+            if !store.undoCloseEntries.isEmpty {
+                VStack {
+                    Spacer()
+                    UndoCloseBannerStack(store: store)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 64)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(28)
+            }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.banner?.id)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.undoCloseEntries.count)
         .preferredColorScheme(store.appAppearance.colorScheme)
         .sheet(item: $store.activeSheet) { sheet in
             NavigationStack {
@@ -82,6 +94,10 @@ public struct IOSRootView: View {
                             ))
                         }
                     }
+                case .rexSessions:
+                    RexSessionsSheetView(store: store)
+                case .sessionResume(let sessionId):
+                    SessionResumeSheetView(store: store, sessionId: sessionId)
                 }
             }
             .preferredColorScheme(store.appAppearance.colorScheme)
@@ -411,6 +427,10 @@ public struct IOSRootView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+
+                        if !store.isUnpairedMobileClient {
+                            KeepAwakeIndicatorChip(store: store, compact: true)
+                        }
                     }
                     .fixedSize()
                 }
@@ -443,6 +463,12 @@ public struct IOSRootView: View {
                                 Label("Spawn Sub-Agent", systemImage: "plus.rectangle.on.rectangle")
                             }
                             .disabled(store.projects.isEmpty)
+                            Divider()
+                            Button {
+                                store.activeSheet = .rexSessions
+                            } label: {
+                                Label("Rex Sessions", systemImage: "rectangle.3.group")
+                            }
                         } label: {
                             Image(systemName: "plus")
                         }
@@ -1709,6 +1735,29 @@ private struct IOSSessionDetailView: View {
                             }
 
                             Divider()
+
+                            let alwaysResumeOn = store.isAlwaysResumeEnabled(for: active)
+                            Button {
+                                Task {
+                                    _ = await store.setSessionAlwaysResume(
+                                        sessionId: sessionId,
+                                        enabled: !alwaysResumeOn
+                                    )
+                                }
+                            } label: {
+                                Label(
+                                    alwaysResumeOn ? "Disable Always-Resume" : "Enable Always-Resume",
+                                    systemImage: alwaysResumeOn ? "arrow.clockwise.circle.fill" : "arrow.clockwise.circle"
+                                )
+                            }
+
+                            Button {
+                                store.activeSheet = .sessionResume(sessionId: sessionId)
+                            } label: {
+                                Label("Program Resume (OSC 7577)", systemImage: "checkmark.shield")
+                            }
+
+                            Divider()
                         }
 
                         Button {
@@ -1742,6 +1791,13 @@ private struct IOSSessionDetailView: View {
                         }
 
                         Divider()
+                        if let active = store.session(for: sessionId), !active.isRoot {
+                            Button(role: .destructive) {
+                                Task { _ = await store.closeSessionWithUndo(sessionId: sessionId) }
+                            } label: {
+                                Label("Close Session (Undoable)", systemImage: "xmark.circle")
+                            }
+                        }
                         Button(role: .destructive) {
                             Task { await store.stopSession(sessionId) }
                         } label: {

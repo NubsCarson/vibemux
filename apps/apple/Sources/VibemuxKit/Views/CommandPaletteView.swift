@@ -666,9 +666,64 @@ public struct CommandPaletteView: View {
                     )
                 )
             }
+
+            let alwaysResumeOn = store.isAlwaysResumeEnabled(for: active)
+            list.append(
+                QuickCommand(
+                    id: "toggle-always-resume",
+                    title: alwaysResumeOn ? "Disable Always-Resume Watchdog" : "Enable Always-Resume Watchdog",
+                    subtitle: "Auto-resume this session after transient 5xx errors or rate-limit resets",
+                    symbol: alwaysResumeOn ? "arrow.clockwise.circle.fill" : "arrow.clockwise.circle",
+                    shortcut: nil,
+                    action: {
+                        Task {
+                            _ = await store.setSessionAlwaysResume(
+                                sessionId: active.id,
+                                enabled: !alwaysResumeOn
+                            )
+                        }
+                    }
+                )
+            )
+
+            list.append(
+                QuickCommand(
+                    id: "session-program-resume",
+                    title: "Program Resume (OSC 7577)",
+                    subtitle: "Inspect or execute verified OSC 7577 resume commands & trust policy",
+                    symbol: "checkmark.shield",
+                    shortcut: nil,
+                    action: {
+                        store.activeSheet = .sessionResume(sessionId: active.id)
+                    }
+                )
+            )
+        }
+
+        if let ka = store.keepAwakeStatus, ka.supported {
+            list.append(
+                QuickCommand(
+                    id: "toggle-keep-awake",
+                    title: ka.enabled ? "Disable Keep-Awake Guard" : "Enable Keep-Awake Guard",
+                    subtitle: ka.summaryText,
+                    symbol: ka.active ? "cup.and.saucer.fill" : "cup.and.saucer",
+                    shortcut: nil,
+                    action: {
+                        Task { _ = await store.setKeepAwakeEnabled(!ka.enabled) }
+                    }
+                )
+            )
         }
 
         list.append(contentsOf: [
+            QuickCommand(
+                id: "rex-sessions",
+                title: "Open Rex Sessions Bridge",
+                subtitle: "Inspect Rex sessions, switch blocks, capture output, and send input",
+                symbol: "rectangle.3.group",
+                shortcut: nil,
+                action: { store.activeSheet = .rexSessions }
+            ),
             QuickCommand(
                 id: "open-coordinator",
                 title: "Open Vibe Coordinator",

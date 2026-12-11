@@ -3171,6 +3171,173 @@ public actor DaemonClient {
         )
     }
 
+    // MARK: - OSC 7577 Program Resume Protocol & Trust Rules
+
+    public func fetchSessionResumeStatus(sessionId: String) async throws -> SessionResumeStatusResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(method: "GET", path: "/api/sessions/\(encodedId)/resume")
+    }
+
+    public func clearSessionResume(sessionId: String) async throws -> SessionResumeClearResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(method: "DELETE", path: "/api/sessions/\(encodedId)/resume")
+    }
+
+    public func executeSessionResume(sessionId: String) async throws -> SessionResumeExecuteResponse {
+        struct EmptyBody: Encodable {}
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/resume/execute",
+            body: EmptyBody(),
+            timeoutInterval: 30
+        )
+    }
+
+    public func fetchResumeTrustRules() async throws -> ResumeTrustRulesResponse {
+        try await send(method: "GET", path: "/api/resume/trust-rules")
+    }
+
+    public func updateResumeTrustRules(
+        trustMode: ResumeTrustMode? = nil,
+        trustedDirs: [String]? = nil,
+        allowElevatedOptIn: Bool? = nil,
+        defaultsEnabled: Bool? = nil
+    ) async throws -> ResumeTrustRulesResponse {
+        struct Body: Encodable {
+            let trustMode: ResumeTrustMode?
+            let trustedDirs: [String]?
+            let allowElevatedOptIn: Bool?
+            let defaultsEnabled: Bool?
+        }
+        return try await send(
+            method: "PATCH",
+            path: "/api/resume/trust-rules",
+            body: Body(
+                trustMode: trustMode,
+                trustedDirs: trustedDirs,
+                allowElevatedOptIn: allowElevatedOptIn,
+                defaultsEnabled: defaultsEnabled
+            )
+        )
+    }
+
+    // MARK: - Rex Bridge Sessions & Blocks
+
+    public func fetchRexStatus() async throws -> RexBridgeStatusResponse {
+        try await send(method: "GET", path: "/api/rex/status", timeoutInterval: 10)
+    }
+
+    public func fetchRexSessions() async throws -> RexListSessionsResponse {
+        try await send(method: "GET", path: "/api/rex/sessions", timeoutInterval: 10)
+    }
+
+    public func inspectRexSession(sessionId: String) async throws -> RexInspectSessionResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(method: "GET", path: "/api/rex/sessions/\(encodedId)", timeoutInterval: 10)
+    }
+
+    public func captureRexBlock(blockId: String, lines: Int? = nil) async throws -> RexCaptureBlockResponse {
+        struct Body: Encodable {
+            let lines: Int?
+        }
+        let encodedId = encodeStrictPathSegment(blockId)
+        return try await send(
+            method: "POST",
+            path: "/api/rex/blocks/\(encodedId)/capture",
+            body: Body(lines: lines),
+            timeoutInterval: 15
+        )
+    }
+
+    public func sendToRexBlock(blockId: String, text: String, submit: Bool = true) async throws -> RexSendBlockResponse {
+        struct Body: Encodable {
+            let text: String
+            let submit: Bool
+        }
+        let encodedId = encodeStrictPathSegment(blockId)
+        return try await send(
+            method: "POST",
+            path: "/api/rex/blocks/\(encodedId)/send",
+            body: Body(text: text, submit: submit),
+            timeoutInterval: 15
+        )
+    }
+
+    // MARK: - VibeStack v0.4.3 Features (Dev Servers, Always-Resume, Keep-Awake, Undo-Close)
+
+    public func fetchSessionDevServers(sessionId: String) async throws -> SessionDevServersResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(method: "GET", path: "/api/sessions/\(encodedId)/dev-servers")
+    }
+
+    public func setSessionAlwaysResume(
+        sessionId: String,
+        enabled: Bool,
+        maxAttempts: Int? = nil
+    ) async throws -> SessionAlwaysResumeResponse {
+        struct Body: Encodable {
+            let enabled: Bool
+            let maxAttempts: Int?
+        }
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/always-resume",
+            body: Body(enabled: enabled, maxAttempts: maxAttempts)
+        )
+    }
+
+    public func fetchKeepAwakeStatus() async throws -> KeepAwakeStatus {
+        let res: KeepAwakeAPIResponse = try await send(method: "GET", path: "/api/keep-awake")
+        return res.keepAwake
+    }
+
+    public func setKeepAwakeEnabled(_ enabled: Bool) async throws -> KeepAwakeStatus {
+        struct Body: Encodable {
+            let enabled: Bool
+        }
+        let res: KeepAwakeAPIResponse = try await send(
+            method: "POST",
+            path: "/api/keep-awake",
+            body: Body(enabled: enabled)
+        )
+        return res.keepAwake
+    }
+
+    public func closeSession(
+        sessionId: String,
+        graceSec: Int? = nil,
+        immediate: Bool = false
+    ) async throws -> SessionCloseResponse {
+        let encodedId = encodeStrictPathSegment(sessionId)
+        var items: [URLQueryItem] = []
+        if immediate {
+            items.append(URLQueryItem(name: "immediate", value: "true"))
+        } else if let graceSec {
+            items.append(URLQueryItem(name: "graceSec", value: String(max(0, min(300, graceSec)))))
+        }
+        return try await send(
+            method: "DELETE",
+            path: "/api/sessions/\(encodedId)",
+            queryItems: items
+        )
+    }
+
+    public func undoCloseSession(sessionId: String) async throws -> SessionUndoCloseResponse {
+        struct EmptyBody: Encodable {}
+        let encodedId = encodeStrictPathSegment(sessionId)
+        return try await send(
+            method: "POST",
+            path: "/api/sessions/\(encodedId)/undo-close",
+            body: EmptyBody()
+        )
+    }
+
+    public func fetchUndoCloseBuffer() async throws -> UndoCloseBufferResponse {
+        try await send(method: "GET", path: "/api/sessions/undo-close")
+    }
+
     // MARK: - Live SSE Streams (Bearer Header Auth)
 
     public static func decodeSSEEvent(

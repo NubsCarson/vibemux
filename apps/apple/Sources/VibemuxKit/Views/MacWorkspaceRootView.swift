@@ -210,8 +210,39 @@ public struct MacWorkspaceRootView: View {
                                 Label("Window Glass…", systemImage: "rectangle.inset.filled.on.rectangle")
                             }
 
+                            Button {
+                                store.activeSheet = .rexSessions
+                            } label: {
+                                Label("Rex Sessions…", systemImage: "rectangle.3.group")
+                            }
+
                             if let session = store.selectedSession {
                                 Divider()
+
+                                if !session.isCoordinator {
+                                    let alwaysResumeOn = store.isAlwaysResumeEnabled(for: session)
+                                    Button {
+                                        Task {
+                                            _ = await store.setSessionAlwaysResume(
+                                                sessionId: session.id,
+                                                enabled: !alwaysResumeOn
+                                            )
+                                        }
+                                    } label: {
+                                        Label(
+                                            alwaysResumeOn ? "Disable Always-Resume" : "Enable Always-Resume",
+                                            systemImage: alwaysResumeOn ? "arrow.clockwise.circle.fill" : "arrow.clockwise.circle"
+                                        )
+                                    }
+
+                                    Button {
+                                        store.activeSheet = .sessionResume(sessionId: session.id)
+                                    } label: {
+                                        Label("Program Resume (OSC 7577)…", systemImage: "checkmark.shield")
+                                    }
+
+                                    Divider()
+                                }
 
                                 Button {
                                     Task { await store.sendKey(.ctrlC) }
@@ -238,6 +269,12 @@ public struct MacWorkspaceRootView: View {
                                 }
 
                                 if !session.isRoot {
+                                    Button(role: .destructive) {
+                                        Task { _ = await store.closeSessionWithUndo(sessionId: session.id) }
+                                    } label: {
+                                        Label("Close Session (Undoable)", systemImage: "xmark.circle")
+                                    }
+
                                     if session.archived {
                                         Button {
                                             Task { await store.reopenSession(session.id) }
@@ -304,8 +341,23 @@ public struct MacWorkspaceRootView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(30)
             }
+
+            if !store.undoCloseEntries.isEmpty {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        UndoCloseBannerStack(store: store)
+                            .padding(.bottom, 18)
+                            .padding(.trailing, 18)
+                    }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(28)
+            }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.showCommandPalette)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: store.undoCloseEntries.count)
         .preferredColorScheme(store.appAppearance.colorScheme)
         .sheet(item: $store.activeSheet) { sheet in
             Group {
@@ -332,6 +384,10 @@ public struct MacWorkspaceRootView: View {
                     WindowGlassViewerView(store: store)
                 case .agentPeek(let sessionId):
                     AgentPeekSheetView(store: store, sessionId: sessionId)
+                case .rexSessions:
+                    RexSessionsSheetView(store: store)
+                case .sessionResume(let sessionId):
+                    SessionResumeSheetView(store: store, sessionId: sessionId)
                 }
             }
             .preferredColorScheme(store.appAppearance.colorScheme)

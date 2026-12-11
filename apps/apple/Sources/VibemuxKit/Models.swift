@@ -464,6 +464,14 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
     public let modelId: String?
     public let reasoningEffort: ReasoningEffort?
     public let nativeThreadId: String?
+    public let promptCache: PromptCacheStatus?
+    public let devServers: [DevServerEntry]?
+    public let alwaysResume: Bool?
+    public let alwaysResumeState: AlwaysResumeState?
+    public let notifyOnCompletion: Bool?
+    public let childAlerts: [ChildAlertEntry]?
+    public let blockedChildCount: Int?
+    public let pendingClose: UndoCloseEntry?
 
     public static let coordinatorSessionId = "vibe-coordinator"
 
@@ -515,7 +523,15 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         interactionMode: InteractionMode? = nil,
         modelId: String? = nil,
         reasoningEffort: ReasoningEffort? = nil,
-        nativeThreadId: String? = nil
+        nativeThreadId: String? = nil,
+        promptCache: PromptCacheStatus? = nil,
+        devServers: [DevServerEntry]? = nil,
+        alwaysResume: Bool? = nil,
+        alwaysResumeState: AlwaysResumeState? = nil,
+        notifyOnCompletion: Bool? = nil,
+        childAlerts: [ChildAlertEntry]? = nil,
+        blockedChildCount: Int? = nil,
+        pendingClose: UndoCloseEntry? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -544,6 +560,14 @@ public struct SessionRecord: Codable, Sendable, Hashable, Identifiable {
         self.modelId = modelId
         self.reasoningEffort = reasoningEffort
         self.nativeThreadId = nativeThreadId
+        self.promptCache = promptCache
+        self.devServers = devServers
+        self.alwaysResume = alwaysResume
+        self.alwaysResumeState = alwaysResumeState
+        self.notifyOnCompletion = notifyOnCompletion
+        self.childAlerts = childAlerts
+        self.blockedChildCount = blockedChildCount
+        self.pendingClose = pendingClose
     }
 }
 
@@ -870,6 +894,8 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
     public let tasks: [BridgeTaskRecord]
     public let mcpAttachments: [McpAttachmentRecord]
     public let audit: [AuditRecord]
+    public let undoCloseBuffer: [UndoCloseEntry]
+    public let keepAwake: KeepAwakeStatus?
 
     public init(
         connected: Bool,
@@ -886,7 +912,9 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         nodes: [NodeRecord],
         tasks: [BridgeTaskRecord],
         mcpAttachments: [McpAttachmentRecord],
-        audit: [AuditRecord]
+        audit: [AuditRecord],
+        undoCloseBuffer: [UndoCloseEntry] = [],
+        keepAwake: KeepAwakeStatus? = nil
     ) {
         self.connected = connected
         self.version = version
@@ -903,6 +931,8 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         self.tasks = tasks
         self.mcpAttachments = mcpAttachments
         self.audit = audit
+        self.undoCloseBuffer = undoCloseBuffer
+        self.keepAwake = keepAwake
     }
 
     enum CodingKeys: String, CodingKey {
@@ -921,6 +951,8 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         case tasks
         case mcpAttachments
         case audit
+        case undoCloseBuffer
+        case keepAwake
     }
 
     public init(from decoder: Decoder) throws {
@@ -940,6 +972,8 @@ public struct ControlPlaneSnapshot: Codable, Sendable, Hashable {
         self.tasks = try c.decode([BridgeTaskRecord].self, forKey: .tasks)
         self.mcpAttachments = try c.decode([McpAttachmentRecord].self, forKey: .mcpAttachments)
         self.audit = try c.decode([AuditRecord].self, forKey: .audit)
+        self.undoCloseBuffer = try c.decodeIfPresent([UndoCloseEntry].self, forKey: .undoCloseBuffer) ?? []
+        self.keepAwake = try c.decodeIfPresent(KeepAwakeStatus.self, forKey: .keepAwake)
     }
 }
 
@@ -1364,6 +1398,7 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     public let uptimeMs: Double
     public let tls: Bool?
     public let tlsFingerprintSha256: String?
+    public let keepAwake: KeepAwakeStatus?
 
     public init(
         ok: Bool,
@@ -1372,7 +1407,8 @@ public struct HealthResponse: Codable, Sendable, Equatable {
         pid: Int,
         uptimeMs: Double,
         tls: Bool? = nil,
-        tlsFingerprintSha256: String? = nil
+        tlsFingerprintSha256: String? = nil,
+        keepAwake: KeepAwakeStatus? = nil
     ) {
         self.ok = ok
         self.service = service
@@ -1381,6 +1417,7 @@ public struct HealthResponse: Codable, Sendable, Equatable {
         self.uptimeMs = uptimeMs
         self.tls = tls
         self.tlsFingerprintSha256 = tlsFingerprintSha256
+        self.keepAwake = keepAwake
     }
 }
 
@@ -4296,6 +4333,7 @@ public struct SessionControlState: Codable, Sendable, Hashable {
     public let acquiredAt: Double?
     public let lastHeartbeatAt: Double?
     public let leaseTtlMs: Double
+    public let viewerCount: Int?
 
     public var isHeldByRemote: Bool {
         controllerKind == .ios || controllerKind == .web
@@ -4320,7 +4358,8 @@ public struct SessionControlState: Codable, Sendable, Hashable {
         controllerLabel: String? = nil,
         acquiredAt: Double? = nil,
         lastHeartbeatAt: Double? = nil,
-        leaseTtlMs: Double = 15_000
+        leaseTtlMs: Double = 15_000,
+        viewerCount: Int? = nil
     ) {
         self.epoch = epoch
         self.hostCols = hostCols
@@ -4333,6 +4372,7 @@ public struct SessionControlState: Codable, Sendable, Hashable {
         self.acquiredAt = acquiredAt
         self.lastHeartbeatAt = lastHeartbeatAt
         self.leaseTtlMs = leaseTtlMs
+        self.viewerCount = viewerCount
     }
 
     enum CodingKeys: String, CodingKey {
@@ -4347,6 +4387,7 @@ public struct SessionControlState: Codable, Sendable, Hashable {
         case acquiredAt
         case lastHeartbeatAt
         case leaseTtlMs
+        case viewerCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -4364,6 +4405,7 @@ public struct SessionControlState: Codable, Sendable, Hashable {
         self.acquiredAt = try c.decodeIfPresent(Double.self, forKey: .acquiredAt)
         self.lastHeartbeatAt = try c.decodeIfPresent(Double.self, forKey: .lastHeartbeatAt)
         self.leaseTtlMs = try c.decodeIfPresent(Double.self, forKey: .leaseTtlMs) ?? 15_000
+        self.viewerCount = try c.decodeIfPresent(Int.self, forKey: .viewerCount)
     }
 }
 

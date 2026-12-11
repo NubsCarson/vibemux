@@ -137,6 +137,18 @@ public struct MacMenuBarHUDView: View {
                     store.activeSheet = .quotas
                     onOpenMainWindow()
                 }
+
+                Button("Rex Sessions…") {
+                    store.activeSheet = .rexSessions
+                    onOpenMainWindow()
+                }
+
+                if let ka = store.keepAwakeStatus, ka.supported {
+                    Divider()
+                    Button(ka.enabled ? "Disable Keep-Awake (\(ka.active ? "Active" : "Armed"))" : "Enable Keep-Awake") {
+                        Task { _ = await store.setKeepAwakeEnabled(!ka.enabled) }
+                    }
+                }
             }
 
             Button("Connection Settings…") {

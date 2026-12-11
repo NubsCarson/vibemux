@@ -370,6 +370,10 @@ public struct WorkspaceCanvasView: View {
         .task(id: resolvedSession?.id) {
             if let sid = resolvedSession?.id {
                 await store.refreshSessionAttachments(sessionId: sid)
+                if resolvedSession?.isCoordinator != true {
+                    _ = await store.refreshSessionResumeStatus(sessionId: sid, silent: true)
+                    _ = await store.refreshDevServers(sessionId: sid, silent: true)
+                }
             }
         }
         .sheet(item: $lightboxAttachment) { attachment in
@@ -675,6 +679,12 @@ public struct WorkspaceCanvasView: View {
             }
 
             sessionControlBannerBar(for: session)
+
+            SessionUtilityStripView(store: store, session: session)
+
+            if !session.isCoordinator {
+                SessionResumeStatusStrip(store: store, sessionId: session.id)
+            }
 
             let sessionApprovals = store.agentPendingApprovals(for: session.id)
             if !sessionApprovals.isEmpty {

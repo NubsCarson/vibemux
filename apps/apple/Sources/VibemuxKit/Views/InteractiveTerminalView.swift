@@ -726,21 +726,21 @@ private final class GhosttyRuntimeManager {
         runtimeCfg.userdata = Unmanaged.passUnretained(self).toOpaque()
         runtimeCfg.supports_selection_clipboard = true
         runtimeCfg.wakeup_cb = { _ in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 if let app = GhosttyRuntimeManager.shared.app {
                     ghostty_app_tick(app)
                 }
             }
         }
         runtimeCfg.action_cb = { _, _, _ in false }
-        runtimeCfg.read_clipboard_cb = { _, _, _ in }
+        runtimeCfg.read_clipboard_cb = { _, _, _ in false }
         runtimeCfg.confirm_read_clipboard_cb = { _, _, _, _ in }
         runtimeCfg.write_clipboard_cb = { _, _, content, len, _ in
             guard let content, len > 0 else { return }
             let ptr = content.pointee.data
             if let ptr {
                 let text = String(cString: ptr)
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     PlatformClipboard.copy(text)
                 }
             }
@@ -953,23 +953,23 @@ private final class GhosttyMetalCoordinator {
         }
     }
 
-    deinit {
-        if let surface = adapter.surface {
-            ghostty_surface_free(surface)
-        }
+    func tearDown() {
+        hostView?.surface = nil
+        hostView?.onResizeCallback = nil
+        adapter.destroySurface()
     }
 }
 
-public struct GhosttyMetalTerminalView: NSViewRepresentable {
-    public let sessionId: String
-    public let daemonBaseURL: String
-    public let daemonBearerToken: String
-    public let colorScheme: ColorScheme
-    public let fontSize: CGFloat
-    public let isFocusedPane: Bool
-    public let onResize: (Int, Int) -> Void
+private struct GhosttyMetalTerminalView: NSViewRepresentable {
+    let sessionId: String
+    let daemonBaseURL: String
+    let daemonBearerToken: String
+    let colorScheme: ColorScheme
+    let fontSize: CGFloat
+    let isFocusedPane: Bool
+    let onResize: (Int, Int) -> Void
 
-    public func makeCoordinator() -> GhosttyMetalCoordinator {
+    func makeCoordinator() -> GhosttyMetalCoordinator {
         GhosttyMetalCoordinator(
             sessionId: sessionId,
             daemonBaseURL: daemonBaseURL,
@@ -977,7 +977,7 @@ public struct GhosttyMetalTerminalView: NSViewRepresentable {
         )
     }
 
-    public func makeNSView(context: Context) -> GhosttyMetalHostNSView {
+    func makeNSView(context: Context) -> GhosttyMetalHostNSView {
         let view = GhosttyMetalHostNSView(frame: .zero)
         view.autoresizingMask = [.width, .height]
         context.coordinator.attachSurface(
@@ -992,7 +992,7 @@ public struct GhosttyMetalTerminalView: NSViewRepresentable {
         return view
     }
 
-    public func updateNSView(_ nsView: GhosttyMetalHostNSView, context: Context) {
+    func updateNSView(_ nsView: GhosttyMetalHostNSView, context: Context) {
         if context.coordinator.sessionId != sessionId {
             context.coordinator.attachSurface(
                 to: nsView,
@@ -1010,6 +1010,10 @@ public struct GhosttyMetalTerminalView: NSViewRepresentable {
         if isFocusedPane, nsView.window?.firstResponder == nil {
             context.coordinator.adapter.focusTerminalSurface()
         }
+    }
+
+    static func dismantleNSView(_ nsView: GhosttyMetalHostNSView, coordinator: GhosttyMetalCoordinator) {
+        coordinator.tearDown()
     }
 }
 #elseif os(iOS)
@@ -1097,23 +1101,21 @@ private final class GhosttyMetalIOSCoordinator {
         }
     }
 
-    deinit {
-        if let surface = adapter.surface {
-            ghostty_surface_free(surface)
-        }
+    func tearDown() {
+        adapter.destroySurface()
     }
 }
 
-public struct GhosttyMetalTerminalView: UIViewRepresentable {
-    public let sessionId: String
-    public let daemonBaseURL: String
-    public let daemonBearerToken: String
-    public let colorScheme: ColorScheme
-    public let fontSize: CGFloat
-    public let isFocusedPane: Bool
-    public let onResize: (Int, Int) -> Void
+private struct GhosttyMetalTerminalView: UIViewRepresentable {
+    let sessionId: String
+    let daemonBaseURL: String
+    let daemonBearerToken: String
+    let colorScheme: ColorScheme
+    let fontSize: CGFloat
+    let isFocusedPane: Bool
+    let onResize: (Int, Int) -> Void
 
-    public func makeCoordinator() -> GhosttyMetalIOSCoordinator {
+    func makeCoordinator() -> GhosttyMetalIOSCoordinator {
         GhosttyMetalIOSCoordinator(
             sessionId: sessionId,
             daemonBaseURL: daemonBaseURL,
@@ -1121,7 +1123,7 @@ public struct GhosttyMetalTerminalView: UIViewRepresentable {
         )
     }
 
-    public func makeUIView(context: Context) -> GhosttyMetalHostUIView {
+    func makeUIView(context: Context) -> GhosttyMetalHostUIView {
         let view = GhosttyMetalHostUIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         context.coordinator.attachSurface(
             to: view,
@@ -1135,7 +1137,7 @@ public struct GhosttyMetalTerminalView: UIViewRepresentable {
         return view
     }
 
-    public func updateUIView(_ uiView: GhosttyMetalHostUIView, context: Context) {
+    func updateUIView(_ uiView: GhosttyMetalHostUIView, context: Context) {
         if context.coordinator.sessionId != sessionId {
             context.coordinator.attachSurface(
                 to: uiView,
@@ -1150,6 +1152,12 @@ public struct GhosttyMetalTerminalView: UIViewRepresentable {
             context.coordinator.adapter.applyTerminalTheme(colorScheme: colorScheme, fontSize: fontSize)
             uiView.syncSurfaceMetrics()
         }
+    }
+
+    static func dismantleUIView(_ uiView: GhosttyMetalHostUIView, coordinator: GhosttyMetalIOSCoordinator) {
+        uiView.surface = nil
+        uiView.onResizeCallback = nil
+        coordinator.tearDown()
     }
 }
 #endif

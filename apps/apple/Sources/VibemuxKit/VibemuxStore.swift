@@ -31,6 +31,8 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
     case newAntigravityChat
     case windowGlass
     case agentPeek(sessionId: String)
+    case rexSessions
+    case sessionResume(sessionId: String)
 
     public var id: String {
         switch self {
@@ -45,6 +47,8 @@ public enum VibemuxSheet: Identifiable, Hashable, Sendable {
         case .newAntigravityChat: "newAntigravityChat"
         case .windowGlass: "windowGlass"
         case .agentPeek(let sid): "agentPeek-\(sid)"
+        case .rexSessions: "rexSessions"
+        case .sessionResume(let sid): "sessionResume-\(sid)"
         }
     }
 }
@@ -235,6 +239,31 @@ public final class VibemuxStore {
     public var isLoadingAccountAuthProfiles = false
     public var activeReauthAccountIds: Set<String> = []
     public var accountAuthError: String?
+
+    // OSC 7577 Program Resume Protocol & Rex Sessions Bridge
+    public var sessionResumeBySession: [String: SessionResumeStatusResponse] = [:]
+    public var isLoadingResumeStatusSessionIds: Set<String> = []
+    public var isExecutingResumeSessionIds: Set<String> = []
+    public var resumeTrustPolicy: ResumeTrustPolicy?
+    public var isLoadingResumeTrustPolicy = false
+    public var isSavingResumeTrustPolicy = false
+
+    public var rexStatus: RexBridgeStatusResponse?
+    public var rexSessions: [RexSessionSummary] = []
+    public var inspectedRexSession: RexSessionSummary?
+    public var rexCapturedOutputByBlockId: [String: String] = [:]
+    public var isLoadingRex = false
+    public var isCapturingRexBlockId: String?
+    public var isSendingRexBlockId: String?
+    public var rexError: String?
+
+    // VibeStack v0.4.3 Parity: Prompt Cache, Dev Servers, Always-Resume, Keep-Awake & Undo-Close
+    public var keepAwakeStatus: KeepAwakeStatus?
+    public var isUpdatingKeepAwake = false
+    public var undoCloseEntries: [UndoCloseEntry] = []
+    public var isRestoringUndoCloseSessionId: String?
+    public var devServersBySession: [String: [DevServerEntry]] = [:]
+    public var isTogglingAlwaysResumeSessionIds: Set<String> = []
 
     public var terminalEngineCapabilities: TerminalEngineCapabilities {
         TerminalEngineCapabilities(preference: terminalEnginePreference)
@@ -788,11 +817,18 @@ public final class VibemuxStore {
             let snap = try await client.getSnapshot()
             self.snapshot = snap
             self.safetyPosture = snap.posture
+            if let ka = snap.keepAwake {
+                self.keepAwakeStatus = ka
+            }
+            self.undoCloseEntries = snap.undoCloseBuffer.filter { !$0.isExpired() }
             self.connectionState = .connected
             self.lastSyncedAt = Date()
             for sess in snap.sessions {
                 if let control = sess.control {
                     self.applyControlUpdate(control, sessionId: sess.id, fromSnapshot: true)
+                }
+                if let servers = sess.devServers {
+                    self.devServersBySession[sess.id] = servers
                 }
             }
 
@@ -1323,13 +1359,15 @@ public final class VibemuxStore {
                             }
                             await self.refreshSnapshot()
                         case .change(let change):
-                            if change.kind == "agent.status" {
+                            if change.kind == "agent.status" || change.kind == "session.child_completed" {
                                 Task { await self.fetchAgentStatuses() }
-                            } else if change.kind == "approvals.updated" {
+                            } else if change.kind == "approvals.updated" || change.kind == "session.child_blocked" {
                                 Task {
                                     await self.fetchPendingApprovals()
                                     await self.fetchAgentStatuses()
                                 }
+                            } else if change.kind == "session.pending_close" || change.kind == "session.undo_close" || change.kind == "session.closed" {
+                                Task { _ = await self.refreshUndoCloseBuffer(silent: true) }
                             }
                             self.scheduleDebouncedRefresh(changedSessionId: change.sessionId)
                         case .chatsUpdate:
@@ -4977,5 +5015,363 @@ public final class VibemuxStore {
         )
         Task { await self.fetchVoiceHistory() }
         return res
+    }
+
+    // MARK: - OSC 7577 Program Resume Protocol
+
+    public func resumeStatus(for sessionId: String) -> SessionResumeStatusResponse? {
+        sessionResumeBySession[sessionId]
+    }
+
+    @discardableResult
+    public func refreshSessionResumeStatus(sessionId: String, silent: Bool = true) async -> SessionResumeStatusResponse? {
+        isLoadingResumeStatusSessionIds.insert(sessionId)
+        defer { isLoadingResumeStatusSessionIds.remove(sessionId) }
+        do {
+            let status = try await client.fetchSessionResumeStatus(sessionId: sessionId)
+            sessionResumeBySession[sessionId] = status
+            return status
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func executeSessionResume(sessionId: String) async -> SessionResumeExecuteResponse? {
+        isExecutingResumeSessionIds.insert(sessionId)
+        defer { isExecutingResumeSessionIds.remove(sessionId) }
+        do {
+            let result = try await client.executeSessionResume(sessionId: sessionId)
+            showBanner(.success, "Resumed: \(result.safeDisplayCommand)")
+            await refreshSnapshot()
+            _ = await refreshSessionResumeStatus(sessionId: sessionId, silent: true)
+            return result
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func clearSessionResume(sessionId: String) async -> Bool {
+        do {
+            let res = try await client.clearSessionResume(sessionId: sessionId)
+            _ = await refreshSessionResumeStatus(sessionId: sessionId, silent: true)
+            if res.cleared {
+                showBanner(.info, "Cleared OSC 7577 resume record")
+            }
+            return res.cleared
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func refreshResumeTrustPolicy(silent: Bool = true) async -> ResumeTrustPolicy? {
+        isLoadingResumeTrustPolicy = true
+        defer { isLoadingResumeTrustPolicy = false }
+        do {
+            let res = try await client.fetchResumeTrustRules()
+            resumeTrustPolicy = res.policy
+            return res.policy
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func updateResumeTrustPolicy(
+        trustMode: ResumeTrustMode? = nil,
+        trustedDirs: [String]? = nil,
+        allowElevatedOptIn: Bool? = nil,
+        defaultsEnabled: Bool? = nil
+    ) async -> ResumeTrustPolicy? {
+        isSavingResumeTrustPolicy = true
+        defer { isSavingResumeTrustPolicy = false }
+        do {
+            let res = try await client.updateResumeTrustRules(
+                trustMode: trustMode,
+                trustedDirs: trustedDirs,
+                allowElevatedOptIn: allowElevatedOptIn,
+                defaultsEnabled: defaultsEnabled
+            )
+            resumeTrustPolicy = res.policy
+            if let sid = selectedSessionId {
+                _ = await refreshSessionResumeStatus(sessionId: sid, silent: true)
+            }
+            showBanner(.success, "Resume policy updated (\(res.policy.trustMode.displayName))")
+            return res.policy
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: - Rex Sessions Bridge
+
+    public func refreshRexBridge(silent: Bool = false) async {
+        isLoadingRex = true
+        defer { isLoadingRex = false }
+        do {
+            async let statusTask = client.fetchRexStatus()
+            async let sessionsTask = client.fetchRexSessions()
+            let (status, listed) = try await (statusTask, sessionsTask)
+            self.rexStatus = status
+            self.rexSessions = listed.sessions
+            self.rexError = listed.error ?? status.error
+            if let currentId = inspectedRexSession?.id,
+               let refreshed = listed.sessions.first(where: { $0.id == currentId })
+            {
+                self.inspectedRexSession = refreshed
+            }
+        } catch {
+            self.rexError = error.localizedDescription
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+        }
+    }
+
+    @discardableResult
+    public func inspectRexSession(id: String) async -> RexSessionSummary? {
+        do {
+            let res = try await client.inspectRexSession(sessionId: id)
+            self.rexError = res.error
+            if let session = res.session {
+                self.inspectedRexSession = session
+                if let idx = self.rexSessions.firstIndex(where: { $0.id == session.id }) {
+                    self.rexSessions[idx] = session
+                }
+            }
+            return res.session
+        } catch {
+            self.rexError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func captureRexBlock(blockId: String, lines: Int? = 200) async -> String? {
+        isCapturingRexBlockId = blockId
+        defer {
+            if isCapturingRexBlockId == blockId {
+                isCapturingRexBlockId = nil
+            }
+        }
+        do {
+            let res = try await client.captureRexBlock(blockId: blockId, lines: lines)
+            if res.ok {
+                rexCapturedOutputByBlockId[blockId] = res.text
+                rexError = nil
+                return res.text
+            } else {
+                rexError = res.error ?? "Failed to capture Rex block"
+                return nil
+            }
+        } catch {
+            rexError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func sendToRexBlock(blockId: String, text: String, submit: Bool = true) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || submit else { return false }
+        isSendingRexBlockId = blockId
+        defer {
+            if isSendingRexBlockId == blockId {
+                isSendingRexBlockId = nil
+            }
+        }
+        do {
+            let res = try await client.sendToRexBlock(blockId: blockId, text: text, submit: submit)
+            if res.ok {
+                rexError = nil
+                _ = await captureRexBlock(blockId: blockId, lines: 200)
+                return true
+            } else {
+                let err = res.error ?? "Failed to send to Rex block"
+                rexError = err
+                showBanner(.error, err)
+                return false
+            }
+        } catch {
+            rexError = error.localizedDescription
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    // MARK: - VibeStack v0.4.3 Parity: Dev Servers, Always-Resume, Keep-Awake & Undo-Close
+
+    public var activeUndoCloseEntries: [UndoCloseEntry] {
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        return undoCloseEntries
+            .filter { !$0.isExpired(nowMs: nowMs) }
+            .sorted { $0.closedAt > $1.closedAt }
+    }
+
+    public func devServers(for sessionId: String) -> [DevServerEntry] {
+        if let cached = devServersBySession[sessionId], !cached.isEmpty {
+            return cached
+        }
+        return session(for: sessionId)?.devServers ?? devServersBySession[sessionId] ?? []
+    }
+
+    public func isAlwaysResumeEnabled(for session: SessionRecord) -> Bool {
+        session.alwaysResumeState?.enabled ?? session.alwaysResume ?? false
+    }
+
+    @discardableResult
+    public func refreshDevServers(sessionId: String, silent: Bool = true) async -> [DevServerEntry] {
+        do {
+            let res = try await client.fetchSessionDevServers(sessionId: sessionId)
+            devServersBySession[sessionId] = res.devServers
+            return res.devServers
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return devServers(for: sessionId)
+        }
+    }
+
+    @discardableResult
+    public func setSessionAlwaysResume(
+        sessionId: String,
+        enabled: Bool,
+        maxAttempts: Int? = nil
+    ) async -> Bool {
+        isTogglingAlwaysResumeSessionIds.insert(sessionId)
+        defer { isTogglingAlwaysResumeSessionIds.remove(sessionId) }
+        do {
+            let res = try await client.setSessionAlwaysResume(
+                sessionId: sessionId,
+                enabled: enabled,
+                maxAttempts: maxAttempts
+            )
+            await refreshSnapshot()
+            showBanner(
+                .info,
+                res.alwaysResume.enabled
+                    ? "Always-Resume enabled for \(sessionId)"
+                    : "Always-Resume disabled"
+            )
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func refreshKeepAwakeStatus(silent: Bool = true) async -> KeepAwakeStatus? {
+        do {
+            let status = try await client.fetchKeepAwakeStatus()
+            keepAwakeStatus = status
+            return status
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func setKeepAwakeEnabled(_ enabled: Bool) async -> Bool {
+        isUpdatingKeepAwake = true
+        defer { isUpdatingKeepAwake = false }
+        do {
+            let status = try await client.setKeepAwakeEnabled(enabled)
+            keepAwakeStatus = status
+            showBanner(.info, status.enabled ? "Keep-Awake enabled" : "Keep-Awake disabled")
+            return true
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func closeSessionWithUndo(
+        sessionId: String,
+        graceSec: Int? = nil,
+        immediate: Bool = false
+    ) async -> SessionCloseResponse? {
+        do {
+            let res = try await client.closeSession(
+                sessionId: sessionId,
+                graceSec: graceSec,
+                immediate: immediate
+            )
+            if let entry = res.undoClose {
+                undoCloseEntries.removeAll { $0.sessionId == entry.sessionId }
+                undoCloseEntries.insert(entry, at: 0)
+            } else {
+                undoCloseEntries.removeAll { $0.sessionId == sessionId }
+                showBanner(.info, "Closed session \(sessionId)")
+            }
+            await refreshSnapshot()
+            if let entry = res.undoClose, !entry.isExpired() {
+                if !undoCloseEntries.contains(where: { $0.sessionId == entry.sessionId }) {
+                    undoCloseEntries.insert(entry, at: 0)
+                }
+            }
+            return res
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func undoCloseSession(sessionId: String) async -> SessionRecord? {
+        isRestoringUndoCloseSessionId = sessionId
+        defer {
+            if isRestoringUndoCloseSessionId == sessionId {
+                isRestoringUndoCloseSessionId = nil
+            }
+        }
+        do {
+            let res = try await client.undoCloseSession(sessionId: sessionId)
+            undoCloseEntries.removeAll { $0.sessionId == sessionId }
+            await refreshSnapshot()
+            selectSession(res.session.id)
+            showBanner(.success, "Restored session \(res.session.branch.isEmpty ? res.session.id : res.session.branch)")
+            return res.session
+        } catch {
+            showBanner(.error, error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func refreshUndoCloseBuffer(silent: Bool = true) async -> [UndoCloseEntry] {
+        do {
+            let res = try await client.fetchUndoCloseBuffer()
+            let active = res.entries.filter { !$0.isExpired() }
+            undoCloseEntries = active
+            return active
+        } catch {
+            if !silent {
+                showBanner(.error, error.localizedDescription)
+            }
+            return undoCloseEntries
+        }
+    }
+
+    public func pruneExpiredUndoCloseEntries(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        undoCloseEntries.removeAll { $0.isExpired(nowMs: nowMs) }
     }
 }

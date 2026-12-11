@@ -129,6 +129,8 @@ public struct SettingsSheetView: View {
             }
             hydrateFromDaemonConfig()
             await store.refreshVaultStatus(silent: true)
+            await store.refreshRexBridge(silent: true)
+            _ = await store.refreshKeepAwakeStatus(silent: true)
             store.refreshCloudPairingCapability()
             if store.connectionState.isOnline {
                 _ = await store.fetchBootstrapStatus(silent: true)
@@ -205,6 +207,29 @@ public struct SettingsSheetView: View {
                     ) { $0.displayName }
                 }
             }
+
+            if let ka = store.keepAwakeStatus, ka.supported {
+                Divider().overlay(VibemuxTheme.hairline(for: colorScheme))
+
+                Toggle(
+                    isOn: Binding(
+                        get: { ka.enabled },
+                        set: { next in
+                            Task { _ = await store.setKeepAwakeEnabled(next) }
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep Mac Awake While Working")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(VibemuxTheme.primaryInk(for: colorScheme))
+                        Text(ka.summaryText)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(ka.active ? VibemuxTheme.emerald : VibemuxTheme.secondaryInk(for: colorScheme))
+                    }
+                }
+                .disabled(store.isUpdatingKeepAwake)
+            }
         }
     }
 
@@ -273,23 +298,40 @@ public struct SettingsSheetView: View {
             return "\(vault.itemCount) items"
         }()
 
+        let rexRunning = store.rexStatus?.running == true
+        let rexDetail = store.rexStatus?.statusLabel ?? "Idle"
+
         return VibemuxGlassSection("Local Services", icon: "square.stack.3d.up", card: false) {
-            HStack(spacing: 8) {
-                localServicePill(
-                    name: "Vibemux",
-                    detail: vibemuxDetail,
-                    online: vibemuxOnline
-                )
-                localServicePill(
-                    name: "Bluebox Voice",
-                    detail: blueboxDetail,
-                    online: blueboxAvailable
-                )
-                localServicePill(
-                    name: "Nubstack Vault",
-                    detail: nubstackDetail,
-                    online: nubstackAvailable
-                )
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    localServicePill(
+                        name: "Vibemux",
+                        detail: vibemuxDetail,
+                        online: vibemuxOnline
+                    )
+                    localServicePill(
+                        name: "Bluebox Voice",
+                        detail: blueboxDetail,
+                        online: blueboxAvailable
+                    )
+                }
+                HStack(spacing: 8) {
+                    localServicePill(
+                        name: "Nubstack Vault",
+                        detail: nubstackDetail,
+                        online: nubstackAvailable
+                    )
+                    Button {
+                        store.activeSheet = .rexSessions
+                    } label: {
+                        localServicePill(
+                            name: "Rex Bridge",
+                            detail: rexDetail,
+                            online: rexRunning
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         } trailing: {
             if store.isLoadingVaultStatus {
@@ -664,6 +706,7 @@ public struct SettingsSheetView: View {
         }
 
         pushWebhooksSection
+        ResumeTrustPolicySection(store: store)
         configFileSection
         terminalEngineAdvancedSection
     }

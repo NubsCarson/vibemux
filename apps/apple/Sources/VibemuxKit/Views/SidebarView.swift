@@ -373,6 +373,16 @@ public struct SidebarView: View {
                 ) {
                     store.activeSheet = .windowGlass
                 }
+
+                toolActionRow(
+                    title: "Rex Sessions",
+                    systemImage: "rectangle.3.group",
+                    badge: store.rexStatus?.running == true
+                        ? (store.rexStatus?.sessionCount.map { "\($0)" } ?? "Live")
+                        : nil
+                ) {
+                    store.activeSheet = .rexSessions
+                }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "wrench.and.screwdriver")
@@ -735,6 +745,13 @@ public struct SidebarView: View {
                         store.selectSession(root.id)
                         if !store.showDiffInspector { store.toggleDiffInspector() }
                     }
+                    Button("Program Resume (OSC 7577)…") {
+                        store.activeSheet = .sessionResume(sessionId: root.id)
+                    }
+                    let rootAlwaysResume = store.isAlwaysResumeEnabled(for: root)
+                    Button(rootAlwaysResume ? "Disable Always-Resume" : "Enable Always-Resume") {
+                        Task { _ = await store.setSessionAlwaysResume(sessionId: root.id, enabled: !rootAlwaysResume) }
+                    }
                     Divider()
                     Button("Stop Root Session") {
                         Task { await store.stopSession(root.id) }
@@ -784,10 +801,20 @@ public struct SidebarView: View {
                         store.selectSession(child.id)
                         Task { await store.sendKey(.ctrlC) }
                     }
+                    Button("Program Resume (OSC 7577)…") {
+                        store.activeSheet = .sessionResume(sessionId: child.id)
+                    }
+                    let childAlwaysResume = store.isAlwaysResumeEnabled(for: child)
+                    Button(childAlwaysResume ? "Disable Always-Resume" : "Enable Always-Resume") {
+                        Task { _ = await store.setSessionAlwaysResume(sessionId: child.id, enabled: !childAlwaysResume) }
+                    }
                     Button("Stop Session") {
                         Task { await store.stopSession(child.id) }
                     }
                     Divider()
+                    Button("Close Session (Undoable)", role: .destructive) {
+                        Task { _ = await store.closeSessionWithUndo(sessionId: child.id) }
+                    }
                     if child.archived {
                         Button("Reopen Session") {
                             Task { await store.reopenSession(child.id) }
@@ -969,6 +996,8 @@ public struct SidebarView: View {
                         .truncationMode(.tail)
 
                     Spacer(minLength: 4)
+
+                    KeepAwakeIndicatorChip(store: store, compact: true)
 
                     VibemuxGlassIconButton(
                         systemImage: "gearshape",

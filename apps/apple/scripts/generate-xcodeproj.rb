@@ -201,6 +201,8 @@ common_settings = {
 
 ghostty_xcframework_path = File.join(APPLE_DIR, 'Frameworks', 'GhosttyKit.xcframework')
 has_ghosttykit = File.exist?(ghostty_xcframework_path)
+has_ghosttykit_macos = has_ghosttykit && Dir.glob(File.join(ghostty_xcframework_path, 'macos-*')).any?
+has_ghosttykit_ios = has_ghosttykit && Dir.glob(File.join(ghostty_xcframework_path, 'ios-*')).any?
 ghostty_ref = nil
 if has_ghosttykit
   frameworks_group = project.main_group.new_group('Frameworks', 'Frameworks')
@@ -210,12 +212,15 @@ end
 def attach_optional_ghosttykit(target, ghostty_ref, ghostty_xcframework_path)
   return unless ghostty_ref
 
+  is_static_xcframework = Dir.glob(File.join(ghostty_xcframework_path, '**', '*.a')).any?
   target.frameworks_build_phase.add_file_reference(ghostty_ref, true)
-  embed_frameworks_phase = target.copy_files_build_phases.find { |p| p.name == 'Embed Frameworks' } ||
-                           target.new_copy_files_build_phase('Embed Frameworks')
-  embed_frameworks_phase.dst_subfolder_spec = '10' # Frameworks
-  embed_file = embed_frameworks_phase.add_file_reference(ghostty_ref, true)
-  embed_file.settings = { 'ATTRIBUTES' => ['CodeSignOnCopy', 'RemoveHeadersOnCopy'] }
+  unless is_static_xcframework
+    embed_frameworks_phase = target.copy_files_build_phases.find { |p| p.name == 'Embed Frameworks' } ||
+                             target.new_copy_files_build_phase('Embed Frameworks')
+    embed_frameworks_phase.dst_subfolder_spec = '10' # Frameworks
+    embed_file = embed_frameworks_phase.add_file_reference(ghostty_ref, true)
+    embed_file.settings = { 'ATTRIBUTES' => ['CodeSignOnCopy', 'RemoveHeadersOnCopy'] }
+  end
 
   target.build_configurations.each do |cfg|
     search_paths = Array(cfg.build_settings['FRAMEWORK_SEARCH_PATHS'])
@@ -224,7 +229,7 @@ def attach_optional_ghosttykit(target, ghostty_ref, ghostty_xcframework_path)
       search_paths << '$(PROJECT_DIR)/Frameworks'
     end
     cfg.build_settings['FRAMEWORK_SEARCH_PATHS'] = search_paths
-    if Dir.glob(File.join(ghostty_xcframework_path, '**', '*.a')).any?
+    if is_static_xcframework
       other_ldflags = Array(cfg.build_settings['OTHER_LDFLAGS'])
       other_ldflags = ['$(inherited)'] if other_ldflags.empty?
       other_ldflags << '-lc++' unless other_ldflags.include?('-lc++')
@@ -254,7 +259,7 @@ mac_target.build_configurations.each do |cfg|
     'ENABLE_HARDENED_RUNTIME' => 'YES'
   )
 end
-attach_optional_ghosttykit(mac_target, ghostty_ref, ghostty_xcframework_path)
+attach_optional_ghosttykit(mac_target, has_ghosttykit_macos ? ghostty_ref : nil, ghostty_xcframework_path)
 
 # Target 2: VibemuxLiveActivity (iOS 26 Dynamic Island & Lock Screen Live Activity Widget Extension)
 # Intentionally never attaches shared keychain entitlements.
@@ -314,7 +319,7 @@ ios_target.build_configurations.each do |cfg|
     'ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES' => 'YES'
   )
 end
-attach_optional_ghosttykit(ios_target, ghostty_ref, ghostty_xcframework_path)
+attach_optional_ghosttykit(ios_target, has_ghosttykit_ios ? ghostty_ref : nil, ghostty_xcframework_path)
 
 # Project-level settings
 project.build_configurations.each do |cfg|
