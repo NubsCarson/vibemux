@@ -45,6 +45,8 @@ import {
   parseTerminalViewMode,
   validateNodeScreenUrl,
 } from "../types.ts";
+import { McpUpstreamsSection } from "./McpUpstreamsSection.tsx";
+import { RexSessionsSection } from "./RexSessionsSection.tsx";
 import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
 import { WebPreviewPane } from "./WebPreviewPane.tsx";
 
@@ -1966,6 +1968,57 @@ function PanelMeshHeader({
   );
 }
 
+function PanelMeshOpsSections({
+  state,
+  store,
+  attachments,
+  audit,
+  onOpenAttachMcp,
+}: {
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly attachments: readonly McpAttachmentRecord[];
+  readonly audit: readonly AuditEntry[];
+  readonly onOpenAttachMcp: () => void;
+}) {
+  return (
+    <>
+      <McpUpstreamsSection
+        upstreams={state.mcpUpstreams}
+        loading={state.mcpUpstreamsLoading}
+        busyAction={state.busyAction}
+        onRefresh={() => {
+          void store.loadMcpUpstreams();
+        }}
+        onRegister={async (input) => (await store.registerMcpUpstream(input)).ok}
+        onRemove={(name) => {
+          void store.removeMcpUpstream(name);
+        }}
+      />
+
+      <RexSessionsSection
+        status={state.rexStatus}
+        sessions={state.rexSessions}
+        loading={state.rexLoading}
+        loaded={state.rexLoaded}
+        error={state.rexError}
+        busyAction={state.busyAction}
+        onRefresh={() => {
+          void store.loadRexSessions();
+        }}
+        onCaptureBlock={(blockId, lines) => store.captureRexBlock(blockId, lines)}
+        onSendBlock={(blockId, text, submit) => store.sendToRexBlock(blockId, text, submit)}
+      />
+
+      <McpAndAuditSection
+        attachments={attachments}
+        audit={audit}
+        onOpenAttachMcp={onOpenAttachMcp}
+      />
+    </>
+  );
+}
+
 export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
@@ -2174,7 +2227,9 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
           }}
         />
 
-        <McpAndAuditSection
+        <PanelMeshOpsSections
+          state={state}
+          store={store}
           attachments={mcpAttachments}
           audit={audit}
           onOpenAttachMcp={() => setAttachMcpOpen(true)}

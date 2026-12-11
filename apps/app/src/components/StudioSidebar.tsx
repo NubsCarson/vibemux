@@ -6,6 +6,7 @@ import { type ControlPlaneState, machineBrainToWire } from "../controlPlaneStore
 import {
   type AccountRecord,
   type ConnectedSnapshot,
+  type KeepAwakeStatus,
   VIBE_COORDINATOR_SESSION_ID,
   formatCoordinatorBrainLabel,
   formatHarnessDisplayName,
@@ -15,6 +16,7 @@ import {
   resolveCoordinatorSession,
   resolveWorktreeStatus,
 } from "../types.ts";
+import { ChildAlertsBadge, KeepAwakeToggle, PromptCacheBadge } from "./SessionV043Controls.tsx";
 import { OscStatusBadge, StatusDot } from "./StatusPrimitives.tsx";
 
 export interface ProjectTreeListProps {
@@ -93,14 +95,27 @@ export function ProjectTreeList({
                 )}
                 <span className="truncate text-sm">{projectLabel}</span>
               </span>
-              {rootSession?.branch ? (
-                <span
-                  title={rootSession.branch}
-                  className="max-w-20 shrink-0 truncate font-mono text-xs text-muted-foreground/80"
-                >
-                  {rootSession.branch}
-                </span>
-              ) : null}
+              <span className="flex shrink-0 items-center gap-1.5">
+                {rootSession &&
+                ((rootSession.blockedChildCount ?? 0) > 0 ||
+                  (rootSession.childAlerts?.length ?? 0) > 0) ? (
+                  <ChildAlertsBadge
+                    blockedChildCount={rootSession.blockedChildCount ?? 0}
+                    {...(rootSession.childAlerts ? { alerts: rootSession.childAlerts } : {})}
+                  />
+                ) : null}
+                {rootSession?.promptCache ? (
+                  <PromptCacheBadge cache={rootSession.promptCache} compact />
+                ) : null}
+                {rootSession?.branch ? (
+                  <span
+                    title={rootSession.branch}
+                    className="max-w-16 shrink-0 truncate font-mono text-xs text-muted-foreground/80"
+                  >
+                    {rootSession.branch}
+                  </span>
+                ) : null}
+              </span>
             </button>
 
             {children.length > 0 ? (
@@ -123,7 +138,19 @@ export function ProjectTreeList({
                       )}
                     >
                       <span className="min-w-0 truncate font-mono">↳ {childLabel}</span>
-                      <OscStatusBadge state={normalizeOscState(child)} dotOnly />
+                      <span className="flex shrink-0 items-center gap-1">
+                        {((child.blockedChildCount ?? 0) > 0 ||
+                          (child.childAlerts?.length ?? 0) > 0) ? (
+                          <ChildAlertsBadge
+                            blockedChildCount={child.blockedChildCount ?? 0}
+                            {...(child.childAlerts ? { alerts: child.childAlerts } : {})}
+                          />
+                        ) : null}
+                        {child.promptCache ? (
+                          <PromptCacheBadge cache={child.promptCache} compact />
+                        ) : null}
+                        <OscStatusBadge state={normalizeOscState(child)} dotOnly />
+                      </span>
                     </button>
                   );
                 })}
@@ -150,6 +177,7 @@ export interface StudioSidebarProps {
   readonly onOpenPalette: () => void;
   readonly onOpenAddProject: () => void;
   readonly onOpenPairMobile: () => void;
+  readonly onToggleKeepAwake?: (enabled: boolean) => void;
   readonly onRefresh: () => void;
 }
 
@@ -174,9 +202,12 @@ interface SidebarUtilityRailProps {
   readonly hasDirtyWorktrees: boolean;
   readonly nodeCount: number;
   readonly pendingApprovals: number;
+  readonly keepAwake?: KeepAwakeStatus;
+  readonly keepAwakeBusy: boolean;
   readonly canSelectPanel: (panel: PanelView) => boolean;
   readonly onSelectPanel: (panel: PanelView) => void;
   readonly onOpenPairMobile: () => void;
+  readonly onToggleKeepAwake?: (enabled: boolean) => void;
   readonly onRefresh: () => void;
 }
 
@@ -193,9 +224,12 @@ function SidebarUtilityRail({
   hasDirtyWorktrees,
   nodeCount,
   pendingApprovals,
+  keepAwake,
+  keepAwakeBusy,
   canSelectPanel,
   onSelectPanel,
   onOpenPairMobile,
+  onToggleKeepAwake,
   onRefresh,
 }: SidebarUtilityRailProps) {
   const [moreToolsOpen, setMoreToolsOpen] = useState(true);
@@ -374,11 +408,18 @@ function SidebarUtilityRail({
           type="button"
           variant="ghost"
           size="sm"
-          className="h-7 flex-1 justify-start rounded-lg px-2.5 text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+          className="h-7 min-w-0 flex-1 justify-start truncate rounded-lg px-2 text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
           onClick={onOpenPairMobile}
         >
           Pair Mobile
         </Button>
+        {connected && keepAwake && onToggleKeepAwake ? (
+          <KeepAwakeToggle
+            keepAwake={keepAwake}
+            busy={keepAwakeBusy}
+            onToggle={onToggleKeepAwake}
+          />
+        ) : null}
         <Button
           type="button"
           variant="ghost"
@@ -426,6 +467,7 @@ export function StudioSidebar({
   onOpenPalette,
   onOpenAddProject,
   onOpenPairMobile,
+  onToggleKeepAwake,
   onRefresh,
 }: StudioSidebarProps) {
   const connected = connection === "ConnLive" && state.snapshot.connected;
@@ -625,9 +667,12 @@ export function StudioSidebar({
         hasDirtyWorktrees={hasDirtyWorktrees}
         nodeCount={nodeCount}
         pendingApprovals={pendingApprovals}
+        {...(snapshot?.keepAwake ? { keepAwake: snapshot.keepAwake } : {})}
+        keepAwakeBusy={state.busyAction === "keep-awake"}
         canSelectPanel={canSelectPanel}
         onSelectPanel={onSelectPanel}
         onOpenPairMobile={onOpenPairMobile}
+        {...(onToggleKeepAwake ? { onToggleKeepAwake } : {})}
         onRefresh={onRefresh}
       />
     </aside>

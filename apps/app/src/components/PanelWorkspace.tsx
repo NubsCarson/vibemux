@@ -34,6 +34,12 @@ import { InlineApprovalCard } from "./InlineApprovalCard.tsx";
 import { ProjectScriptsMenu } from "./ProjectScriptsMenu.tsx";
 import { SessionComposerArea, ViewModeToggle } from "./SessionComposer.tsx";
 import {
+  AlwaysResumeToggle,
+  ChildAlertsStrip,
+  DevServerChips,
+  SessionResumeBanner,
+} from "./SessionV043Controls.tsx";
+import {
   AgentsStatusRail,
   HarnessTag,
   OfflinePanelState,
@@ -296,6 +302,7 @@ function SecondarySplitPane({
 }
 
 interface WorkspaceHeaderProps {
+  readonly session: SessionRecord;
   readonly projectId: string;
   readonly projectLabel: string;
   readonly sessionLabel: string;
@@ -313,6 +320,8 @@ interface WorkspaceHeaderProps {
   readonly archived: boolean;
   readonly stopLoading: boolean;
   readonly archiveLoading: boolean;
+  readonly closeLoading: boolean;
+  readonly alwaysResumeLoading: boolean;
   readonly projectScripts: readonly ProjectScript[];
   readonly projectScriptsLoading: boolean;
   readonly busyAction: string | null;
@@ -321,14 +330,17 @@ interface WorkspaceHeaderProps {
   readonly onToggleSplit: () => void;
   readonly onTogglePreview: () => void;
   readonly onToggleDiff: () => void;
+  readonly onToggleAlwaysResume: (enabled: boolean) => void;
   readonly onLoadProjectScripts: () => void;
   readonly onRunProjectScript: (scriptId: string) => void;
   readonly onOpenSpawn: () => void;
   readonly onStop: () => void;
+  readonly onCloseSession: () => void;
   readonly onArchive: () => void;
 }
 
 function WorkspaceHeader({
+  session,
   projectId,
   projectLabel,
   sessionLabel,
@@ -346,6 +358,8 @@ function WorkspaceHeader({
   archived,
   stopLoading,
   archiveLoading,
+  closeLoading,
+  alwaysResumeLoading,
   projectScripts,
   projectScriptsLoading,
   busyAction,
@@ -354,10 +368,12 @@ function WorkspaceHeader({
   onToggleSplit,
   onTogglePreview,
   onToggleDiff,
+  onToggleAlwaysResume,
   onLoadProjectScripts,
   onRunProjectScript,
   onOpenSpawn,
   onStop,
+  onCloseSession,
   onArchive,
 }: WorkspaceHeaderProps) {
   return (
@@ -461,6 +477,11 @@ function WorkspaceHeader({
         >
           + Sub-Agent
         </Button>
+        <AlwaysResumeToggle
+          session={session}
+          busy={alwaysResumeLoading}
+          onToggle={onToggleAlwaysResume}
+        />
         <Button
           type="button"
           variant="ghost"
@@ -472,6 +493,20 @@ function WorkspaceHeader({
         >
           Stop
         </Button>
+        {!isRootSession && !archived ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Close session"
+            title="Soft-close session with grace period (undoable)"
+            className="min-h-11 whitespace-nowrap rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-destructive sm:h-7 sm:min-h-0"
+            loading={closeLoading}
+            onClick={onCloseSession}
+          >
+            Close
+          </Button>
+        ) : null}
         <Button
           type="button"
           variant="ghost"
@@ -931,6 +966,125 @@ function WorkspaceEmptyProjectState({ onOpenAddProject }: { readonly onOpenAddPr
   );
 }
 
+function WorkspaceV043Strips({
+  activeSession,
+  state,
+  store,
+  onInspectChild,
+}: {
+  readonly activeSession: SessionRecord;
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly onInspectChild: (childSessionId: string) => void;
+}) {
+  const activeResumeStatus = state.resumeStatusBySession[activeSession.id] ?? null;
+  const activeDevServers = activeSession.devServers ?? [];
+  const activeChildAlerts = activeSession.childAlerts ?? [];
+
+  return (
+    <>
+      {activeDevServers.length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-foreground/8 bg-card/35 px-4 py-1.5 backdrop-blur-sm sm:px-6">
+          <span className="font-mono text-xs text-muted-foreground">Ports</span>
+          <DevServerChips
+            devServers={activeDevServers}
+            onOpenPreview={(url, label) => {
+              store.openPreview({ url, label, sessionId: activeSession.id });
+            }}
+          />
+        </div>
+      ) : null}
+
+      <SessionResumeBanner
+        status={activeResumeStatus}
+        busyAction={state.busyAction}
+        onExecute={() => {
+          void store.executeSessionResume(activeSession.id);
+        }}
+        onClear={() => {
+          void store.clearSessionResume(activeSession.id);
+        }}
+      />
+
+      <ChildAlertsStrip alerts={activeChildAlerts} onInspectChild={onInspectChild} />
+    </>
+  );
+}
+
+function WorkspaceModals({
+  activeSession,
+  snapshot,
+  state,
+  store,
+  peek,
+  spawnOpen,
+  onSpawnOpenChange,
+}: {
+  readonly activeSession: SessionRecord;
+  readonly snapshot: ConnectedSnapshot;
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly peek: ReturnType<typeof useWorkspacePeek>;
+  readonly spawnOpen: boolean;
+  readonly onSpawnOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <>
+      <AgentPeekDrawer
+        sessionId={peek.peekSessionId}
+        initialStatus={
+          peek.peekSessionId
+            ? (state.agentStatuses.find((a) => a.sessionId === peek.peekSessionId) ?? null)
+            : null
+        }
+        peekData={peek.peekData}
+        loading={peek.peekLoading}
+        busyAction={state.busyAction}
+        onRefreshPeek={peek.loadPeek}
+        onPutPrompt={async (targetId, text) => (await store.putSessionPrompt(targetId, text, true)).ok}
+        onRespondApproval={async (targetId, req) => (await store.respondPendingApproval(targetId, req)).ok}
+        onFocusInMain={(targetId) => store.selectSession(targetId)}
+        onClose={peek.closePeek}
+      />
+
+      <SpawnSubAgentDialog
+        open={spawnOpen}
+        onOpenChange={onSpawnOpenChange}
+        snapshot={snapshot}
+        busy={state.busyAction === `spawn:${activeSession.projectId}`}
+        loadModelConnections={store.loadModelConnections}
+        onSubmit={async (
+          harness,
+          mode,
+          accountId,
+          worktreePath,
+          modelConnectionId,
+          options,
+        ) =>
+          (
+            await store.runAction(
+              `spawn:${activeSession.projectId}`,
+              "/api/sessions",
+              {
+                projectId: activeSession.projectId,
+                parentId: activeSession.rootId || activeSession.id,
+                harness,
+                permissionMode: mode,
+                ...(accountId ? { accountId } : {}),
+                ...(modelConnectionId ? { modelConnectionId } : {}),
+                ...(worktreePath ? { worktreePath } : {}),
+                ...(options?.alwaysResume ? { alwaysResume: true } : {}),
+                ...(options?.notifyOnCompletion ? { notifyOnCompletion: true } : {}),
+              },
+              `Spawned ${harness} sub-agent (${mode})`,
+            )
+          ).ok
+        }
+      />
+    </>
+  );
+}
+
 export function PanelWorkspace({
   appState,
   state,
@@ -1017,6 +1171,7 @@ export function PanelWorkspace({
   return (
     <div ref={findShortcutRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <WorkspaceHeader
+        session={activeSession}
         projectId={activeSession.projectId}
         projectLabel={projectLabel}
         sessionLabel={isRootSession ? "root" : activeSession.id}
@@ -1034,6 +1189,8 @@ export function PanelWorkspace({
         archived={activeSession.archived}
         stopLoading={state.busyAction === `stop:${activeSession.id}`}
         archiveLoading={state.busyAction === `archive:${activeSession.id}`}
+        closeLoading={state.busyAction === `close-session:${activeSession.id}`}
+        alwaysResumeLoading={state.busyAction === `always-resume:${activeSession.id}`}
         projectScripts={projectScripts}
         projectScriptsLoading={projectScriptsLoading}
         busyAction={state.busyAction}
@@ -1049,6 +1206,9 @@ export function PanelWorkspace({
         }}
         onTogglePreview={() => store.togglePreview(activeSession.id)}
         onToggleDiff={handleToggleDiff}
+        onToggleAlwaysResume={(enabled) => {
+          void store.setSessionAlwaysResume(activeSession.id, enabled);
+        }}
         onLoadProjectScripts={() => {
           void store.loadProjectScripts(activeSession.projectId);
         }}
@@ -1064,6 +1224,9 @@ export function PanelWorkspace({
             `Stopped session ${activeSession.id}`,
           );
         }}
+        onCloseSession={() => {
+          void store.closeSessionWithGrace(activeSession.id);
+        }}
         onArchive={() => {
           void store.runAction(
             `archive:${activeSession.id}`,
@@ -1072,6 +1235,13 @@ export function PanelWorkspace({
             `Archived session ${activeSession.id}`,
           );
         }}
+      />
+
+      <WorkspaceV043Strips
+        activeSession={activeSession}
+        state={state}
+        store={store}
+        onInspectChild={peek.openPeek}
       />
 
       <AgentsStatusRail
@@ -1146,47 +1316,14 @@ export function PanelWorkspace({
         ) : null}
       </div>
 
-      <AgentPeekDrawer
-        sessionId={peek.peekSessionId}
-        initialStatus={
-          peek.peekSessionId
-            ? (state.agentStatuses.find((a) => a.sessionId === peek.peekSessionId) ?? null)
-            : null
-        }
-        peekData={peek.peekData}
-        loading={peek.peekLoading}
-        busyAction={state.busyAction}
-        onRefreshPeek={peek.loadPeek}
-        onPutPrompt={async (targetId, text) => (await store.putSessionPrompt(targetId, text, true)).ok}
-        onRespondApproval={async (targetId, req) => (await store.respondPendingApproval(targetId, req)).ok}
-        onFocusInMain={(targetId) => store.selectSession(targetId)}
-        onClose={peek.closePeek}
-      />
-
-      <SpawnSubAgentDialog
-        open={spawnOpen}
-        onOpenChange={setSpawnOpen}
+      <WorkspaceModals
+        activeSession={activeSession}
         snapshot={snapshot}
-        busy={state.busyAction === `spawn:${activeSession.projectId}`}
-        loadModelConnections={store.loadModelConnections}
-        onSubmit={async (harness, mode, accountId, worktreePath, modelConnectionId) =>
-          (
-            await store.runAction(
-              `spawn:${activeSession.projectId}`,
-              "/api/sessions",
-              {
-                projectId: activeSession.projectId,
-                parentId: activeSession.rootId || activeSession.id,
-                harness,
-                permissionMode: mode,
-                ...(accountId ? { accountId } : {}),
-                ...(modelConnectionId ? { modelConnectionId } : {}),
-                ...(worktreePath ? { worktreePath } : {}),
-              },
-              `Spawned ${harness} sub-agent (${mode})`,
-            )
-          ).ok
-        }
+        state={state}
+        store={store}
+        peek={peek}
+        spawnOpen={spawnOpen}
+        onSpawnOpenChange={setSpawnOpen}
       />
     </div>
   );

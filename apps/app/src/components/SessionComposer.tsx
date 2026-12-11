@@ -24,6 +24,7 @@ import {
   stripVaultMentionTrigger,
 } from "../types.ts";
 import { AttachmentLightboxDialog, ComposerAttachmentStrip } from "./AttachmentMedia.tsx";
+import { PromptCacheBadge } from "./SessionV043Controls.tsx";
 import { VaultPickerPopover, type VaultPickerFilterTab } from "./VaultPickerPopover.tsx";
 import { VoiceModePanel } from "./VoiceModePanel.tsx";
 import { VoiceSettingsPopover } from "./VoiceSettingsPopover.tsx";
@@ -162,6 +163,7 @@ function ComposerSessionControlsBar({
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
+        {session.promptCache ? <PromptCacheBadge cache={session.promptCache} /> : null}
         <select
           aria-label="Reasoning effort"
           value={currentEffort}
@@ -1031,6 +1033,14 @@ function ComposerControlsConnector({
   readonly store: ControlPlaneStore;
 }) {
   if (!session) return null;
+  if (!isStructuredHarness(session.harness)) {
+    if (!session.promptCache || session.promptCache.state === "unknown") return null;
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-1.5 border-b border-foreground/8 pb-1.5">
+        <PromptCacheBadge cache={session.promptCache} />
+      </div>
+    );
+  }
   return (
     <ComposerSessionControlsBar
       session={session}

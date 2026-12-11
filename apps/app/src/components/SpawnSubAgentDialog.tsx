@@ -1,5 +1,5 @@
 // spec/app/index.md, "Story: Navigate Control Plane panels cleanly across desktop and mobile"
-import { Button, Dialog, DialogClose, DialogContent, DialogTitle, Input, Label } from "@repo/ui";
+import { Button, Checkbox, Dialog, DialogClose, DialogContent, DialogTitle, Input, Label } from "@repo/ui";
 import { type FormEvent, useState } from "react";
 import {
   type ConnectedSnapshot,
@@ -22,6 +22,7 @@ export interface SpawnSubAgentDialogProps {
     accountId: string,
     worktreePath: string,
     modelConnectionId?: string,
+    options?: { readonly alwaysResume?: boolean; readonly notifyOnCompletion?: boolean },
   ) => Promise<boolean>;
 }
 
@@ -37,14 +38,25 @@ export function SpawnSubAgentDialog({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("supervised");
   const [accountId, setAccountId] = useState("");
   const [worktreePath, setWorktreePath] = useState("");
+  const [alwaysResume, setAlwaysResume] = useState(false);
+  const [notifyOnCompletion, setNotifyOnCompletion] = useState(false);
 
   const picker = useModelConnectionPicker(loadModelConnections);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const ok = await onSubmit(harness, permissionMode, harness === "opencode" ? "" : accountId, worktreePath.trim(), harness === "opencode" ? picker.value || undefined : undefined);
+    const ok = await onSubmit(
+      harness,
+      permissionMode,
+      harness === "opencode" ? "" : accountId,
+      worktreePath.trim(),
+      harness === "opencode" ? picker.value || undefined : undefined,
+      { alwaysResume, notifyOnCompletion },
+    );
     if (ok) {
       setWorktreePath("");
+      setAlwaysResume(false);
+      setNotifyOnCompletion(false);
       onOpenChange(false);
     }
   }
@@ -114,6 +126,31 @@ export function SpawnSubAgentDialog({
               onChange={(event) => setWorktreePath(event.target.value)}
               placeholder="Optional isolated git worktree"
             />
+          </div>
+
+          <div className="flex flex-col gap-2 rounded-lg border border-foreground/8 bg-foreground/5 px-3 py-2 text-xs">
+            <div className="flex items-center gap-2 text-foreground">
+              <Checkbox
+                id="spawn-always-resume"
+                aria-label="Enable Always-Resume watchdog"
+                checked={alwaysResume}
+                onCheckedChange={(checked) => setAlwaysResume(checked === true)}
+              />
+              <Label htmlFor="spawn-always-resume" className="cursor-pointer text-xs font-normal">
+                Enable Always-Resume watchdog
+              </Label>
+            </div>
+            <div className="flex items-center gap-2 text-foreground">
+              <Checkbox
+                id="spawn-notify-completion"
+                aria-label="Notify parent session on completion"
+                checked={notifyOnCompletion}
+                onCheckedChange={(checked) => setNotifyOnCompletion(checked === true)}
+              />
+              <Label htmlFor="spawn-notify-completion" className="cursor-pointer text-xs font-normal">
+                Notify parent session on completion
+              </Label>
+            </div>
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-1">

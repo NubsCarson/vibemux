@@ -13,6 +13,7 @@ import { PanelMesh } from "./components/PanelMesh.tsx";
 import { PanelQuotas } from "./components/PanelQuotas.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
 import { PanelWorktrees } from "./components/PanelWorktrees.tsx";
+import { KeepAwakeToggle, UndoCloseBanner } from "./components/SessionV043Controls.tsx";
 import { StatusDot } from "./components/StatusPrimitives.tsx";
 import { ProjectTreeList, StudioSidebar } from "./components/StudioSidebar.tsx";
 import { type ControlPlaneState, type ControlPlaneStore, defaultHttpTransport, useControlPlane } from "./controlPlaneStore.ts";
@@ -20,6 +21,7 @@ import {
   type ConnectedSnapshot,
   type ControlPlaneTransport,
   type DiscoveredChatSource,
+  type KeepAwakeStatus,
   type ProjectRecord,
   formatProjectLabel,
   isTaskPendingApproval,
@@ -75,6 +77,9 @@ interface MobileTopBarProps {
   readonly refreshing: boolean;
   readonly paired: boolean;
   readonly activeProject: ProjectRecord | undefined;
+  readonly keepAwake?: KeepAwakeStatus;
+  readonly keepAwakeBusy: boolean;
+  readonly onToggleKeepAwake: (enabled: boolean) => void;
   readonly onOpenProjects: () => void;
   readonly onOpenPalette: () => void;
   readonly onOpenPairMobile: () => void;
@@ -86,6 +91,9 @@ function MobileTopBar({
   refreshing,
   paired,
   activeProject,
+  keepAwake,
+  keepAwakeBusy,
+  onToggleKeepAwake,
   onOpenProjects,
   onOpenPalette,
   onOpenPairMobile,
@@ -141,6 +149,14 @@ function MobileTopBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
+        {connected && keepAwake ? (
+          <KeepAwakeToggle
+            keepAwake={keepAwake}
+            busy={keepAwakeBusy}
+            compact
+            onToggle={onToggleKeepAwake}
+          />
+        ) : null}
         <Button
           type="button"
           variant="ghost"
@@ -488,6 +504,61 @@ function AppOverlays({
   );
 }
 
+function AppScreenReaderStatus({ state }: { readonly state: AppState }) {
+  return (
+    <div className="sr-only">
+      <div><output aria-label="Active panel">{state.activePanel}</output></div>
+      <div><output aria-label="Selected project">{state.selectedProjectId || "none"}</output></div>
+      <div><output aria-label="Connection phase">{state.connection}</output></div>
+      <div><output aria-label="Voice phase">{state.voice}</output></div>
+      <div><output aria-label="Coordinator brain">{state.coordinatorBrain}</output></div>
+      <div><output aria-label="Scroll mode">{state.scrollMode}</output></div>
+      <div><output aria-label="Pane count">{state.paneCount}</output></div>
+    </div>
+  );
+}
+
+function AppTopBanners({
+  connectedSnapshot,
+  cpState,
+  store,
+}: {
+  readonly connectedSnapshot: ConnectedSnapshot | null;
+  readonly cpState: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+}) {
+  return (
+    <>
+      {connectedSnapshot?.undoCloseBuffer && connectedSnapshot.undoCloseBuffer.length > 0 ? (
+        <UndoCloseBanner
+          entries={connectedSnapshot.undoCloseBuffer}
+          busyAction={cpState.busyAction}
+          onRestore={(sessionId) => {
+            void store.undoCloseSession(sessionId);
+          }}
+        />
+      ) : null}
+
+      {cpState.feedback ? (
+        <div className="shrink-0 border-b border-foreground/8 bg-card/60 px-4 py-2 backdrop-blur-md">
+          <Alert variant={cpState.feedback.variant} className="flex items-center justify-between gap-3 py-2">
+            <span className="min-w-0 text-xs">{cpState.feedback.message}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="min-h-11 shrink-0 rounded-full hover:bg-foreground/8 sm:h-7 sm:min-h-0"
+              onClick={() => store.clearFeedback()}
+            >
+              Dismiss
+            </Button>
+          </Alert>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   const { state, cause, can, send } = useMachine(runtime);
   const { state: cpState, store } = useControlPlane(transport, runtime);
@@ -582,6 +653,8 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       void store.loadPosture();
       void store.loadConfig();
       void store.loadVaultStatus();
+      void store.loadMcpUpstreams();
+      void store.loadRexSessions();
     }
   }
 
@@ -651,15 +724,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         isDesktop ? "flex-row" : "flex-col",
       )}
     >
-      <div className="sr-only">
-        <div><output aria-label="Active panel">{state.activePanel}</output></div>
-        <div><output aria-label="Selected project">{state.selectedProjectId || "none"}</output></div>
-        <div><output aria-label="Connection phase">{state.connection}</output></div>
-        <div><output aria-label="Voice phase">{state.voice}</output></div>
-        <div><output aria-label="Coordinator brain">{state.coordinatorBrain}</output></div>
-        <div><output aria-label="Scroll mode">{state.scrollMode}</output></div>
-        <div><output aria-label="Pane count">{state.paneCount}</output></div>
-      </div>
+      <AppScreenReaderStatus state={state} />
 
       {isDesktop ? (
         <StudioSidebar
@@ -676,6 +741,9 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           onOpenPalette={handleOpenPalette}
           onOpenAddProject={() => setAddProjectOpen(true)}
           onOpenPairMobile={handleOpenPairMobile}
+          onToggleKeepAwake={(enabled) => {
+            void store.setKeepAwakeEnabled(enabled);
+          }}
           onRefresh={() => {
             void store.refresh();
           }}
@@ -687,6 +755,11 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           refreshing={cpState.refreshing}
           paired={cpState.paired}
           activeProject={activeProject}
+          {...(connectedSnapshot?.keepAwake ? { keepAwake: connectedSnapshot.keepAwake } : {})}
+          keepAwakeBusy={cpState.busyAction === "keep-awake"}
+          onToggleKeepAwake={(enabled) => {
+            void store.setKeepAwakeEnabled(enabled);
+          }}
           onOpenProjects={() => setMobileDrawerOpen(true)}
           onOpenPalette={handleOpenPalette}
           onOpenPairMobile={handleOpenPairMobile}
@@ -694,22 +767,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       )}
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {cpState.feedback ? (
-          <div className="shrink-0 border-b border-foreground/8 bg-card/60 px-4 py-2 backdrop-blur-md">
-            <Alert variant={cpState.feedback.variant} className="flex items-center justify-between gap-3 py-2">
-              <span className="min-w-0 text-xs">{cpState.feedback.message}</span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="min-h-11 shrink-0 rounded-full hover:bg-foreground/8 sm:h-7 sm:min-h-0"
-                onClick={() => store.clearFeedback()}
-              >
-                Dismiss
-              </Button>
-            </Alert>
-          </div>
-        ) : null}
+        <AppTopBanners connectedSnapshot={connectedSnapshot} cpState={cpState} store={store} />
 
         <ActivePanelView
           appState={state}

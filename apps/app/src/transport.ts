@@ -14,6 +14,23 @@ import {
   updateVoiceConfigHttp,
 } from "./v2Transport.ts";
 import {
+  captureRexBlockHttp,
+  clearSessionResumeHttp,
+  executeSessionResumeHttp,
+  fetchMcpUpstreamsHttp,
+  fetchRexSessionsHttp,
+  fetchRexStatusHttp,
+  fetchSessionDevServersHttp,
+  fetchSessionResumeHttp,
+  registerMcpUpstreamHttp,
+  removeMcpUpstreamHttp,
+  sendToRexBlockHttp,
+  softCloseSessionHttp,
+  toggleAlwaysResumeHttp,
+  toggleKeepAwakeHttp,
+  undoCloseSessionHttp,
+} from "./v043Transport.ts";
+import {
   fetchGitShipStatusHttp,
   fetchProjectScriptsHttp,
   fetchSessionTurnsHttp,
@@ -1523,6 +1540,22 @@ export function createHttpTransport(): ControlPlaneTransport {
     updateVoiceConfig: (patch) => updateVoiceConfigHttp(auth, patch),
     fetchVoiceHistory: (query, limit) => fetchVoiceHistoryHttp(auth, query, limit),
     recordVoiceHistory: (input) => recordVoiceHistoryHttp(auth, input),
+    toggleAlwaysResume: (sessionId, enabled, maxAttempts) =>
+      toggleAlwaysResumeHttp(auth, sessionId, enabled, maxAttempts),
+    fetchSessionDevServers: (sessionId) => fetchSessionDevServersHttp(auth, sessionId),
+    toggleKeepAwake: (enabled) => toggleKeepAwakeHttp(auth, enabled),
+    softCloseSession: (sessionId, options) => softCloseSessionHttp(auth, sessionId, options),
+    undoCloseSession: (sessionId) => undoCloseSessionHttp(auth, sessionId),
+    fetchMcpUpstreams: () => fetchMcpUpstreamsHttp(auth),
+    registerMcpUpstream: (input) => registerMcpUpstreamHttp(auth, input),
+    removeMcpUpstream: (name) => removeMcpUpstreamHttp(auth, name),
+    fetchSessionResume: (sessionId) => fetchSessionResumeHttp(auth, sessionId),
+    executeSessionResume: (sessionId) => executeSessionResumeHttp(auth, sessionId),
+    clearSessionResume: (sessionId) => clearSessionResumeHttp(auth, sessionId),
+    fetchRexStatus: () => fetchRexStatusHttp(auth),
+    fetchRexSessions: () => fetchRexSessionsHttp(auth),
+    captureRexBlock: (blockId, lines) => captureRexBlockHttp(auth, blockId, lines),
+    sendToRexBlock: (blockId, text, submit) => sendToRexBlockHttp(auth, blockId, text, submit),
     subscribeEvents(
       onEvent: (event?: ControlPlaneSseEvent) => void,
       onError?: (status?: number) => void,
@@ -1552,7 +1585,14 @@ export function createHttpTransport(): ControlPlaneTransport {
             event === "snapshot" ||
             event === "message" ||
             event === "posture.update" ||
-            event === "config.update"
+            event === "config.update" ||
+            event === "session.pending_close" ||
+            event === "session.undo_close" ||
+            event === "session.closed" ||
+            event === "session.always_resume" ||
+            event === "session.child_blocked" ||
+            event === "session.child_completed" ||
+            event === "daemon.keep_awake"
           ) {
             onEvent("change");
           }

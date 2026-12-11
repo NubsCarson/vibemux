@@ -30,8 +30,12 @@ function formatApprovalDecisionLabel(decision: StructuredApprovalDecision | unde
       return "Declined";
     case "cancel":
       return "Cancelled";
-    default:
+    case undefined:
       return status === "declined" ? "Declined" : status === "cancelled" ? "Cancelled" : "Resolved";
+    default: {
+      const exhaustive: never = decision;
+      return exhaustive;
+    }
   }
 }
 

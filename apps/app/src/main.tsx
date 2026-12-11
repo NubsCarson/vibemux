@@ -8,7 +8,12 @@ import "./main.css";
 
 const runtime = ManagedRuntime.make(machine());
 
-createRoot(document.getElementById("root")!).render(
+const rootElement = document.getElementById("root");
+if (!rootElement) {
+  throw new Error("Missing #root mount element");
+}
+
+createRoot(rootElement).render(
   <StrictMode>
     <ErrorBoundary>
       <App runtime={runtime} />

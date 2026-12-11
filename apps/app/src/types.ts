@@ -50,9 +50,38 @@ import {
   type VoiceHistoryEntry,
   type VoiceHistoryRecordOutcome,
 } from "./v2Types.ts";
+import {
+  type AlwaysResumeState,
+  type ChildAlertRecord,
+  type DevServerEntry,
+  type KeepAwakeOutcome,
+  type KeepAwakeStatus,
+  type McpUpstreamMutationOutcome,
+  type McpUpstreamPublicRecord,
+  type McpUpstreamRegisterInput,
+  type RexCaptureBlockResponse,
+  type RexSessionsResponse,
+  type RexStatusResponse,
+  type SessionControlMeta,
+  type SessionPromptCacheStatus,
+  type SessionResumeExecuteOutcome,
+  type SessionResumeStatusResponse,
+  type SoftCloseSessionOutcome,
+  type UndoCloseEntry,
+  parseAlwaysResumeState,
+  parseChildAlertList,
+  parseDevServerList,
+  parseKeepAwakeStatus,
+  parseMcpUpstreamsList,
+  parseSessionControlMeta,
+  parseSessionPromptCache,
+  parseUndoCloseBuffer,
+  parseUndoCloseEntry,
+} from "./v043Types.ts";
 
 export * from "./structuredTypes.ts";
 export * from "./v2Types.ts";
+export * from "./v043Types.ts";
 export { normalizePermissionMode, type PermissionMode, type SendMode };
 export type WorktreeStatus = Worktree.WorktreeStatus;
 export type PairingNetworkKind = "tailscale" | "lan" | "loopback";
@@ -393,6 +422,15 @@ export interface SessionRecord {
   readonly modelId?: string;
   readonly reasoningEffort?: ReasoningEffort;
   readonly nativeThreadId?: string;
+  readonly promptCache?: SessionPromptCacheStatus;
+  readonly devServers?: readonly DevServerEntry[];
+  readonly alwaysResume?: boolean;
+  readonly alwaysResumeState?: AlwaysResumeState;
+  readonly notifyOnCompletion?: boolean;
+  readonly childAlerts?: readonly ChildAlertRecord[];
+  readonly blockedChildCount?: number;
+  readonly pendingClose?: UndoCloseEntry | null;
+  readonly control?: SessionControlMeta;
 }
 
 export interface AccountRecord {
@@ -699,6 +737,9 @@ export interface ConnectedSnapshot {
   readonly tasks: readonly BridgeTaskRecord[];
   readonly mcpAttachments: readonly McpAttachmentRecord[];
   readonly audit: readonly AuditEntry[];
+  readonly keepAwake?: KeepAwakeStatus;
+  readonly undoCloseBuffer?: readonly UndoCloseEntry[];
+  readonly mcpUpstreams?: readonly McpUpstreamPublicRecord[];
 }
 
 export interface OfflineSnapshot {
@@ -1182,6 +1223,37 @@ export interface ControlPlaneTransport {
     readonly appOrProject?: string;
     readonly durationMs?: number;
   }) => Promise<VoiceHistoryRecordOutcome>;
+  readonly toggleAlwaysResume?: (
+    sessionId: string,
+    enabled: boolean,
+    maxAttempts?: number,
+  ) => Promise<ActionResult>;
+  readonly fetchSessionDevServers?: (sessionId: string) => Promise<readonly DevServerEntry[]>;
+  readonly toggleKeepAwake?: (enabled: boolean) => Promise<KeepAwakeOutcome>;
+  readonly softCloseSession?: (
+    sessionId: string,
+    options?: { readonly graceSec?: number; readonly immediate?: boolean },
+  ) => Promise<SoftCloseSessionOutcome>;
+  readonly undoCloseSession?: (sessionId: string) => Promise<ActionResult>;
+  readonly fetchMcpUpstreams?: () => Promise<readonly McpUpstreamPublicRecord[]>;
+  readonly registerMcpUpstream?: (
+    input: McpUpstreamRegisterInput,
+  ) => Promise<McpUpstreamMutationOutcome>;
+  readonly removeMcpUpstream?: (name: string) => Promise<ActionResult>;
+  readonly fetchSessionResume?: (sessionId: string) => Promise<SessionResumeStatusResponse | null>;
+  readonly executeSessionResume?: (sessionId: string) => Promise<SessionResumeExecuteOutcome>;
+  readonly clearSessionResume?: (sessionId: string) => Promise<ActionResult>;
+  readonly fetchRexStatus?: () => Promise<RexStatusResponse | null>;
+  readonly fetchRexSessions?: () => Promise<RexSessionsResponse | null>;
+  readonly captureRexBlock?: (
+    blockId: string,
+    lines?: number,
+  ) => Promise<RexCaptureBlockResponse | null>;
+  readonly sendToRexBlock?: (
+    blockId: string,
+    text: string,
+    submit?: boolean,
+  ) => Promise<ActionResult>;
   readonly setAuthToken?: (token: string | null) => void;
   readonly getAuthToken?: () => string | null;
   readonly subscribeEvents: (
@@ -1399,6 +1471,26 @@ function parseSession(raw: Record<string, unknown>): SessionRecord {
   const modelId = readString(raw, "modelId").trim();
   const reasoningEffort = parseReasoningEffort(raw.reasoningEffort);
   const nativeThreadId = readString(raw, "nativeThreadId").trim();
+  const promptCache = parseSessionPromptCache(raw.promptCache);
+  const devServers = Array.isArray(raw.devServers) ? parseDevServerList(raw.devServers) : undefined;
+  const alwaysResume = typeof raw.alwaysResume === "boolean" ? raw.alwaysResume : undefined;
+  const alwaysResumeState = parseAlwaysResumeState(raw.alwaysResumeState);
+  const notifyOnCompletion =
+    typeof raw.notifyOnCompletion === "boolean" ? raw.notifyOnCompletion : undefined;
+  const childAlerts = Array.isArray(raw.childAlerts)
+    ? parseChildAlertList(raw.childAlerts)
+    : undefined;
+  const blockedChildCount =
+    typeof raw.blockedChildCount === "number" && Number.isFinite(raw.blockedChildCount)
+      ? Math.max(0, raw.blockedChildCount)
+      : undefined;
+  const pendingClose =
+    raw.pendingClose === null
+      ? null
+      : raw.pendingClose !== undefined
+        ? parseUndoCloseEntry(raw.pendingClose)
+        : undefined;
+  const control = parseSessionControlMeta(raw.control);
   return {
     id,
     projectId: readString(raw, "projectId"),
@@ -1425,6 +1517,15 @@ function parseSession(raw: Record<string, unknown>): SessionRecord {
     ...(modelId ? { modelId } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(nativeThreadId ? { nativeThreadId } : {}),
+    ...(promptCache ? { promptCache } : {}),
+    ...(devServers ? { devServers } : {}),
+    ...(alwaysResume !== undefined ? { alwaysResume } : {}),
+    ...(alwaysResumeState ? { alwaysResumeState } : {}),
+    ...(notifyOnCompletion !== undefined ? { notifyOnCompletion } : {}),
+    ...(childAlerts ? { childAlerts } : {}),
+    ...(blockedChildCount !== undefined ? { blockedChildCount } : {}),
+    ...(pendingClose !== undefined ? { pendingClose } : {}),
+    ...(control ? { control } : {}),
   };
 }
 
@@ -1557,6 +1658,13 @@ export function parseSnapshot(input: unknown): ControlPlaneSnapshot {
     return { connected: false, reason, ...(authRequired ? { authRequired: true } : {}) };
   }
   const coordinator = parseSnapshotCoordinator(input.coordinator);
+  const keepAwake = parseKeepAwakeStatus(input.keepAwake);
+  const undoCloseBuffer = Array.isArray(input.undoCloseBuffer)
+    ? parseUndoCloseBuffer(input.undoCloseBuffer)
+    : undefined;
+  const mcpUpstreams = Array.isArray(input.mcpUpstreams)
+    ? parseMcpUpstreamsList(input.mcpUpstreams)
+    : undefined;
   return {
     connected: true,
     version: readString(input, "version", "0.1.0"),
@@ -1573,6 +1681,9 @@ export function parseSnapshot(input: unknown): ControlPlaneSnapshot {
     tasks: parseArray(input.tasks, parseTask),
     mcpAttachments: parseArray(input.mcpAttachments, parseMcpAttachment),
     audit: parseArray(input.audit, parseAuditEntry),
+    ...(keepAwake ? { keepAwake } : {}),
+    ...(undoCloseBuffer ? { undoCloseBuffer } : {}),
+    ...(mcpUpstreams ? { mcpUpstreams } : {}),
   };
 }
 

@@ -15,6 +15,7 @@ import {
   createStructuredStoreSlice,
 } from "./structuredStoreSlice.ts";
 import { createV2StoreSlice } from "./v2StoreSlice.ts";
+import { createV043StoreSlice } from "./v043StoreSlice.ts";
 import {
   AUTH_REQUIRED_REASON,
   type ActionResult,
@@ -31,6 +32,16 @@ import {
   type VoiceEngineMode,
   type VoiceHistoryEntry,
   type VoiceHistoryRecordOutcome,
+  type KeepAwakeOutcome,
+  type McpUpstreamMutationOutcome,
+  type McpUpstreamPublicRecord,
+  type McpUpstreamRegisterInput,
+  type RexCaptureBlockResponse,
+  type RexSessionSummary,
+  type RexStatusResponse,
+  type SessionResumeExecuteOutcome,
+  type SessionResumeStatusResponse,
+  type SoftCloseSessionOutcome,
   type AntigravityConversationOutcome,
   type AntigravityCreateRequest,
   type AntigravityUpdateRequest,
@@ -305,6 +316,15 @@ export interface ControlPlaneState {
   readonly voiceConfigLoading: boolean;
   readonly voiceHistory: readonly VoiceHistoryEntry[];
   readonly voiceHistoryLoading: boolean;
+  readonly mcpUpstreams: readonly McpUpstreamPublicRecord[];
+  readonly mcpUpstreamsLoading: boolean;
+  readonly resumeStatusBySession: Readonly<Record<string, SessionResumeStatusResponse | null>>;
+  readonly resumeLoadingBySession: Readonly<Record<string, boolean>>;
+  readonly rexStatus: RexStatusResponse | null;
+  readonly rexSessions: readonly RexSessionSummary[];
+  readonly rexLoading: boolean;
+  readonly rexLoaded: boolean;
+  readonly rexError: string | null;
 }
 
 export interface VoiceStoreMethods {
@@ -450,6 +470,35 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     readonly appOrProject?: string;
     readonly durationMs?: number;
   }) => Promise<VoiceHistoryRecordOutcome>;
+  readonly setSessionAlwaysResume: (
+    sessionId: string,
+    enabled: boolean,
+    maxAttempts?: number,
+  ) => Promise<ActionResult>;
+  readonly setKeepAwakeEnabled: (enabled: boolean) => Promise<KeepAwakeOutcome>;
+  readonly closeSessionWithGrace: (
+    sessionId: string,
+    graceSec?: number,
+  ) => Promise<SoftCloseSessionOutcome>;
+  readonly undoCloseSession: (sessionId: string) => Promise<ActionResult>;
+  readonly loadMcpUpstreams: () => Promise<readonly McpUpstreamPublicRecord[]>;
+  readonly registerMcpUpstream: (
+    input: McpUpstreamRegisterInput,
+  ) => Promise<McpUpstreamMutationOutcome>;
+  readonly removeMcpUpstream: (name: string) => Promise<ActionResult>;
+  readonly loadSessionResume: (sessionId: string) => Promise<SessionResumeStatusResponse | null>;
+  readonly executeSessionResume: (sessionId: string) => Promise<SessionResumeExecuteOutcome>;
+  readonly clearSessionResume: (sessionId: string) => Promise<ActionResult>;
+  readonly loadRexSessions: () => Promise<void>;
+  readonly captureRexBlock: (
+    blockId: string,
+    lines?: number,
+  ) => Promise<RexCaptureBlockResponse | null>;
+  readonly sendToRexBlock: (
+    blockId: string,
+    text: string,
+    submit?: boolean,
+  ) => Promise<ActionResult>;
   readonly requestPairing: (baseUrl?: string) => Promise<void>;
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
@@ -769,6 +818,15 @@ function createInitialState(paired: boolean): ControlPlaneState {
     voiceConfigLoading: false,
     voiceHistory: [],
     voiceHistoryLoading: false,
+    mcpUpstreams: [],
+    mcpUpstreamsLoading: false,
+    resumeStatusBySession: {},
+    resumeLoadingBySession: {},
+    rexStatus: null,
+    rexSessions: [],
+    rexLoading: false,
+    rexLoaded: false,
+    rexError: null,
   };
 }
 
@@ -1024,6 +1082,9 @@ function applySnapshotToState(
       state.projectScriptsLoadingByProject,
       validProjectIds,
     ),
+    ...(snapshot.mcpUpstreams !== undefined ? { mcpUpstreams: snapshot.mcpUpstreams } : {}),
+    resumeStatusBySession: pruneRecordByIds(state.resumeStatusBySession, validIds),
+    resumeLoadingBySession: pruneRecordByIds(state.resumeLoadingBySession, validIds),
   };
 }
 
@@ -3343,6 +3404,7 @@ interface SessionPaneSliceHost {
   readonly loadCoordinator: ControlPlaneStore["loadCoordinator"];
   readonly loadSessionAttachments: ControlPlaneStore["loadSessionAttachments"];
   readonly loadSessionTurns: ControlPlaneStore["loadSessionTurns"];
+  readonly loadSessionResume: ControlPlaneStore["loadSessionResume"];
 }
 
 type SessionPaneMethods = Pick<
@@ -3410,6 +3472,7 @@ function createSessionPaneMethods(host: SessionPaneSliceHost): SessionPaneMethod
       syncActiveStreams(next);
       if (next.snapshot.connected && sessionId) {
         void host.loadSessionAttachments(sessionId);
+        void host.loadSessionResume(sessionId);
         const session = next.snapshot.sessions.find((s) => s.id === sessionId);
         if (session?.runnerMode === "structured") {
           void host.loadSessionTurns(sessionId);
@@ -3469,6 +3532,8 @@ function hydrateConnectedRefresh(
   discovery: DiscoveryStoreSlice,
   superpowers: SuperpowersStoreSlice["methods"],
   loadSessionTurns: ControlPlaneStore["loadSessionTurns"],
+  v2: ReturnType<typeof createV2StoreSlice>,
+  v043: ReturnType<typeof createV043StoreSlice>,
 ): void {
   if (!nextState.snapshot.connected) return;
   const activeIds = collectActiveStreamSessionIds(nextState);
@@ -3497,6 +3562,11 @@ function hydrateConnectedRefresh(
   }
   if (!nextState.coordinatorLoaded && transport.fetchCoordinator) {
     void superpowers.loadCoordinator({ silent: true });
+  }
+  if (transport.fetchAgentStatuses) void v2.refreshAgentStatuses();
+  if (transport.fetchPendingApprovals) void v2.refreshPendingApprovals();
+  if (transport.fetchSessionResume && nextState.selectedSessionId) {
+    void v043.loadSessionResume(nextState.selectedSessionId);
   }
 }
 
@@ -3635,13 +3705,17 @@ export function createControlPlaneStore(
     },
   });
 
-  const v2 = createV2StoreSlice({
+  const v2Host = {
     transport,
     getState: () => state,
     emit,
     getGeneration: () => generation,
     refresh: () => refresh(),
-    loadDiffAndCheckpoints: utility.loadDiffAndCheckpoints,
+  };
+  const v2 = createV2StoreSlice({ ...v2Host, loadDiffAndCheckpoints: utility.loadDiffAndCheckpoints });
+  const v043 = createV043StoreSlice({
+    ...v2Host,
+    selectSession: (sessionId) => sessionPaneMethods.selectSession(sessionId),
   });
 
   const streams = createStreamController(
@@ -3686,6 +3760,7 @@ export function createControlPlaneStore(
     loadCoordinator: superpowers.loadCoordinator,
     loadSessionAttachments: superpowers.loadSessionAttachments,
     loadSessionTurns: structured.loadSessionTurns,
+    loadSessionResume: v043.loadSessionResume,
   });
 
   async function executeRefresh(): Promise<void> {
@@ -3718,9 +3793,9 @@ export function createControlPlaneStore(
         discovery,
         superpowers,
         structured.loadSessionTurns,
+        v2,
+        v043,
       );
-      if (transport.fetchAgentStatuses) void v2.refreshAgentStatuses();
-      if (transport.fetchPendingApprovals) void v2.refreshPendingApprovals();
     }
   }
 
@@ -3752,6 +3827,7 @@ export function createControlPlaneStore(
     ...superpowers,
     ...structured,
     ...v2,
+    ...v043,
     ...sessionPaneMethods,
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0;
