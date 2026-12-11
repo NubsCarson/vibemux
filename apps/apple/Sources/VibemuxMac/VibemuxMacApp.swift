@@ -2,8 +2,20 @@ import AppKit
 import SwiftUI
 import VibemuxKit
 
+@MainActor
+final class VibemuxMacAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        VibemuxNotificationManager.shared.configureAndRequestAuthorizationIfNeeded()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        VibemuxNotificationManager.shared.configureAndRequestAuthorizationIfNeeded()
+    }
+}
+
 @main
 struct VibemuxMacApp: App {
+    @NSApplicationDelegateAdaptor(VibemuxMacAppDelegate.self) private var appDelegate
     @State private var store = VibemuxStore()
 
     private var needsAttentionBadge: Bool {

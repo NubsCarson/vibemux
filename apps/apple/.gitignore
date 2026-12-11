@@ -4,6 +4,10 @@ build/
 DerivedData/
 Frameworks/GhosttyKit.xcframework
 Frameworks/GhosttyKit.xcframework/
+Config/Signing.xcconfig
+Config/Signing.local.xcconfig
+Signing.xcconfig
+*.local.xcconfig
 .DS_Store
 *.xcuserdata
 xcuserdata/

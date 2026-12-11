@@ -1551,22 +1551,81 @@ public final class VibemuxStore {
             VibemuxNotificationManager.shared.notifyPendingApprovalIfNeeded(task: task)
         }
 
+        let permissionApprovalSessionIds = Set(
+            agentPendingApprovals
+                .filter { $0.kind == .permission }
+                .map(\.sessionId)
+        )
         for sess in snapshot.sessions where !sess.archived {
             let osc = effectiveOscState(for: sess)
             let st = effectiveStatus(for: sess)
             if osc == .blocked || st == .blocked {
-                let projName = snapshot.projects.first(where: { $0.id == sess.projectId })?.name ?? sess.projectId
-                VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
-                    sessionId: sess.id,
-                    sessionTitle: projName,
-                    oscMessage: effectiveOscMessage(for: sess)
-                )
+                if !permissionApprovalSessionIds.contains(sess.id) {
+                    let projName = snapshot.projects.first(where: { $0.id == sess.projectId })?.name ?? sess.projectId
+                    VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                        sessionId: sess.id,
+                        sessionTitle: projName,
+                        oscMessage: effectiveOscMessage(for: sess)
+                    )
+                }
             } else {
                 VibemuxNotificationManager.shared.clearBlockedState(for: sess.id)
             }
         }
 
         syncLiveActivityIfNeeded()
+    }
+
+    /// Number of active (non-archived) sessions whose prompt cache is currently `cooling` or `cold`.
+    public var coolingCacheSessionCount: Int {
+        coolingCacheSessionCount(nowMs: Date().timeIntervalSince1970 * 1000)
+    }
+
+    public func coolingCacheSessionCount(nowMs: Double) -> Int {
+        sessions.filter { sess in
+            guard !sess.archived, let cache = sess.promptCache else { return false }
+            let state: PromptCacheState = cache.expiresAt != nil ? cache.liveState(nowMs: nowMs) : cache.state
+            return state == .cooling || state == .cold
+        }.count
+    }
+
+    /// Number of blocked child (sub-agent) sessions across all active workspaces (deduplicated across childAlerts,
+    /// child session statuses, pending approvals, and parent `blockedChildCount` counters).
+    public var blockedChildSessionCount: Int {
+        let activeSessions = sessions.filter { !$0.archived }
+        var blockedChildIds = Set<String>()
+
+        for sess in activeSessions {
+            if let alerts = sess.childAlerts {
+                for alert in alerts {
+                    blockedChildIds.insert(alert.childSessionId)
+                }
+            }
+            if !sess.isRoot {
+                let isBlocked = effectiveStatus(for: sess) == .blocked
+                    || effectiveOscState(for: sess) == .blocked
+                    || agentStatus(for: sess.id)?.state.needsAttention == true
+                    || !agentPendingApprovals(for: sess.id).isEmpty
+                if isBlocked {
+                    blockedChildIds.insert(sess.id)
+                }
+            }
+        }
+
+        var extraUnlisted = 0
+        for sess in activeSessions {
+            guard let reported = sess.blockedChildCount, reported > 0 else { continue }
+            let listedAlerts = (sess.childAlerts ?? []).count
+            let directBlockedChildren = activeSessions.filter {
+                $0.parentId == sess.id && blockedChildIds.contains($0.id)
+            }.count
+            let covered = max(listedAlerts, directBlockedChildren)
+            if reported > covered {
+                extraUnlisted += reported - covered
+            }
+        }
+
+        return blockedChildIds.count + extraUnlisted
     }
 
     private func syncLiveActivityIfNeeded() {
@@ -1581,7 +1640,9 @@ public final class VibemuxStore {
             oscState: oscState,
             oscMessage: oscMsg,
             pendingApprovals: totalAttentionApprovalsCount,
-            blockedCount: blockedAgentCount
+            blockedCount: blockedAgentCount,
+            coolingCacheCount: coolingCacheSessionCount,
+            blockedChildCount: blockedChildSessionCount
         )
         #endif
     }
@@ -2659,23 +2720,29 @@ public final class VibemuxStore {
         }
     }
 
-    public func approveBridgeTask(_ taskId: String) async {
+    @discardableResult
+    public func approveBridgeTask(_ taskId: String) async -> Bool {
         do {
             _ = try await client.approveBridgeTask(taskId: taskId)
             showBanner(.success, "Approved task")
             await refreshSnapshot()
+            return true
         } catch {
             showBanner(.error, error.localizedDescription)
+            return false
         }
     }
 
-    public func rejectBridgeTask(_ taskId: String) async {
+    @discardableResult
+    public func rejectBridgeTask(_ taskId: String) async -> Bool {
         do {
             _ = try await client.rejectBridgeTask(taskId: taskId)
             showBanner(.info, "Rejected task")
             await refreshSnapshot()
+            return true
         } catch {
             showBanner(.error, error.localizedDescription)
+            return false
         }
     }
 
@@ -4149,11 +4216,21 @@ public final class VibemuxStore {
             liveOscMessages[resolvedSid] = payload.prompt
             ensureApprovalItemPresent(payload: payload, sessionId: resolvedSid)
             let projName = session(for: resolvedSid).map { displayTitle(for: $0) } ?? resolvedSid
-            VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
-                sessionId: resolvedSid,
-                sessionTitle: projName,
-                oscMessage: payload.prompt
-            )
+            if payload.kind == .userInput {
+                VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                    sessionId: resolvedSid,
+                    sessionTitle: projName,
+                    oscMessage: payload.prompt
+                )
+            } else {
+                VibemuxNotificationManager.shared.notifyStructuredApprovalIfNeeded(
+                    sessionId: resolvedSid,
+                    sessionTitle: projName,
+                    requestId: payload.requestId,
+                    prompt: payload.prompt,
+                    command: payload.reason
+                )
+            }
 
         case .approvalResolved(let payload):
             let resolvedSid = payload.sessionId.isEmpty ? fallbackSessionId : payload.sessionId
@@ -4178,6 +4255,10 @@ public final class VibemuxStore {
                 )
                 itemsBySessionId[resolvedSid] = list
             }
+            VibemuxNotificationManager.shared.clearStructuredApproval(
+                sessionId: resolvedSid,
+                requestId: payload.requestId
+            )
             VibemuxNotificationManager.shared.clearBlockedState(for: resolvedSid)
 
         case .usageUpdated(let sid, let turnId, let usage, _):
@@ -4776,6 +4857,24 @@ public final class VibemuxStore {
             } else {
                 self.agentPendingApprovals = res.approvals
             }
+            VibemuxNotificationManager.shared.pruneResolvedAgentApprovals(
+                activeApprovalIds: Set(self.agentPendingApprovals.map(\.id))
+            )
+            for approval in self.agentPendingApprovals {
+                let title = session(for: approval.sessionId).map { displayTitle(for: $0) } ?? approval.sessionId
+                if approval.kind == .permission {
+                    VibemuxNotificationManager.shared.notifyPendingAgentApprovalIfNeeded(
+                        approval: approval,
+                        sessionTitle: title
+                    )
+                } else {
+                    VibemuxNotificationManager.shared.notifySessionBlockedIfNeeded(
+                        sessionId: approval.sessionId,
+                        sessionTitle: title,
+                        oscMessage: approval.message.isEmpty ? approval.title : approval.message
+                    )
+                }
+            }
             syncLiveActivityIfNeeded()
         } catch {
             // Silent when daemon is older or offline
@@ -4854,6 +4953,26 @@ public final class VibemuxStore {
             showBanner(.error, error.localizedDescription)
             return false
         }
+    }
+
+    @discardableResult
+    public func sendNotificationQuickReply(
+        sessionId: String,
+        text: String
+    ) async -> VibemuxNotificationActionResult.QuickReplyEndpoint? {
+        guard let sanitized = VibemuxNotificationPayload.sanitizeQuickReplyText(text) else {
+            return nil
+        }
+        guard let endpoint = await VibemuxNotificationManager.sendQuickReply(
+            via: client,
+            sessionId: sessionId,
+            text: sanitized
+        ) else {
+            showBanner(.error, "Failed to send quick reply to \(sessionId)")
+            return nil
+        }
+        await fetchAgentStatuses()
+        return endpoint
     }
 
     public func fetchDiffFiles(projectId: String) async {

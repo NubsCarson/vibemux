@@ -1,6 +1,6 @@
 // Vibemux Unified Apple Signing Template (macOS + iOS)
 //
-// Copy this file locally (e.g. to `Signing.local.xcconfig`, NEVER commit personal IDs!)
+// Copy this file to `Config/Signing.xcconfig` (gitignored — NEVER commit personal IDs!)
 // or pass these variables via environment to `apps/apple/scripts/build-app.sh`,
 // `apps/apple/scripts/generate-xcodeproj.rb`, and `xcodebuild`:
 //

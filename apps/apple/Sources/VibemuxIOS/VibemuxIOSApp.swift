@@ -1,10 +1,31 @@
 // Native iOS 26 Liquid Glass Companion App entry point.
 #if os(iOS)
 import SwiftUI
+import UIKit
 import VibemuxKit
+
+@MainActor
+public final class VibemuxIOSAppDelegate: NSObject, UIApplicationDelegate {
+    public func application(
+        _ application: UIApplication,
+        willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        VibemuxNotificationManager.shared.configureAndRequestAuthorizationIfNeeded()
+        return true
+    }
+
+    public func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        VibemuxNotificationManager.shared.configureAndRequestAuthorizationIfNeeded()
+        return true
+    }
+}
 
 @main
 public struct VibemuxIOSApp: App {
+    @UIApplicationDelegateAdaptor(VibemuxIOSAppDelegate.self) private var appDelegate
     @State private var store = VibemuxStore()
 
     public init() {}
