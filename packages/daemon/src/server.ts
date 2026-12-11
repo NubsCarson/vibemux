@@ -117,6 +117,7 @@ const SESSION_RESUME_PATH_RE = /^\/api\/sessions\/([^/]+)\/resume$/;
 const SESSION_RESUME_EXECUTE_PATH_RE = /^\/api\/sessions\/([^/]+)\/resume\/execute$/;
 const REX_SESSION_DETAIL_PATH_RE = /^\/api\/rex\/sessions\/([^/]+)$/;
 const REX_BLOCK_ACTION_PATH_RE = /^\/api\/rex\/blocks\/([^/]+)\/(capture|send)$/;
+const HERDR_PANE_ACTION_PATH_RE = /^\/api\/herdr\/panes\/([^/]+)\/(capture|send)$/;
 const PROJECT_DIFF_FILES_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/files$/;
 const PROJECT_DIFF_FILE_ACTION_PATH_RE = /^\/api\/projects\/([^/]+)\/diff\/file-action$/;
 const SESSION_PLAN_IMPLEMENT_PATH_RE = /^\/api\/sessions\/([^/]+)\/plan\/([^/]+)\/implement$/;
@@ -791,6 +792,7 @@ async function routeVoiceRequest(
     path !== "/api/voice/voices" &&
     path !== "/api/voice/speak" &&
     path !== "/api/voice/transcribe" &&
+    path !== "/api/voice/processing" &&
     path !== "/api/voice/config" &&
     path !== "/api/voice/history"
   ) {
@@ -809,7 +811,37 @@ async function routeVoiceRequest(
 
   if (method === "GET" && path === "/api/voice/health") {
     const blueboxUrl = resolveTarget();
-    sendJson(res, 200, await probeBlueboxVoice(blueboxUrl));
+    const [blueboxHealth, hex] = await Promise.all([
+      probeBlueboxVoice(blueboxUrl),
+      daemon.getHexAvailability(),
+    ]);
+    sendJson(res, 200, { ...blueboxHealth, hex });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/voice/processing") {
+    const body = await readJsonBody(req);
+    const text = typeof body.text === "string" ? body.text : "";
+    if (text.trim().length === 0) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_VOICE_TEXT",
+        message: "POST /api/voice/processing requires non-empty text",
+      });
+    }
+    const mode = asOptionalString(body, "mode");
+    const appOrProject = asOptionalString(body, "appOrProject", "app", "project");
+    const recordHistory = asOptionalBoolean(body, "recordHistory");
+    sendJson(
+      res,
+      200,
+      await daemon.processVoiceText({
+        text,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(appOrProject !== undefined ? { appOrProject } : {}),
+        ...(recordHistory !== undefined ? { recordHistory } : {}),
+      }),
+    );
     return true;
   }
 
@@ -917,7 +949,7 @@ async function routeVoiceRequest(
         contentType: mimeType,
       });
       const entry = daemon.voiceState.processAndRecordTranscript({
-        rawText: hexRes.transcript,
+        rawText: hexRes.processed ?? hexRes.transcript,
         engine: "hex-local",
         appOrProject,
         durationMs: hexRes.durationMs,
@@ -926,6 +958,7 @@ async function routeVoiceRequest(
         ok: true,
         text: entry.text,
         rawText: entry.rawText,
+        ...(hexRes.processed !== undefined ? { processed: hexRes.processed } : {}),
         engine: "hex-local",
         durationMs: entry.durationMs,
         isFinal: true,
@@ -2054,6 +2087,42 @@ async function routeResumeAndRexRequest(
       const text = typeof body.text === "string" ? body.text : "";
       const submit = asOptionalBoolean(body, "submit") ?? true;
       sendJson(res, 200, await daemon.sendToRexBlock(blockId, text, submit));
+      return true;
+    }
+  }
+
+  if (method === "GET" && path === "/api/herdr/status") {
+    sendJson(res, 200, await daemon.getHerdrStatus());
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/herdr/sessions") {
+    sendJson(res, 200, await daemon.listHerdrSessions());
+    return true;
+  }
+
+  const herdrPaneMatch = HERDR_PANE_ACTION_PATH_RE.exec(path);
+  if (method === "POST" && herdrPaneMatch) {
+    const paneId = safeDecodeParam(herdrPaneMatch[1] ?? "");
+    const action = herdrPaneMatch[2] ?? "";
+    const body = await readJsonBody(req);
+    if (action === "capture") {
+      const lines = asOptionalNumber(body, "lines");
+      sendJson(res, 200, await daemon.captureHerdrPane(paneId, lines));
+      return true;
+    }
+    if (action === "send") {
+      const text = typeof body.text === "string" ? body.text : "";
+      const submit = asOptionalBoolean(body, "submit");
+      const force = asOptionalBoolean(body, "force");
+      sendJson(
+        res,
+        200,
+        await daemon.sendToHerdrPane(paneId, text, {
+          ...(submit !== undefined ? { submit } : {}),
+          ...(force !== undefined ? { force } : {}),
+        }),
+      );
       return true;
     }
   }

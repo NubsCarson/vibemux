@@ -153,6 +153,15 @@ import {
 } from "./osc7577.ts"
 import { Osc7577TokenVault } from "./resume.egress.ts"
 import {
+  HerdrBridge,
+  type HerdrBridgeStatus,
+  type HerdrCapturePaneResult,
+  type HerdrCommandRunner,
+  type HerdrListSessionsResult,
+  type HerdrSendPaneOptions,
+  type HerdrSendPaneResult,
+} from "./herdrBridge.ts"
+import {
   RexBridge,
   type RexBridgeStatus,
   type RexCaptureBlockResult,
@@ -166,7 +175,16 @@ import {
   type AgentStatusState,
   type SessionStatusSnapshot,
 } from "./statusEngine.ts"
-import { HexEmbeddedAdapter, VoiceStateManager } from "./voice.ts"
+import {
+  HexEmbeddedAdapter,
+  VoiceStateManager,
+  applyVoiceTextPipeline,
+  probeHexLocalService,
+  processTextWithHexLocalHttp,
+  type HexAvailabilityStatus,
+  type HexCommandRunner,
+  type HexProbeOptions,
+} from "./voice.ts"
 import { AgentWaitQueue, type WaitResult, type WaitSpec } from "./waitQueue.ts"
 import {
   InvalidDockerImageError,
@@ -421,6 +439,15 @@ export interface VibemuxDaemonOptions {
   readonly rexBinary?: string | null
   readonly rexRunner?: RexCommandRunner
   readonly rexTimeoutMs?: number
+  readonly herdrBinary?: string | null
+  readonly herdrRunner?: HerdrCommandRunner
+  readonly herdrTimeoutMs?: number
+  readonly hexBinary?: string | null
+  readonly hexRunner?: HexCommandRunner
+  readonly hexLocalApiUrl?: string | null
+  readonly hexLocalApiToken?: string
+  readonly hexLocalApiFile?: string | null
+  readonly hexFetchImpl?: typeof globalThis.fetch
   readonly osc7577NowSeconds?: () => number
   readonly resumeElevatedOverride?: boolean
   readonly keepAwakeEnabled?: boolean
@@ -1313,8 +1340,10 @@ export class VibemuxDaemon {
   readonly osc7577Tracker: Osc7577SessionTracker
   private readonly osc7577Vault = new Osc7577TokenVault()
   readonly rexBridge: RexBridge
+  readonly herdrBridge: HerdrBridge
   readonly voiceState: VoiceStateManager
   readonly hexAdapter: HexEmbeddedAdapter
+  private readonly hexProbeOptions: HexProbeOptions
   readonly waitQueue: AgentWaitQueue
   private readonly resumeElevatedOverride: boolean | undefined
   private port: number
@@ -1484,8 +1513,25 @@ export class VibemuxDaemon {
       ...(options.rexRunner !== undefined ? { runner: options.rexRunner } : {}),
       ...(options.rexTimeoutMs !== undefined ? { timeoutMs: options.rexTimeoutMs } : {}),
     })
+    this.herdrBridge = new HerdrBridge({
+      ...(options.herdrBinary !== undefined ? { binaryPath: options.herdrBinary } : {}),
+      ...(options.herdrRunner !== undefined ? { runner: options.herdrRunner } : {}),
+      ...(options.herdrTimeoutMs !== undefined ? { timeoutMs: options.herdrTimeoutMs } : {}),
+    })
     this.voiceState = new VoiceStateManager({ dataDir: this.store.dataDir })
-    this.hexAdapter = new HexEmbeddedAdapter()
+    this.hexAdapter = new HexEmbeddedAdapter({
+      ...(options.hexBinary !== undefined ? { binaryPath: options.hexBinary } : {}),
+      ...(options.hexFetchImpl !== undefined ? { fetchImpl: options.hexFetchImpl } : {}),
+    })
+    this.hexProbeOptions = {
+      ...(options.hexBinary !== undefined ? { binaryPath: options.hexBinary } : {}),
+      ...(options.hexRunner !== undefined ? { runner: options.hexRunner } : {}),
+      ...(options.hexLocalApiUrl !== undefined ? { localApiUrl: options.hexLocalApiUrl } : {}),
+      ...(options.hexLocalApiToken !== undefined ? { localApiToken: options.hexLocalApiToken } : {}),
+      ...(options.hexLocalApiFile !== undefined ? { localApiFile: options.hexLocalApiFile } : {}),
+      ...(options.hexFetchImpl !== undefined ? { fetchImpl: options.hexFetchImpl } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    }
     this.mcpAuthProxy = new McpAuthProxyRegistry(this.store.dataDir)
     this.promptCache = new PromptCacheTracker({
       ...(options.promptCacheTtlMs !== undefined ? { defaultTtlMs: options.promptCacheTtlMs } : {}),
@@ -9933,6 +9979,88 @@ export class VibemuxDaemon {
       throw new DaemonError({ status: 400, code: "INVALID_REX_BLOCK_ID", message: result.error })
     }
     return result
+  }
+
+  async getHerdrStatus(): Promise<HerdrBridgeStatus & { readonly ok: true }> {
+    const status = await this.herdrBridge.getStatus()
+    return { ok: true, ...status }
+  }
+
+  async listHerdrSessions(): Promise<HerdrListSessionsResult & { readonly ok: true }> {
+    const listed = await this.herdrBridge.listSessions()
+    return { ok: true, ...listed }
+  }
+
+  async captureHerdrPane(paneId: string, lines?: number): Promise<HerdrCapturePaneResult> {
+    const result = await this.herdrBridge.capturePane(paneId, lines)
+    if (result.error === "Invalid Herdr pane identifier") {
+      throw new DaemonError({ status: 400, code: "INVALID_HERDR_PANE_ID", message: result.error })
+    }
+    return result
+  }
+
+  async sendToHerdrPane(paneId: string, text: string, options?: HerdrSendPaneOptions): Promise<HerdrSendPaneResult> {
+    const result = await this.herdrBridge.sendToPane(paneId, text, options)
+    if (result.error === "Invalid Herdr pane identifier") {
+      throw new DaemonError({ status: 400, code: "INVALID_HERDR_PANE_ID", message: result.error })
+    }
+    if (result.error === "Text to send must not be empty" || result.error === "hc send always submits Enter; submit=false is unsupported") {
+      throw new DaemonError({ status: 400, code: "INVALID_HERDR_SEND", message: result.error })
+    }
+    return result
+  }
+
+  async getHexAvailability(): Promise<HexAvailabilityStatus> {
+    return probeHexLocalService(this.hexProbeOptions)
+  }
+
+  async processVoiceText(input: {
+    readonly text: string
+    readonly mode?: string
+    readonly appOrProject?: string
+    readonly recordHistory?: boolean
+  }): Promise<{
+    readonly ok: true
+    readonly text: string
+    readonly rawText: string
+    readonly engine: "hex-local-http" | "local-fallback"
+    readonly usedHex: boolean
+    readonly fallback: boolean
+    readonly statusCode?: number
+    readonly reason?: string
+  }> {
+    const appOrProject = (input.appOrProject ?? "").trim().slice(0, 128)
+    const hexAttempt = await processTextWithHexLocalHttp(
+      {
+        text: input.text,
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(appOrProject.length > 0 ? { appOrProject } : {}),
+      },
+      this.hexProbeOptions,
+    )
+    const cfg = this.voiceState.getConfig()
+    const finalText = hexAttempt.usedHex
+      ? hexAttempt.text
+      : applyVoiceTextPipeline(hexAttempt.rawText, cfg.vocabulary, cfg.cleanupRules, appOrProject)
+    const engine: "hex-local-http" | "local-fallback" = hexAttempt.usedHex ? "hex-local-http" : "local-fallback"
+    if (input.recordHistory === true && finalText.length > 0) {
+      this.voiceState.processAndRecordTranscript({
+        rawText: finalText,
+        engine,
+        appOrProject,
+        durationMs: 0,
+      })
+    }
+    return {
+      ok: true,
+      text: finalText,
+      rawText: hexAttempt.rawText,
+      engine,
+      usedHex: hexAttempt.usedHex,
+      fallback: hexAttempt.fallback,
+      ...(hexAttempt.statusCode !== undefined ? { statusCode: hexAttempt.statusCode } : {}),
+      ...(hexAttempt.reason !== undefined ? { reason: hexAttempt.reason } : {}),
+    }
   }
 
   private getLocalDaemonBaseUrl(): string {

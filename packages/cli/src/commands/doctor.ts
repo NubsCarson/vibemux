@@ -1,8 +1,15 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { VIBEMUX_VERSION } from "@vibemux/core";
-import { findExecutable } from "@vibemux/daemon";
+import {
+  findExecutable,
+  probeHexLocalService,
+  resolveHerdrBinary,
+  resolveRexBinary,
+  type HexAvailabilityStatus,
+} from "@vibemux/daemon";
 import {
   assertContainedPath,
   buildAuthHeaders,
@@ -22,6 +29,10 @@ const REQUIRED_NODE_MAJOR = 26;
 const DEFAULT_BLUEBOX_HEALTH_URL = "http://127.0.0.1:4290/health";
 const DAEMON_HEALTH_TIMEOUT_MS = 2_000;
 const BLUEBOX_HEALTH_TIMEOUT_MS = 1_500;
+const NM_SYMBOL_TIMEOUT_MS = 5_000;
+const NM_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CAFFEINATE_PATH = "/usr/bin/caffeinate";
+const GHOSTTY_INIT_SYMBOL_RE = /\b_ghostty_init\b/;
 const EXPECTED_CLIS = ["claude", "codex", "agy", "opencode", "git", "python3"] as const;
 const REQUIRED_CLIS = new Set<string>(["git", "python3"]);
 
@@ -90,7 +101,31 @@ interface EcosystemDiagnostic {
     readonly path: string;
     readonly present: boolean;
     readonly dbPresent: boolean;
+    readonly dbSizeBytes: number | null;
+    readonly healthy: boolean;
+    readonly cliAvailable: boolean;
+    readonly cliPath: string | null;
   };
+}
+
+interface BridgesDiagnostic {
+  readonly rex: {
+    readonly available: boolean;
+    readonly binaryPath: string | null;
+  };
+  readonly herdr: {
+    readonly available: boolean;
+    readonly binaryPath: string | null;
+  };
+  readonly hex: HexAvailabilityStatus;
+}
+
+interface KeepAwakeDiagnostic {
+  readonly applicable: boolean;
+  readonly supported: boolean;
+  readonly caffeinatePath: string | null;
+  readonly daemonEnabled?: boolean;
+  readonly daemonActive?: boolean;
 }
 
 interface SkillDiagnostic {
@@ -104,6 +139,9 @@ interface MacosAppDiagnostic {
   readonly applicable: boolean;
   readonly installed: boolean;
   readonly path: string | null;
+  readonly binaryPath: string | null;
+  readonly ghosttyKitLinked: boolean;
+  readonly ghosttySymbol: string | null;
 }
 
 interface DoctorReport {
@@ -123,6 +161,8 @@ interface DoctorReport {
   readonly adminToken: AdminTokenDiagnostic;
   readonly clis: readonly CliDiagnostic[];
   readonly ecosystem: EcosystemDiagnostic;
+  readonly bridges: BridgesDiagnostic;
+  readonly keepAwake: KeepAwakeDiagnostic;
   readonly skills: readonly SkillDiagnostic[];
   readonly macosApp: MacosAppDiagnostic;
   readonly checks: readonly DoctorCheck[];
@@ -457,9 +497,30 @@ function inspectClis(): { readonly diagnostic: readonly CliDiagnostic[]; readonl
   };
 }
 
+function isExecutablePath(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveNubstackCli(homeDir: string, customHome: boolean): string | null {
+  const localBin = path.join(homeDir, ".local", "bin", "nubstack");
+  if (isExecutablePath(localBin)) {
+    return localBin;
+  }
+  if (customHome) {
+    return null;
+  }
+  return findExecutable("nubstack") ?? null;
+}
+
 async function inspectEcosystem(
   homeDir: string,
   blueboxUrl: string,
+  customHome: boolean,
 ): Promise<{ readonly diagnostic: EcosystemDiagnostic; readonly check: DoctorCheck }> {
   let blueboxReachable: boolean;
   let blueboxStatus: number | undefined;
@@ -480,19 +541,28 @@ async function inspectEcosystem(
   const nubstackPath = path.join(homeDir, ".nubstack");
   let nubstackPresent: boolean;
   let nubstackDbPresent = false;
+  let nubstackDbSizeBytes: number | null = null;
   try {
     const stat = lstatIfPresent(nubstackPath);
-    nubstackPresent = Boolean(stat?.isDirectory());
+    nubstackPresent = Boolean(stat && !stat.isSymbolicLink() && stat.isDirectory());
   } catch {
     nubstackPresent = false;
   }
   if (nubstackPresent) {
     try {
-      nubstackDbPresent = Boolean(lstatIfPresent(path.join(nubstackPath, "nubstack.db"))?.isFile());
+      const dbStat = lstatIfPresent(path.join(nubstackPath, "nubstack.db"));
+      if (dbStat && !dbStat.isSymbolicLink() && dbStat.isFile()) {
+        nubstackDbPresent = true;
+        nubstackDbSizeBytes = dbStat.size;
+      }
     } catch {
       nubstackDbPresent = false;
+      nubstackDbSizeBytes = null;
     }
   }
+  const nubstackCliPath = resolveNubstackCli(homeDir, customHome);
+  const nubstackCliAvailable = nubstackCliPath !== null;
+  const nubstackHealthy = nubstackPresent && nubstackDbPresent && (nubstackDbSizeBytes ?? 0) > 0;
 
   const diagnostic: EcosystemDiagnostic = {
     bluebox: {
@@ -504,30 +574,166 @@ async function inspectEcosystem(
       path: nubstackPath,
       present: nubstackPresent,
       dbPresent: nubstackDbPresent,
+      dbSizeBytes: nubstackDbSizeBytes,
+      healthy: nubstackHealthy,
+      cliAvailable: nubstackCliAvailable,
+      cliPath: nubstackCliPath,
     },
   };
 
   const blueboxLabel = blueboxReachable ? "bluebox reachable" : "bluebox offline";
-  const nubstackLabel = nubstackPresent
-    ? nubstackDbPresent
-      ? "nubstack vault ready"
-      : "nubstack dir present"
-    : "nubstack vault absent";
+  const nubstackVaultLabel = nubstackHealthy
+    ? "vault healthy"
+    : nubstackPresent
+      ? "vault incomplete"
+      : "vault absent";
+  const nubstackCliLabel = nubstackCliAvailable ? "cli ready" : "cli absent";
+  const nubstackLabel = `nubstack ${nubstackVaultLabel} (${nubstackCliLabel})`;
   const missingHints: string[] = [];
   if (!blueboxReachable) {
     missingHints.push(`Start Bluebox (${blueboxUrl}) if voice/phone integration is desired.`);
   }
-  if (!nubstackPresent) {
+  if (!nubstackHealthy) {
     missingHints.push(`Initialize Nubstack vault (${nubstackPath}) if memory/vault sync is desired.`);
+  }
+  if (!nubstackCliAvailable) {
+    missingHints.push("Install nubstack CLI on PATH (e.g. ~/.local/bin/nubstack) for vault CLI & MCP integration.");
   }
   return {
     diagnostic,
     check: {
       id: "ecosystem",
       label: "Ecosystem",
-      status: blueboxReachable && nubstackPresent ? "ok" : "warn",
+      status: blueboxReachable && nubstackHealthy && nubstackCliAvailable ? "ok" : "warn",
       summary: `${blueboxLabel}; ${nubstackLabel}`,
       ...(missingHints.length > 0 ? { remediation: missingHints.join(" ") } : {}),
+    },
+  };
+}
+
+async function inspectBridges(homeDir: string): Promise<{ readonly diagnostic: BridgesDiagnostic; readonly check: DoctorCheck }> {
+  const rexPath = resolveRexBinary();
+  const herdrPath = resolveHerdrBinary();
+  const hex = await probeHexLocalService({ homeDir });
+
+  const diagnostic: BridgesDiagnostic = {
+    rex: { available: rexPath !== null, binaryPath: rexPath },
+    herdr: { available: herdrPath !== null, binaryPath: herdrPath },
+    hex,
+  };
+
+  const rexText = rexPath !== null ? "rex=ready" : "rex=absent";
+  const herdrText = herdrPath !== null ? "herdr(hc)=ready" : "herdr(hc)=absent";
+  const hexText = hex.binaryAvailable
+    ? `hex=${hex.version ? `v${hex.version}` : "ready"}(mcp=${hex.mcpAvailable ? "yes" : "no"},http=${hex.localApiAvailable ? (hex.processingAvailable ? "processing" : "online") : "offline"})`
+    : "hex=absent";
+
+  return {
+    diagnostic,
+    check: {
+      id: "bridges",
+      label: "Optional Bridges",
+      status: "ok",
+      summary: `${rexText}; ${herdrText}; ${hexText}`,
+    },
+  };
+}
+
+async function inspectKeepAwake(options: {
+  readonly baseUrl: string;
+  readonly dataDir: string;
+  readonly token?: string;
+  readonly daemonReachable: boolean;
+  readonly daemonAuthenticated: boolean;
+}): Promise<{ readonly diagnostic: KeepAwakeDiagnostic; readonly check: DoctorCheck }> {
+  if (process.platform !== "darwin") {
+    return {
+      diagnostic: {
+        applicable: false,
+        supported: false,
+        caffeinatePath: null,
+      },
+      check: {
+        id: "keep_awake",
+        label: "Keep-Awake",
+        status: "ok",
+        summary: `not applicable on ${process.platform} (macOS caffeinate only)`,
+      },
+    };
+  }
+
+  const caffeinatePath = isExecutablePath(DEFAULT_CAFFEINATE_PATH)
+    ? DEFAULT_CAFFEINATE_PATH
+    : (findExecutable("caffeinate") ?? null);
+  const supported = caffeinatePath !== null;
+
+  let daemonEnabled: boolean | undefined;
+  let daemonActive: boolean | undefined;
+  if (options.daemonReachable && options.daemonAuthenticated) {
+    try {
+      const headers = buildAuthHeaders(options.token, { baseUrl: options.baseUrl, dataDir: options.dataDir });
+      const res = await fetch(`${options.baseUrl}/api/keep-awake`, {
+        method: "GET",
+        headers: { accept: "application/json", ...headers },
+        redirect: "error",
+        signal: AbortSignal.timeout(BLUEBOX_HEALTH_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const parsed: unknown = await res.json().catch(() => null);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          const inner =
+            typeof rec.keepAwake === "object" && rec.keepAwake !== null && !Array.isArray(rec.keepAwake)
+              ? (rec.keepAwake as Record<string, unknown>)
+              : rec;
+          if (typeof inner.enabled === "boolean") daemonEnabled = inner.enabled;
+          if (typeof inner.active === "boolean") daemonActive = inner.active;
+        }
+      } else {
+        await res.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      daemonEnabled = undefined;
+      daemonActive = undefined;
+    }
+  }
+
+  const diagnostic: KeepAwakeDiagnostic = {
+    applicable: true,
+    supported,
+    caffeinatePath,
+    ...(daemonEnabled !== undefined ? { daemonEnabled } : {}),
+    ...(daemonActive !== undefined ? { daemonActive } : {}),
+  };
+
+  if (!supported) {
+    return {
+      diagnostic,
+      check: {
+        id: "keep_awake",
+        label: "Keep-Awake",
+        status: "warn",
+        summary: "caffeinate not found at /usr/bin/caffeinate",
+        remediation: "Ensure macOS /usr/bin/caffeinate is available so active agent runs inhibit idle sleep.",
+      },
+    };
+  }
+
+  const daemonNote =
+    daemonActive === true
+      ? ", daemon=active"
+      : daemonEnabled === false
+        ? ", daemon=disabled"
+        : daemonEnabled === true
+          ? ", daemon=standby"
+          : "";
+  return {
+    diagnostic,
+    check: {
+      id: "keep_awake",
+      label: "Keep-Awake",
+      status: "ok",
+      summary: `caffeinate ready at ${caffeinatePath}${daemonNote}`,
     },
   };
 }
@@ -572,10 +778,45 @@ function inspectSkills(homeDir: string): { readonly diagnostic: readonly SkillDi
   };
 }
 
-function inspectMacosApp(homeDir: string, customHome: boolean): { readonly diagnostic: MacosAppDiagnostic; readonly check: DoctorCheck } {
+function probeGhosttyInitSymbol(binaryPath: string): Promise<boolean> {
+  if (!isExecutablePath(binaryPath)) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolvePromise) => {
+    execFile(
+      "nm",
+      ["-gU", binaryPath],
+      {
+        encoding: "utf8",
+        timeout: NM_SYMBOL_TIMEOUT_MS,
+        maxBuffer: NM_MAX_BUFFER_BYTES,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error) {
+          resolvePromise(false);
+          return;
+        }
+        resolvePromise(GHOSTTY_INIT_SYMBOL_RE.test(stdout ?? ""));
+      },
+    );
+  });
+}
+
+async function inspectMacosApp(
+  homeDir: string,
+  customHome: boolean,
+): Promise<{ readonly diagnostic: MacosAppDiagnostic; readonly check: DoctorCheck }> {
   if (process.platform !== "darwin") {
     return {
-      diagnostic: { applicable: false, installed: false, path: null },
+      diagnostic: {
+        applicable: false,
+        installed: false,
+        path: null,
+        binaryPath: null,
+        ghosttyKitLinked: false,
+        ghosttySymbol: null,
+      },
       check: {
         id: "macos_app",
         label: "macOS App",
@@ -591,13 +832,36 @@ function inspectMacosApp(homeDir: string, customHome: boolean): { readonly diagn
   for (const appPath of candidates) {
     try {
       if (fs.existsSync(path.join(appPath, "Contents", "Info.plist"))) {
+        const binaryCandidate = path.join(appPath, "Contents", "MacOS", "Vibemux");
+        const binaryExists = fs.existsSync(binaryCandidate);
+        const ghosttyKitLinked = binaryExists ? await probeGhosttyInitSymbol(binaryCandidate) : false;
+        const diagnostic: MacosAppDiagnostic = {
+          applicable: true,
+          installed: true,
+          path: appPath,
+          binaryPath: binaryExists ? binaryCandidate : null,
+          ghosttyKitLinked,
+          ghosttySymbol: ghosttyKitLinked ? "_ghostty_init" : null,
+        };
+        if (ghosttyKitLinked) {
+          return {
+            diagnostic,
+            check: {
+              id: "macos_app",
+              label: "macOS App",
+              status: "ok",
+              summary: `installed at ${appPath} (Metal GhosttyKit _ghostty_init verified)`,
+            },
+          };
+        }
         return {
-          diagnostic: { applicable: true, installed: true, path: appPath },
+          diagnostic,
           check: {
             id: "macos_app",
             label: "macOS App",
-            status: "ok",
-            summary: `installed at ${appPath}`,
+            status: "warn",
+            summary: `installed at ${appPath} (Metal GhosttyKit _ghostty_init symbol not detected)`,
+            remediation: "Rebuild GhosttyKit and native macOS app: ./apps/apple/scripts/build-ghosttykit.sh && ./apps/apple/scripts/build-app.sh release",
           },
         };
       }
@@ -606,7 +870,14 @@ function inspectMacosApp(homeDir: string, customHome: boolean): { readonly diagn
     }
   }
   return {
-    diagnostic: { applicable: true, installed: false, path: null },
+    diagnostic: {
+      applicable: true,
+      installed: false,
+      path: null,
+      binaryPath: null,
+      ghosttyKitLinked: false,
+      ghosttySymbol: null,
+    },
     check: {
       id: "macos_app",
       label: "macOS App",
@@ -649,7 +920,7 @@ function formatDoctorLines(report: DoctorReport): readonly string[] {
 
 export const doctorCommand = defineCommand({
   name: "doctor",
-  summary: "Diagnose Node runtime, daemon reachability, admin.token permissions, CLIs, ecosystem services, skills, and macOS app",
+  summary: "Diagnose Node runtime, daemon reachability, admin.token, CLIs, ecosystem (Bluebox/Nubstack), bridges (Rex/Herdr/Hex), keep-awake, skills, and macOS Metal GhosttyKit app",
   usage: "pnpm cli doctor [--url <daemonUrl>] [--data-dir ~/.vibemux] [--home <dir>] [--bluebox-url <url>] [--token <token>] [--json]",
   flags: {
     url: { kind: "string", description: "Explicit daemon base URL (default http://127.0.0.1:4390)" },
@@ -680,12 +951,20 @@ export const doctorCommand = defineCommand({
     const tokenResult = inspectAdminToken(dataDir);
     const cliResult = inspectClis();
     const skillResult = inspectSkills(homeDir);
-    const macosAppResult = inspectMacosApp(homeDir, customHome);
 
-    const [daemonResult, ecosystemResult] = await Promise.all([
+    const [daemonResult, ecosystemResult, bridgesResult, macosAppResult] = await Promise.all([
       inspectDaemon({ baseUrl: daemonUrl, dataDir, token: flags.token }),
-      inspectEcosystem(homeDir, checkedBluebox.url),
+      inspectEcosystem(homeDir, checkedBluebox.url, customHome),
+      inspectBridges(homeDir),
+      inspectMacosApp(homeDir, customHome),
     ]);
+    const keepAwakeResult = await inspectKeepAwake({
+      baseUrl: daemonUrl,
+      dataDir,
+      token: flags.token,
+      daemonReachable: daemonResult.diagnostic.reachable,
+      daemonAuthenticated: daemonResult.diagnostic.authenticated,
+    });
 
     const checks: readonly DoctorCheck[] = [
       nodeResult.check,
@@ -693,6 +972,8 @@ export const doctorCommand = defineCommand({
       tokenResult.check,
       cliResult.check,
       ecosystemResult.check,
+      bridgesResult.check,
+      keepAwakeResult.check,
       skillResult.check,
       macosAppResult.check,
     ];
@@ -721,6 +1002,8 @@ export const doctorCommand = defineCommand({
       adminToken: tokenResult.diagnostic,
       clis: cliResult.diagnostic,
       ecosystem: ecosystemResult.diagnostic,
+      bridges: bridgesResult.diagnostic,
+      keepAwake: keepAwakeResult.diagnostic,
       skills: skillResult.diagnostic,
       macosApp: macosAppResult.diagnostic,
       checks,

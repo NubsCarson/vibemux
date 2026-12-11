@@ -422,6 +422,8 @@ const SCOPED_DEVICE_GRANT_ALLOWLIST: readonly ScopedRouteRule[] = [
   { method: "GET", pattern: /^\/api\/rex\/status$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/rex\/sessions$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/rex\/sessions\/[^/]+$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/herdr\/status$/, requiredScopesAny: ["read"] },
+  { method: "GET", pattern: /^\/api\/herdr\/sessions$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/capture$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/, requiredScopesAny: ["read"] },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/turns$/, requiredScopesAny: ["read"] },

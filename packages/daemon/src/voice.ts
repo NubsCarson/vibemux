@@ -1,7 +1,7 @@
 // spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Duration, Effect, Fiber } from "effect";
@@ -61,6 +61,7 @@ export interface VoiceHealthResponse {
   readonly ttsModels: readonly string[];
   readonly sttModels: readonly string[];
   readonly voices: readonly VoiceOption[];
+  readonly hex?: HexAvailabilityStatus;
   readonly error?: string;
 }
 
@@ -1189,7 +1190,520 @@ export interface HexAdapterOptions {
 
 export interface HexTranscriptionOutput {
   readonly transcript: string;
+  readonly processed?: string;
   readonly durationMs: number;
+}
+
+export interface HexCommandResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+}
+
+export type HexCommandRunner = (
+  binary: string,
+  args: readonly string[],
+  options?: { readonly timeoutMs?: number },
+) => Promise<HexCommandResult>;
+
+export interface HexLocalApiDiscovery {
+  readonly url: string;
+  readonly token?: string;
+  readonly source: "explicit" | "env" | "file";
+  readonly filePath?: string;
+  readonly version?: string;
+  readonly pid?: number;
+}
+
+export interface HexAvailabilityStatus {
+  readonly binaryAvailable: boolean;
+  readonly binaryPath: string | null;
+  readonly version?: string;
+  readonly mcpAvailable: boolean;
+  readonly localApiAvailable: boolean;
+  readonly localApiUrl: string | null;
+  readonly processingAvailable: boolean;
+  readonly error?: string;
+}
+
+export interface HexProbeOptions {
+  readonly binaryPath?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly localApiUrl?: string | null;
+  readonly localApiToken?: string;
+  readonly localApiFile?: string | null;
+  readonly runner?: HexCommandRunner;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly timeoutMs?: number;
+}
+
+export interface HexProcessingInput {
+  readonly text: string;
+  readonly mode?: string;
+  readonly appOrProject?: string;
+}
+
+export interface HexProcessingResult {
+  readonly ok: boolean;
+  readonly usedHex: boolean;
+  readonly fallback: boolean;
+  readonly text: string;
+  readonly rawText: string;
+  readonly engine: "hex-local-http" | "fallback";
+  readonly statusCode?: number;
+  readonly reason?: string;
+}
+
+const HEX_CLI_PROBE_TIMEOUT_MS = 2_000;
+const HEX_LOCAL_HTTP_PROBE_TIMEOUT_MS = 1_500;
+const HEX_PROCESSING_TIMEOUT_MS = 10_000;
+const HEX_VERSION_RE = /(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)/;
+
+function defaultExecHex(
+  binary: string,
+  args: readonly string[],
+  options?: { readonly timeoutMs?: number },
+): Promise<HexCommandResult> {
+  const timeout = Math.max(250, Math.min(10_000, Math.floor(options?.timeoutMs ?? HEX_CLI_PROBE_TIMEOUT_MS)));
+  return new Promise<HexCommandResult>((resolvePromise) => {
+    execFile(
+      binary,
+      [...args],
+      {
+        encoding: "utf8",
+        timeout,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolvePromise({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode: 0 });
+          return;
+        }
+        const errWithCode = error as { readonly code?: unknown };
+        const exitCode = typeof errWithCode.code === "number" ? errWithCode.code : 1;
+        resolvePromise({ stdout: stdout ?? "", stderr: stderr || error.message, exitCode });
+      },
+    );
+  });
+}
+
+export function assertLoopbackHexLocalUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new DaemonError({
+      status: 403,
+      code: "HEX_LOOPBACK_ONLY",
+      message: "Hex local HTTP URL must not be empty",
+    });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new DaemonError({
+      status: 403,
+      code: "HEX_LOOPBACK_ONLY",
+      message: "Invalid Hex local HTTP URL",
+    });
+  }
+  if (parsed.protocol !== "http:") {
+    throw new DaemonError({
+      status: 403,
+      code: "HEX_LOOPBACK_ONLY",
+      message: `Refused Hex local API protocol "${parsed.protocol}"; only loopback http: is allowed`,
+    });
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0 || parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new DaemonError({
+      status: 403,
+      code: "HEX_LOOPBACK_ONLY",
+      message: "Hex local API URL must not embed credentials, queries, or fragments",
+    });
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_BLUEBOX_HOSTS.has(host)) {
+    throw new DaemonError({
+      status: 403,
+      code: "HEX_LOOPBACK_ONLY",
+      message: `Refused non-loopback Hex host "${host}"; only 127.0.0.1, localhost, and [::1] are allowed`,
+    });
+  }
+  return parsed.origin;
+}
+
+function defaultHexLocalApiCandidateFiles(
+  homeDir: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): readonly string[] {
+  if (platform === "darwin") {
+    return [join(homeDir, "Library", "Application Support", "hex", "local-api.json")];
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim() || join(homeDir, "AppData", "Roaming");
+    return [join(appData, "hex", "local-api.json")];
+  }
+  const xdgData = env.XDG_DATA_HOME?.trim() || join(homeDir, ".local", "share");
+  return [
+    join(xdgData, "hex", "local-api.json"),
+    join(homeDir, ".config", "hex", "local-api.json"),
+  ];
+}
+
+function readHexLocalApiFile(filePath: string): HexLocalApiDiscovery | null {
+  try {
+    const stat = lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0 || stat.size > 64 * 1024) {
+      return null;
+    }
+    const raw = readFileSync(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) return null;
+    const rawUrl =
+      typeof parsed.url === "string" && parsed.url.trim().length > 0
+        ? parsed.url.trim()
+        : typeof parsed.baseUrl === "string" && parsed.baseUrl.trim().length > 0
+          ? parsed.baseUrl.trim()
+          : typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+            ? `http://127.0.0.1:${String(parsed.port)}`
+            : "";
+    if (rawUrl.length === 0) return null;
+    const url = assertLoopbackHexLocalUrl(rawUrl);
+    const token = typeof parsed.token === "string" && parsed.token.trim().length > 0 ? parsed.token.trim() : undefined;
+    const version =
+      typeof parsed.version === "string" && parsed.version.trim().length > 0
+        ? parsed.version.trim()
+        : typeof parsed.apiVersion === "string" && parsed.apiVersion.trim().length > 0
+          ? parsed.apiVersion.trim()
+          : undefined;
+    const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : undefined;
+    return {
+      url,
+      ...(token !== undefined ? { token } : {}),
+      source: "file",
+      filePath,
+      ...(version !== undefined ? { version } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function discoverHexLocalApi(options: HexProbeOptions = {}): HexLocalApiDiscovery | null {
+  const env = options.env ?? process.env;
+  if (options.localApiUrl === null) {
+    return null;
+  }
+  if (typeof options.localApiUrl === "string" && options.localApiUrl.trim().length > 0) {
+    const url = assertLoopbackHexLocalUrl(options.localApiUrl);
+    const token = options.localApiToken?.trim() || env.VIBEMUX_HEX_LOCAL_API_TOKEN?.trim() || undefined;
+    return {
+      url,
+      ...(token !== undefined ? { token } : {}),
+      source: "explicit",
+    };
+  }
+  const envUrl = env.VIBEMUX_HEX_LOCAL_API_URL?.trim();
+  if (envUrl && envUrl.length > 0) {
+    const url = assertLoopbackHexLocalUrl(envUrl);
+    const token = options.localApiToken?.trim() || env.VIBEMUX_HEX_LOCAL_API_TOKEN?.trim() || undefined;
+    return {
+      url,
+      ...(token !== undefined ? { token } : {}),
+      source: "env",
+    };
+  }
+  if (options.localApiFile === null) {
+    return null;
+  }
+  const explicitFile = options.localApiFile?.trim() || env.VIBEMUX_HEX_LOCAL_API_FILE?.trim();
+  if (explicitFile) {
+    return readHexLocalApiFile(explicitFile);
+  }
+  const resolvedHome = options.homeDir ?? homedir();
+  const resolvedPlatform = options.platform ?? process.platform;
+  for (const candidate of defaultHexLocalApiCandidateFiles(resolvedHome, resolvedPlatform, env)) {
+    const discovered = readHexLocalApiFile(candidate);
+    if (discovered) return discovered;
+  }
+  return null;
+}
+
+export async function probeHexLocalService(options: HexProbeOptions = {}): Promise<HexAvailabilityStatus> {
+  const env = options.env ?? process.env;
+  const binaryPath = options.binaryPath !== undefined ? options.binaryPath : detectHexBinary(env);
+  const runner = options.runner ?? defaultExecHex;
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? HEX_LOCAL_HTTP_PROBE_TIMEOUT_MS;
+
+  let version: string | undefined;
+  let mcpAvailable = false;
+  if (binaryPath) {
+    const [verRes, mcpRes] = await Promise.all([
+      runner(binaryPath, ["--version"], { timeoutMs: HEX_CLI_PROBE_TIMEOUT_MS }),
+      runner(binaryPath, ["mcp", "--help"], { timeoutMs: HEX_CLI_PROBE_TIMEOUT_MS }),
+    ]);
+    if (verRes.exitCode === 0) {
+      const match = HEX_VERSION_RE.exec(verRes.stdout.trim());
+      version = match?.[1] ?? (verRes.stdout.trim().split(/\s+/)[0] || undefined);
+    }
+    mcpAvailable = mcpRes.exitCode === 0;
+  }
+
+  let discovered: HexLocalApiDiscovery | null;
+  try {
+    discovered = discoverHexLocalApi(options);
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      binaryAvailable: binaryPath !== null,
+      binaryPath,
+      ...(version !== undefined ? { version } : {}),
+      mcpAvailable,
+      localApiAvailable: false,
+      localApiUrl: null,
+      processingAvailable: false,
+      error: scrubSecrets(detail),
+    };
+  }
+
+  if (!discovered) {
+    return {
+      binaryAvailable: binaryPath !== null,
+      binaryPath,
+      ...(version !== undefined ? { version } : {}),
+      mcpAvailable,
+      localApiAvailable: false,
+      localApiUrl: null,
+      processingAvailable: false,
+    };
+  }
+
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (discovered.token) {
+    headers.authorization = `Bearer ${discovered.token}`;
+  }
+
+  try {
+    const res = await fetchFn(`${discovered.url}/health`, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      const detail = await readErrorSnippet(res);
+      return {
+        binaryAvailable: binaryPath !== null,
+        binaryPath,
+        ...(version !== undefined ? { version } : {}),
+        mcpAvailable,
+        localApiAvailable: false,
+        localApiUrl: discovered.url,
+        processingAvailable: false,
+        error: `Hex local HTTP health check failed (HTTP ${String(res.status)}: ${detail})`,
+      };
+    }
+    let body: unknown = null;
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+    const bodyObj = isPlainRecord(body) ? body : null;
+    const serverVersion =
+      (bodyObj && typeof bodyObj.version === "string" && bodyObj.version.trim().length > 0
+        ? bodyObj.version.trim()
+        : undefined) ??
+      discovered.version ??
+      version;
+    const processingFlag = bodyObj && typeof bodyObj.processing === "boolean" ? bodyObj.processing : true;
+    const processingEnabledFlag =
+      bodyObj && typeof bodyObj.processingEnabled === "boolean" ? bodyObj.processingEnabled : true;
+    return {
+      binaryAvailable: binaryPath !== null,
+      binaryPath,
+      ...(serverVersion !== undefined ? { version: serverVersion } : {}),
+      mcpAvailable,
+      localApiAvailable: true,
+      localApiUrl: discovered.url,
+      processingAvailable: processingFlag && processingEnabledFlag,
+    };
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      binaryAvailable: binaryPath !== null,
+      binaryPath,
+      ...(version !== undefined ? { version } : {}),
+      mcpAvailable,
+      localApiAvailable: false,
+      localApiUrl: discovered.url,
+      processingAvailable: false,
+      error: scrubSecrets(`Hex local HTTP API offline at ${discovered.url}: ${detail}`),
+    };
+  }
+}
+
+export async function processTextWithHexLocalHttp(
+  input: HexProcessingInput,
+  options: HexProbeOptions = {},
+): Promise<HexProcessingResult> {
+  const rawText = scrubSecrets(input.text).trim();
+  if (rawText.length === 0) {
+    return {
+      ok: true,
+      usedHex: false,
+      fallback: true,
+      text: "",
+      rawText: "",
+      engine: "fallback",
+      reason: "empty_text",
+    };
+  }
+
+  let discovered: HexLocalApiDiscovery | null;
+  try {
+    discovered = discoverHexLocalApi(options);
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      reason: scrubSecrets(detail),
+    };
+  }
+
+  if (!discovered) {
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      reason: "hex_local_api_not_configured",
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json",
+  };
+  if (discovered.token) {
+    headers.authorization = `Bearer ${discovered.token}`;
+  }
+  const mode = input.mode?.trim() || "global";
+  const bodyPayload: Record<string, unknown> = {
+    text: rawText,
+    mode,
+    ...(input.appOrProject && input.appOrProject.trim().length > 0 ? { app: input.appOrProject.trim() } : {}),
+  };
+
+  let res: Response;
+  try {
+    res = await fetchFn(`${discovered.url}/processing`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyPayload),
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? HEX_PROCESSING_TIMEOUT_MS),
+    });
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      reason: scrubSecrets(`Hex local HTTP /processing unreachable: ${detail}`),
+    };
+  }
+
+  if (!res.ok) {
+    const detail = await readErrorSnippet(res);
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      statusCode: res.status,
+      reason: `Hex /processing returned HTTP ${String(res.status)}: ${detail}`,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      statusCode: res.status,
+      reason: "Hex /processing returned malformed JSON",
+    };
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      statusCode: res.status,
+      reason: "Hex /processing returned non-object JSON",
+    };
+  }
+
+  const candidate =
+    typeof parsed.processed === "string"
+      ? parsed.processed
+      : typeof parsed.text === "string"
+        ? parsed.text
+        : typeof parsed.output === "string"
+          ? parsed.output
+          : null;
+
+  if (candidate === null) {
+    return {
+      ok: false,
+      usedHex: false,
+      fallback: true,
+      text: rawText,
+      rawText,
+      engine: "fallback",
+      statusCode: res.status,
+      reason: "Hex /processing response missing processed/text field",
+    };
+  }
+
+  return {
+    ok: true,
+    usedHex: true,
+    fallback: false,
+    text: scrubSecrets(candidate).trim(),
+    rawText,
+    engine: "hex-local-http",
+    statusCode: res.status,
+  };
 }
 
 const HEX_MAX_HANDSHAKE_BYTES = 16 * 1024;
@@ -1435,6 +1949,7 @@ export class HexEmbeddedAdapter {
     readonly model?: string;
     readonly language?: string;
     readonly contentType?: string;
+    readonly process?: "global" | boolean;
   }): Promise<HexTranscriptionOutput> {
     if (!Buffer.isBuffer(input.audio) || input.audio.length === 0) {
       throw new DaemonError({
@@ -1447,6 +1962,9 @@ export class HexEmbeddedAdapter {
     const query = new URLSearchParams({ model: input.model?.trim() || DEFAULT_HEX_MODEL });
     if (input.language && input.language.trim().length > 0) {
       query.set("language", input.language.trim());
+    }
+    if (input.process === true || input.process === "global") {
+      query.set("process", "global");
     }
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
     const startedAt = Date.now();
@@ -1498,8 +2016,13 @@ export class HexEmbeddedAdapter {
       typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) && parsed.durationMs >= 0
         ? Math.round(parsed.durationMs)
         : Math.max(0, Date.now() - startedAt);
+    const processed =
+      typeof parsed.processed === "string" && parsed.processed.trim().length > 0
+        ? scrubSecrets(parsed.processed).trim()
+        : undefined;
     return {
       transcript: parsed.transcript,
+      ...(processed !== undefined ? { processed } : {}),
       durationMs,
     };
   }

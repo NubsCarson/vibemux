@@ -236,10 +236,14 @@ export const voiceCommand = defineCommand({
           token,
           dataDir,
         });
+        const hexLine = res.hex
+          ? `Hex local voice: binary=${res.hex.binaryAvailable ? (res.hex.version ? `v${res.hex.version}` : "yes") : "no"}  mcp=${String(res.hex.mcpAvailable)}  localApi=${String(res.hex.localApiAvailable)}  processing=${String(res.hex.processingAvailable)}`
+          : undefined;
         const lines = [
           `Bluebox voice relay: ${res.available ? "available" : "unavailable"} (${res.blueboxUrl})`,
           `Defaults: tts=${res.defaultTtsModel}  stt=${res.defaultSttModel}  voice=${res.defaultVoiceId}`,
           `Voices: ${String(res.voices.length)}`,
+          ...(hexLine ? [hexLine] : []),
           ...(res.error ? [`Error: ${res.error}`] : []),
         ];
         return { ok: true, data: res, lines };

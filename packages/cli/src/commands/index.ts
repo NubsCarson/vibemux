@@ -9,6 +9,7 @@ import { daemonCommand } from "./daemon.ts";
 import { deployCommand } from "./deploy.ts";
 import { deviceCommand } from "./device.ts";
 import { doctorCommand } from "./doctor.ts";
+import { herdrCommand } from "./herdr.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
 import { postureCommand } from "./posture.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
@@ -75,6 +76,7 @@ export const commands: readonly RegisteredCommand[] = [
   vaultCommand,
   voiceCommand,
   rexCommand,
+  herdrCommand,
   resumeCommand,
   closeCommand,
   undoCloseCommand,

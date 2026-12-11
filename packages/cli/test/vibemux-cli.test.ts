@@ -1387,6 +1387,11 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
 
       fs.mkdirSync(path.join(fakeHome, ".nubstack"), { recursive: true });
       fs.writeFileSync(path.join(fakeHome, ".nubstack", "nubstack.db"), "sqlite-placeholder", "utf8");
+      const fakeNubstackBinDir = path.join(fakeHome, ".local", "bin");
+      fs.mkdirSync(fakeNubstackBinDir, { recursive: true });
+      const fakeNubstackBin = path.join(fakeNubstackBinDir, "nubstack");
+      fs.writeFileSync(fakeNubstackBin, "#!/bin/sh\necho nubstack\n", { mode: 0o755 });
+      fs.chmodSync(fakeNubstackBin, 0o755);
       for (const targetDir of [".claude", ".codex", ".agents"]) {
         const skillDir = path.join(fakeHome, targetDir, "skills", "vibemux");
         fs.mkdirSync(skillDir, { recursive: true });
@@ -1418,10 +1423,30 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
         readonly clis: readonly { readonly name: string; readonly available: boolean }[];
         readonly ecosystem: {
           readonly bluebox: { readonly reachable: boolean };
-          readonly nubstack: { readonly present: boolean; readonly dbPresent: boolean };
+          readonly nubstack: {
+            readonly present: boolean;
+            readonly dbPresent: boolean;
+            readonly healthy: boolean;
+            readonly cliAvailable: boolean;
+          };
+        };
+        readonly bridges: {
+          readonly rex: { readonly available: boolean };
+          readonly herdr: { readonly available: boolean };
+          readonly hex: { readonly binaryAvailable: boolean; readonly mcpAvailable: boolean; readonly localApiAvailable: boolean };
+        };
+        readonly keepAwake: {
+          readonly applicable: boolean;
+          readonly supported: boolean;
+          readonly caffeinatePath: string | null;
         };
         readonly skills: readonly { readonly target: string; readonly installed: boolean }[];
-        readonly macosApp: { readonly applicable: boolean; readonly installed: boolean };
+        readonly macosApp: {
+          readonly applicable: boolean;
+          readonly installed: boolean;
+          readonly ghosttyKitLinked: boolean;
+          readonly ghosttySymbol: string | null;
+        };
         readonly checks: readonly { readonly id: string; readonly status: string }[];
         readonly remediations: readonly string[];
       }>([
@@ -1454,11 +1479,21 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       expect(doctorOnline.payload.data?.ecosystem.bluebox.reachable).toBe(true);
       expect(doctorOnline.payload.data?.ecosystem.nubstack.present).toBe(true);
       expect(doctorOnline.payload.data?.ecosystem.nubstack.dbPresent).toBe(true);
+      expect(doctorOnline.payload.data?.ecosystem.nubstack.healthy).toBe(true);
+      expect(doctorOnline.payload.data?.ecosystem.nubstack.cliAvailable).toBe(true);
+      expect(typeof doctorOnline.payload.data?.bridges.rex.available).toBe("boolean");
+      expect(typeof doctorOnline.payload.data?.bridges.herdr.available).toBe("boolean");
+      expect(typeof doctorOnline.payload.data?.bridges.hex.binaryAvailable).toBe("boolean");
+      expect(typeof doctorOnline.payload.data?.bridges.hex.mcpAvailable).toBe("boolean");
       expect(doctorOnline.payload.data?.skills.every((s) => s.installed)).toBe(true);
-      expect(doctorOnline.payload.data?.summary.total).toBe(7);
+      expect(doctorOnline.payload.data?.summary.total).toBe(9);
       expect(doctorOnline.payload.data?.summary.fail).toBe(0);
       if (process.platform === "darwin") {
         expect(doctorOnline.payload.data?.macosApp.installed).toBe(true);
+        expect(doctorOnline.payload.data?.macosApp.ghosttyKitLinked).toBe(false);
+        expect(doctorOnline.payload.data?.macosApp.ghosttySymbol).toBeNull();
+        expect(doctorOnline.payload.data?.keepAwake.applicable).toBe(true);
+        expect(doctorOnline.payload.data?.keepAwake.supported).toBe(true);
       }
 
       const doctorOffline = await runJson<{

@@ -192,6 +192,7 @@ describe("project CLI", () => {
       "vault",
       "voice",
       "rex",
+      "herdr",
       "resume",
       "close",
       "undo-close",
@@ -519,6 +520,39 @@ describe("project CLI", () => {
         }));
         return;
       }
+      if (req.url === "/api/herdr/status") {
+        res.end(JSON.stringify({
+          ok: true,
+          available: true,
+          running: true,
+          binaryPath: "/mock/hc",
+          version: "0.1.23",
+          sessionCount: 2,
+          coreName: "mac-studio",
+        }));
+        return;
+      }
+      if (req.url === "/api/herdr/sessions") {
+        res.end(JSON.stringify({
+          ok: true,
+          available: true,
+          running: true,
+          binaryPath: "/mock/hc",
+          sessions: [
+            {
+              id: "vibemux",
+              label: "vibemux",
+              status: "idle",
+              tabCount: 1,
+              tabs: [{ id: "vibemux:main", label: "main", paneCount: 1, panes: [{ id: "t7", name: "worker", status: "idle" }] }],
+              paneCount: 1,
+              panes: [{ id: "t7", name: "worker", status: "idle" }],
+            },
+          ],
+          panes: [{ id: "t7", name: "worker", status: "idle" }],
+        }));
+        return;
+      }
       if (req.url === "/api/sessions/sess-42/resume") {
         res.end(JSON.stringify({
           ok: true,
@@ -569,6 +603,37 @@ describe("project CLI", () => {
         ok: true,
         command: "rex",
         data: { sessions: [{ id: "rs-1", label: "work" }] },
+      });
+
+      const herdrStatus = createRecorder();
+      expect(await runCli({
+        argv: ["herdr", "status", "--url", baseUrl, "--json"],
+        commands,
+        rootDir: templateRoot,
+        cwd: templateRoot,
+        io: herdrStatus.io,
+      })).toBe(0);
+      expect(parseJson(herdrStatus.out())).toMatchObject({
+        ok: true,
+        command: "herdr",
+        data: { available: true, running: true, version: "0.1.23", sessionCount: 2 },
+      });
+
+      const herdrLs = createRecorder();
+      expect(await runCli({
+        argv: ["herdr", "ls", "--url", baseUrl, "--json"],
+        commands,
+        rootDir: templateRoot,
+        cwd: templateRoot,
+        io: herdrLs.io,
+      })).toBe(0);
+      expect(parseJson(herdrLs.out())).toMatchObject({
+        ok: true,
+        command: "herdr",
+        data: {
+          sessions: [{ id: "vibemux", tabCount: 1, paneCount: 1 }],
+          panes: [{ id: "t7", name: "worker", status: "idle" }],
+        },
       });
 
       const resumeStatus = createRecorder();

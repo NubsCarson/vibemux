@@ -739,7 +739,7 @@ export const mcpCommand = defineCommand({
 export const skillCommand = defineCommand({
   name: "skill",
   summary: "Locate, print, or install the vibemux agent SKILL.md into Claude, Codex, and Agents directories",
-  usage: "pnpm cli skill <path | print | setup [--dry-run] [--targets claude,codex,agents] [--home <dir>]> [--json]",
+  usage: "pnpm cli skill <path | print | setup|install [--dry-run] [--targets claude,codex,agents] [--home <dir>]> [--json]",
   flags: {
     "dry-run": { kind: "boolean", description: "Preview skill installation targets without writing files" },
     targets: { kind: "string", description: "Comma-separated install targets (claude,codex,agents)" },
@@ -759,7 +759,7 @@ export const skillCommand = defineCommand({
       const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
       return { ok: true, data: { path: skillPath, content }, lines };
     }
-    if (subcommand === "setup") {
+    if (subcommand === "setup" || subcommand === "install") {
       const parsedTargets = parseSkillTargets(flags.targets);
       if (!parsedTargets.ok) {
         return { ok: false, message: parsedTargets.message, exitCode: 2 };
@@ -809,7 +809,7 @@ export const skillCommand = defineCommand({
     }
     return {
       ok: false,
-      message: `Unknown skill subcommand "${subcommand}". Expected path, print, or setup.`,
+      message: `Unknown skill subcommand "${subcommand}". Expected path, print, setup, or install.`,
       exitCode: 2,
     };
   },
