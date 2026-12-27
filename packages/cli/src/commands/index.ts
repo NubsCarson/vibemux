@@ -13,6 +13,7 @@ import { herdrCommand } from "./herdr.ts";
 import { askCommand, mcpCommand, nodeCommand, pairCommand, skillCommand } from "./mesh.ts";
 import { postureCommand } from "./posture.ts";
 import { accountCommand, quotaCommand } from "./quota.ts";
+import { remoteCommand } from "./remote.ts";
 import { resumeCommand } from "./resume.ts";
 import { rexCommand } from "./rex.ts";
 import { serviceCommand } from "./service.ts";
@@ -65,6 +66,7 @@ export const commands: readonly RegisteredCommand[] = [
   worktreeCommand,
   nodeCommand,
   pairCommand,
+  remoteCommand,
   postureCommand,
   configCommand,
   attachCommand,

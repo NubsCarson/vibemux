@@ -80,6 +80,7 @@ Every `--json` command emits `{ "ok": true, "command": "<name>", "data": ... }` 
 - `VIBEMUX_HEX_BIN`, `VIBEMUX_HEX_LOCAL_API_URL`, `VIBEMUX_HEX_LOCAL_API_TOKEN`, `VIBEMUX_HEX_LOCAL_API_FILE` — optional overrides for Hex v3.8.1 CLI & loopback local HTTP `POST /processing`
 - `VIBEMUX_REX_BIN` / `REX_BIN_DIR` — optional override for `rex` bridge binary
 - `VIBEMUX_HERDR_BIN` / `VIBEMUX_HC_BIN` / `HERDR_BIN_DIR` — optional override for `herdr-core` (`hc`) bridge binary
+- `VIBEMUX_TAILSCALE_BIN`, `VIBEMUX_WEBSOCKIFY_BIN`, `VIBEMUX_NOVNC_WEB` — optional overrides for read-only Remote & Screen readiness probes
 - `VIBEMUX_NODE_TOKEN_<NORMALIZED_ID>` — optional per-node Bearer token forwarded on outbound HTTP mesh dispatch
 - `VIBEMUX_SESSION` / `VIBEMUX_PROJECT` (and `VIBEMUX_SESSION_ID` / `VIBEMUX_PROJECT_ID`) — automatically injected into every spawned PTY
 - `VIBEMUX_GATE_STATE_FILE` — persistent per-automation state file path injected into zero-token `gateScript` runs
@@ -93,6 +94,8 @@ Every `--json` command emits `{ "ok": true, "command": "<name>", "data": ... }` 
 ### Diagnostics, Live Status & Daemon Lifecycle
 ```bash
 vibemux doctor [--url http://127.0.0.1:4390] [--data-dir ~/.vibemux] [--home <dir>] [--bluebox-url http://127.0.0.1:4290/health] [--token <tok>] --json
+vibemux remote status [--url http://127.0.0.1:4390] --json
+vibemux remote screen-setup [--bind loopback|tailscale] [--bind-host <ip>] [--novnc-port 6080] [--https-port 6443] --json
 vibemux status --agents [--url <url>] --json          # Blocked-first live agents + Prompt Cache frost dial + Dev Server ports + child alerts + Keep-Awake
 vibemux daemon start [--port 4390] [--host 127.0.0.1] [--data-dir ~/.vibemux] [--ui-dir apps/app/dist] [--token <tok>] --json
 vibemux daemon status [--url <url>] --json
@@ -228,7 +231,8 @@ vibemux node add --id win-gpu --name "Windows GPU" --kind WindowsGpu --endpoint 
 vibemux node pair-peer "http://100.64.0.12:4390/#pair=<b64url>" [--id mac-studio] [--name "Mac Studio"] [--kind Mac] --json
 vibemux node ping [nodeId] --json
 vibemux node bootstrap pi-lab --kind RaspberryPi --json
-vibemux node screen mac-studio vnc://mac-studio.tailnet.ts.net:5900 --json
+vibemux node screen mac-studio vnc://100.64.0.12 --json        # Validates safe Tailscale/loopback URL (refuses 0.0.0.0 & non-http(s)/vnc schemes)
+vibemux node screen local auto [--https] --json                # Auto-saves Tailscale vnc://<ip> (or MagicDNS HTTPS noVNC URL with --https)
 vibemux node policy win-gpu --online true --capabilities claude,codex --json
 vibemux node ls --json
 vibemux node ssh-hosts --json
@@ -244,6 +248,25 @@ vibemux config set-webhook https://ntfy.sh/my-vibemux [--bearer <tok>] [--on-blo
 vibemux config init-lua [--file /path/to/init.lua] [--force] --json
 vibemux pair [--base-url https://mac.tailnet.ts.net] --json
 ```
+
+### Always-On Phone-to-Mac + Screen Control (Tailscale + macOS Screen Sharing + Keep-Awake)
+```bash
+# 1. Probe Tailscale status/MagicDNS/IPv4, macOS Screen Sharing (:5900), websockify/noVNC & Keep-Awake (read-only, execFile-only)
+vibemux remote status --json
+
+# 2. Generate exact Tailscale-only vnc://<tailscale-ip> links (Screens 5 / Jump Desktop / RealVNC)
+#    AND loopback/Tailscale-bound websockify + noVNC + Tailscale Serve HTTPS commands (NEVER 0.0.0.0!)
+vibemux remote screen-setup --json
+vibemux remote screen-setup --bind tailscale --novnc-port 6080 --json
+
+# 3. Save verified Tailscale screen URL onto the local node for 1-tap Mobile PWA launch
+vibemux node screen local auto --json
+vibemux node screen local auto --https --json
+
+# 4. Pair phone via Tailscale-first QR link (#pair= fragment keeps secret out of logs)
+vibemux pair --json
+```
+*(Enable macOS Screen Sharing in **System Settings → General → Sharing → Screen Sharing → On**, keep Keep-Awake armed, and never bind `websockify`/VNC to `0.0.0.0` or port-forward TCP `5900` publicly.)*
 
 ### Local Voice Relay (Bluebox `:4290` + Hex v3.8.1 Local HTTP & `hex mcp`)
 ```bash
@@ -307,7 +330,7 @@ Long-lived terminal programs report resumable argv/cwd with a per-pane CSPRNG to
 
 - **Agent Skill Discovery:** `GET`/`HEAD` `/SKILL.md`, `/.well-known/agent-skills/vibemux/SKILL.md`
 - **MCP & Centralized Auth Proxy:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0, 18 tools), `GET/POST /api/mcp/upstreams`, `DELETE /api/mcp/upstreams/:name`, `POST /mcp/up/:name` (sealed server-side auth header injection)
-- **Health, Snapshot, Agent Status, Keep-Awake, Postures & Config:** `GET /api/health`, `GET /api/snapshot`, `GET /api/events` (SSE), `GET /api/agents/status` (includes Prompt Cache frost state, Dev Server ports, `blockedChildCount`, `alwaysResume`, and `keepAwake`), `GET/POST /api/keep-awake`, `GET /api/approvals`, `GET /api/search`, `GET/PUT /api/posture`, `GET/PUT /api/config`
+- **Health, Snapshot, Agent Status, Keep-Awake, Remote & Screen Readiness, Postures & Config:** `GET /api/health`, `GET /api/snapshot`, `GET /api/events` (SSE), `GET /api/agents/status` (includes Prompt Cache frost state, Dev Server ports, `blockedChildCount`, `alwaysResume`, and `keepAwake`), `GET/POST /api/keep-awake`, `GET /api/remote/status` (Tailscale + macOS Screen Sharing `:5900` + `websockify`/noVNC + Keep-Awake), `GET /api/remote/screen-setup`, `GET /api/approvals`, `GET /api/search`, `GET/PUT /api/posture`, `GET/PUT /api/config`
 - **Zero-Token Pre-Flight `gateScript` & Automations:** `GET/POST /api/automations`, `POST /api/automations/register`, `PATCH /api/automations/:id/gate`, `POST /api/automations/:id/gate/test`, `POST /api/automations/:id/{pause,resume,fire}`, `GET/POST /api/automations/fusions`
 - **Sessions, Orchestration, Undo-Close, Dev Servers, Always-Resume & OSC 7577:** `POST /api/projects`, `GET/POST /api/sessions`, `DELETE /api/sessions/:id` (soft close into undo-close grace buffer), `GET /api/sessions/undo-close`, `POST /api/sessions/:id/undo-close`, `GET /api/sessions/:id/dev-servers`, `GET /api/sessions/:id/preview-urls`, `POST /api/preview/session` + `GET /preview/:port/*`, `POST /api/sessions/:id/always-resume`, `POST /api/sessions/:id/{wait,put,peek}`, `GET /api/sessions/:id/resume`, `POST /api/sessions/:id/resume/execute`, `GET/PATCH /api/resume/trust-rules`, `GET /api/sessions/:id/{capture,stream,checkpoints,diff,attachments,turns}`, `POST /api/sessions/:id/{send,send-key,resize,archive,reopen,stop,rollback,interrupt,switch-provider,approvals/respond}`
 - **Optional External Bridges (Zero-Dependency `execFile`-Only):**

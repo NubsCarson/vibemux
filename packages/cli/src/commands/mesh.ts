@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   openVibemuxDaemon,
   serveMcpStdio,
+  validateRemoteScreenUrl,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
   type McpAttachmentRecord,
@@ -14,6 +15,7 @@ import {
   type PairPeerResponse,
   type PairingCreateResult,
   type ProjectRecord,
+  type RemoteReadinessStatus,
   type SessionRecord,
   type SshHostRecord,
 } from "@vibemux/daemon";
@@ -241,18 +243,81 @@ export const askCommand = defineCommand({
 async function runNodeScreenSubcommand(
   baseUrl: string,
   positionals: readonly string[],
+  options: { readonly preferHttps?: boolean },
 ): Promise<CommandResult> {
   const nodeId = positionals[1]?.trim() ?? "";
   const rawTarget = positionals[2]?.trim() ?? "";
-  if (nodeId.length === 0 || rawTarget.length === 0) {
+  if (nodeId.length === 0) {
     return {
       ok: false,
-      message: "Usage: pnpm cli node screen <nodeId> <vncUrl|clear> [--json]",
+      message: "Usage: pnpm cli node screen <nodeId> [<vncUrl|auto|clear>] [--https] [--json]",
       exitCode: 2,
     };
   }
+  if (rawTarget.length === 0) {
+    const [snapshot, remoteStatus] = await Promise.all([
+      daemonRequest<ControlPlaneSnapshot>("GET", "/api/snapshot", { baseUrl }),
+      daemonRequest<RemoteReadinessStatus>("GET", "/api/remote/status", { baseUrl }).catch(() => null),
+    ]);
+    const node = snapshot.nodes.find((item) => item.id === nodeId);
+    if (!node) {
+      return {
+        ok: false,
+        message: `Node "${nodeId}" not found`,
+        data: { status: 404, code: "NOT_FOUND" },
+        exitCode: 1,
+      };
+    }
+    const suggestedVnc = remoteStatus?.screenSharing.tailscaleVncUrl ?? remoteStatus?.screenSharing.magicDnsVncUrl ?? null;
+    const suggestedHttps = remoteStatus?.novnc.tailscaleHttpsUrl ?? null;
+    return {
+      ok: true,
+      data: {
+        ok: true,
+        nodeId: node.id,
+        vncUrl: node.vncUrl ?? null,
+        suggestedTailscaleVncUrl: suggestedVnc,
+        suggestedNoVncHttpsUrl: suggestedHttps,
+      },
+      lines: [
+        `node ${node.id} screen: ${node.vncUrl ?? "(not set)"}`,
+        ...(suggestedVnc ? [`  suggested vnc:   ${suggestedVnc}`] : []),
+        ...(suggestedHttps ? [`  suggested novnc: ${suggestedHttps}`] : []),
+      ],
+    };
+  }
   const lowered = rawTarget.toLowerCase();
-  const vncUrl = lowered === "clear" || lowered === "none" ? null : rawTarget;
+  let vncUrl: string | null;
+  if (lowered === "clear" || lowered === "none") {
+    vncUrl = null;
+  } else if (lowered === "auto") {
+    const remoteStatus = await daemonRequest<RemoteReadinessStatus>("GET", "/api/remote/status", { baseUrl });
+    const candidate = options.preferHttps
+      ? remoteStatus.novnc.tailscaleHttpsUrl
+      : (remoteStatus.screenSharing.tailscaleVncUrl ?? remoteStatus.screenSharing.magicDnsVncUrl);
+    if (!candidate) {
+      return {
+        ok: false,
+        message: options.preferHttps
+          ? "No Tailscale MagicDNS hostname detected for HTTPS noVNC URL. Run 'vibemux remote screen-setup' for setup instructions."
+          : "No active Tailscale IPv4 or MagicDNS address detected. Connect Tailscale or run 'vibemux remote screen-setup'.",
+        data: { code: "TAILSCALE_NOT_READY" },
+        exitCode: 1,
+      };
+    }
+    vncUrl = candidate;
+  } else {
+    const checked = validateRemoteScreenUrl(rawTarget);
+    if (!checked.ok) {
+      return {
+        ok: false,
+        message: checked.message,
+        data: { status: 400, code: checked.code },
+        exitCode: 1,
+      };
+    }
+    vncUrl = checked.url;
+  }
   const response = await daemonRequest<NodeScreenResponse>("PUT", `/api/nodes/${encodeURIComponent(nodeId)}/screen`, {
     baseUrl,
     body: { vncUrl },
@@ -272,7 +337,7 @@ export const nodeCommand = defineCommand({
   name: "node",
   summary: "Manage mesh nodes, peer pairing, live health pings, screen/VNC URLs, setup scripts, SSH hosts, policies, and approvals",
   usage:
-    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind <kind>] | ping [nodeId] | bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] | screen <nodeId> <vncUrl|clear> | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
+    "pnpm cli node <add --id <id> --name <name> [--kind Mac|WindowsGpu|LinuxVps|RaspberryPi|DockerSwarm] [--endpoint <url>] [--capabilities <csv>] | pair-peer <pairingUrl> [--id <id>] [--name <label>] [--kind <kind>] | ping [nodeId] | bootstrap <host> [--kind LinuxVps|RaspberryPi|Mac] | screen <nodeId> [<vncUrl|auto|clear>] [--https] | policy <nodeId> [--online true|false] [--capabilities <csv>] | ls | ssh-hosts | ssh <host> [--project <id>] [--command <cmd>] | approve <taskId> | reject <taskId>> [--json]",
   flags: {
     id: { kind: "string", description: "Unique mesh node ID" },
     name: { kind: "string", description: "Human-readable node label" },
@@ -280,6 +345,7 @@ export const nodeCommand = defineCommand({
     endpoint: { kind: "string", description: "Node control plane URL or ssh://<alias> endpoint" },
     capabilities: { kind: "string", description: "Comma-separated allowed capabilities (e.g. claude,codex)" },
     online: { kind: "string", description: "Set node online status in policy subcommand (true|false)" },
+    https: { kind: "boolean", description: "Prefer Tailscale Serve HTTPS noVNC URL when using node screen <nodeId> auto" },
     project: { kind: "string", short: "p", description: "Target project ID for node ssh session" },
     command: { kind: "string", short: "c", description: "Optional remote command to run in node ssh session" },
     url: { kind: "string", description: "Explicit daemon base URL" },
@@ -409,7 +475,7 @@ export const nodeCommand = defineCommand({
         };
       }
       if (subcommand === "screen") {
-        return await runNodeScreenSubcommand(baseUrl, positionals);
+        return await runNodeScreenSubcommand(baseUrl, positionals, { preferHttps: flags.https === true });
       }
       if (subcommand === "policy") {
         const nodeId = positionals[1]?.trim() ?? "";

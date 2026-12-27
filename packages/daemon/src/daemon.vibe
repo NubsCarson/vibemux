@@ -172,6 +172,12 @@ import {
   type RexSendBlockResult,
 } from "./rexBridge.ts"
 import {
+  probeRemoteReadiness,
+  validateRemoteScreenUrl,
+  type RemoteReadinessProbeOptions,
+  type RemoteReadinessStatus,
+} from "./remoteScreen.ts"
+import {
   AgentStatusEngine,
   type AgentStatusState,
   type SessionStatusSnapshot,
@@ -464,67 +470,22 @@ export interface VibemuxDaemonOptions {
   readonly streamQuantumMs?: number
   readonly streamMaxCharsPerQuantum?: number
   readonly streamMaxBufferedChars?: number
+  readonly remoteProbeOptions?: Omit<
+    RemoteReadinessProbeOptions,
+    "port" | "tls" | "keepAwake" | "configuredScreenUrl"
+  >
 }
 
 effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!DaemonError {
-  if (raw === null || raw === undefined) return null
-  if (typeof raw !== "string") {
+  const checked = try runSyncStep(() => validateRemoteScreenUrl(raw))
+  if (!checked.ok) {
     throw new DaemonError({
       status: 400,
-      code: "INVALID_VNC_URL",
-      message: "vncUrl must be a vnc://, http://, or https:// URL string, or null to clear",
+      code: checked.code,
+      message: checked.message,
     })
   }
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return null
-  if (trimmed.length > 2048 || /\s/.test(trimmed)) {
-    throw new DaemonError({
-      status: 400,
-      code: "INVALID_VNC_URL",
-      message: "vncUrl must be a valid URL without whitespace",
-    })
-  }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
-    if (code < 0x20 || code === 0x7f) {
-      throw new DaemonError({
-        status: 400,
-        code: "INVALID_VNC_URL",
-        message: "vncUrl must not contain control characters",
-      })
-    }
-  }
-  const parsed = try Effect.try({
-    try: () => new URL(trimmed),
-    catch: () =>
-      new DaemonError({
-        status: 400,
-        code: "INVALID_VNC_URL",
-        message: `Invalid screen URL: ${safeJsonStringify(trimmed)}`,
-      }),
-  })
-  if (parsed.protocol !== "vnc:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new DaemonError({
-      status: 400,
-      code: "INVALID_VNC_URL",
-      message: `Unsupported screen URL scheme "${parsed.protocol}"; expected vnc://, http://, or https://`,
-    })
-  }
-  if (parsed.hostname.length === 0) {
-    throw new DaemonError({
-      status: 400,
-      code: "INVALID_VNC_URL",
-      message: "Screen URL must include a hostname",
-    })
-  }
-  if (parsed.password.length > 0 || (parsed.protocol !== "vnc:" && parsed.username.length > 0)) {
-    throw new DaemonError({
-      status: 400,
-      code: "INVALID_VNC_URL",
-      message: "Screen URL must not contain embedded credentials",
-    })
-  }
-  return trimmed
+  return checked.url
 }
 
 interface SessionSpawnSpec {
@@ -1365,6 +1326,9 @@ export class VibemuxDaemon {
   readonly keepAwake: KeepAwakeGuard
   readonly devServerScanner: DevServerScanner
   private readonly streamScheduler: FairStreamScheduler
+  private readonly remoteProbeOptions:
+    | Omit<RemoteReadinessProbeOptions, "port" | "tls" | "keepAwake" | "configuredScreenUrl">
+    | undefined
   private readonly pendingCloseBuffer = new Map<string, PendingCloseRecord>()
   private readonly notifiedCompletionIds = new Set<string>()
   private readonly undoCloseGraceMsOverride: number | undefined
@@ -1466,6 +1430,7 @@ export class VibemuxDaemon {
     this.fusionSkipCapabilityCache = options.fusionSkipCapabilityCache
     this.structuredRunnerManager = createDaemonStructuredRunnerManager(options)
     this.gitShipOptions = options.gitShipOptions
+    this.remoteProbeOptions = options.remoteProbeOptions
     this.accountReauthManager = new AccountReauthManager({
       ...(options.accountAuthStatusProbe !== undefined ? { statusProbe: options.accountAuthStatusProbe } : {}),
       ...(options.accountReauthSpawner !== undefined ? { spawner: options.accountReauthSpawner } : {}),
@@ -5875,6 +5840,34 @@ export class VibemuxDaemon {
 
   async setNodeScreenUrl(nodeId: string, rawVncUrl: unknown): Promise<NodeScreenResponse> {
     return runDaemonPromise(this.setNodeScreenUrlEffect(nodeId, rawVncUrl))
+  }
+
+  effect getRemoteStatusEffect(overrides?: {
+    readonly novncPort?: number
+    readonly httpsPort?: number
+  }): RemoteReadinessStatus!DaemonError {
+    const localNode = try runSyncStep(() => this.store.getNode(this.localNodeId))
+    const keepAwake = this.getKeepAwakeStatus()
+    return try runAsyncStep(() =>
+      probeRemoteReadiness({
+        ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+        ...(this.tlsInterfaces !== undefined ? { interfaces: this.tlsInterfaces } : {}),
+        ...(this.remoteProbeOptions ?? {}),
+        port: this.port,
+        tls: this.tlsEnabled,
+        keepAwake,
+        configuredScreenUrl: localNode?.vncUrl ?? null,
+        ...(overrides?.novncPort !== undefined ? { novncPort: overrides.novncPort } : {}),
+        ...(overrides?.httpsPort !== undefined ? { httpsPort: overrides.httpsPort } : {}),
+      }),
+    )
+  }
+
+  async getRemoteStatus(overrides?: {
+    readonly novncPort?: number
+    readonly httpsPort?: number
+  }): Promise<RemoteReadinessStatus> {
+    return runDaemonPromise(this.getRemoteStatusEffect(overrides))
   }
 
   effect getSessionPreviewUrlsEffect(

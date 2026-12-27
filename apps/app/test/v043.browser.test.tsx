@@ -11,11 +11,13 @@ import {
   type KeepAwakeStatus,
   type McpUpstreamPublicRecord,
   type McpUpstreamRegisterInput,
+  type RemoteReadinessStatus,
   type SessionResumeStatusResponse,
   type UndoCloseEntry,
   computeLivePromptCache,
   parseSnapshot,
   resolveSafeHttpHref,
+  validateNodeScreenUrl,
 } from "../src/types.ts";
 
 const opened: {
@@ -589,5 +591,170 @@ it("parses v0.4.3 snapshot fields safely and rejects unsafe URL schemes", () => 
   if (cache) {
     expect(computeLivePromptCache(cache, 1_000_200_000).state).toBe("cooling");
     expect(computeLivePromptCache(cache, 1_000_300_000).state).toBe("cold");
+  }
+});
+
+it("renders Remote & Screen Control panel on desktop and mobile with Tailscale status, Keep-Awake toggle, 1-tap Screen launch, and safe setup guide", async () => {
+  expect(validateNodeScreenUrl("http://0.0.0.0:6080/vnc.html").ok).toBe(false);
+  expect(validateNodeScreenUrl("vnc://0.0.0.0:5900").ok).toBe(false);
+  expect(validateNodeScreenUrl("http://[::]:6080/vnc.html").ok).toBe(false);
+  expect(validateNodeScreenUrl("vnc://100.64.0.12").ok).toBe(true);
+
+  await page.viewport(390, 844);
+
+  let keepAwake: KeepAwakeStatus = {
+    enabled: true,
+    supported: true,
+    active: true,
+    pid: 8001,
+    reason: "1 working session",
+    workingSessions: 1,
+    activeWaits: 0,
+    since: Date.now() - 10_000,
+  };
+  let remoteReady = true;
+  const keepAwakeToggles: boolean[] = [];
+
+  const makeRemoteStatus = (): RemoteReadinessStatus => ({
+    ok: true,
+    checkedAt: Date.now(),
+    platform: "darwin",
+    daemonPort: 4390,
+    daemonTls: false,
+    tailscale: {
+      installed: remoteReady,
+      running: remoteReady,
+      reachable: remoteReady,
+      binaryPath: remoteReady ? "/opt/homebrew/bin/tailscale" : null,
+      backendState: remoteReady ? "Running" : null,
+      magicDnsEnabled: remoteReady,
+      magicDnsName: remoteReady ? "mac-studio.tailnet.ts.net" : null,
+      tailnetName: remoteReady ? "studio.tailnet.ts.net" : null,
+      hostName: "mac-studio",
+      ipv4: remoteReady ? "100.64.0.12" : null,
+      ipv6: null,
+      daemonUrl: remoteReady ? "http://mac-studio.tailnet.ts.net:4390" : null,
+    },
+    screenSharing: {
+      applicable: true,
+      ready: remoteReady,
+      port: 5900,
+      portOpen: remoteReady,
+      launchdLoaded: remoteReady,
+      processRunning: remoteReady,
+      tailscaleVncUrl: remoteReady ? "vnc://100.64.0.12" : null,
+      magicDnsVncUrl: remoteReady ? "vnc://mac-studio.tailnet.ts.net" : null,
+      configuredUrl: null,
+    },
+    novnc: {
+      websockifyAvailable: false,
+      websockifyPath: null,
+      novncAvailable: false,
+      novncWebDir: null,
+      ready: false,
+      bindHost: "127.0.0.1",
+      port: 6080,
+      httpsPort: 6443,
+      loopbackCommand: "websockify --web /opt/homebrew/share/novnc 127.0.0.1:6080 127.0.0.1:5900",
+      tailscaleServeCommand: "tailscale serve --bg --https=6443 http://127.0.0.1:6080",
+      tailscaleBoundCommand: remoteReady
+        ? "websockify --web /opt/homebrew/share/novnc 100.64.0.12:6080 127.0.0.1:5900"
+        : null,
+      loopbackUrl: "http://127.0.0.1:6080/vnc.html",
+      tailscaleHttpsUrl: remoteReady ? "https://mac-studio.tailnet.ts.net:6443/vnc.html" : null,
+      tailscaleHttpUrl: remoteReady ? "http://100.64.0.12:6080/vnc.html" : null,
+    },
+    keepAwake: {
+      applicable: true,
+      supported: keepAwake.supported,
+      enabled: keepAwake.enabled,
+      active: keepAwake.active,
+      pid: keepAwake.pid,
+      reason: keepAwake.reason,
+      workingSessions: keepAwake.workingSessions,
+      activeWaits: keepAwake.activeWaits,
+      caffeinatePath: "/usr/bin/caffeinate",
+    },
+    recommendedDaemonUrl: remoteReady ? "http://mac-studio.tailnet.ts.net:4390" : "http://127.0.0.1:4390",
+    recommendedScreenUrl: remoteReady ? "vnc://100.64.0.12" : null,
+    readyForRemotePhone: remoteReady,
+    readyForScreenControl: remoteReady,
+    clients: [],
+    setupHints: remoteReady
+      ? []
+      : [
+          {
+            id: "install_tailscale",
+            severity: "warn",
+            title: "Install Tailscale on Mac and phone",
+            detail: "Install Tailscale for encrypted phone access.",
+            command: "brew install --cask tailscale",
+          },
+          {
+            id: "enable_screen_sharing",
+            severity: "warn",
+            title: "Enable macOS Screen Sharing",
+            detail: "Open System Settings -> General -> Sharing -> Screen Sharing -> On.",
+          },
+        ],
+  });
+
+  const transport: ControlPlaneTransport = {
+    fetchSnapshot: () =>
+      Promise.resolve({
+        ...makeV043Snapshot({ keepAwake }),
+        nodes: [
+          {
+            id: "local",
+            name: "Mac Studio",
+            kind: "Mac",
+            endpoint: "http://127.0.0.1:4390",
+            online: true,
+            capabilities: ["claude", "codex"],
+            lastSeenAt: Date.now(),
+          },
+        ],
+      }),
+    postAction: () => Promise.resolve({ ok: true, status: 200 }),
+    searchArchive: () => Promise.resolve([]),
+    fetchRemoteStatus: () => Promise.resolve(makeRemoteStatus()),
+    toggleKeepAwake: (enabled) => {
+      keepAwakeToggles.push(enabled);
+      keepAwake = { ...keepAwake, enabled, active: enabled };
+      return Promise.resolve({ ok: true, keepAwake });
+    },
+    subscribeEvents: () => () => {},
+    subscribeSessionStream: () => () => {},
+  };
+
+  await openWith(transport);
+  await expect.element(page.getByRole("button", { name: "Remote & Screen Control" })).toBeVisible();
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+
+  await userEvent.click(page.getByRole("button", { name: "Remote & Screen Control" }));
+  await expect.element(page.getByText("Always-On Mac & Screen Control")).toBeVisible();
+  await expect.element(page.getByText("mac-studio.tailnet.ts.net")).toBeVisible();
+  await expect.element(page.getByRole("link", { name: "Launch Remote Mac Screen" })).toHaveAttribute(
+    "href",
+    "vnc://100.64.0.12",
+  );
+
+  await userEvent.click(page.getByRole("button", { name: "Toggle Remote Keep-Awake" }));
+  await expect.poll(() => keepAwakeToggles.length).toBe(1);
+  expect(keepAwakeToggles[0]).toBe(false);
+
+  remoteReady = false;
+  await userEvent.click(page.getByRole("button", { name: "Refresh remote readiness" }));
+  await expect.element(page.getByTestId("remote-setup-instructions")).toBeVisible();
+  await expect.element(page.getByText("Install Tailscale on Mac and phone")).toBeVisible();
+  await expect
+    .element(page.getByText("websockify --web /opt/homebrew/share/novnc 127.0.0.1:6080 127.0.0.1:5900"))
+    .toBeVisible();
+  const setupCodeBlocks = Array.from(
+    document.querySelectorAll('[data-testid="remote-setup-instructions"] code'),
+  ).map((el) => el.textContent ?? "");
+  expect(setupCodeBlocks.length).toBeGreaterThanOrEqual(3);
+  for (const cmd of setupCodeBlocks) {
+    expect(cmd).not.toContain("0.0.0.0");
   }
 });

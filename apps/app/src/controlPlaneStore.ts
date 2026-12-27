@@ -92,6 +92,7 @@ import {
   type PreviewSessionResult,
   type PreviewUrlEntry,
   type ProjectScript,
+  type RemoteReadinessStatus,
   type RunProjectScriptOutcome,
   type SafetyPosture,
   type SearchHit,
@@ -325,6 +326,10 @@ export interface ControlPlaneState {
   readonly rexLoading: boolean;
   readonly rexLoaded: boolean;
   readonly rexError: string | null;
+  readonly remoteStatus: RemoteReadinessStatus | null;
+  readonly remoteStatusLoading: boolean;
+  readonly remoteStatusLoaded: boolean;
+  readonly remoteStatusError: string | null;
 }
 
 export interface VoiceStoreMethods {
@@ -499,6 +504,7 @@ export interface ControlPlaneStore extends VoiceStoreMethods {
     text: string,
     submit?: boolean,
   ) => Promise<ActionResult>;
+  readonly loadRemoteStatus: () => Promise<RemoteReadinessStatus | null>;
   readonly requestPairing: (baseUrl?: string) => Promise<void>;
   readonly clearPairing: () => void;
   readonly search: (query: string) => Promise<void>;
@@ -827,6 +833,10 @@ function createInitialState(paired: boolean): ControlPlaneState {
     rexLoading: false,
     rexLoaded: false,
     rexError: null,
+    remoteStatus: null,
+    remoteStatusLoading: false,
+    remoteStatusLoaded: false,
+    remoteStatusError: null,
   };
 }
 

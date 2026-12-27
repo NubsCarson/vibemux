@@ -47,6 +47,10 @@ import {
   parsePreviewCookie,
 } from "./preview.ts";
 import {
+  buildRemoteScreenSetupPlan,
+  type RemoteScreenSetupPlanOptions,
+} from "./remoteScreen.ts";
+import {
   parseControlClientKind,
   parseRateLimitWindow,
   parseSessionControlRole,
@@ -1589,6 +1593,80 @@ function openEventsSse(
   );
 }
 
+async function routeRemoteScreenRequest(
+  daemon: VibemuxDaemon,
+  res: ServerResponse,
+  method: string,
+  url: URL,
+): Promise<boolean> {
+  const path = url.pathname;
+  if (path !== "/api/remote/status" && path !== "/api/remote/screen-setup") {
+    return false;
+  }
+  if (method !== "GET") {
+    sendJson(res, 405, { error: `Method Not Allowed on ${path}` }, { allow: "GET" });
+    return true;
+  }
+
+  const parseOptPort = (raw: string | undefined, label: string): number | undefined => {
+    if (!raw) return undefined;
+    if (!/^\d{4,5}$/.test(raw)) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_PORT",
+        message: `Invalid ${label} "${raw}"; expected integer 1024-65535`,
+      });
+    }
+    const num = Number.parseInt(raw, 10);
+    if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+      throw new DaemonError({
+        status: 400,
+        code: "INVALID_PORT",
+        message: `Invalid ${label} "${raw}"; expected integer 1024-65535`,
+      });
+    }
+    return num;
+  };
+
+  const novncPort = parseOptPort(url.searchParams.get("port")?.trim(), "port");
+  const httpsPort = parseOptPort(url.searchParams.get("httpsPort")?.trim(), "httpsPort");
+
+  if (path === "/api/remote/status") {
+    const status = await daemon.getRemoteStatus({
+      ...(novncPort !== undefined ? { novncPort } : {}),
+      ...(httpsPort !== undefined ? { httpsPort } : {}),
+    });
+    sendJson(res, 200, status);
+    return true;
+  }
+
+  const rawBindMode = url.searchParams.get("bind")?.trim().toLowerCase();
+  if (rawBindMode && rawBindMode !== "loopback" && rawBindMode !== "tailscale") {
+    throw new DaemonError({
+      status: 400,
+      code: "INVALID_BIND_MODE",
+      message: `Invalid bind mode "${rawBindMode}"; expected "loopback" or "tailscale"`,
+    });
+  }
+  const rawBindHost = url.searchParams.get("bindHost")?.trim() || undefined;
+  const status = await daemon.getRemoteStatus({
+    ...(novncPort !== undefined ? { novncPort } : {}),
+    ...(httpsPort !== undefined ? { httpsPort } : {}),
+  });
+  const planOptions: RemoteScreenSetupPlanOptions = {
+    ...(rawBindMode === "loopback" || rawBindMode === "tailscale" ? { bindMode: rawBindMode } : {}),
+    ...(rawBindHost !== undefined ? { bindHost: rawBindHost } : {}),
+    ...(novncPort !== undefined ? { novncPort } : {}),
+    ...(httpsPort !== undefined ? { httpsPort } : {}),
+  };
+  const built = buildRemoteScreenSetupPlan(status, planOptions);
+  if (!built.ok) {
+    throw new DaemonError({ status: 400, code: built.code, message: built.message });
+  }
+  sendJson(res, 200, built.plan);
+  return true;
+}
+
 async function routeApiRequest(
   daemon: VibemuxDaemon,
   req: IncomingMessage,
@@ -1663,6 +1741,10 @@ async function routeApiRequest(
       return true;
     }
     sendJson(res, 405, { error: "Method Not Allowed on /api/keep-awake" }, { allow: "GET, POST" });
+    return true;
+  }
+
+  if (await routeRemoteScreenRequest(daemon, res, method, url)) {
     return true;
   }
 

@@ -6,9 +6,11 @@ import { VIBEMUX_VERSION } from "@vibemux/core";
 import {
   findExecutable,
   probeHexLocalService,
+  probeRemoteReadiness,
   resolveHerdrBinary,
   resolveRexBinary,
   type HexAvailabilityStatus,
+  type RemoteReadinessStatus,
 } from "@vibemux/daemon";
 import {
   assertContainedPath,
@@ -163,6 +165,7 @@ interface DoctorReport {
   readonly ecosystem: EcosystemDiagnostic;
   readonly bridges: BridgesDiagnostic;
   readonly keepAwake: KeepAwakeDiagnostic;
+  readonly remote: RemoteReadinessStatus;
   readonly skills: readonly SkillDiagnostic[];
   readonly macosApp: MacosAppDiagnostic;
   readonly checks: readonly DoctorCheck[];
@@ -738,6 +741,106 @@ async function inspectKeepAwake(options: {
   };
 }
 
+function parsePortAndTlsFromDaemonUrl(baseUrl: string): { readonly port: number; readonly tls: boolean } {
+  try {
+    const parsed = new URL(baseUrl);
+    const tls = parsed.protocol === "https:";
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : tls ? 443 : 80;
+    return {
+      port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 4390,
+      tls,
+    };
+  } catch {
+    return { port: 4390, tls: false };
+  }
+}
+
+async function inspectRemoteScreen(options: {
+  readonly baseUrl: string;
+  readonly dataDir: string;
+  readonly homeDir: string;
+  readonly token?: string;
+  readonly daemonReachable: boolean;
+  readonly daemonAuthenticated: boolean;
+}): Promise<{ readonly diagnostic: RemoteReadinessStatus; readonly check: DoctorCheck }> {
+  let diagnostic: RemoteReadinessStatus | null = null;
+  if (options.daemonReachable && options.daemonAuthenticated) {
+    try {
+      const headers = buildAuthHeaders(options.token, { baseUrl: options.baseUrl, dataDir: options.dataDir });
+      const res = await fetch(`${options.baseUrl}/api/remote/status`, {
+        method: "GET",
+        headers: { accept: "application/json", ...headers },
+        redirect: "error",
+        signal: AbortSignal.timeout(DAEMON_HEALTH_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const parsed: unknown = await res.json().catch(() => null);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          (parsed as Record<string, unknown>).ok === true
+        ) {
+          diagnostic = parsed as RemoteReadinessStatus;
+        }
+      } else {
+        await res.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      diagnostic = null;
+    }
+  }
+
+  if (diagnostic === null) {
+    const parsed = parsePortAndTlsFromDaemonUrl(options.baseUrl);
+    diagnostic = await probeRemoteReadiness({
+      homeDir: options.homeDir,
+      port: parsed.port,
+      tls: parsed.tls,
+    });
+  }
+
+  const tsSummary = diagnostic.tailscale.running
+    ? `tailscale=running(${diagnostic.tailscale.magicDnsName ?? diagnostic.tailscale.ipv4 ?? "tailnet"})`
+    : diagnostic.tailscale.reachable
+      ? `tailscale=iface(${diagnostic.tailscale.ipv4 ?? "tailnet"})`
+      : diagnostic.tailscale.installed
+        ? `tailscale=${diagnostic.tailscale.backendState ?? "offline"}`
+        : "tailscale=absent";
+  const screenSummary = diagnostic.screenSharing.ready
+    ? "screen-sharing=ready(:5900)"
+    : diagnostic.screenSharing.applicable
+      ? "screen-sharing=off"
+      : "screen-sharing=n/a";
+  const novncSummary = diagnostic.novnc.ready ? "novnc=ready" : "novnc=optional";
+  const kaSummary = diagnostic.keepAwake.active
+    ? "keep-awake=active"
+    : diagnostic.keepAwake.enabled
+      ? "keep-awake=standby"
+      : diagnostic.keepAwake.applicable
+        ? "keep-awake=off"
+        : "keep-awake=n/a";
+
+  const ready = diagnostic.readyForRemotePhone && diagnostic.readyForScreenControl;
+  const firstWarnHint = diagnostic.setupHints.find((h) => h.severity === "warn") ?? diagnostic.setupHints[0];
+  const remediation = ready
+    ? undefined
+    : firstWarnHint
+      ? `${firstWarnHint.title} — run "vibemux remote screen-setup" for Tailscale & Screen Sharing setup.`
+      : 'Run "vibemux remote screen-setup" for Always-On Phone-to-Mac & Screen Control setup.';
+
+  return {
+    diagnostic,
+    check: {
+      id: "remote_screen",
+      label: "Remote & Screen",
+      status: ready ? "ok" : "warn",
+      summary: `${tsSummary}; ${screenSummary}; ${novncSummary}; ${kaSummary}`,
+      ...(remediation ? { remediation } : {}),
+    },
+  };
+}
+
 function inspectSkills(homeDir: string): { readonly diagnostic: readonly SkillDiagnostic[]; readonly check: DoctorCheck } {
   const diagnostic: readonly SkillDiagnostic[] = SKILL_TARGETS.map(({ target, dir }) => {
     const skillPath = path.join(homeDir, dir, "skills", "vibemux", "SKILL.md");
@@ -920,7 +1023,7 @@ function formatDoctorLines(report: DoctorReport): readonly string[] {
 
 export const doctorCommand = defineCommand({
   name: "doctor",
-  summary: "Diagnose Node runtime, daemon reachability, admin.token, CLIs, ecosystem (Bluebox/Nubstack), bridges (Rex/Herdr/Hex), keep-awake, skills, and macOS Metal GhosttyKit app",
+  summary: "Diagnose Node runtime, daemon reachability, admin.token, CLIs, ecosystem (Bluebox/Nubstack), bridges (Rex/Herdr/Hex), keep-awake, remote Tailscale & Mac Screen Sharing readiness, skills, and macOS Metal GhosttyKit app",
   usage: "pnpm cli doctor [--url <daemonUrl>] [--data-dir ~/.vibemux] [--home <dir>] [--bluebox-url <url>] [--token <token>] [--json]",
   flags: {
     url: { kind: "string", description: "Explicit daemon base URL (default http://127.0.0.1:4390)" },
@@ -958,13 +1061,23 @@ export const doctorCommand = defineCommand({
       inspectBridges(homeDir),
       inspectMacosApp(homeDir, customHome),
     ]);
-    const keepAwakeResult = await inspectKeepAwake({
-      baseUrl: daemonUrl,
-      dataDir,
-      token: flags.token,
-      daemonReachable: daemonResult.diagnostic.reachable,
-      daemonAuthenticated: daemonResult.diagnostic.authenticated,
-    });
+    const [keepAwakeResult, remoteResult] = await Promise.all([
+      inspectKeepAwake({
+        baseUrl: daemonUrl,
+        dataDir,
+        token: flags.token,
+        daemonReachable: daemonResult.diagnostic.reachable,
+        daemonAuthenticated: daemonResult.diagnostic.authenticated,
+      }),
+      inspectRemoteScreen({
+        baseUrl: daemonUrl,
+        dataDir,
+        homeDir,
+        token: flags.token,
+        daemonReachable: daemonResult.diagnostic.reachable,
+        daemonAuthenticated: daemonResult.diagnostic.authenticated,
+      }),
+    ]);
 
     const checks: readonly DoctorCheck[] = [
       nodeResult.check,
@@ -974,6 +1087,7 @@ export const doctorCommand = defineCommand({
       ecosystemResult.check,
       bridgesResult.check,
       keepAwakeResult.check,
+      remoteResult.check,
       skillResult.check,
       macosAppResult.check,
     ];
@@ -1004,6 +1118,7 @@ export const doctorCommand = defineCommand({
       ecosystem: ecosystemResult.diagnostic,
       bridges: bridgesResult.diagnostic,
       keepAwake: keepAwakeResult.diagnostic,
+      remote: remoteResult.diagnostic,
       skills: skillResult.diagnostic,
       macosApp: macosAppResult.diagnostic,
       checks,

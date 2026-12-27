@@ -1486,7 +1486,8 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       expect(typeof doctorOnline.payload.data?.bridges.hex.binaryAvailable).toBe("boolean");
       expect(typeof doctorOnline.payload.data?.bridges.hex.mcpAvailable).toBe("boolean");
       expect(doctorOnline.payload.data?.skills.every((s) => s.installed)).toBe(true);
-      expect(doctorOnline.payload.data?.summary.total).toBe(9);
+      expect(doctorOnline.payload.data?.summary.total).toBe(10);
+      expect(doctorOnline.payload.data?.checks.some((c) => c.id === "remote_screen")).toBe(true);
       expect(doctorOnline.payload.data?.summary.fail).toBe(0);
       if (process.platform === "darwin") {
         expect(doctorOnline.payload.data?.macosApp.installed).toBe(true);
@@ -2636,6 +2637,159 @@ describe('vibemux JSON CLI (spec/core/session.md, "Story: Manage one root chat p
       await running.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("remote status, remote screen-setup, and enhanced node screen validate Tailscale-only links and reject 0.0.0.0", async () => {
+    const dataDir = makeTempDir("vibemux-cli-remote-");
+    const tsJson = JSON.stringify({
+      BackendState: "Running",
+      CurrentTailnet: { Name: "studio.tailnet.ts.net", MagicDNSEnabled: true },
+      Self: {
+        HostName: "mac-studio",
+        DNSName: "mac-studio.tailnet.ts.net.",
+        TailscaleIPs: ["100.64.0.12", "fd7a:115c:a1e0::12"],
+      },
+    });
+    const running = await startDaemonServer({
+      dataDir,
+      host: "127.0.0.1",
+      port: 0,
+      harnessesOverride: [{ id: "shell", available: true }],
+      coordinatorUsePty: false,
+      remoteProbeOptions: {
+        platform: "darwin",
+        tailscaleBinary: "/opt/homebrew/bin/tailscale",
+        websockifyBinary: "/opt/homebrew/bin/websockify",
+        novncWebDir: "/opt/homebrew/share/novnc",
+        caffeinatePath: "/usr/bin/caffeinate",
+        interfaces: {
+          utun4: [{ address: "100.64.0.12", family: "IPv4", internal: false }],
+        },
+        runner: (binary, args) => {
+          if (binary.includes("tailscale") && args[0] === "status") {
+            return Promise.resolve({ stdout: tsJson, stderr: "", exitCode: 0 });
+          }
+          if (binary === "/bin/launchctl" && args[1] === "system/com.apple.screensharing") {
+            return Promise.resolve({
+              stdout: "system/com.apple.screensharing = {\n\tstate = waiting\n}\n",
+              stderr: "",
+              exitCode: 0,
+            });
+          }
+          return Promise.resolve({ stdout: "", stderr: "", exitCode: 1 });
+        },
+        tcpProbe: () => Promise.resolve(true),
+      },
+    });
+    try {
+      const statusRes = await runJson<{
+        readonly source: string;
+        readonly readyForRemotePhone: boolean;
+        readonly readyForScreenControl: boolean;
+        readonly tailscale: { readonly ipv4: string | null; readonly magicDnsName: string | null };
+        readonly screenSharing: { readonly tailscaleVncUrl: string | null; readonly ready: boolean };
+      }>(["remote", "status", "--url", running.url]);
+      expect(statusRes.code).toBe(0);
+      expect(statusRes.payload.ok).toBe(true);
+      expect(statusRes.payload.data?.source).toBe("daemon");
+      expect(statusRes.payload.data?.readyForRemotePhone).toBe(true);
+      expect(statusRes.payload.data?.readyForScreenControl).toBe(true);
+      expect(statusRes.payload.data?.tailscale.ipv4).toBe("100.64.0.12");
+      expect(statusRes.payload.data?.tailscale.magicDnsName).toBe("mac-studio.tailnet.ts.net");
+      expect(statusRes.payload.data?.screenSharing.tailscaleVncUrl).toBe("vnc://100.64.0.12");
+
+      const setupRes = await runJson<{
+        readonly vncLinks: { readonly tailscaleIp: string | null; readonly magicDns: string | null };
+        readonly websockify: {
+          readonly bindHost: string;
+          readonly command: string;
+          readonly tailscaleServeCommand: string;
+          readonly novncUrl: string;
+        };
+      }>(["remote", "screen-setup", "--url", running.url]);
+      expect(setupRes.code).toBe(0);
+      expect(setupRes.payload.data?.vncLinks.tailscaleIp).toBe("vnc://100.64.0.12");
+      expect(setupRes.payload.data?.vncLinks.magicDns).toBe("vnc://mac-studio.tailnet.ts.net");
+      expect(setupRes.payload.data?.websockify.bindHost).toBe("127.0.0.1");
+      expect(setupRes.payload.data?.websockify.command).toContain("127.0.0.1:6080");
+      expect(setupRes.payload.data?.websockify.command).not.toContain("0.0.0.0");
+      expect(setupRes.payload.data?.websockify.novncUrl).toBe("https://mac-studio.tailnet.ts.net:6443/vnc.html");
+
+      const tailscaleBindSetup = await runJson<{
+        readonly websockify: { readonly bindHost: string; readonly command: string };
+      }>(["remote", "screen-setup", "--bind", "tailscale", "--url", running.url]);
+      expect(tailscaleBindSetup.code).toBe(0);
+      expect(tailscaleBindSetup.payload.data?.websockify.bindHost).toBe("100.64.0.12");
+      expect(tailscaleBindSetup.payload.data?.websockify.command).toContain("100.64.0.12:6080");
+
+      const unsafeBind = await runJson<{ readonly code?: string }>([
+        "remote",
+        "screen-setup",
+        "--bind-host",
+        "0.0.0.0",
+        "--url",
+        running.url,
+      ]);
+      expect(unsafeBind.code).toBe(2);
+      expect(unsafeBind.payload.ok).toBe(false);
+      expect(unsafeBind.payload.data?.code).toBe("INVALID_BIND_HOST");
+
+      const unsafeNodeScreen = await runJson<{ readonly code?: string }>([
+        "node",
+        "screen",
+        "local",
+        "http://0.0.0.0:6080/vnc.html",
+        "--url",
+        running.url,
+      ]);
+      expect(unsafeNodeScreen.code).toBe(1);
+      expect(unsafeNodeScreen.payload.ok).toBe(false);
+      expect(unsafeNodeScreen.payload.data?.code).toBe("INVALID_VNC_URL");
+
+      const autoVnc = await runJson<{ readonly ok: true; readonly nodeId: string; readonly vncUrl: string | null }>([
+        "node",
+        "screen",
+        "local",
+        "auto",
+        "--url",
+        running.url,
+      ]);
+      expect(autoVnc.code).toBe(0);
+      expect(autoVnc.payload.data?.vncUrl).toBe("vnc://100.64.0.12");
+
+      const autoHttps = await runJson<{ readonly ok: true; readonly nodeId: string; readonly vncUrl: string | null }>([
+        "node",
+        "screen",
+        "local",
+        "auto",
+        "--https",
+        "--url",
+        running.url,
+      ]);
+      expect(autoHttps.code).toBe(0);
+      expect(autoHttps.payload.data?.vncUrl).toBe("https://mac-studio.tailnet.ts.net:6443/vnc.html");
+
+      const inspectNodeScreen = await runJson<{
+        readonly vncUrl: string | null;
+        readonly suggestedTailscaleVncUrl: string | null;
+      }>(["node", "screen", "local", "--url", running.url]);
+      expect(inspectNodeScreen.code).toBe(0);
+      expect(inspectNodeScreen.payload.data?.vncUrl).toBe("https://mac-studio.tailnet.ts.net:6443/vnc.html");
+      expect(inspectNodeScreen.payload.data?.suggestedTailscaleVncUrl).toBe("vnc://100.64.0.12");
+
+      const offlineFallback = await runJson<{ readonly source: string; readonly ok: boolean }>([
+        "remote",
+        "status",
+        "--url",
+        "http://127.0.0.1:1",
+      ]);
+      expect(offlineFallback.code).toBe(0);
+      expect(offlineFallback.payload.data?.source).toBe("local-probe");
+      expect(offlineFallback.payload.data?.ok).toBe(true);
+    } finally {
+      await running.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

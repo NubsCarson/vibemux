@@ -177,6 +177,7 @@ export interface StudioSidebarProps {
   readonly onOpenPalette: () => void;
   readonly onOpenAddProject: () => void;
   readonly onOpenPairMobile: () => void;
+  readonly onOpenRemoteScreen?: () => void;
   readonly onToggleKeepAwake?: (enabled: boolean) => void;
   readonly onRefresh: () => void;
 }
@@ -207,6 +208,7 @@ interface SidebarUtilityRailProps {
   readonly canSelectPanel: (panel: PanelView) => boolean;
   readonly onSelectPanel: (panel: PanelView) => void;
   readonly onOpenPairMobile: () => void;
+  readonly onOpenRemoteScreen?: () => void;
   readonly onToggleKeepAwake?: (enabled: boolean) => void;
   readonly onRefresh: () => void;
 }
@@ -229,6 +231,7 @@ function SidebarUtilityRail({
   canSelectPanel,
   onSelectPanel,
   onOpenPairMobile,
+  onOpenRemoteScreen,
   onToggleKeepAwake,
   onRefresh,
 }: SidebarUtilityRailProps) {
@@ -413,6 +416,19 @@ function SidebarUtilityRail({
         >
           Pair Mobile
         </Button>
+        {connected && onOpenRemoteScreen ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Remote & Screen Control"
+            title="Tailscale & Mac Screen Control"
+            className="h-7 shrink-0 rounded-lg px-2 text-xs text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+            onClick={onOpenRemoteScreen}
+          >
+            Screen
+          </Button>
+        ) : null}
         {connected && keepAwake && onToggleKeepAwake ? (
           <KeepAwakeToggle
             keepAwake={keepAwake}
@@ -467,6 +483,7 @@ export function StudioSidebar({
   onOpenPalette,
   onOpenAddProject,
   onOpenPairMobile,
+  onOpenRemoteScreen,
   onToggleKeepAwake,
   onRefresh,
 }: StudioSidebarProps) {
@@ -672,6 +689,7 @@ export function StudioSidebar({
         canSelectPanel={canSelectPanel}
         onSelectPanel={onSelectPanel}
         onOpenPairMobile={onOpenPairMobile}
+        {...(onOpenRemoteScreen ? { onOpenRemoteScreen } : {})}
         {...(onToggleKeepAwake ? { onToggleKeepAwake } : {})}
         onRefresh={onRefresh}
       />

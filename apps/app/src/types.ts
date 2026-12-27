@@ -59,6 +59,7 @@ import {
   type McpUpstreamMutationOutcome,
   type McpUpstreamPublicRecord,
   type McpUpstreamRegisterInput,
+  type RemoteReadinessStatus,
   type RexCaptureBlockResponse,
   type RexSessionsResponse,
   type RexStatusResponse,
@@ -68,6 +69,7 @@ import {
   type SessionResumeStatusResponse,
   type SoftCloseSessionOutcome,
   type UndoCloseEntry,
+  isBlockedScreenHostname,
   parseAlwaysResumeState,
   parseChildAlertList,
   parseDevServerList,
@@ -1245,6 +1247,7 @@ export interface ControlPlaneTransport {
   readonly clearSessionResume?: (sessionId: string) => Promise<ActionResult>;
   readonly fetchRexStatus?: () => Promise<RexStatusResponse | null>;
   readonly fetchRexSessions?: () => Promise<RexSessionsResponse | null>;
+  readonly fetchRemoteStatus?: () => Promise<RemoteReadinessStatus | null>;
   readonly captureRexBlock?: (
     blockId: string,
     lines?: number,
@@ -3165,6 +3168,9 @@ export type NodeScreenUrlValidation =
 export function validateNodeScreenUrl(raw: string): NodeScreenUrlValidation {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, url: null };
+  if (trimmed.length > 2048 || /\s/.test(trimmed)) {
+    return { ok: false, error: "Screen URL must not contain whitespace" };
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -3179,6 +3185,15 @@ export function validateNodeScreenUrl(raw: string): NodeScreenUrlValidation {
   }
   if (!parsed.hostname) {
     return { ok: false, error: "Screen URL must include a hostname" };
+  }
+  if (isBlockedScreenHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error: `Refusing insecure wildcard host "${parsed.hostname}" — use a Tailscale IP, MagicDNS hostname, or 127.0.0.1`,
+    };
+  }
+  if (parsed.password.length > 0 || (parsed.protocol !== "vnc:" && parsed.username.length > 0)) {
+    return { ok: false, error: "Screen URL must not contain embedded credentials" };
   }
   return { ok: true, url: parsed.toString() };
 }

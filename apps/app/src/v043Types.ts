@@ -190,6 +190,98 @@ export interface RexCaptureBlockResponse {
   readonly error?: string;
 }
 
+export interface RemoteTailscaleStatus {
+  readonly installed: boolean;
+  readonly running: boolean;
+  readonly reachable: boolean;
+  readonly binaryPath: string | null;
+  readonly backendState: string | null;
+  readonly magicDnsEnabled: boolean;
+  readonly magicDnsName: string | null;
+  readonly tailnetName: string | null;
+  readonly hostName: string | null;
+  readonly ipv4: string | null;
+  readonly ipv6: string | null;
+  readonly daemonUrl: string | null;
+  readonly error?: string;
+}
+
+export interface RemoteScreenSharingStatus {
+  readonly applicable: boolean;
+  readonly ready: boolean;
+  readonly port: number;
+  readonly portOpen: boolean;
+  readonly launchdLoaded: boolean;
+  readonly processRunning: boolean;
+  readonly tailscaleVncUrl: string | null;
+  readonly magicDnsVncUrl: string | null;
+  readonly configuredUrl: string | null;
+}
+
+export interface RemoteNoVncStatus {
+  readonly websockifyAvailable: boolean;
+  readonly websockifyPath: string | null;
+  readonly novncAvailable: boolean;
+  readonly novncWebDir: string | null;
+  readonly ready: boolean;
+  readonly bindHost: string;
+  readonly port: number;
+  readonly httpsPort: number;
+  readonly loopbackCommand: string;
+  readonly tailscaleServeCommand: string;
+  readonly tailscaleBoundCommand: string | null;
+  readonly loopbackUrl: string;
+  readonly tailscaleHttpsUrl: string | null;
+  readonly tailscaleHttpUrl: string | null;
+}
+
+export interface RemoteKeepAwakeSummary {
+  readonly applicable: boolean;
+  readonly supported: boolean;
+  readonly enabled: boolean;
+  readonly active: boolean;
+  readonly pid: number | null;
+  readonly reason: string | null;
+  readonly workingSessions: number;
+  readonly activeWaits: number;
+  readonly caffeinatePath: string | null;
+}
+
+export interface RemoteSetupHint {
+  readonly id: string;
+  readonly severity: "info" | "warn";
+  readonly title: string;
+  readonly detail: string;
+  readonly command?: string;
+}
+
+export interface RemoteScreenClientGuide {
+  readonly id: "screens5" | "jump_desktop" | "realvnc" | "novnc_pwa";
+  readonly name: string;
+  readonly protocol: "vnc" | "https";
+  readonly url: string | null;
+  readonly ready: boolean;
+  readonly notes: string;
+}
+
+export interface RemoteReadinessStatus {
+  readonly ok: true;
+  readonly checkedAt: number;
+  readonly platform: string;
+  readonly daemonPort: number;
+  readonly daemonTls: boolean;
+  readonly tailscale: RemoteTailscaleStatus;
+  readonly screenSharing: RemoteScreenSharingStatus;
+  readonly novnc: RemoteNoVncStatus;
+  readonly keepAwake: RemoteKeepAwakeSummary;
+  readonly recommendedDaemonUrl: string;
+  readonly recommendedScreenUrl: string | null;
+  readonly readyForRemotePhone: boolean;
+  readonly readyForScreenControl: boolean;
+  readonly clients: readonly RemoteScreenClientGuide[];
+  readonly setupHints: readonly RemoteSetupHint[];
+}
+
 export type KeepAwakeOutcome =
   | { readonly ok: true; readonly keepAwake: KeepAwakeStatus }
   | { readonly ok: false; readonly error: string; readonly status?: number; readonly code?: string };
@@ -602,4 +694,189 @@ export function resolveSafeHttpHref(raw: string | null | undefined): string | nu
   } catch {
     return null;
   }
+}
+
+export function isBlockedScreenHostname(rawHost: string): boolean {
+  const cleaned = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const zoneIdx = cleaned.indexOf("%");
+  const bare = zoneIdx >= 0 ? cleaned.slice(0, zoneIdx) : cleaned;
+  if (bare.length === 0) return true;
+  if (bare === "0" || bare === "0.0.0.0" || bare === "::" || bare === "0:0:0:0:0:0:0:0") return true;
+  if (/^(?:0+|0x0+)$/i.test(bare)) return true;
+  if (bare === "metadata.google.internal" || bare.endsWith(".internal")) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(bare)) {
+    const parts = bare.split(".").map((part) => Number.parseInt(part, 10));
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const a = parts[0] ?? 0;
+    const b = parts[1] ?? 0;
+    return a === 0 || (a === 169 && b === 254) || a >= 224;
+  }
+  if (bare.includes(":")) {
+    if (bare.startsWith("::ffff:")) {
+      const rest = bare.slice("::ffff:".length);
+      if (rest.includes(".")) return isBlockedScreenHostname(rest);
+      const hexParts = rest.split(":");
+      if (hexParts.length === 2) {
+        const hi = Number.parseInt(hexParts[0] ?? "", 16);
+        const lo = Number.parseInt(hexParts[1] ?? "", 16);
+        if (Number.isInteger(hi) && Number.isInteger(lo) && hi >= 0 && hi <= 0xffff && lo >= 0 && lo <= 0xffff) {
+          return isBlockedScreenHostname(
+            `${String((hi >> 8) & 0xff)}.${String(hi & 0xff)}.${String((lo >> 8) & 0xff)}.${String(lo & 0xff)}`,
+          );
+        }
+      }
+    }
+    const segments = bare.split(":").filter((seg) => seg.length > 0);
+    if (segments.every((seg) => /^0+$/.test(seg))) return true;
+    const first = Number.parseInt(bare.split(":")[0] || "0", 16);
+    return (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+  }
+  return false;
+}
+
+export function resolveSafeScreenHref(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "vnc:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.hostname || isBlockedScreenHostname(parsed.hostname)) return null;
+    if (parsed.password.length > 0 || (parsed.protocol !== "vnc:" && parsed.username.length > 0)) {
+      return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function parseRemoteSetupHint(raw: unknown): RemoteSetupHint | null {
+  if (!isRecord(raw)) return null;
+  const id = readStr(raw, "id").trim();
+  const title = readStr(raw, "title").trim();
+  const detail = readStr(raw, "detail").trim();
+  if (!id || !title || !detail) return null;
+  const severity: "info" | "warn" = raw.severity === "warn" ? "warn" : "info";
+  const command = readStr(raw, "command").trim();
+  return {
+    id,
+    severity,
+    title,
+    detail,
+    ...(command ? { command } : {}),
+  };
+}
+
+function parseRemoteScreenClientGuide(raw: unknown): RemoteScreenClientGuide | null {
+  if (!isRecord(raw)) return null;
+  const rawId = readStr(raw, "id").trim();
+  if (
+    rawId !== "screens5" &&
+    rawId !== "jump_desktop" &&
+    rawId !== "realvnc" &&
+    rawId !== "novnc_pwa"
+  ) {
+    return null;
+  }
+  const name = readStr(raw, "name").trim();
+  if (!name) return null;
+  return {
+    id: rawId,
+    name,
+    protocol: raw.protocol === "https" ? "https" : "vnc",
+    url: resolveSafeScreenHref(readNullableStr(raw, "url")),
+    ready: raw.ready === true,
+    notes: readStr(raw, "notes"),
+  };
+}
+
+export function parseRemoteReadinessStatus(raw: unknown): RemoteReadinessStatus | null {
+  if (!isRecord(raw)) return null;
+  const ts = isRecord(raw.tailscale) ? raw.tailscale : null;
+  const screen = isRecord(raw.screenSharing) ? raw.screenSharing : null;
+  const novnc = isRecord(raw.novnc) ? raw.novnc : null;
+  const ka = isRecord(raw.keepAwake) ? raw.keepAwake : null;
+  if (!ts || !screen || !novnc || !ka) return null;
+
+  const tsError = readStr(ts, "error").trim();
+  const clients = Array.isArray(raw.clients)
+    ? raw.clients
+        .map(parseRemoteScreenClientGuide)
+        .filter((item): item is RemoteScreenClientGuide => item !== null)
+    : [];
+  const setupHints = Array.isArray(raw.setupHints)
+    ? raw.setupHints
+        .map(parseRemoteSetupHint)
+        .filter((item): item is RemoteSetupHint => item !== null)
+    : [];
+
+  return {
+    ok: true,
+    checkedAt: readNum(raw, "checkedAt", Date.now()),
+    platform: readStr(raw, "platform", "darwin"),
+    daemonPort: readNum(raw, "daemonPort", 4390),
+    daemonTls: raw.daemonTls === true,
+    tailscale: {
+      installed: ts.installed === true,
+      running: ts.running === true,
+      reachable: ts.reachable === true,
+      binaryPath: readNullableStr(ts, "binaryPath"),
+      backendState: readNullableStr(ts, "backendState"),
+      magicDnsEnabled: ts.magicDnsEnabled === true,
+      magicDnsName: readNullableStr(ts, "magicDnsName"),
+      tailnetName: readNullableStr(ts, "tailnetName"),
+      hostName: readNullableStr(ts, "hostName"),
+      ipv4: readNullableStr(ts, "ipv4"),
+      ipv6: readNullableStr(ts, "ipv6"),
+      daemonUrl: resolveSafeHttpHref(readNullableStr(ts, "daemonUrl")),
+      ...(tsError ? { error: tsError } : {}),
+    },
+    screenSharing: {
+      applicable: screen.applicable === true,
+      ready: screen.ready === true,
+      port: readNum(screen, "port", 5900),
+      portOpen: screen.portOpen === true,
+      launchdLoaded: screen.launchdLoaded === true,
+      processRunning: screen.processRunning === true,
+      tailscaleVncUrl: resolveSafeScreenHref(readNullableStr(screen, "tailscaleVncUrl")),
+      magicDnsVncUrl: resolveSafeScreenHref(readNullableStr(screen, "magicDnsVncUrl")),
+      configuredUrl: resolveSafeScreenHref(readNullableStr(screen, "configuredUrl")),
+    },
+    novnc: {
+      websockifyAvailable: novnc.websockifyAvailable === true,
+      websockifyPath: readNullableStr(novnc, "websockifyPath"),
+      novncAvailable: novnc.novncAvailable === true,
+      novncWebDir: readNullableStr(novnc, "novncWebDir"),
+      ready: novnc.ready === true,
+      bindHost: readStr(novnc, "bindHost", "127.0.0.1"),
+      port: readNum(novnc, "port", 6080),
+      httpsPort: readNum(novnc, "httpsPort", 6443),
+      loopbackCommand: readStr(novnc, "loopbackCommand"),
+      tailscaleServeCommand: readStr(novnc, "tailscaleServeCommand"),
+      tailscaleBoundCommand: readNullableStr(novnc, "tailscaleBoundCommand"),
+      loopbackUrl: readStr(novnc, "loopbackUrl", "http://127.0.0.1:6080/vnc.html"),
+      tailscaleHttpsUrl: resolveSafeScreenHref(readNullableStr(novnc, "tailscaleHttpsUrl")),
+      tailscaleHttpUrl: resolveSafeScreenHref(readNullableStr(novnc, "tailscaleHttpUrl")),
+    },
+    keepAwake: {
+      applicable: ka.applicable === true,
+      supported: ka.supported === true,
+      enabled: ka.enabled === true,
+      active: ka.active === true,
+      pid: readNullableNum(ka, "pid"),
+      reason: readNullableStr(ka, "reason"),
+      workingSessions: Math.max(0, readNum(ka, "workingSessions", 0)),
+      activeWaits: Math.max(0, readNum(ka, "activeWaits", 0)),
+      caffeinatePath: readNullableStr(ka, "caffeinatePath"),
+    },
+    recommendedDaemonUrl: readStr(raw, "recommendedDaemonUrl"),
+    recommendedScreenUrl: resolveSafeScreenHref(readNullableStr(raw, "recommendedScreenUrl")),
+    readyForRemotePhone: raw.readyForRemotePhone === true,
+    readyForScreenControl: raw.readyForScreenControl === true,
+    clients,
+    setupHints,
+  };
 }

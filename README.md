@@ -112,7 +112,7 @@ Run via `pnpm cli <command> --json` inside the repo (or `vibemux <command> --jso
 
 | Command | Usage & Key Flags | Purpose |
 | --- | --- | --- |
-| `doctor` | `doctor [--url <url>] [--data-dir <dir>] [--home <dir>] [--bluebox-url <url>] [--token <tok>]` | 9-point readiness check: Node ≥26, daemon `:4390`, `admin.token` (`0600`), CLIs (`claude`, `codex`, `agy`, `opencode`, `git`, `python3`), Bluebox `:4290` + Nubstack CLI & vault health, optional `rex`/`herdr(hc)`/`hex` bridges, `keepAwake` (`caffeinate`), installed `SKILL.md`, and Metal `GhosttyKit` (`_ghostty_init`) in `~/Applications/Vibemux.app`. |
+| `doctor` | `doctor [--url <url>] [--data-dir <dir>] [--home <dir>] [--bluebox-url <url>] [--token <tok>]` | 10-point readiness check: Node ≥26, daemon `:4390`, `admin.token` (`0600`), CLIs (`claude`, `codex`, `agy`, `opencode`, `git`, `python3`), Bluebox `:4290` + Nubstack CLI & vault health, optional `rex`/`herdr(hc)`/`hex` bridges, `keepAwake` (`caffeinate`), Remote & Screen readiness (Tailscale + macOS Screen Sharing `:5900` + `websockify`/noVNC), installed `SKILL.md`, and Metal `GhosttyKit` (`_ghostty_init`) in `~/Applications/Vibemux.app`. |
 | `daemon` | `daemon <start\|stop\|status\|health> [--port 4390] [--host 127.0.0.1] [--data-dir ~/.vibemux] [--ui-dir <dir>] [--token <tok>] [--url <url>]` | Start, stop, or inspect the persistent `vibemuxd` control plane daemon. |
 | `service` | `service print [--systemd\|--launchd] [--host 127.0.0.1] [--port 4390]` | Print a clean systemd user unit (`vibemux.service`) or macOS LaunchAgent plist (`dev.vibemux.daemon.plist`). |
 | `status` | `status [--agents] [--package <name\|path>] [--url <url>]` | Inspect workspace packages/specs, or (`--agents`) live agent statuses sorted blocked-first with Prompt Cache frost state, Dev Server ports, `blockedChildCount`, `alwaysResume`, and `keepAwake` status. |
@@ -142,7 +142,8 @@ Run via `pnpm cli <command> --json` inside the repo (or `vibemux <command> --jso
 | `account` | `account <add --id <id> --provider claude\|codex\|agy [--label <l>] [--profile-dir <dir>] [--cap-5h 100] [--cap-weekly 500] \| ls \| policy --cross-provider true\|false>` | Register isolated official CLI accounts and configure cross-provider failover. |
 | `quota` | `quota [status \| rate-limit <accountId> [--cooldown 1800] [--window 5h\|weekly] \| usage <accountId> [--tokens 1] [--window 5h\|weekly]]` | Inspect rolling 5h/weekly quota state, record usage, or trigger cooldown failover. |
 | `worktree` | `worktree <scan [--root <path>] \| ls \| create --project <id> --branch <br> [--base <br>] \| verify <id> [--target quick\|check\|ios\|android\|browser] \| merge <id> \| backup <id> [--push <remote>] \| prune <id>>` | Full zero-data-loss git worktree lifecycle with attic bundle backup and `409` prune protection. |
-| `node` | `node <add \| pair-peer \| ping \| bootstrap \| screen \| policy \| ls \| ssh-hosts \| ssh \| approve \| reject>` | Register/pair peer Macs, probe live fleet latency & remote CLIs, configure VNC/noVNC screen URLs, preview Pi/VPS/Mac setup scripts, open SSH PTYs, enforce capability allowlists, and approve/reject human-gated tasks. |
+| `node` | `node <add \| pair-peer \| ping \| bootstrap \| screen <nodeId> [<vncUrl\|auto\|clear>] [--https] \| policy \| ls \| ssh-hosts \| ssh \| approve \| reject>` | Register/pair peer Macs, probe live fleet latency & remote CLIs, validate & configure Tailscale VNC/noVNC screen URLs (refusing `0.0.0.0` / unsafe schemes), preview Pi/VPS/Mac setup scripts, open SSH PTYs, enforce capability allowlists, and approve/reject human-gated tasks. |
+| `remote` | `remote <status \| screen-setup [--bind loopback\|tailscale] [--bind-host <ip>] [--novnc-port 6080] [--https-port 6443]>` | Probe Tailscale status/MagicDNS/IPv4, macOS Screen Sharing (`:5900`), `websockify`/noVNC, and Keep-Awake readiness, and print safe Tailscale-only `vnc://` links + loopback/Tailscale-bound noVNC commands (never `0.0.0.0`). |
 | `vault` | `vault [status \| search <query...> [--limit 12] [--include-secrets true\|false]]` | Inspect read-only `~/.nubstack/nubstack.db` status and search FTS5 vault items + safe encrypted secret pointer labels (`cred_id` + `label` only). |
 | `pair` | `pair [--base-url <url>] [--url <daemonUrl>]` | Generate a single-use 5-minute QR & `#pair=` link (auto-detects Tailscale > LAN > loopback). |
 | `posture` | `posture [paranoid\|supervised\|autonomous]` | Inspect or set the human-only Dafny-verified bridge safety posture (`GET/PUT /api/posture`). |
@@ -227,7 +228,7 @@ Works with **Claude Code, Codex, Antigravity, OpenClaw, Hermes, ElizaOS v4**, an
 
 ---
 
-## Mobile Pairing & Hardened Docker / Tailscale Deployment
+## Mobile Pairing, Always-On Phone-to-Mac & Screen Control
 
 ### 1-Scan Tailscale / LAN Pairing (`#pair=` & `vibemux://pair`)
 
@@ -236,13 +237,40 @@ Works with **Claude Code, Codex, Antigravity, OpenClaw, Hermes, ElizaOS v4**, an
    export VIBEMUX_TOKEN="$(openssl rand -hex 32)"
    pnpm cli daemon start --host 0.0.0.0 --port 4390
    ```
-   *(Static PWA assets and `/SKILL.md` serve cleanly on `GET`, while every `/api/*` and `/mcp` route requires `Authorization: Bearer` on non-loopback listeners; SSE query-string `?token=` is rejected with `401 QUERY_TOKEN_FORBIDDEN`, and direct loopback listeners reject proxy headers by design.)*
+   *(Or keep the daemon strictly on `127.0.0.1:4390` and expose it privately to your tailnet via `tailscale serve --bg http://127.0.0.1:4390`. Static PWA assets and `/SKILL.md` serve cleanly on `GET`, while every `/api/*` and `/mcp` route requires `Authorization: Bearer` on non-loopback listeners; SSE query-string `?token=` is rejected with `401 QUERY_TOKEN_FORBIDDEN`, and direct loopback listeners reject proxy headers by design.)*
 2. Mint a single-use, 5-minute QR grant (auto-detects **Tailscale > physical LAN IPv4 > loopback**, keeping the secret strictly inside the `#pair=` URL fragment):
    ```bash
    pnpm cli pair
    pnpm cli pair --base-url "https://mac.tailnet.ts.net"
    ```
    Scan from the native **iOS 26 `Vibemux` companion app** (`vibemux://pair?...` or `#pair=`) or mobile browser PWA to exchange the code for a scoped `vbm_*` bearer token.
+
+### Always-On Phone-to-Mac + Screen Control (Tailscale + macOS Screen Sharing + Keep-Awake)
+
+Control your Mac's coding agents AND full macOS desktop securely from your iPhone/Android anywhere — with zero router port forwarding and zero `0.0.0.0` VNC exposure:
+
+1. **Verify Tailscale, macOS Screen Sharing (`:5900`), `websockify`/noVNC & Keep-Awake:**
+   ```bash
+   vibemux remote status --json
+   vibemux remote screen-setup
+   vibemux doctor --json
+   ```
+2. **Enable macOS Screen Sharing & Keep-Awake on your Mac:**
+   - Open **System Settings → General → Sharing → Screen Sharing → On** (allow only your Mac user; never port-forward TCP `5900` on your router).
+   - Keep the Mac plugged in with **Keep-Awake** armed (automatically invokes `/usr/bin/caffeinate -i` while sessions run or wait, controllable from the Web Studio / Mobile PWA **Remote & Screen Control** panel or `POST /api/keep-awake`).
+3. **Connect from your phone (Native VNC or Browser PWA noVNC):**
+   - **Native iOS / Android VNC (**Screens 5**, **Jump Desktop**, **RealVNC Viewer**):** use the Tailscale-only `vnc://<tailscale-ip>` (or `vnc://<mac>.<tailnet>.ts.net`) link printed by `vibemux remote screen-setup` and tap **Screen → Open Mac Screen (VNC)** directly inside the Mobile PWA.
+   - **Mobile Browser / PWA (noVNC over Tailscale Serve HTTPS):** bind `websockify` strictly to `127.0.0.1` (or your Tailscale IP — **never `0.0.0.0`**) and publish privately over HTTPS:
+     ```bash
+     websockify --web /opt/homebrew/share/novnc 127.0.0.1:6080 127.0.0.1:5900
+     tailscale serve --bg --https=6443 http://127.0.0.1:6080
+     ```
+4. **Save the screen URL to your local node for 1-tap launch in Web Studio / Mobile PWA:**
+   ```bash
+   vibemux node screen local auto --json          # saves vnc://<tailscale-ip>
+   vibemux node screen local auto --https --json  # saves https://<magicdns>:6443/vnc.html
+   ```
+   *(All screen URLs and bind hosts are strictly validated at CLI, daemon, and UI boundaries — refusing `0.0.0.0`, `::`, embedded credentials, and non-`vnc`/`http`/`https` schemes.)*
 
 ### Hardened Docker / VPS / Swarm
 
@@ -279,7 +307,7 @@ Everything in this repository is permanently MIT-licensed, runs 100% offline/loc
 | `spec/` | Quint specifications and Dafny 4.11 proofs (`536/536` obligations proved across 9 verified models) |
 | `packages/core/` | `@vibemux/core` — verified Effect 4 state machines (`quota`, `bridge`, `session`, `worktree`, `turns`, `agentStatus`, `resume`, `ops`), `OSC 7501` parser, rate-limit detector, secret scrubber, SHA-256 |
 | `packages/daemon/` | `@vibemux/daemon` — zero-`node-gyp` PTY multiplexer, Node 26 `node:sqlite` WAL + FTS5 store, zero-token `gateScript` evaluator, `/mcp/up/:name` auth proxy, Prompt Cache tracker, Always-Resume watchdog, Keep-Awake guard, Dev Server port scanner, `OSC 7577` resume tracker, optional `rex` & `herdr-core` (`hc`) bridges, Bluebox + Hex v3.8.1 voice integration, HTTP/SSE + 18-tool MCP server (`:4390`) |
-| `packages/cli/` | `@repo/cli` (`vibemux`) — scriptable `--json` CLI (41 commands), 9-point `doctor` diagnostics, loopback `admin.token` auto-discovery, daemon supervisor, `mcp serve` stdio bridge |
+| `packages/cli/` | `@repo/cli` (`vibemux`) — scriptable `--json` CLI (42 commands), 10-point `doctor` diagnostics, `remote status\|screen-setup`, loopback `admin.token` auto-discovery, daemon supervisor, `mcp serve` stdio bridge |
 | `apps/apple/` | Native Swift 6 / SwiftUI macOS 26 Tahoe (`VibemuxMac` with real Metal GPU `GhosttyKit`) & iOS 26 (`VibemuxIOS`) Liquid Glass apps + `Vibemux.xcodeproj` + `scripts/build-ghosttykit.sh` & `scripts/build-app.sh` |
 | `apps/app/` | `@repo/app` — frosted-glass Web Studio & Mobile PWA fallback over `/api/snapshot` and Bearer SSE (Cloudflare `workerd` + Alchemy) |
 | `skills/vibemux/SKILL.md` | Canonical agent-agnostic skill for Claude Code, Codex, Antigravity, OpenClaw, Hermes, ElizaOS v4, and MCP clients |

@@ -13,6 +13,7 @@ import { PanelMesh } from "./components/PanelMesh.tsx";
 import { PanelQuotas } from "./components/PanelQuotas.tsx";
 import { PanelWorkspace } from "./components/PanelWorkspace.tsx";
 import { PanelWorktrees } from "./components/PanelWorktrees.tsx";
+import { RemoteScreenDialog } from "./components/RemoteScreenControlSection.tsx";
 import { KeepAwakeToggle, UndoCloseBanner } from "./components/SessionV043Controls.tsx";
 import { StatusDot } from "./components/StatusPrimitives.tsx";
 import { ProjectTreeList, StudioSidebar } from "./components/StudioSidebar.tsx";
@@ -83,6 +84,7 @@ interface MobileTopBarProps {
   readonly onOpenProjects: () => void;
   readonly onOpenPalette: () => void;
   readonly onOpenPairMobile: () => void;
+  readonly onOpenRemoteScreen: () => void;
 }
 
 function MobileTopBar({
@@ -97,18 +99,22 @@ function MobileTopBar({
   onOpenProjects,
   onOpenPalette,
   onOpenPairMobile,
+  onOpenRemoteScreen,
 }: MobileTopBarProps) {
   const connecting = connection === "ConnConnecting";
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-foreground/8 bg-card/65 px-3 backdrop-blur-xl">
-      <div className="flex min-w-0 items-center gap-2">
+    <header className="flex h-12 shrink-0 items-center justify-between gap-1 border-b border-foreground/8 bg-card/65 px-2 backdrop-blur-xl">
+      <div className="flex min-w-0 items-center gap-1.5">
         {connected ? (
           <Button
             type="button"
             variant="ghost"
             size="sm"
             aria-label="Open projects drawer"
-            className="min-h-11 max-w-44 justify-start gap-1.5 rounded-lg px-2 font-mono text-xs hover:bg-foreground/8"
+            className={cn(
+              "min-h-11 justify-start gap-1.5 rounded-lg px-2 font-mono text-xs hover:bg-foreground/8",
+              paired ? "max-w-28" : "max-w-36",
+            )}
             onClick={onOpenProjects}
           >
             <StatusDot tone="ok" label="Daemon Live" pulse={refreshing} />
@@ -148,7 +154,7 @@ function MobileTopBar({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-0.5">
         {connected && keepAwake ? (
           <KeepAwakeToggle
             keepAwake={keepAwake}
@@ -157,12 +163,24 @@ function MobileTopBar({
             onToggle={onToggleKeepAwake}
           />
         ) : null}
+        {connected ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Remote & Screen Control"
+            className="min-h-11 rounded-lg px-2 text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground"
+            onClick={onOpenRemoteScreen}
+          >
+            Screen
+          </Button>
+        ) : null}
         <Button
           type="button"
           variant="ghost"
           size="sm"
           aria-label="Open command palette"
-          className="min-h-11 rounded-lg px-2.5 font-mono text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground"
+          className="min-h-11 rounded-lg px-2 font-mono text-xs text-muted-foreground hover:bg-foreground/8 hover:text-foreground"
           onClick={onOpenPalette}
         >
           ⌘K
@@ -172,7 +190,7 @@ function MobileTopBar({
           variant="ghost"
           size="sm"
           aria-label="Pair Mobile"
-          className="min-h-11 rounded-lg px-2.5 text-xs hover:bg-foreground/8"
+          className="min-h-11 rounded-lg px-2 text-xs hover:bg-foreground/8"
           onClick={onOpenPairMobile}
         >
           Pair
@@ -411,11 +429,13 @@ interface AppOverlaysProps {
   readonly addProjectOpen: boolean;
   readonly paletteOpen: boolean;
   readonly pairOpen: boolean;
+  readonly remoteScreenOpen: boolean;
   readonly canSelectProject: (projectId: string) => boolean;
   readonly onMobileDrawerOpenChange: (open: boolean) => void;
   readonly onAddProjectOpenChange: (open: boolean) => void;
   readonly onPaletteOpenChange: (open: boolean) => void;
   readonly onPairOpenChange: (open: boolean) => void;
+  readonly onRemoteScreenOpenChange: (open: boolean) => void;
   readonly onSelectPanel: (panel: PanelView) => void;
   readonly onSelectProjectSession: (projectId: string, sessionId: string) => void;
   readonly onSelectDiscoveredChat: (source: DiscoveredChatSource, id: string) => void;
@@ -433,11 +453,13 @@ function AppOverlays({
   addProjectOpen,
   paletteOpen,
   pairOpen,
+  remoteScreenOpen,
   canSelectProject,
   onMobileDrawerOpenChange,
   onAddProjectOpenChange,
   onPaletteOpenChange,
   onPairOpenChange,
+  onRemoteScreenOpenChange,
   onSelectPanel,
   onSelectProjectSession,
   onSelectDiscoveredChat,
@@ -498,6 +520,38 @@ function AppOverlays({
           onOpenChange={onPairOpenChange}
           state={cpState}
           store={store}
+        />
+      ) : null}
+
+      {remoteScreenOpen ? (
+        <RemoteScreenDialog
+          open={remoteScreenOpen}
+          onOpenChange={onRemoteScreenOpenChange}
+          status={cpState.remoteStatus}
+          loading={cpState.remoteStatusLoading}
+          loaded={cpState.remoteStatusLoaded}
+          error={cpState.remoteStatusError}
+          {...(connectedSnapshot?.keepAwake ? { keepAwake: connectedSnapshot.keepAwake } : {})}
+          keepAwakeBusy={cpState.busyAction === "keep-awake"}
+          localNodeScreenUrl={
+            connectedSnapshot?.nodes.find((n) => n.id === "local")?.vncUrl ?? null
+          }
+          savingLocalScreen={cpState.busyAction === "node-screen:local"}
+          onRefresh={() => {
+            void store.loadRemoteStatus();
+          }}
+          onToggleKeepAwake={(enabled) => {
+            void store.setKeepAwakeEnabled(enabled);
+          }}
+          {...(connectedSnapshot?.nodes.some((n) => n.id === "local")
+            ? {
+                onSaveLocalScreenUrl: async (vncUrl: string) => {
+                  const outcome = await store.setNodeScreenUrl("local", vncUrl);
+                  if (outcome.ok) void store.loadRemoteStatus();
+                  return outcome.ok;
+                },
+              }
+            : {})}
         />
       ) : null}
     </>
@@ -564,6 +618,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
   const { state: cpState, store } = useControlPlane(transport, runtime);
   const isDesktop = useIsDesktop();
   const [pairOpen, setPairOpen] = useState(false);
+  const [remoteScreenOpen, setRemoteScreenOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -655,6 +710,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
       void store.loadVaultStatus();
       void store.loadMcpUpstreams();
       void store.loadRexSessions();
+      void store.loadRemoteStatus();
     }
   }
 
@@ -706,6 +762,13 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
     void store.requestPairing();
   }
 
+  function handleOpenRemoteScreen() {
+    setRemoteScreenOpen(true);
+    if (cpState.snapshot.connected) {
+      void store.loadRemoteStatus();
+    }
+  }
+
   function handleToggleDiff() {
     if (!activeSession) return;
     const next = !showDiff;
@@ -741,6 +804,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           onOpenPalette={handleOpenPalette}
           onOpenAddProject={() => setAddProjectOpen(true)}
           onOpenPairMobile={handleOpenPairMobile}
+          onOpenRemoteScreen={handleOpenRemoteScreen}
           onToggleKeepAwake={(enabled) => {
             void store.setKeepAwakeEnabled(enabled);
           }}
@@ -763,6 +827,7 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
           onOpenProjects={() => setMobileDrawerOpen(true)}
           onOpenPalette={handleOpenPalette}
           onOpenPairMobile={handleOpenPairMobile}
+          onOpenRemoteScreen={handleOpenRemoteScreen}
         />
       )}
 
@@ -802,11 +867,13 @@ export function App({ runtime, transport = defaultHttpTransport }: AppProps) {
         addProjectOpen={addProjectOpen}
         paletteOpen={paletteOpen}
         pairOpen={pairOpen}
+        remoteScreenOpen={remoteScreenOpen}
         canSelectProject={(projectId) => can({ type: "selectProject", projectId })}
         onMobileDrawerOpenChange={setMobileDrawerOpen}
         onAddProjectOpenChange={setAddProjectOpen}
         onPaletteOpenChange={setPaletteOpen}
         onPairOpenChange={setPairOpen}
+        onRemoteScreenOpenChange={setRemoteScreenOpen}
         onSelectPanel={handleSelectPanel}
         onSelectProjectSession={handleSelectProjectSession}
         onSelectDiscoveredChat={handleSelectDiscoveredChatFromPalette}

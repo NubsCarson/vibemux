@@ -7,6 +7,7 @@ import {
   type McpUpstreamMutationOutcome,
   type McpUpstreamPublicRecord,
   type McpUpstreamRegisterInput,
+  type RemoteReadinessStatus,
   type RexCaptureBlockResponse,
   type RexSessionsResponse,
   type RexStatusResponse,
@@ -17,6 +18,7 @@ import {
   parseKeepAwakeStatus,
   parseMcpUpstreamPublicRecord,
   parseMcpUpstreamsList,
+  parseRemoteReadinessStatus,
   parseRexCaptureBlockResponse,
   parseRexSessionsResponse,
   parseRexStatusResponse,
@@ -379,6 +381,23 @@ export async function captureRexBlockHttp(
     if (response.status === 401 || response.status === 403) auth.clearAuthToken();
     if (!response.ok) return null;
     return parseRexCaptureBlockResponse(await readJson(response));
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRemoteStatusHttp(
+  auth: V2HttpAuthContext,
+): Promise<RemoteReadinessStatus | null> {
+  try {
+    const response = await fetch("/api/remote/status", {
+      method: "GET",
+      headers: auth.buildHeaders({ accept: "application/json" }),
+      cache: "no-store",
+    });
+    if (response.status === 401 || response.status === 403) auth.clearAuthToken();
+    if (!response.ok) return null;
+    return parseRemoteReadinessStatus(await readJson(response));
   } catch {
     return null;
   }

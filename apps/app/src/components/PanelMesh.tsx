@@ -46,6 +46,7 @@ import {
   validateNodeScreenUrl,
 } from "../types.ts";
 import { McpUpstreamsSection } from "./McpUpstreamsSection.tsx";
+import { RemoteScreenControlSection } from "./RemoteScreenControlSection.tsx";
 import { RexSessionsSection } from "./RexSessionsSection.tsx";
 import { HarnessTag, McpKindBadge, OfflinePanelState, Select, StatusDot } from "./StatusPrimitives.tsx";
 import { WebPreviewPane } from "./WebPreviewPane.tsx";
@@ -2019,6 +2020,59 @@ function PanelMeshOpsSections({
   );
 }
 
+function PanelMeshTopControls({
+  state,
+  store,
+  localNode,
+  onOpenScreenPreview,
+}: {
+  readonly state: ControlPlaneState;
+  readonly store: ControlPlaneStore;
+  readonly localNode: MeshNodeRecord | undefined;
+  readonly onOpenScreenPreview: (url: string, label: string) => void;
+}) {
+  const keepAwake = state.snapshot.connected ? state.snapshot.keepAwake : undefined;
+  return (
+    <>
+      <RemoteScreenControlSection
+        status={state.remoteStatus}
+        loading={state.remoteStatusLoading}
+        loaded={state.remoteStatusLoaded}
+        error={state.remoteStatusError}
+        {...(keepAwake ? { keepAwake } : {})}
+        keepAwakeBusy={state.busyAction === "keep-awake"}
+        localNodeScreenUrl={localNode?.vncUrl ?? null}
+        savingLocalScreen={state.busyAction === "node-screen:local"}
+        onRefresh={() => {
+          void store.loadRemoteStatus();
+        }}
+        onToggleKeepAwake={(enabled) => {
+          void store.setKeepAwakeEnabled(enabled);
+        }}
+        onOpenScreenPreview={onOpenScreenPreview}
+        {...(localNode
+          ? {
+              onSaveLocalScreenUrl: async (vncUrl: string) => {
+                const outcome = await store.setNodeScreenUrl("local", vncUrl);
+                if (outcome.ok) void store.loadRemoteStatus();
+                return outcome.ok;
+              },
+            }
+          : {})}
+      />
+
+      <SafetyPostureSection
+        posture={state.posture}
+        loading={state.postureLoading}
+        busyAction={state.busyAction}
+        onSelectPosture={(nextPosture) => {
+          void store.setSafetyPosture(nextPosture);
+        }}
+      />
+    </>
+  );
+}
+
 export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   const [registerNodeOpen, setRegisterNodeOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
@@ -2052,6 +2106,7 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
   }
 
   const { nodes, tasks, mcpAttachments, audit } = state.snapshot;
+  const localNode = nodes.find((n) => n.id === "local");
   const onlineCount = nodes.filter((n) => n.online).length;
   const pendingTasks = tasks
     .filter((t) => isTaskPendingApproval(t))
@@ -2107,14 +2162,15 @@ export function PanelMesh({ state, store, onOpenSession }: PanelMeshProps) {
             onOpenDispatch={() => setDispatchOpen(true)}
           />
 
-        <SafetyPostureSection
-          posture={state.posture}
-          loading={state.postureLoading}
-          busyAction={state.busyAction}
-          onSelectPosture={(nextPosture) => {
-            void store.setSafetyPosture(nextPosture);
-          }}
-        />
+          <PanelMeshTopControls
+            state={state}
+            store={store}
+            localNode={localNode}
+            onOpenScreenPreview={(url, label) => {
+              setScreenPreview({ url, label });
+              store.openPreview({ url, label });
+            }}
+          />
 
         {pendingTasks.length > 0 ? (
           <section className="flex flex-col gap-2">

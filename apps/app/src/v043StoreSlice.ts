@@ -7,6 +7,7 @@ import {
   type McpUpstreamMutationOutcome,
   type McpUpstreamPublicRecord,
   type McpUpstreamRegisterInput,
+  type RemoteReadinessStatus,
   type RexCaptureBlockResponse,
   type SessionResumeExecuteOutcome,
   type SessionResumeStatusResponse,
@@ -37,6 +38,7 @@ export type V043StoreMethods = Pick<
   | "loadRexSessions"
   | "captureRexBlock"
   | "sendToRexBlock"
+  | "loadRemoteStatus"
 >;
 
 function createSessionOpsMethods(host: V043SliceHost) {
@@ -385,6 +387,22 @@ function createResumeAndRexMethods(host: V043SliceHost) {
     return result;
   }
 
+  async function loadRemoteStatus(): Promise<RemoteReadinessStatus | null> {
+    if (!host.transport.fetchRemoteStatus) return host.getState().remoteStatus;
+    const token = host.getGeneration();
+    host.emit({ ...host.getState(), remoteStatusLoading: true, remoteStatusError: null });
+    const status = await host.transport.fetchRemoteStatus();
+    if (host.getGeneration() !== token) return status;
+    host.emit({
+      ...host.getState(),
+      remoteStatusLoading: false,
+      remoteStatusLoaded: true,
+      remoteStatus: status,
+      remoteStatusError: status ? null : "Remote & Screen readiness unavailable",
+    });
+    return status;
+  }
+
   return {
     loadSessionResume,
     executeSessionResume,
@@ -392,6 +410,7 @@ function createResumeAndRexMethods(host: V043SliceHost) {
     loadRexSessions,
     captureRexBlock,
     sendToRexBlock,
+    loadRemoteStatus,
   };
 }
 

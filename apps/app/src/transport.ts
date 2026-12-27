@@ -18,6 +18,7 @@ import {
   clearSessionResumeHttp,
   executeSessionResumeHttp,
   fetchMcpUpstreamsHttp,
+  fetchRemoteStatusHttp,
   fetchRexSessionsHttp,
   fetchRexStatusHttp,
   fetchSessionDevServersHttp,
@@ -1554,6 +1555,7 @@ export function createHttpTransport(): ControlPlaneTransport {
     clearSessionResume: (sessionId) => clearSessionResumeHttp(auth, sessionId),
     fetchRexStatus: () => fetchRexStatusHttp(auth),
     fetchRexSessions: () => fetchRexSessionsHttp(auth),
+    fetchRemoteStatus: () => fetchRemoteStatusHttp(auth),
     captureRexBlock: (blockId, lines) => captureRexBlockHttp(auth, blockId, lines),
     sendToRexBlock: (blockId, text, submit) => sendToRexBlockHttp(auth, blockId, text, submit),
     subscribeEvents(

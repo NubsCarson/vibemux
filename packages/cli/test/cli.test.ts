@@ -181,6 +181,7 @@ describe("project CLI", () => {
       "worktree",
       "node",
       "pair",
+      "remote",
       "posture",
       "config",
       "attach",
