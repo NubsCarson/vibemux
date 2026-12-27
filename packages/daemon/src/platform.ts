@@ -520,3 +520,12 @@ export function startBonjourAdvertiser(options: BonjourAdvertiserOptions): Bonjo
     stop: terminate,
   };
 }
+
+/** @throws {never} */
+export function safeJsonStringify(value: unknown, space?: number): string {
+  try {
+    return JSON.stringify(value, null, space) ?? "undefined";
+  } catch {
+    return String(value);
+  }
+}

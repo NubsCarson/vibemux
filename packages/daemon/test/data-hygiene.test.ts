@@ -8,7 +8,8 @@ import { Session, Worktree } from "@vibemux/core";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   DaemonStore,
-  VibemuxDaemon,
+  openVibemuxDaemon,
+  type VibemuxDaemon,
   detectProjectDefaultBranch,
   startDaemonServer,
   type BootstrapEnableResponse,
@@ -131,7 +132,7 @@ describe('Worktree reconciliation and WtPruned hygiene (spec/core/worktree.md, "
     const repoDir = join(root, "repo");
     initGitRepo(repoDir);
 
-    const daemon = new VibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
+    const daemon = await openVibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
     runningDaemons.push(daemon);
 
     await daemon.registerProject({ id: "repo", name: "Repo", rootPath: repoDir, autoMerge: false });
@@ -179,7 +180,7 @@ describe('Worktree reconciliation and WtPruned hygiene (spec/core/worktree.md, "
     await daemon.shutdown();
     runningDaemons.pop();
 
-    const daemonRestarted = new VibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
+    const daemonRestarted = await openVibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
     runningDaemons.push(daemonRestarted);
     const snapAfterRestart = await daemonRestarted.getSnapshot();
     expect(snapAfterRestart.worktrees.every((w) => w.status === "WtPruned" && w.pruned && !w.dirty && w.unpushedCommits === 0)).toBe(true);
@@ -191,7 +192,7 @@ describe('Worktree reconciliation and WtPruned hygiene (spec/core/worktree.md, "
     const repoDir = join(root, "repo");
     initGitRepo(repoDir);
 
-    const daemon1 = new VibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
+    const daemon1 = await openVibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
     runningDaemons.push(daemon1);
     await daemon1.registerProject({ id: "repo", name: "Repo", rootPath: repoDir });
     const wt = await daemon1.createManagedWorktree({ projectId: "repo", branch: "feat/direct-prune" });
@@ -222,7 +223,7 @@ describe('Worktree reconciliation and WtPruned hygiene (spec/core/worktree.md, "
     expect(mapped?.unpushedCommits).toBe(0);
     storeCheck.close();
 
-    const daemon2 = new VibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
+    const daemon2 = await openVibemuxDaemon({ dataDir, minFreeDiskMb: 128, harnessesOverride: [], coordinatorUsePty: false });
     runningDaemons.push(daemon2);
     const snap2 = await daemon2.getSnapshot();
     const healed = snap2.worktrees.find((w) => w.id === wt.id);

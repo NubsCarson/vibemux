@@ -1,4 +1,4 @@
-// spec/core/session.md, "Same-ID Antigravity continuation via official agentapi and Antigravity sidecar bridge"
+// spec/core/session.md, "Story: Manage one root chat per project with child sub-agents, OSC 7501 status, and archival"
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";

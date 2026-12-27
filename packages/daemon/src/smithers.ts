@@ -1,4 +1,4 @@
-// spec/core/bridge.md, "Optional local Smithers (smthrs) automations adapter preserving Smithers Control approval and budget semantics"; spec/core/ops.md, "Pre-flight gate evaluation skips LLM execution with zero tokens on empty exit-zero stdout"
+// spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"; spec/core/ops.md, "Pre-flight gate evaluation skips LLM execution with zero tokens on empty exit-zero stdout"
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";

@@ -119,6 +119,7 @@ import {
   randomHex,
   resolveAbsolutePath,
   resolveSmartPairingNetwork,
+  safeJsonStringify,
   writeSecureJsonFile,
   type PairingInterfaceMap,
 } from "./platform.ts"
@@ -499,7 +500,7 @@ effect function validateNodeScreenUrlEffect(raw: unknown): (string | null)!Daemo
       new DaemonError({
         status: 400,
         code: "INVALID_VNC_URL",
-        message: `Invalid screen URL: ${JSON.stringify(trimmed)}`,
+        message: `Invalid screen URL: ${safeJsonStringify(trimmed)}`,
       }),
   })
   if (parsed.protocol !== "vnc:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -883,7 +884,7 @@ effect function parseApprovalResponseEffect(raw: {
       throw new DaemonError({
         status: 400,
         code: "INVALID_APPROVAL_RESPONSE",
-        message: `Unsupported approval decision: ${JSON.stringify(raw.decision)}`,
+        message: `Unsupported approval decision: ${safeJsonStringify(raw.decision)}`,
       })
     }
     decision = raw.decision as StructuredApprovalDecision
@@ -1434,7 +1435,7 @@ export class VibemuxDaemon {
   private shuttingDown = false
   private lastQuotaClockMs: number
 
-  constructor(options: VibemuxDaemonOptions) {
+  constructor(options: VibemuxDaemonOptions, boot: DaemonBootState) {
     this.startedAt = Date.now()
     this.lastQuotaClockMs = this.startedAt
     this.port = options.port ?? 4390
@@ -1478,7 +1479,6 @@ export class VibemuxDaemon {
         await this.clearVerifiedAccountCooldown(accountId)
       },
     })
-    const boot = runSync(bootstrapDaemonEffect(options, this.localNodeId, this.port))
     this.store = boot.store
     this.deviceGrants = new DeviceGrantService({
       store: this.store,
@@ -2019,7 +2019,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_CLIENT_KIND",
-        message: `Unsupported clientKind ${JSON.stringify(input.clientKind)}; expected mac, ios, web, or cli`,
+        message: `Unsupported clientKind ${safeJsonStringify(input.clientKind)}; expected mac, ios, web, or cli`,
       })
     }
     const prev = this.getOrInitControlState(sessionId)
@@ -2179,7 +2179,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_CLIENT_KIND",
-          message: `Reclaim clientKind must be "mac" or "cli", got ${JSON.stringify(input.clientKind)}`,
+          message: `Reclaim clientKind must be "mac" or "cli", got ${safeJsonStringify(input.clientKind)}`,
         })
       }
     }
@@ -2761,7 +2761,7 @@ export class VibemuxDaemon {
     const explicitId = input.id?.trim()
     const projectId = explicitId && explicitId.length > 0 ? explicitId : makeSlug(name, "proj")
     if (!isValidEntityId(projectId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid project ID: ${JSON.stringify(projectId)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid project ID: ${safeJsonStringify(projectId)}` })
     }
     if (projectId === VIBE_COORDINATOR_ID) {
       throw new DaemonError({
@@ -2779,7 +2779,7 @@ export class VibemuxDaemon {
     const autoMerge = Boolean(input.autoMerge)
     const harness = parseHarnessId(input.harness ?? (input.modelConnectionId ? "opencode" : "claude"))
     if (harness === undefined) {
-      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${safeJsonStringify(input.harness)}` })
     }
     const normalizedPinnedAccountId =
       typeof input.pinnedAccountId === "string" && input.pinnedAccountId.trim().length > 0
@@ -3111,7 +3111,7 @@ export class VibemuxDaemon {
     }
     const harness = parseHarnessId(input.harness ?? (input.modelConnectionId ? "opencode" : "shell"))
     if (harness === undefined) {
-      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${JSON.stringify(input.harness)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_HARNESS", message: `Unsupported harness: ${safeJsonStringify(input.harness)}` })
     }
     let permissionMode: PermissionMode = "supervised"
     if (input.permissionMode !== undefined && input.permissionMode.trim().length > 0) {
@@ -3120,7 +3120,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_PERMISSION_MODE",
-          message: `Unsupported permissionMode: ${JSON.stringify(input.permissionMode)}`,
+          message: `Unsupported permissionMode: ${safeJsonStringify(input.permissionMode)}`,
         })
       }
       permissionMode = parsedPerm
@@ -3132,7 +3132,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_RUNNER_MODE",
-          message: `Unsupported runnerMode: ${JSON.stringify(input.runnerMode)}`,
+          message: `Unsupported runnerMode: ${safeJsonStringify(input.runnerMode)}`,
         })
       }
       runnerMode = parsedRunner
@@ -3151,7 +3151,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_INTERACTION_MODE",
-          message: `Unsupported interactionMode: ${JSON.stringify(input.interactionMode)}`,
+          message: `Unsupported interactionMode: ${safeJsonStringify(input.interactionMode)}`,
         })
       }
       interactionMode = parsedInteraction
@@ -3163,7 +3163,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_REASONING_EFFORT",
-          message: `Unsupported reasoningEffort: ${JSON.stringify(input.reasoningEffort)}`,
+          message: `Unsupported reasoningEffort: ${safeJsonStringify(input.reasoningEffort)}`,
         })
       }
       reasoningEffort = parsedEffort
@@ -3175,7 +3175,7 @@ export class VibemuxDaemon {
     const explicitId = input.id?.trim()
     const sessionId = explicitId && explicitId.length > 0 ? explicitId : makeId(harness)
     if (!isValidEntityId(sessionId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid session ID: ${JSON.stringify(sessionId)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid session ID: ${safeJsonStringify(sessionId)}` })
     }
     if (harness === "docker") {
       try runSyncStep(() => assertSafeDockerImage(input.dockerImage ?? "alpine:latest"), 400, "INVALID_DOCKER_IMAGE")
@@ -3750,7 +3750,7 @@ export class VibemuxDaemon {
           throw new DaemonError({
             status: 400,
             code: "INVALID_HARNESS",
-            message: `Unsupported target harness: ${JSON.stringify(mention.harness)}`,
+            message: `Unsupported target harness: ${safeJsonStringify(mention.harness)}`,
           })
         }
         const loweredNode = mention.target.toLowerCase()
@@ -4027,7 +4027,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_DIFF_SCOPE",
-          message: `Unsupported diff scope: ${JSON.stringify(scopeRaw)}; expected unstaged, turn, or branch`,
+          message: `Unsupported diff scope: ${safeJsonStringify(scopeRaw)}; expected unstaged, turn, or branch`,
         })
       }
       scope = parsed
@@ -4311,7 +4311,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 415,
         code: "UNSUPPORTED_MEDIA_TYPE",
-        message: `Unsupported attachment MIME type: ${JSON.stringify(input.mimeType)}`,
+        message: `Unsupported attachment MIME type: ${safeJsonStringify(input.mimeType)}`,
       })
     }
     const record = try runSyncStep(() =>
@@ -4368,7 +4368,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_ATTACHMENT_ID",
-        message: `Invalid attachment ID: ${JSON.stringify(attachmentId)}`,
+        message: `Invalid attachment ID: ${safeJsonStringify(attachmentId)}`,
       })
     }
     const attachment = try runSyncStep(() => this.store.getSessionAttachment(existing.id, attachmentId))
@@ -4405,7 +4405,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_ATTACHMENT_ID",
-        message: `Invalid attachment ID: ${JSON.stringify(attachmentId)}`,
+        message: `Invalid attachment ID: ${safeJsonStringify(attachmentId)}`,
       })
     }
     const attachment = try runSyncStep(() => this.store.getSessionAttachment(existing.id, attachmentId))
@@ -4473,7 +4473,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_POSTURE",
-        message: `Unsupported safety posture ${JSON.stringify(rawPosture)}; expected paranoid, supervised, or autonomous`,
+        message: `Unsupported safety posture ${safeJsonStringify(rawPosture)}; expected paranoid, supervised, or autonomous`,
       })
     }
     const nextCore = safetyPostureIdToCore(parsed)
@@ -4525,7 +4525,7 @@ export class VibemuxDaemon {
     }
     try this.assertControlFenceEffect(sessionId, controlFence)
     if (!isValidTerminalKey(key)) {
-      throw new DaemonError({ status: 400, code: "INVALID_KEY", message: `Unsupported terminal key: ${JSON.stringify(key)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_KEY", message: `Unsupported terminal key: ${safeJsonStringify(key)}` })
     }
     const handle = this.ptys.get(sessionId)
     if (!handle || !handle.isAlive()) {
@@ -4743,11 +4743,11 @@ export class VibemuxDaemon {
     try this.syncQuotaClockEffect()
     const accountId = input.id.trim()
     if (!isValidEntityId(accountId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid account ID: ${JSON.stringify(input.id)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid account ID: ${safeJsonStringify(input.id)}` })
     }
     const providerId = normalizeProviderId(input.provider)
     if (providerId === undefined) {
-      throw new DaemonError({ status: 400, code: "INVALID_PROVIDER", message: `Unsupported provider: ${JSON.stringify(input.provider)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_PROVIDER", message: `Unsupported provider: ${safeJsonStringify(input.provider)}` })
     }
     const cap5h = Math.max(1, Math.floor(input.cap5h ?? 100000))
     const capWeekly = Math.max(1, Math.floor(input.capWeekly ?? 1000000))
@@ -5474,7 +5474,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_VERIFY_TARGET",
-        message: `Unsupported verify target ${JSON.stringify(rawTarget)}; expected one of: quick, check, ios, android, browser`,
+        message: `Unsupported verify target ${safeJsonStringify(rawTarget)}; expected one of: quick, check, ios, android, browser`,
       })
     }
     const wt = try runSyncStep(() => this.store.getWorktree(worktreeId))
@@ -5749,7 +5749,7 @@ export class VibemuxDaemon {
     const nodeId = input.id.trim()
     const label = input.name.trim()
     if (!isValidEntityId(nodeId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid node ID: ${JSON.stringify(input.id)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid node ID: ${safeJsonStringify(input.id)}` })
     }
     if (label.length === 0) {
       throw new DaemonError({ status: 400, code: "INVALID_NODE", message: "Node name is required" })
@@ -5979,7 +5979,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_REQUEST",
-          message: `Unsupported Antigravity model ${JSON.stringify(input.model)}; expected flash, pro, or flash_lite`,
+          message: `Unsupported Antigravity model ${safeJsonStringify(input.model)}; expected flash, pro, or flash_lite`,
         })
       }
     }
@@ -6093,7 +6093,7 @@ export class VibemuxDaemon {
     const explicitId = input.id?.trim()
     const nodeId = explicitId && explicitId.length > 0 ? explicitId : derivePeerNodeId(parsed.hostname, input.name)
     if (!isValidEntityId(nodeId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_NODE_ID", message: `Invalid node ID: ${JSON.stringify(nodeId)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_NODE_ID", message: `Invalid node ID: ${safeJsonStringify(nodeId)}` })
     }
     const label = input.name?.trim() || parsed.hostname || nodeId
     const coreKind = normalizeNodeKind(input.kind ?? "Mac")
@@ -6238,7 +6238,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_NODE_KIND",
-          message: `Unsupported bootstrap kind ${JSON.stringify(rawKind)}. Expected LinuxVps, RaspberryPi, or Mac.`,
+          message: `Unsupported bootstrap kind ${safeJsonStringify(rawKind)}. Expected LinuxVps, RaspberryPi, or Mac.`,
         })
       }
       kind = parsedKind
@@ -6303,7 +6303,7 @@ export class VibemuxDaemon {
     const explicitId = input.id?.trim()
     const taskId = explicitId && explicitId.length > 0 ? explicitId : makeId("task")
     if (!isValidEntityId(taskId)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid task ID: ${JSON.stringify(taskId)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid task ID: ${safeJsonStringify(taskId)}` })
     }
     const idempotencyKey = input.idempotencyKey?.trim() || makeId("idem")
     const sourceHarness = (input.sourceHarness ?? input.fromAgent ?? "vibemux").trim() || "vibemux"
@@ -6313,7 +6313,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_HARNESS",
-        message: `Unsupported target harness: ${JSON.stringify(rawTargetHarness)}`,
+        message: `Unsupported target harness: ${safeJsonStringify(rawTargetHarness)}`,
       })
     }
     const targetNodeId = input.targetNodeId.trim()
@@ -6522,7 +6522,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_CHAT_SOURCE",
-          message: `Unsupported chat source ${JSON.stringify(input.source)}; expected all, antigravity, claude, or codex`,
+          message: `Unsupported chat source ${safeJsonStringify(input.source)}; expected all, antigravity, claude, or codex`,
         })
       }
       sourceFilter = parsed
@@ -6576,7 +6576,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_CHAT_ID",
-        message: `Invalid Antigravity conversation ID: ${JSON.stringify(conversationIdRaw)}`,
+        message: `Invalid Antigravity conversation ID: ${safeJsonStringify(conversationIdRaw)}`,
       })
     }
     const bridgeOptions = try runSyncStep(() => this.buildAntigravityBridgeOptions())
@@ -6687,7 +6687,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_CHAT_ID",
-        message: `Invalid Antigravity conversation ID: ${JSON.stringify(conversationIdRaw)}`,
+        message: `Invalid Antigravity conversation ID: ${safeJsonStringify(conversationIdRaw)}`,
       })
     }
     const text = typeof input.text === "string" ? input.text.trim() : ""
@@ -7043,7 +7043,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_FUSION_RUN_ID",
-        message: `Invalid fusion run ID: ${JSON.stringify(runIdRaw)}`,
+        message: `Invalid fusion run ID: ${safeJsonStringify(runIdRaw)}`,
       })
     }
     const run = try runSyncStep(() => this.store.getFusionReview(runId))
@@ -7233,12 +7233,12 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_CHAT_SOURCE",
-        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+        message: `Unsupported chat source ${safeJsonStringify(sourceRaw)}; expected antigravity, claude, or codex`,
       })
     }
     const id = idRaw.trim()
     if (!isValidDiscoveredChatId(id)) {
-      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${safeJsonStringify(idRaw)}` })
     }
     const deviceName = try runSyncStep(() => this.localDeviceName())
     const detail = try runAsyncStep(() =>
@@ -7279,12 +7279,12 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_CHAT_SOURCE",
-        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+        message: `Unsupported chat source ${safeJsonStringify(sourceRaw)}; expected antigravity, claude, or codex`,
       })
     }
     const id = idRaw.trim()
     if (!isValidDiscoveredChatId(id)) {
-      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${safeJsonStringify(idRaw)}` })
     }
     if (source === "antigravity") {
       throw new DaemonError({
@@ -7305,7 +7305,7 @@ export class VibemuxDaemon {
         throw new DaemonError({
           status: 400,
           code: "INVALID_PERMISSION_MODE",
-          message: `Unsupported permissionMode: ${JSON.stringify(input.permissionMode)}`,
+          message: `Unsupported permissionMode: ${safeJsonStringify(input.permissionMode)}`,
         })
       }
     }
@@ -7635,7 +7635,7 @@ export class VibemuxDaemon {
     const explicitId = input.id?.trim()
     const id = explicitId && explicitId.length > 0 ? explicitId : makeSlug(`${input.kind}-${name}`, "mcp")
     if (!isValidEntityId(id)) {
-      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid MCP attachment ID: ${JSON.stringify(id)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_ID", message: `Invalid MCP attachment ID: ${safeJsonStringify(id)}` })
     }
     let status: McpAttachmentRecord["status"] = "configured"
     let toolsCount = 0
@@ -7885,7 +7885,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_BRAIN",
-        message: `Unsupported coordinator brain ${JSON.stringify(rawBrain)}; expected auto, claude, or codex`,
+        message: `Unsupported coordinator brain ${safeJsonStringify(rawBrain)}; expected auto, claude, or codex`,
       })
     }
     try runSyncStep(() => updateVibemuxConfig(this.store.dataDir, { coordinator: { brain: parsedBrain } }))
@@ -8003,7 +8003,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_SEND_MODE",
-        message: `Unsupported coordinator send mode ${JSON.stringify(input.mode)}; expected steer, queue, or raw`,
+        message: `Unsupported coordinator send mode ${safeJsonStringify(input.mode)}; expected steer, queue, or raw`,
       })
     }
     if (rawMode !== "raw" && input.text.trim().length === 0) {
@@ -8097,12 +8097,12 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_SOURCE",
-        message: `Unsupported chat source ${JSON.stringify(sourceRaw)}; expected antigravity, claude, or codex`,
+        message: `Unsupported chat source ${safeJsonStringify(sourceRaw)}; expected antigravity, claude, or codex`,
       })
     }
     const id = idRaw.trim()
     if (!isValidDiscoveredChatId(id)) {
-      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${JSON.stringify(idRaw)}` })
+      throw new DaemonError({ status: 400, code: "INVALID_CHAT_ID", message: `Invalid chat ID: ${safeJsonStringify(idRaw)}` })
     }
     const detail = try this.readDiscoveredChatEffect(source, id, 20)
     const handoffPrompt = buildDiscoveredChatHandoffPrompt(detail, extraPrompt)
@@ -8450,15 +8450,15 @@ export class VibemuxDaemon {
           }) catch (errMsg) => ({ ok: false as const, errorMessage: errMsg })
           lock.withPermits(1)(this.finalizeStructuredTurnEffect(sessionId, turnId, preCheckpointTurn, outcome)) catch () => undefined
         },
-        Effect.sync(() => {
+        effect {
           finished = true
           if (releaseOpenCodeModel) {
-            Effect.runSync(Effect.try(() => releaseModelSession(this.store.dataDir, sessionId)).pipe(Effect.orElseSucceed(() => undefined)))
+            Effect.try(() => releaseModelSession(this.store.dataDir, sessionId)) catch () => undefined
           }
           if (trackedFiber !== null) {
             this.structuredTurnFibers.delete(trackedFiber)
           }
-        }),
+        },
       ),
     )
     trackedFiber = fiber
@@ -8695,7 +8695,7 @@ export class VibemuxDaemon {
     if (patch.runnerMode !== undefined) {
       const parsed = parseRunnerMode(patch.runnerMode)
       if (parsed === undefined) {
-        throw new DaemonError({ status: 400, code: "INVALID_RUNNER_MODE", message: `Unsupported runnerMode: ${JSON.stringify(patch.runnerMode)}` })
+        throw new DaemonError({ status: 400, code: "INVALID_RUNNER_MODE", message: `Unsupported runnerMode: ${safeJsonStringify(patch.runnerMode)}` })
       }
       if (parsed === "structured" && !isStructuredHarness(existing.harness)) {
         throw new DaemonError({
@@ -8710,7 +8710,7 @@ export class VibemuxDaemon {
     if (patch.interactionMode !== undefined) {
       const parsed = parseInteractionMode(patch.interactionMode)
       if (parsed === undefined) {
-        throw new DaemonError({ status: 400, code: "INVALID_INTERACTION_MODE", message: `Unsupported interactionMode: ${JSON.stringify(patch.interactionMode)}` })
+        throw new DaemonError({ status: 400, code: "INVALID_INTERACTION_MODE", message: `Unsupported interactionMode: ${safeJsonStringify(patch.interactionMode)}` })
       }
       interactionMode = parsed
     }
@@ -8718,7 +8718,7 @@ export class VibemuxDaemon {
     if (patch.permissionMode !== undefined) {
       const parsed = parsePermissionMode(patch.permissionMode)
       if (parsed === undefined) {
-        throw new DaemonError({ status: 400, code: "INVALID_PERMISSION_MODE", message: `Unsupported permissionMode: ${JSON.stringify(patch.permissionMode)}` })
+        throw new DaemonError({ status: 400, code: "INVALID_PERMISSION_MODE", message: `Unsupported permissionMode: ${safeJsonStringify(patch.permissionMode)}` })
       }
       permissionMode = parsed
     }
@@ -8739,7 +8739,7 @@ export class VibemuxDaemon {
       } else {
         const parsed = parseReasoningEffort(patch.reasoningEffort)
         if (parsed === undefined) {
-          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${JSON.stringify(patch.reasoningEffort)}` })
+          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${safeJsonStringify(patch.reasoningEffort)}` })
         }
         reasoningEffort = parsed
       }
@@ -8846,7 +8846,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "UNSUPPORTED_STRUCTURED_HARNESS",
-        message: `Target harness must be claude, codex, or opencode (got ${JSON.stringify(input.harness)})`,
+        message: `Target harness must be claude, codex, or opencode (got ${safeJsonStringify(input.harness)})`,
       })
     }
     let nextModelId: string | null = null
@@ -8866,7 +8866,7 @@ export class VibemuxDaemon {
       } else {
         const parsed = parseReasoningEffort(input.reasoningEffort)
         if (parsed === undefined) {
-          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${JSON.stringify(input.reasoningEffort)}` })
+          throw new DaemonError({ status: 400, code: "INVALID_REASONING_EFFORT", message: `Unsupported reasoningEffort: ${safeJsonStringify(input.reasoningEffort)}` })
         }
         nextEffort = parsed
       }
@@ -8999,7 +8999,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_PLAN_TARGET",
-        message: `Unsupported target: ${JSON.stringify(rawTarget)}; expected same_session or new_session`,
+        message: `Unsupported target: ${safeJsonStringify(rawTarget)}; expected same_session or new_session`,
       })
     }
     const target: "same_session" | "new_session" = rawTarget
@@ -9121,7 +9121,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_MESSAGE_KIND",
-        message: `Unsupported kind: ${JSON.stringify(rawKind)}; expected commit or pr`,
+        message: `Unsupported kind: ${safeJsonStringify(rawKind)}; expected commit or pr`,
       })
     }
     const project = try runSyncStep(() => this.store.getProject(session.projectId))
@@ -9161,7 +9161,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_GIT_ACTION",
-        message: `Unsupported git ship action: ${JSON.stringify(input.action)}`,
+        message: `Unsupported git ship action: ${safeJsonStringify(input.action)}`,
       })
     }
     const action = input.action as GitShipActionKind
@@ -9508,7 +9508,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     this.statusEngine.ensureSession(
@@ -9534,7 +9534,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const turnBefore = this.statusEngine.getTurn(sessionId)
@@ -9571,7 +9571,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const status = this.statusEngine.ensureSession(
@@ -9601,7 +9601,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const decision = parseApprovalDecision(input.decision)
@@ -9609,7 +9609,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 400,
         code: "INVALID_APPROVAL_DECISION",
-        message: `Unsupported approval decision ${JSON.stringify(input.decision)}; expected approve, deny, or answer`,
+        message: `Unsupported approval decision ${safeJsonStringify(input.decision)}; expected approve, deny, or answer`,
       })
     }
 
@@ -9687,7 +9687,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "PROJECT_NOT_FOUND",
-        message: `Unknown project ${JSON.stringify(projectId)}`,
+        message: `Unknown project ${safeJsonStringify(projectId)}`,
       })
     }
     const result = getProjectDiffFiles(project.rootPath)
@@ -9703,7 +9703,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "PROJECT_NOT_FOUND",
-        message: `Unknown project ${JSON.stringify(projectId)}`,
+        message: `Unknown project ${safeJsonStringify(projectId)}`,
       })
     }
     try {
@@ -9738,7 +9738,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const checkpoints = this.store.listCheckpoints(sessionId)
@@ -9755,7 +9755,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "CHECKPOINT_NOT_FOUND",
-        message: `Checkpoint ${JSON.stringify(checkpointId)} not found for session ${sessionId}`,
+        message: `Checkpoint ${safeJsonStringify(checkpointId)} not found for session ${sessionId}`,
       })
     }
     if (options?.force !== true) {
@@ -9816,7 +9816,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const record = this.osc7577Tracker.getRecord(sessionId)
@@ -9853,7 +9853,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const cleared = this.osc7577Tracker.clearSession(sessionId)
@@ -9876,7 +9876,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const record = this.osc7577Tracker.getRecord(sessionId)
@@ -9884,7 +9884,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "RESUME_RECORD_NOT_FOUND",
-        message: `No OSC 7577 resume record stored for session ${JSON.stringify(sessionId)}`,
+        message: `No OSC 7577 resume record stored for session ${safeJsonStringify(sessionId)}`,
       })
     }
     const policy = loadResumeTrustPolicy(this.store.dataDir)
@@ -9905,7 +9905,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 403,
         code: evaluation.reason === "elevated_refused" ? "RESUME_ELEVATED_REFUSED" : "RESUME_UNTRUSTED",
-        message: `Refusing to resume session ${JSON.stringify(sessionId)}: ${evaluation.reason}`,
+        message: `Refusing to resume session ${safeJsonStringify(sessionId)}: ${evaluation.reason}`,
       })
     }
     const targetCwd = evaluation.cwd ?? sess.worktreePath
@@ -10135,7 +10135,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     if (maxAttempts !== undefined && !validMaxResumeAttempts(maxAttempts)) {
@@ -10168,7 +10168,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     const live = this.ptys.get(sessionId)
@@ -10260,7 +10260,7 @@ export class VibemuxDaemon {
       throw new DaemonError({
         status: 404,
         code: "SESSION_NOT_FOUND",
-        message: `Unknown session ${JSON.stringify(sessionId)}`,
+        message: `Unknown session ${safeJsonStringify(sessionId)}`,
       })
     }
     if (sess.parentId === "") {
@@ -10449,5 +10449,12 @@ export class VibemuxDaemon {
 }
 
 export effect function createVibemuxDaemon(options: VibemuxDaemonOptions): VibemuxDaemon!DaemonError {
-  return try runSyncStep(() => new VibemuxDaemon(options))
+  const localNodeId = options.localNodeId ?? "local"
+  const port = options.port ?? 4390
+  const boot = try bootstrapDaemonEffect(options, localNodeId, port)
+  return new VibemuxDaemon(options, boot)
+}
+
+export async function openVibemuxDaemon(options: VibemuxDaemonOptions): Promise<VibemuxDaemon> {
+  return Effect.runPromise(createVibemuxDaemon(options))
 }

@@ -26,7 +26,7 @@
     "@alchemy.run/cloudflare": "catalog:",
     "@alchemy.run/test": "catalog:",
     "@antithesishq/bombadil": "catalog:",
-    "@effect/platform-node": "4.1.1",
+    "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@tailwindcss/vite": "catalog:",
     "@types/node": "catalog:",
@@ -41,7 +41,7 @@
     "typescript": "catalog:",
     "vibelang": "catalog:",
     "vibelang-vite": "catalog:",
-    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.4.3/vibestack-0.4.3.tgz",
+    "vibestack": "https://github.com/SlopDotCash/vibestack/releases/download/v0.7.2/vibestack-0.7.2.tgz",
     "vite": "catalog:",
     "vitest": "catalog:"
   }

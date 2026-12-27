@@ -1,4 +1,4 @@
-// spec/core/bridge.md, "Revocable device grants, mandatory local approval, protected transport, and Window Glass low-latency relay"
+// spec/core/bridge.md, "Story: Prompt any agent on any machine through any other agent with approval gates and audit"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";

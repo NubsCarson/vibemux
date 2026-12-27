@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  VibemuxDaemon,
+  openVibemuxDaemon,
   serveMcpStdio,
   type BridgeTaskRecord,
   type ControlPlaneSnapshot,
@@ -101,7 +101,7 @@ function assertSafeSkillInstallTarget(canonicalHome: string, target: SkillTarget
 }
 
 async function runMcpStdioServer(dataDir: string): Promise<void> {
-  const daemon = new VibemuxDaemon({ dataDir });
+  const daemon = await openVibemuxDaemon({ dataDir });
   const stdio = serveMcpStdio(daemon, process.stdin, process.stdout);
   await new Promise<void>((resolveDone) => {
     let done = false;

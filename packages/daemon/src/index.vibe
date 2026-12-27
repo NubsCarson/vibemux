@@ -109,6 +109,7 @@ export {
   DaemonError,
   VibemuxDaemon,
   createVibemuxDaemon,
+  openVibemuxDaemon,
   type VibemuxDaemonOptions,
 } from "./daemon.vibe"
 export {

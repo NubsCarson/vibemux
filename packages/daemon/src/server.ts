@@ -13,7 +13,7 @@ import {
   getMaxAttachmentBytes,
   parseAttachmentMimeType,
 } from "./attachments.ts";
-import { DaemonError, VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
+import { DaemonError, openVibemuxDaemon, type VibemuxDaemon, type VibemuxDaemonOptions } from "./daemon.vibe";
 import {
   DeviceGrantError,
   authorizeApiRequest,
@@ -3771,7 +3771,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   }
 
   const ownsDaemon = options.daemon === undefined;
-  const daemon = options.daemon ?? new VibemuxDaemon({ ...options, port: requestedPort });
+  const daemon = options.daemon ?? (await openVibemuxDaemon({ ...options, port: requestedPort }));
   const tlsEnabled = options.tls ?? parseTlsEnvFlag(process.env.VIBEMUX_TLS);
   const tlsMaterial = tlsEnabled
     ? ensurePersistentHostTlsMaterial({

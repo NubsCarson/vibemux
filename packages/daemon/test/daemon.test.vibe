@@ -5,7 +5,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_VOICE_AUDIO_BYTES,
   VIBEMUX_MCP_TOOLS,
-  VibemuxDaemon,
+  createVibemuxDaemon,
   assertLoopbackBlueboxUrl,
   assertSafeDockerImage,
   assertSafeGitRef,
@@ -87,7 +87,7 @@ describe('SQLite WAL + FTS5 persistence across daemon restart and fail-closed hy
     const projectDir = joinPath(root, "repo")
     try Effect.try(() => makeDir(projectDir))
 
-    const daemon1 = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    const daemon1 = try createVibemuxDaemon({ dataDir })
     try Effect.ensuring(
       effect {
         const dataMode = try Effect.try(() => fileMode(dataDir))
@@ -152,7 +152,7 @@ describe('SQLite WAL + FTS5 persistence across daemon restart and fail-closed hy
       daemon1.shutdownEffect(),
     )
 
-    const daemon2 = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    const daemon2 = try createVibemuxDaemon({ dataDir })
     try Effect.ensuring(
       effect {
         const snap = try daemon2.getSnapshotEffect()
@@ -175,7 +175,7 @@ describe('SQLite WAL + FTS5 persistence across daemon restart and fail-closed hy
     )
 
     try Effect.try(() => corruptMachineStateInDb(joinPath(dataDir, "vibemux.db"), "quota", "{not-valid-json"))
-    const corruptBootFailed = Effect.try(() => new VibemuxDaemon({ dataDir })) catch () => "failed"
+    const corruptBootFailed = createVibemuxDaemon({ dataDir }) catch () => "failed"
     try Effect.try(() => assert.strictEqual(corruptBootFailed, "failed"))
   })
 })
@@ -189,7 +189,7 @@ describe('PTY adapter, security isolation, OSC 7501, quota advanceClock and fail
     const pasteOff = decoder.isBracketedPasteEnabled()
     const oscQueryFeed = decoder.feed("\u001b]7501;?\u001b\\\u001b]7501;?\u0007")
 
-    const emojiText = "🚀".repeat(200)
+    const emojiText = try Effect.try(() => "🚀".repeat(200))
     const chunks = splitUtf8Chunks(emojiText, 512)
     const env = sanitizePtyEnv(
       {
@@ -264,7 +264,7 @@ describe('PTY adapter, security isolation, OSC 7501, quota advanceClock and fail
       writeTestFile(joinPath(repoDir, "README.md"), "# edited for checkpoint\n")
     })
 
-    const daemon = try Effect.try(() => new VibemuxDaemon({ dataDir }))
+    const daemon = try createVibemuxDaemon({ dataDir })
     try Effect.ensuring(
       effect {
         try daemon.registerProjectEffect({ id: "mux", name: "Mux", rootPath: repoDir, harness: "claude" })
@@ -431,7 +431,7 @@ describe('Real git worktree scanning, live-recheck zero-data-loss prune, clean r
     const repoDir = joinPath(root, "repo")
     try Effect.try(() => initGitRepo(repoDir))
 
-    const daemon = try Effect.try(() => new VibemuxDaemon({ dataDir, minFreeDiskMb: 128 }))
+    const daemon = try createVibemuxDaemon({ dataDir, minFreeDiskMb: 128 })
     try Effect.ensuring(
       effect {
         try daemon.registerProjectEffect({ id: "repo", name: "Repo", rootPath: repoDir, defaultBranch: "develop", autoMerge: true })
@@ -1512,7 +1512,8 @@ describe('Hardened loopback-only Bluebox voice relay over authenticated daemon r
           readonly voices: readonly { readonly id: string }[]
         }
 
-        const dirtySpeakText = `\u001b[36mStatus:\u001b[0m Build green. \`\`\`bash\necho hidden\n\`\`\` Token sk-ant-secretvalue1234567890 ${"alpha ".repeat(110)}`
+        const alphaPadding = try Effect.try(() => "alpha ".repeat(110))
+        const dirtySpeakText = `\u001b[36mStatus:\u001b[0m Build green. \`\`\`bash\necho hidden\n\`\`\` Token sk-ant-secretvalue1234567890 ${alphaPadding}`
         const speakWavRes = try Effect.tryPromise(() =>
           fetchBinaryHttp(`${baseUrl}/api/voice/speak`, {
             method: "POST",
@@ -2164,7 +2165,7 @@ describe('SSH config discovery, injection guards, real SSH/HTTP remote bridge ex
           "",
           "Host debian",
           "  HostName 198.51.100.7",
-          "  User nubs",
+          "  User dev",
         ].join("\n") + "\n",
       )
       createTestSymlink(sshConfigPath, symlinkConfigPath)

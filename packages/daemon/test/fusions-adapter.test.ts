@@ -129,7 +129,9 @@ printf '%s\\n' '{"loggedIn":true}'`,
       clock.mockRestore();
     }
   });
+});
 
+describe("Fusions adapter optional host smithers-fusions CLI integration", () => {
   const binary = resolveFusionBinary();
   it.skipIf(!binary)("invokes the upstream CLI with private temp storage and restrictions on both harnesses", async () => {
     if (!binary) throw new Error("smithers-fusions is unavailable");

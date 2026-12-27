@@ -1,3 +1,4 @@
+// spec/core/agentStatus.md, "Story: Orchestrate unified OSC 7501 agent status, monotonic turn tracking, owner-only approval gates, peek, and local voice selection"
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

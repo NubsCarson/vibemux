@@ -1,3 +1,4 @@
+// spec/core/resume.md, "Story: Authenticate, store, clear, and safely execute per-pane OSC 7577 program resume records"
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

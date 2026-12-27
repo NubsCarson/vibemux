@@ -740,8 +740,13 @@ export function sha256Hex(input: string | Uint8Array): string {
 }
 
 function formatScaledUnit(value: number, unit: string): string {
-  const fixed = value >= 100 ? value.toFixed(0) : value.toFixed(1)
-  const clean = fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed
+  if (value >= 100) {
+    return `${String(Math.round(value))} ${unit}`
+  }
+  const tenths = Math.round(value * 10)
+  const whole = Math.floor(tenths / 10)
+  const frac = tenths % 10
+  const clean = frac === 0 ? String(whole) : `${String(whole)}.${String(frac)}`
   return `${clean} ${unit}`
 }
 
