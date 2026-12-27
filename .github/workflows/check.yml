@@ -1,7 +1,9 @@
 name: check
 
-# Manual trigger while repository is private; enable `push` and `pull_request` on public release.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
