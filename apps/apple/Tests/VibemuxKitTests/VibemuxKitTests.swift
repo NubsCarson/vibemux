@@ -402,7 +402,7 @@ struct VibemuxKitTests {
         Would you like to update? [Y/n]
         stty -echo
         stty rows 40 cols 120
-        nubs@mac vibemux % stty -echo
+        dev@mac vibemux % stty -echo
         $ stty sane
         ^[[?2004h
         [?2004l
@@ -410,12 +410,12 @@ struct VibemuxKitTests {
         ^[[0m
         ]7501;state=working;msg=init
         0;276;0c
-        nubs@mac vibemux %
+        dev@mac vibemux %
         ➜  vibemux git:(main)
         ➜  vibemux git:(main) ✗
         bash-5.2$
         ~/code/vibemux main ❯
-        MacBook-Pro:vibemux nubs$
+        MacBook-Pro:vibemux dev$
         %
         $ pnpm test
         \u{1B}[32m✓ All 42 tests passed\u{1B}[0m
@@ -428,7 +428,7 @@ struct VibemuxKitTests {
         Saving session...
         ...copying shared history...
         ...completed.
-        nubs@mac vibemux % ^[[?2004l
+        dev@mac vibemux % ^[[?2004l
         """
 
         // Clean mode removes all noise banners, stty, echoed escapes, and bare prompts
@@ -555,14 +555,14 @@ struct VibemuxKitTests {
         let noisyPTY = """
         Last login: Tue Dec  2 00:00:00 on ttys001
         The default interactive shell is now zsh.
-        nubs@mac vibemux %
+        dev@mac vibemux %
         %
         $ pnpm test
         \u{1B}[32m✓ All 42 tests passed\u{1B}[0m
 
         Output summary line 1
         Output summary line 2
-        nubs@mac vibemux %
+        dev@mac vibemux %
         """
 
         let blocks = AnsiParser.parseCleanBlocks(noisyPTY, palette: .dark)
@@ -833,7 +833,7 @@ struct VibemuxKitTests {
 
     @Test("VoiceReplyFormatter strips ANSI, fenced code, diffs, and caps natural speech at 360 chars")
     func voiceReplyFormatterStrippingAndCap() {
-        let before = "nubs@mac vibemux % \n$ pnpm test\n"
+        let before = "dev@mac vibemux % \n$ pnpm test\n"
         let delta = """
         \u{1B}]7501;state=working;msg=Running tests\u{07}
         \u{1B}[32m✓ All 42 tests passed\u{1B}[0m in [VibemuxKit](https://vibemux.dev/kit).
@@ -846,7 +846,7 @@ struct VibemuxKitTests {
         @@ -1,2 +1,2 @@
         +    let secretCode = 42
         **Summary:** Updated `DaemonClient` and verified zero warnings.
-        nubs@mac vibemux %
+        dev@mac vibemux %
         """
 
         let spoken = VoiceReplyFormatter.extractSpokenReply(before: before, after: before + delta, oscMessage: "Done")
@@ -1150,7 +1150,7 @@ struct VibemuxKitTests {
           "ok": true,
           "hosts": [
             { "alias": "elizavps", "hostname": "198.51.100.12", "user": "root", "port": 22, "endpoint": "ssh://elizavps" },
-            { "alias": "eliza-box", "hostname": "10.0.0.44", "user": "nubs", "port": 2222, "endpoint": "ssh://eliza-box" },
+            { "alias": "eliza-box", "hostname": "10.0.0.44", "user": "dev", "port": 2222, "endpoint": "ssh://eliza-box" },
             { "alias": "debian", "endpoint": "ssh://debian" }
           ]
         }
@@ -1161,7 +1161,7 @@ struct VibemuxKitTests {
         #expect(sshResp.hosts.count == 3)
         #expect(sshResp.hosts[0].alias == "elizavps")
         #expect(sshResp.hosts[0].connectionSummary == "root@198.51.100.12")
-        #expect(sshResp.hosts[1].connectionSummary == "nubs@10.0.0.44:2222")
+        #expect(sshResp.hosts[1].connectionSummary == "dev@10.0.0.44:2222")
         #expect(sshResp.hosts[2].connectionSummary == "ssh://debian")
     }
 
@@ -1285,7 +1285,7 @@ struct VibemuxKitTests {
                     headerFields: [
                         "Content-Type": "audio/wav",
                         "X-Vibemux-Voice-Engine": "paradee-8m",
-                        "X-Vibemux-Voice-Id": "nubs_clone",
+                        "X-Vibemux-Voice-Id": "custom_voice",
                         "X-Vibemux-Voice-Latency-Ms": "52",
                     ]
                 )!
@@ -1307,7 +1307,7 @@ struct VibemuxKitTests {
         store.voice.isOpen = true
         store.voice.inputMode = .liveConversation
 
-        let baseline = "nubs@mac vibemux % \n"
+        let baseline = "dev@mac vibemux % \n"
         store.sessionBuffers["sess-root-1"] = baseline
         store.voice.beginWaitingForAgentReply(
             sessionId: "sess-root-1",
@@ -1444,8 +1444,8 @@ struct VibemuxKitTests {
         }
 
         // Verify Bonjour display name and baseURL formatting
-        let mac = DiscoveredBonjourMac(id: "mbp", name: "Nubs MacBook Pro Vibemux", host: "192.168.1.42", port: 4390, baseURL: "http://192.168.1.42:4390")
-        #expect(mac.displayName == "Nubs MacBook Pro")
+        let mac = DiscoveredBonjourMac(id: "mbp", name: "Studio MacBook Pro Vibemux", host: "192.168.1.42", port: 4390, baseURL: "http://192.168.1.42:4390")
+        #expect(mac.displayName == "Studio MacBook Pro")
         #expect(DiscoveredBonjourMac.formatBaseURL(host: "192.168.1.42%en0", port: 4390) == "http://192.168.1.42:4390")
         #expect(DiscoveredBonjourMac.formatBaseURL(host: "fe80::1%en0", port: 4390) == "http://[fe80::1]:4390")
 
@@ -1504,7 +1504,7 @@ struct VibemuxKitTests {
         {
           "ok": true,
           "config": {
-            "voice": { "defaultVoiceId": "nubs_clone", "defaultTtsModel": "paradee-8m", "handsFreeDefault": true },
+            "voice": { "defaultVoiceId": "custom_voice", "defaultTtsModel": "paradee-8m", "handsFreeDefault": true },
             "notifications": { "webhookUrl": "https://ntfy.sh/vibemux-dev", "webhookBearer": "***", "onBlocked": true, "onApproval": true, "onDone": false },
             "terminal": { "defaultMode": "terminal", "fontSize": 14 },
             "keybindings": { "splitVertical": "cmd+\\" },
@@ -2085,7 +2085,7 @@ struct VibemuxKitTests {
         // Matches SSH hosts by alias, user/host, and "ssh" keyword
         let hosts = [
             SshHostRecord(alias: "elizavps", hostname: "198.51.100.12", user: "root", port: 22, endpoint: "ssh://elizavps"),
-            SshHostRecord(alias: "mac-studio", hostname: "100.64.0.20", user: "nubs", port: 22, endpoint: "ssh://mac-studio"),
+            SshHostRecord(alias: "mac-studio", hostname: "100.64.0.20", user: "dev", port: 22, endpoint: "ssh://mac-studio"),
         ]
         #expect(CommandPaletteMatcher.filterSshHosts(hosts, query: "eliza").map(\.alias) == ["elizavps"])
         #expect(CommandPaletteMatcher.filterSshHosts(hosts, query: "100.64").map(\.alias) == ["mac-studio"])

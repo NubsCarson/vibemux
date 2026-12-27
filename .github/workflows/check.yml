@@ -1,5 +1,6 @@
 name: check
 
+# Manual trigger while repository is private; enable `push` and `pull_request` on public release.
 on:
   workflow_dispatch:
 

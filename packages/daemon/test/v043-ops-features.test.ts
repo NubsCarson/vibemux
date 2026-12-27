@@ -193,7 +193,7 @@ describe("Centralized MCP Auth Proxy (/mcp/up/:name) (spec/core/ops.md)", () => 
         targetUrl: `http://127.0.0.1:${String(upstreamPort)}/mcp`,
         authType: "bearer",
         token: rawSecret,
-        headers: { "X-Tenant": "nubs-lab" },
+        headers: { "X-Tenant": "acme-lab" },
       }),
     });
     expect(regRes.status).toBe(201);
@@ -246,7 +246,7 @@ describe("Centralized MCP Auth Proxy (/mcp/up/:name) (spec/core/ops.md)", () => 
     expect(observedHeaders).toHaveLength(1);
     expect(observedHeaders[0]?.authorization).toBe(`Bearer ${rawSecret}`);
     expect(observedHeaders[0]?.authorization).not.toContain("daemon-admin-secret-token-xyz");
-    expect(observedHeaders[0]?.custom).toBe("nubs-lab");
+    expect(observedHeaders[0]?.custom).toBe("acme-lab");
 
     const loopbackNoAuthRes = await fetch(`${running.url}/mcp/up/github-mcp`, {
       method: "POST",

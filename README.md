@@ -1,6 +1,6 @@
 # vibemux
 
-**100% MIT open-source Agent Multiplexer & Swarm Control Plane** built on **[Vibestack v0.4.3](https://github.com/lalalune/vibestack)**, **VibeLang / Effect 4**, **Dafny 4.11 (`536/536` proved obligations)**, **Quint**, **Bombadil**, and **Node 26 `node:sqlite` (WAL + FTS5)**.
+**100% MIT open-source Agent Multiplexer & Swarm Control Plane** built on **[Vibestack v0.7.2](https://github.com/SlopDotCash/vibestack)**, **VibeLang / Effect 4**, **Dafny 4.11 (`536/536` proved obligations)**, **Quint**, **Bombadil**, and **Node 26 `node:sqlite` (WAL + FTS5)**.
 
 `vibemux` orchestrates your real, official coding harnesses — **`claude`**, **`codex`**, **`agy`**, **`opencode`**, shell panes, and Docker swarm containers — inside persistent PTY sessions and isolated git worktrees with **zero custom agent harness bloat**, **zero TOS-breaking proxies**, and **zero `node-gyp` native addons**.
 
@@ -255,6 +255,20 @@ VIBEMUX_TOKEN="$VIBEMUX_TOKEN" pnpm cli doctor --json
 ```
 
 Optionally expose the loopback port privately over Tailscale Serve (`tailscale serve --bg 4390`).
+
+---
+
+## MIT Self-Hosted Core vs Optional Hosted Fleet Relay / Team Tier
+
+| Capability | MIT Self-Hosted Core *(this repository)* | Optional Hosted Fleet Relay / Team Tier *(managed add-on)* |
+| --- | --- | --- |
+| **Control Plane Daemon, PTY Mux & SQLite FTS5** | **100% MIT** — local loopback, LAN, Docker, or Tailscale | Connects seamlessly to your MIT daemons with zero lock-in |
+| **CLI (`--json`), 18-Tool MCP Server & `/mcp/up/:name` Auth Proxy** | **100% MIT** — full local & peer mesh orchestration | Optional managed relay endpoints & org-wide policy sync |
+| **Formally Verified Core (`spec/` + Dafny + Quint + Bombadil)** | **100% MIT** — all specs, proofs, and state machines included | Runs the exact same verified open-source core |
+| **Native macOS/iOS Apps (`apps/apple/`) & Web Studio (`apps/app/`)** | **100% MIT** — build locally, self-sign, or deploy to your own Workers | Optional hosted push/relay & zero-config NAT traversal across teams |
+| **Multi-User Org Features** | Single-operator & peer-paired Tailscale/LAN mesh | Optional team SSO/RBAC, centralized audit retention, and hosted fleet relay |
+
+Everything in this repository is permanently MIT-licensed, runs 100% offline/locally with zero telemetry or license checks, and requires no hosted service.
 
 ---
 

@@ -5,7 +5,7 @@ description: 100% agent-agnostic skill to operate the vibemux Agent Multiplexer 
 
 # vibemux Agent Skill
 
-`vibemux` is a **100% MIT-licensed, 100% agent-agnostic** Agent Multiplexer & Swarm Control Plane built on **Vibestack v0.4.3**, **VibeLang / Effect 4**, **Node 26 `node:sqlite` (WAL + FTS5)**, and **536/536 Dafny 4.11 formally proved obligations** (`0` sorry, `0` unproved across 9 verified models). It orchestrates real official coding harnesses (`claude`, `codex`, `agy`, `opencode`, `shell`, `docker`) inside persistent PTY sessions, isolated git worktrees, native macOS Metal GPU `GhosttyKit` (`~/Applications/Vibemux.app`), and optional remote mesh nodes — with **zero custom LLM harness bloat** and **zero TOS-breaking proxies**.
+`vibemux` is a **100% MIT-licensed, 100% agent-agnostic** Agent Multiplexer & Swarm Control Plane built on **Vibestack v0.7.2**, **VibeLang / Effect 4**, **Node 26 `node:sqlite` (WAL + FTS5)**, and **536/536 Dafny 4.11 formally proved obligations** (`0` sorry, `0` unproved across 9 verified models). It orchestrates real official coding harnesses (`claude`, `codex`, `agy`, `opencode`, `shell`, `docker`) inside persistent PTY sessions, isolated git worktrees, native macOS Metal GPU `GhosttyKit` (`~/Applications/Vibemux.app`), and optional remote mesh nodes — with **zero custom LLM harness bloat** and **zero TOS-breaking proxies**.
 
 **Works Everywhere:** Designed natively for **Claude Code, Codex, Antigravity, OpenClaw, Hermes, ElizaOS v4**, and any CLI or MCP client.
 
