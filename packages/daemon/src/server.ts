@@ -87,6 +87,14 @@ const MAX_CONCURRENT_SSE_CLIENTS = 64;
 const EMPTY_BUFFER = Buffer.alloc(0);
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+const TAILSCALE_MAGIC_DNS_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net(?::(\d{1,5}))?$/i;
+const TAILSCALE_SERVE_DISALLOWED_PROXY_HEADERS = [
+  "forwarded",
+  "via",
+  "cf-connecting-ip",
+  "x-real-ip",
+  "true-client-ip",
+] as const;
 const CONTENT_LENGTH_DIGITS_RE = /^\d+$/;
 const LEADING_SLASHES_RE = /^\/+/;
 const ATTACHMENT_ITEM_PATH_RE = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)$/;
@@ -237,6 +245,147 @@ function isLoopbackOrigin(originHeader: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function parseTrustTailscaleServeEnv(raw = process.env.VIBEMUX_TRUST_TAILSCALE_SERVE): boolean {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+export function isTailscaleMagicDnsHost(rawHost: string): boolean {
+  const trimmed = rawHost.trim();
+  const match = TAILSCALE_MAGIC_DNS_HOST_RE.exec(trimmed);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function isSameOriginTailscaleHttps(originHeader: string, hostHeader: string): boolean {
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== "https:") return false;
+    const expectedHost = hostHeader.trim().toLowerCase();
+    const colonIdx = expectedHost.lastIndexOf(":");
+    const expectedHostname = colonIdx >= 0 ? expectedHost.slice(0, colonIdx) : expectedHost;
+    const expectedPort = colonIdx >= 0 ? expectedHost.slice(colonIdx + 1) : "443";
+    const originPort = parsed.port.length > 0 ? parsed.port : "443";
+    return parsed.hostname.toLowerCase() === expectedHostname && originPort === expectedPort;
+  } catch {
+    return false;
+  }
+}
+
+function resolveTailscaleServeHost(
+  req: IncomingMessage,
+): { readonly ok: boolean; readonly tsHost?: string; readonly reason?: string } {
+  const host = req.headers.host;
+  if (typeof host !== "string" || host.trim().length === 0) {
+    return { ok: false, reason: "Missing Host header rejected on Tailscale Serve ingress" };
+  }
+  const trimmedHost = host.trim();
+  const xForwardedHost = req.headers["x-forwarded-host"];
+  if (isTailscaleMagicDnsHost(trimmedHost)) {
+    if (xForwardedHost !== undefined) {
+      if (typeof xForwardedHost !== "string" || !isTailscaleMagicDnsHost(xForwardedHost)) {
+        return { ok: false, reason: "Invalid x-forwarded-host header rejected on Tailscale Serve ingress" };
+      }
+      const hostHostname = trimmedHost.toLowerCase().split(":")[0] ?? "";
+      const fwdHostname = xForwardedHost.trim().toLowerCase().split(":")[0] ?? "";
+      if (hostHostname !== fwdHostname) {
+        return { ok: false, reason: "Mismatched Host and x-forwarded-host headers rejected" };
+      }
+    }
+    return { ok: true, tsHost: trimmedHost };
+  }
+  if (LOOPBACK_HOST_RE.test(trimmedHost) && typeof xForwardedHost === "string" && isTailscaleMagicDnsHost(xForwardedHost)) {
+    return { ok: true, tsHost: xForwardedHost.trim() };
+  }
+  return { ok: false, reason: `Non-Tailscale MagicDNS Host header rejected: ${trimmedHost}` };
+}
+
+export function checkTailscaleServeProxyRequest(
+  req: IncomingMessage,
+): { readonly ok: boolean; readonly tsHost?: string; readonly reason?: string } {
+  const remoteAddress = req.socket.remoteAddress ?? "";
+  if (!LOOPBACK_ADDRESSES.has(remoteAddress)) {
+    return { ok: false, reason: `Non-loopback socket address rejected: ${remoteAddress}` };
+  }
+  for (const header of TAILSCALE_SERVE_DISALLOWED_PROXY_HEADERS) {
+    if (req.headers[header] !== undefined) {
+      return { ok: false, reason: `Untrusted proxy header "${header}" rejected on Tailscale Serve ingress` };
+    }
+  }
+  const hostResult = resolveTailscaleServeHost(req);
+  if (!hostResult.ok || !hostResult.tsHost) {
+    return { ok: false, reason: hostResult.reason ?? "Non-Tailscale MagicDNS Host header rejected" };
+  }
+  const xForwardedFor = req.headers["x-forwarded-for"];
+  const hasForwardedFor = typeof xForwardedFor === "string" && xForwardedFor.trim().length > 0;
+  const xForwardedProto = req.headers["x-forwarded-proto"];
+  const normalizedProto = typeof xForwardedProto === "string" ? xForwardedProto.trim().toLowerCase() : undefined;
+  if (xForwardedProto !== undefined && normalizedProto !== "https") {
+    return { ok: false, reason: `Non-HTTPS x-forwarded-proto rejected: ${String(xForwardedProto)}` };
+  }
+  if (!hasForwardedFor && normalizedProto !== "https") {
+    return { ok: false, reason: "Tailscale Serve proxy headers (x-forwarded-for / x-forwarded-proto: https) required" };
+  }
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return { ok: false, reason: 'Cross-site request rejected ("Sec-Fetch-Site: cross-site")' };
+  }
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && origin.trim().length > 0 && !isSameOriginTailscaleHttps(origin.trim(), hostResult.tsHost)) {
+    return { ok: false, reason: `Cross-origin Origin header rejected on Tailscale Serve ingress: ${origin}` };
+  }
+  return { ok: true, tsHost: hostResult.tsHost };
+}
+
+function evaluateLoopbackIngress(
+  req: IncomingMessage,
+  loopbackOnly: boolean,
+  trustTailscaleServe: boolean,
+): { readonly ok: boolean; readonly tailscaleServeProxied: boolean; readonly tsHost?: string; readonly reason?: string } {
+  if (!loopbackOnly) {
+    return { ok: true, tailscaleServeProxied: false };
+  }
+  const direct = checkDirectLoopbackRequest(req);
+  if (direct.ok) {
+    return { ok: true, tailscaleServeProxied: false };
+  }
+  if (trustTailscaleServe) {
+    const proxied = checkTailscaleServeProxyRequest(req);
+    if (proxied.ok) {
+      return { ok: true, tailscaleServeProxied: true, tsHost: proxied.tsHost };
+    }
+    return { ok: false, tailscaleServeProxied: false, reason: proxied.reason ?? direct.reason };
+  }
+  return { ok: false, tailscaleServeProxied: false, reason: direct.reason };
+}
+
+function maybeServeTailscaleMinimalHealth(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  pathname: string,
+  tailscaleServeProxied: boolean,
+): boolean {
+  if (!tailscaleServeProxied || pathname !== "/api/health") return false;
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (req.headers.authorization !== undefined) return false;
+  if (method === "HEAD") {
+    res.writeHead(200, JSON_RESPONSE_HEADERS);
+    res.end();
+    return true;
+  }
+  sendJson(res, 200, {
+    ok: true,
+    service: "vibemux-daemon",
+    version: VIBEMUX_VERSION,
+  });
+  return true;
 }
 
 export function checkDirectLoopbackRequest(req: IncomingMessage): { readonly ok: boolean; readonly reason?: string } {
@@ -3603,6 +3752,7 @@ export interface StartDaemonServerOptions extends VibemuxDaemonOptions {
   readonly skillFilePath?: string;
   readonly blueboxUrl?: string;
   readonly daemon?: VibemuxDaemon;
+  readonly trustTailscaleServe?: boolean;
   readonly tailnetVerifier?: TailnetPeerVerifier;
   readonly transportClassifier?: (req: IncomingMessage) => TransportSecurityResult;
 }
@@ -3851,6 +4001,8 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
       message: "Binding to a non-loopback host requires VIBEMUX_TOKEN or options.token",
     });
   }
+  const trustTailscaleServeRequested = options.trustTailscaleServe ?? parseTrustTailscaleServeEnv();
+  const trustTailscaleServe = loopbackOnly && trustTailscaleServeRequested && authToken.length > 0;
 
   const ownsDaemon = options.daemon === undefined;
   const daemon = options.daemon ?? (await openVibemuxDaemon({ ...options, port: requestedPort }));
@@ -3880,17 +4032,19 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
   const server = createHttpOrHttpsServer(tlsMaterial, (req, res) => {
     void (async () => {
       try {
-        if (loopbackOnly) {
-          const preCheck = checkDirectLoopbackRequest(req);
-          if (!preCheck.ok) {
-            sendJson(res, 403, { error: scrubSecrets(preCheck.reason ?? "Forbidden") });
-            return;
-          }
+        const ingress = evaluateLoopbackIngress(req, loopbackOnly, trustTailscaleServe);
+        if (!ingress.ok) {
+          sendJson(res, 403, { error: scrubSecrets(ingress.reason ?? "Forbidden") });
+          return;
         }
+        const tailscaleServeProxied = ingress.tailscaleServeProxied;
+        const requestLoopbackOnly = loopbackOnly && !tailscaleServeProxied;
 
         let url: URL;
         try {
-          url = new URL(req.url ?? "/", `${requestScheme}://${req.headers.host ?? "127.0.0.1"}`);
+          const effectiveScheme = tailscaleServeProxied ? "https" : requestScheme;
+          const effectiveHost = ingress.tsHost ?? req.headers.host ?? "127.0.0.1";
+          url = new URL(req.url ?? "/", `${effectiveScheme}://${effectiveHost}`);
         } catch {
           sendJson(res, 400, { error: "Malformed request URL or Host header", code: "INVALID_REQUEST" });
           return;
@@ -3911,7 +4065,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
             previewSessions,
             daemon,
             authToken,
-            loopbackOnly,
+            requestLoopbackOnly,
             boundPort,
           );
           return;
@@ -3936,6 +4090,10 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
+        if (maybeServeTailscaleMinimalHealth(req, res, method, url.pathname, tailscaleServeProxied)) {
+          return;
+        }
+
         if (
           url.searchParams.has("token") &&
           (url.pathname === "/api/events" ||
@@ -3955,7 +4113,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
             req,
             res,
             authToken,
-            loopbackOnly,
+            requestLoopbackOnly,
             boundPort,
             tlsEnabled,
             tlsFingerprintSha256,
@@ -3978,14 +4136,17 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
           return;
         }
 
-        if (await handleUnauthenticatedBootstrapRoutes(daemon, req, res, url, pairRateLimiter, transportCheck)) {
+        const effectiveTransportCheck = tailscaleServeProxied
+          ? (): TransportSecurityResult => ({ ok: true, transportSecurity: "tls" })
+          : transportCheck;
+        if (await handleUnauthenticatedBootstrapRoutes(daemon, req, res, url, pairRateLimiter, effectiveTransportCheck)) {
           return;
         }
 
-        const caller = resolveApiCallerIdentity(req, authToken, daemon, loopbackOnly);
+        const caller = resolveApiCallerIdentity(req, authToken, daemon, requestLoopbackOnly);
         if (caller === null) {
           sendJson(res, 401, {
-            error: loopbackOnly ? "Invalid Bearer token" : "Bearer token required on non-loopback listener",
+            error: requestLoopbackOnly ? "Invalid Bearer token" : "Bearer token required on non-loopback listener",
           });
           return;
         }
@@ -4004,7 +4165,7 @@ export async function startDaemonServer(options: StartDaemonServerOptions): Prom
             previewSessions,
             caller,
             authToken,
-            loopbackOnly,
+            requestLoopbackOnly,
             options.blueboxUrl,
           ))
         ) {

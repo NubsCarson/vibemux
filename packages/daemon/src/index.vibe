@@ -286,6 +286,9 @@ export {
 } from "./pty.ts"
 export {
   checkDirectLoopbackRequest,
+  checkTailscaleServeProxyRequest,
+  isTailscaleMagicDnsHost,
+  parseTrustTailscaleServeEnv,
   startDaemonServer,
   type RunningDaemonServer,
   type StartDaemonServerOptions,

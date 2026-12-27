@@ -237,7 +237,7 @@ Works with **Claude Code, Codex, Antigravity, OpenClaw, Hermes, ElizaOS v4**, an
    export VIBEMUX_TOKEN="$(openssl rand -hex 32)"
    pnpm cli daemon start --host 0.0.0.0 --port 4390
    ```
-   *(Or keep the daemon strictly on `127.0.0.1:4390` and expose it privately to your tailnet via `tailscale serve --bg http://127.0.0.1:4390`. Static PWA assets and `/SKILL.md` serve cleanly on `GET`, while every `/api/*` and `/mcp` route requires `Authorization: Bearer` on non-loopback listeners; SSE query-string `?token=` is rejected with `401 QUERY_TOKEN_FORBIDDEN`, and direct loopback listeners reject proxy headers by design.)*
+   *(Recommended for Tailscale Serve: keep the daemon bound strictly to `127.0.0.1:4390` — never `0.0.0.0` — with `VIBEMUX_TOKEN` AND `VIBEMUX_TRUST_TAILSCALE_SERVE=1`, then publish privately via `tailscale serve --bg --https=4390 http://127.0.0.1:4390`. When `VIBEMUX_TRUST_TAILSCALE_SERVE=1` and `VIBEMUX_TOKEN` are both set, loopback-socket Tailscale Serve requests carrying `*.ts.net` MagicDNS host + `x-forwarded-for`/`x-forwarded-proto: https` are classified strictly as non-loopback: static PWA `/`, `/SKILL.md`, `/.well-known/*`, minimal `/api/health`, and pairing exchange work over HTTPS, while `/api/status`, `/api/sessions`, `/mcp`, and all control-plane endpoints fail closed with `401` unless authenticated via `Authorization: Bearer`. Without `VIBEMUX_TRUST_TAILSCALE_SERVE=1` or without `VIBEMUX_TOKEN`, proxy headers are rejected with `403`; SSE query-string `?token=` is always rejected with `401 QUERY_TOKEN_FORBIDDEN`.)*
 2. Mint a single-use, 5-minute QR grant (auto-detects **Tailscale > physical LAN IPv4 > loopback**, keeping the secret strictly inside the `#pair=` URL fragment):
    ```bash
    pnpm cli pair

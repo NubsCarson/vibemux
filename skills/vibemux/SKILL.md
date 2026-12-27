@@ -263,7 +263,11 @@ vibemux remote screen-setup --bind tailscale --novnc-port 6080 --json
 vibemux node screen local auto --json
 vibemux node screen local auto --https --json
 
-# 4. Pair phone via Tailscale-first QR link (#pair= fragment keeps secret out of logs)
+# 4. (Recommended) Publish loopback :4390 privately via Tailscale Serve HTTPS (NEVER tailscale funnel, NEVER 0.0.0.0)
+VIBEMUX_TOKEN="$(cat ~/.vibemux/admin.token)" VIBEMUX_TRUST_TAILSCALE_SERVE=1 vibemux daemon start --host 127.0.0.1 --port 4390
+tailscale serve --bg --https=4390 http://127.0.0.1:4390
+
+# 5. Pair phone via Tailscale-first QR link (#pair= fragment keeps secret out of logs)
 vibemux pair --json
 ```
 *(Enable macOS Screen Sharing in **System Settings → General → Sharing → Screen Sharing → On**, keep Keep-Awake armed, and never bind `websockify`/VNC to `0.0.0.0` or port-forward TCP `5900` publicly.)*
